@@ -20,7 +20,7 @@ harness-hermes	M3	Hermes 实际能力与适用接入验证记录	actual Harness 
 harness-openclaw	M3	OpenClaw 实际能力与适用接入验证记录	actual Harness evidence	pending	0
 plugin-app	M4	新 App 通过插件能力注册，无核心特判	make smoke	pending	0
 plugin-behavior	M4	无 App 下游行为插件显式启用且故障隔离	make smoke	pending	0
-plugin-catalog	M4	事件字段目录、模板参数、严格规则校验共用声明	make check + make smoke	pending	0
+plugin-catalog	M4	每 App JSON Schema 解析字段、类型与 enum；配置、目录与 eq/in 逐值校验共用声明	make check + make smoke	pending	0
 plugin-lifecycle	M4	停用升级卸载兼容与历史状态保持	make check + make smoke	pending	0
 final-check	all	构建、类型检查与行为测试通过	make check exits 0	pending	0
 final-smoke	all	真实核心、传输、OMP 与插件链路通过	make smoke exits 0	pending	0

@@ -1,0 +1,17 @@
+.PHONY: build check smoke mac
+
+build:
+	mkdir -p bin
+	go build -o bin/amg ./cmd/amg
+
+check: build
+	go vet ./...
+	go test -timeout 180s ./...
+	go build -o bin/amg-mac ./cmd/amg-mac
+
+smoke: build
+	go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo .
+
+mac: build
+	go build -o bin/amg-mac ./cmd/amg-mac
+	sh scripts/package-mac.sh
