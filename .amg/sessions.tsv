@@ -1,0 +1,6 @@
+name	pane	workspace	branch	worktree	responsibility	state
+coordinator	wR:p1	wR	main	/Users/arcadia/Documents/amg	契约、集成、验收与用户沟通	active
+amg-design-go	wY:p1	wY	design/go	/Users/arcadia/Documents/amg/.worktrees/design-go	Go 架构与桌面方案候选	running
+amg-design-rust	wV:p1	wV	design/rust	/Users/arcadia/Documents/amg/.worktrees/design-rust	Rust 架构与桌面方案候选	running
+amg-harness	wX:p1	wX	research/harness	/Users/arcadia/Documents/amg/.worktrees/harness	八个 Harness 实际能力与 OMP 协议	running
+amg-ui-review	wW:p1	wW	design/ui-review	/Users/arcadia/Documents/amg/.worktrees/ui-review	用户批准前整体 UI 评审材料	running

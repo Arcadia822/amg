@@ -7,7 +7,7 @@ Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间�
 
 ## 当前状态
 
-产品定义与市场验证阶段。2026-10-13，项目发起者授权统一订阅交互：主导航收敛为**订阅、来源、接入引导**三页，订阅者不再区分会话或 Agent 分栏，统一通过 Pad 查看订阅到的事件与详情；**Agent 设定**（仅 `harness`、`workspace`、`args` 三字段）只在 Agent 级订阅者的 Pad 显示，Session 级订阅者不显示该入口。本轮 Pad 内的订阅规则统一以只读列表展示，规则配置管理与触发记录呈现待设计。[界面原型](docs/prototype/app.html)使用演示数据，正在同步走查；真实网关、平台接入、Harness 适配器和通知链路待验证。语言、具体 Broker、桌面框架与传输协议细节仍未定稿。
+M0 已完成。2026-10-13，项目发起者确认沿用已更新结论并授权开发 M1～M4。主导航为**订阅、来源、接入引导**三页，订阅者统一通过 Pad 查看事件与详情；**Agent 设定**仅含 `harness`、`workspace`、`args`，只在 Agent 级订阅者显示。Pad 内订阅规则保持只读列表。[界面原型](docs/prototype/app.html)使用演示数据，生产 UI 整体设计须再次交用户评审并明确通过后开发。真实网关、平台接入、Harness 适配器和通知链路进入开发与验证，语言、Broker、桌面框架及传输协议仍需依据实测定稿。独立开发工作使用 herdr Session 与独立 worktree，通过跨 Session 通讯协作，禁止 subagent；当前会话负责集成。
 
 订阅页左侧统一列出订阅者，覆盖豆包工作、WorkBuddy、dsh、Hermes、OpenClaw 与 OMP 的办公、开发与 OPC 演示：同事补充周报、客户报价反馈、社媒提及、付款到账、会话间交接，以及无运行会话时由持久订阅按 Agent 设定触发新 Session。默认展示 WorkBuddy 的客户跟进桌面，应用为企业微信、Twitter、WhatsApp、Stripe 和 Agent 消息；这些品牌、连接、消息和会话启动均为示例，专用接入能力仍需验证。
 

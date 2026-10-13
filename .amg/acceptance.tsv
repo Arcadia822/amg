@@ -1,0 +1,26 @@
+id	milestone	behavior	verification	state	attempts
+core-event	M1	GitHub/Linear Webhook 解析，事件归属唯一且严格过滤	make smoke	pending	0
+core-isolation	M1	两会话独立红点、通知、已看与清除状态	make check + make smoke	pending	0
+core-lifecycle	M1	重连不结束会话，显式结束使临时订阅失效	make smoke	pending	0
+core-retention	M1	有限保留且读取不延长，消息去重不重新接收计时	make check + make smoke	pending	0
+core-trigger	M1	持久规则启动真实 OMP 新 Session，概要/事件 ID/指令且同规则不重复	make smoke + actual OMP evidence	pending	0
+core-failure	M1	启动失败保留事件并记录原因不伪报成功	make smoke	pending	0
+core-message	M1	直达与频道跨 Session 消息，回复由 Agent 显式发送	make smoke	pending	0
+transport	M1	CLI、stdio MCP、remote MCP 共用真实工具语义	make smoke	pending	0
+ui-approval	M2	整体设计用户明确通过后才实现生产 UI	user explicit approval	pending	0
+ui-surface	M2	三页真实数据、Pad、来源与配置、接入引导且浏览只读	actual browser walkthrough	pending	0
+mac-lifecycle	M2	实际 Mac App 菜单栏常驻、关窗不退出、明确退出清理	actual native walkthrough	pending	0
+harness-omp	M3	OMP 实际能力与适用接入验证记录	actual installed Harness evidence	pending	0
+harness-claude	M3	Claude Code 实际能力与适用接入验证记录	actual Harness evidence	pending	0
+harness-codex	M3	Codex 实际能力与适用接入验证记录	actual installed Harness evidence	pending	0
+harness-pi	M3	pi 实际能力与适用接入验证记录	actual installed Harness evidence	pending	0
+harness-cursor	M3	Cursor 实际能力与适用接入验证记录	actual Harness evidence	pending	0
+harness-dsh	M3	dsh 实际能力与适用接入验证记录	actual Harness evidence	pending	0
+harness-hermes	M3	Hermes 实际能力与适用接入验证记录	actual Harness evidence	pending	0
+harness-openclaw	M3	OpenClaw 实际能力与适用接入验证记录	actual Harness evidence	pending	0
+plugin-app	M4	新 App 通过插件能力注册，无核心特判	make smoke	pending	0
+plugin-behavior	M4	无 App 下游行为插件显式启用且故障隔离	make smoke	pending	0
+plugin-catalog	M4	事件字段目录、模板参数、严格规则校验共用声明	make check + make smoke	pending	0
+plugin-lifecycle	M4	停用升级卸载兼容与历史状态保持	make check + make smoke	pending	0
+final-check	all	构建、类型检查与行为测试通过	make check exits 0	pending	0
+final-smoke	all	真实核心、传输、OMP 与插件链路通过	make smoke exits 0	pending	0
