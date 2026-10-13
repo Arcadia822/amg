@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,14 +20,34 @@ import (
 )
 
 var (
-	ErrNotFound        = errors.New("not found")
-	ErrAlreadyEnded    = errors.New("session already ended")
-	ErrInvalid         = errors.New("invalid argument")
-	ErrDuplicate       = errors.New("duplicate event")
-	ErrSessionNotFound = errors.New("session not found")
-	ErrAgentNotFound   = errors.New("agent not found")
-	ErrClosed          = errors.New("core service closed")
+	ErrNotFound            = errors.New("not found")
+	ErrAlreadyEnded        = errors.New("session already ended")
+	ErrInvalid             = errors.New("invalid argument")
+	ErrDuplicate           = errors.New("duplicate event")
+	ErrSessionNotFound     = errors.New("session not found")
+	ErrAgentNotFound       = errors.New("agent not found")
+	ErrClosed              = errors.New("core service closed")
+	ErrBehaviorUnreachable = errors.New("behavior target unreachable")
 )
+
+// Behavior execution result states (coordinator-owned vocabulary).
+const (
+	BehaviorAccepted    = "accepted"
+	BehaviorSucceeded   = "succeeded"
+	BehaviorFailed      = "failed"
+	BehaviorUnavailable = "unavailable"
+)
+
+// BehaviorIDHarnessNotify is the reserved behavior id used to surface a failed
+// notification injection into a Harness instance. It is the only harness-level
+// outcome recorded, so no broader telemetry is introduced.
+const BehaviorIDHarnessNotify = "harness_notify"
+
+// BehaviorResult is the coordinator-owned shared type (internal/model). It
+// records the outcome of one enabled downstream behavior for one event and one
+// subscriber: every selected behavior is dispatched and recorded independently,
+// a failure of one never blocks the others, and nothing is retried automatically.
+type BehaviorResult = model.BehaviorResult
 
 type Options struct {
 	DataDir   string
@@ -39,6 +58,7 @@ type Options struct {
 
 type Service struct {
 	mu          sync.Mutex
+	pipelineMu sync.Mutex
 	opts        Options
 	db          *sql.DB
 	ns          *server.Server
@@ -52,6 +72,9 @@ type Service struct {
 	waitersMu   sync.Mutex
 	waiters     map[string][]chan *model.Notification
 	stopCleanup chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	launchWG    sync.WaitGroup
 }
 
 func generateID(prefix string) string {
@@ -60,6 +83,30 @@ func generateID(prefix string) string {
 		return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
 	}
 	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b))
+}
+
+func getCheckpoint(ctx context.Context, db *sql.DB) (uint64, error) {
+	var cp uint64
+	err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(last_processed_seq, 0)
+		FROM stream_checkpoints
+		WHERE stream_name = 'AMG_EVENTS'
+	`).Scan(&cp)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return cp, nil
+}
+
+func advanceCheckpoint(ctx context.Context, tx *sql.Tx, seq uint64) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO stream_checkpoints (stream_name, last_processed_seq, updated_at)
+		VALUES ('AMG_EVENTS', ?, ?)
+		ON CONFLICT(stream_name) DO UPDATE SET
+			last_processed_seq = excluded.last_processed_seq,
+			updated_at = excluded.updated_at
+	`, seq, time.Now().UTC())
+	return err
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
@@ -89,7 +136,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
 	}
 
-	// Mark any interrupted launching triggers from a previous crash/restart as failed
 	_, err = db.Exec(`
 		UPDATE triggers
 		SET status = 'failed', error = '启动结果未知（服务重启中断）'
@@ -163,6 +209,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 	}
 
+	svcCtx, cancel := context.WithCancel(context.Background())
 	svc := &Service{
 		opts:        opts,
 		db:          db,
@@ -175,9 +222,12 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		dataDir:     dataDir,
 		waiters:     make(map[string][]chan *model.Notification),
 		stopCleanup: make(chan struct{}),
+		ctx:         svcCtx,
+		cancel:      cancel,
 	}
 
-	// Scan JetStream for unindexed messages and recover indexing atomically
+	// Completing a previously published-but-unindexed admission must not re-run
+	// historical side effects (no new Session, no downstream behavior execution).
 	if err := svc.recoverUnindexedJetStream(ctx); err != nil {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to recover unindexed jetstream messages: %w", err)
@@ -189,90 +239,21 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 }
 
 func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
-	var lastIndexedSeq uint64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(js_seq), 0) FROM events`).Scan(&lastIndexedSeq)
-	if err != nil {
-		return fmt.Errorf("failed to get max js_seq: %w", err)
-	}
-
 	sInfo, err := s.js.StreamInfo("AMG_EVENTS")
 	if err != nil {
 		return fmt.Errorf("failed to get stream info: %w", err)
 	}
-	if sInfo == nil || sInfo.State.LastSeq <= lastIndexedSeq {
+	if sInfo == nil || sInfo.State.LastSeq == 0 {
 		return nil
 	}
 
 	cutoff := time.Now().UTC().Add(-s.retention)
-
-	for seq := lastIndexedSeq + 1; seq <= sInfo.State.LastSeq; seq++ {
-		rawMsg, err := s.js.GetMsg("AMG_EVENTS", seq)
-		if err != nil {
-			continue
-		}
-		var event model.Event
-		if err := json.Unmarshal(rawMsg.Data, &event); err != nil {
-			continue
-		}
-		if event.ReceivedAt.Before(cutoff) {
-			continue
-		}
-
-		var existingID string
-		err = s.db.QueryRowContext(ctx, `SELECT id FROM events WHERE id = ?`, event.ID).Scan(&existingID)
-		if err == nil && existingID != "" {
-			continue
-		}
-
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("failed to begin recovery tx: %w", err)
-		}
-
-		notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff)
-		if err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("failed to index recovered event seq %d: %w", seq, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("failed to commit recovery tx seq %d: %w", seq, err)
-		}
-
-		for _, task := range notifyTasks {
-			if s.launcher != nil {
-				_ = s.launcher.Notify(ctx, task.sessionID, task.notification)
-			}
-		}
-		for _, task := range dispatchTasks {
-			if s.catalog != nil {
-				_ = s.catalog.Dispatch(ctx, model.BehaviorEvent{
-					Point:        task.point,
-					SubscriberID: task.subscriberID,
-					BehaviorIDs:  task.behaviorIDs,
-					Event:        task.event,
-					Notification: task.notification,
-				})
-			}
-		}
-		for _, task := range launchTasks {
-			if s.launcher != nil {
-				go func(t launchTask) {
-					res, launchErr := s.launcher.Launch(context.Background(), t.req)
-					s.mu.Lock()
-					defer s.mu.Unlock()
-					if launchErr != nil {
-						_, _ = s.db.Exec(`UPDATE triggers SET status = 'failed', error = ? WHERE id = ? AND status = 'launching'`, launchErr.Error(), t.trigger.ID)
-					} else {
-						_, _ = s.db.Exec(`UPDATE triggers SET status = 'started', session_id = ? WHERE id = ? AND status = 'launching'`, res.SessionID, t.trigger.ID)
-					}
-				}(task)
-			}
-		}
-	}
-
-	return nil
+	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
 }
 
+// Close stops background work, waits for in-flight launches, then releases the
+// broker and database. In-flight launches observe cancellation and leave their
+// trigger rows untouched so the next start reconciles them explicitly.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -280,6 +261,9 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
 	close(s.stopCleanup)
 	s.mu.Unlock()
 
@@ -292,6 +276,11 @@ func (s *Service) Close() error {
 	}
 	s.waitersMu.Unlock()
 
+	s.launchWG.Wait()
+
+	// Drain any in-flight ingest/recovery pipeline before releasing the database.
+	s.pipelineMu.Lock()
+	s.pipelineMu.Unlock()
 	if s.nc != nil {
 		s.nc.Close()
 	}
@@ -387,6 +376,13 @@ func (s *Service) purgeExpiredEvents() {
 
 	_, err = tx.Exec(`
 		DELETE FROM triggers WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
+	`, cutoff)
+	if err != nil {
+		return
+	}
+
+	_, err = tx.Exec(`
+		DELETE FROM behavior_results WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
 	`, cutoff)
 	if err != nil {
 		return

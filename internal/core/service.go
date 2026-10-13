@@ -13,32 +13,361 @@ import (
 	nats "github.com/nats-io/nats.go"
 )
 
+// indexMode distinguishes live admission from recovery of a message that was
+// already accepted by the gateway (published) but never indexed. Recovery must
+// complete the original admission's local state while never re-running
+// historical external side effects (no new Session, no downstream behavior).
+type indexMode int
+
+const (
+	modeAdmission indexMode = iota
+	modeRecovery
+)
+
 type launchTask struct {
 	trigger model.Trigger
 	req     model.LaunchRequest
 }
 
 type notifyTask struct {
-	sessionID    string
-	notification model.Notification
+	sessionID      string
+	subscriptionID string
+	notification   model.Notification
 }
 
+// dispatchTask carries exactly one selected behavior so each behavior is
+// dispatched and recorded in isolation from the others.
 type dispatchTask struct {
-	point        string
-	subscriberID string
-	behaviorIDs  []string
-	event        model.Event
-	notification *model.Notification
+	point          string
+	subscriberID   string
+	subscriptionID string
+	behaviorID     string
+	event          model.Event
+	notification   *model.Notification
 }
 
-func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint64, event model.Event, cutoff time.Time) ([]notifyTask, []dispatchTask, []launchTask, error) {
+// catchUpToSeq advances the persistent checkpoint in strict sequence order up to
+// targetSeq. It never skips an unindexed sequence: every sequence is either
+// indexed, or transactionally marked as processed when it is provably gone
+// (truncated prefix or expired message). The checkpoint never jumps with max().
+func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff time.Time, mode indexMode) error {
+	cp, err := getCheckpoint(ctx, s.db)
+	if err != nil {
+		return fmt.Errorf("failed to get checkpoint: %w", err)
+	}
+
+	if cp >= targetSeq {
+		return nil
+	}
+
+	// Messages below the stream's FirstSeq were truncated by MaxAge and can never
+	// be read again. Jump the checkpoint past them in one transaction instead of
+	// probing every missing sequence one by one.
+	if sInfo, infoErr := s.js.StreamInfo("AMG_EVENTS"); infoErr == nil && sInfo != nil {
+		first := sInfo.State.FirstSeq
+		if first > 0 && cp+1 < first {
+			jump := first - 1
+			if jump > targetSeq {
+				jump = targetSeq
+			}
+			tx, txErr := s.db.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			if advErr := advanceCheckpoint(ctx, tx, jump); advErr != nil {
+				_ = tx.Rollback()
+				return advErr
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			cp = jump
+		}
+	}
+
+	for seq := cp + 1; seq <= targetSeq; seq++ {
+		rawMsg, err := s.js.GetMsg("AMG_EVENTS", seq)
+		if err != nil {
+			if errors.Is(err, nats.ErrMsgNotFound) {
+				if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
+					return advErr
+				}
+				continue
+			}
+			return fmt.Errorf("jetstream error at seq %d: %w", seq, err)
+		}
+
+		var event model.Event
+		if err := json.Unmarshal(rawMsg.Data, &event); err != nil {
+			return fmt.Errorf("corrupted event JSON at seq %d: %w", seq, err)
+		}
+
+		if event.ReceivedAt.Before(cutoff) {
+			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
+				return advErr
+			}
+			continue
+		}
+
+		var exists string
+		err = s.db.QueryRowContext(ctx, `SELECT id FROM events WHERE id = ?`, event.ID).Scan(&exists)
+		if err == nil && exists != "" {
+			// Already indexed: skip without re-running any distribution.
+			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
+				return advErr
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("failed to check indexed event at seq %d: %w", seq, err)
+		}
+
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+
+		notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
+		if err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("failed to commit recovered event seq %d: %w", seq, err)
+		}
+
+		if mode == modeRecovery {
+			// Completing an admission only restores local state; notifications are
+			// replayed to in-memory waiters but no external behavior is executed.
+			for _, task := range notifyTasks {
+				s.notifyWaiters(task.sessionID, &task.notification)
+			}
+			continue
+		}
+
+		for _, task := range notifyTasks {
+			s.notifyWaiters(task.sessionID, &task.notification)
+			s.notifyHarness(ctx, task)
+		}
+		s.runBehaviors(ctx, dispatchTasks)
+		s.launchTriggers(launchTasks)
+	}
+
+	return nil
+}
+
+func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := advanceCheckpoint(ctx, tx, seq); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// launchTriggers starts each pending launch independently. A failure in one
+// launch never blocks the others, and each trigger row is resolved to
+// started/failed exactly once.
+func (s *Service) launchTriggers(tasks []launchTask) {
+	if s.launcher == nil {
+		return
+	}
+	for _, task := range tasks {
+		s.launchWG.Add(1)
+		go func(t launchTask) {
+			defer s.launchWG.Done()
+
+			res, launchErr := s.launcher.Launch(s.ctx, t.req)
+
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.closed {
+				// Shutting down: leave the row for next-start reconciliation.
+				return
+			}
+			if launchErr != nil {
+				_, _ = s.db.Exec(`UPDATE triggers SET status = 'failed', error = ? WHERE id = ? AND status = 'launching'`, launchErr.Error(), t.trigger.ID)
+				return
+			}
+			_, _ = s.db.Exec(`UPDATE triggers SET status = 'started', session_id = ? WHERE id = ? AND status = 'launching'`, res.SessionID, t.trigger.ID)
+		}(task)
+	}
+}
+
+// runBehaviors executes every selected behavior independently, one dispatch call
+// per behavior, and records a per-subscriber, per-behavior result. A failing
+// behavior is recorded and never cancels the remaining selected behaviors;
+// failures are visible but nothing is retried automatically.
+func (s *Service) runBehaviors(ctx context.Context, tasks []dispatchTask) {
+	if s.catalog == nil {
+		return
+	}
+	for _, task := range tasks {
+		if task.behaviorID == "" {
+			continue
+		}
+		res := BehaviorResult{
+			ID:             generateID("bres"),
+			EventID:        task.event.ID,
+			SubscriberID:   task.subscriberID,
+			SubscriptionID: task.subscriptionID,
+			BehaviorID:     task.behaviorID,
+			Point:          task.point,
+			Status:         BehaviorAccepted,
+			CreatedAt:      time.Now().UTC(),
+		}
+		if err := s.insertBehaviorResult(ctx, res); err != nil {
+			continue
+		}
+
+		derr := s.catalog.Dispatch(ctx, model.BehaviorEvent{
+			Point:        task.point,
+			SubscriberID: task.subscriberID,
+			BehaviorIDs:  []string{task.behaviorID},
+			Event:        task.event,
+			Notification: task.notification,
+		})
+
+		_ = s.finishBehaviorResult(ctx, res.ID, behaviorStatus(derr), errorText(derr))
+	}
+}
+
+// notifyHarness injects a notification into the subscriber's Harness instance.
+// An injection failure is recorded as a harness_notify behavior result so it is
+// visible, while introducing no broader telemetry.
+func (s *Service) notifyHarness(ctx context.Context, task notifyTask) {
+	if s.launcher == nil {
+		return
+	}
+	derr := s.launcher.Notify(ctx, task.sessionID, task.notification)
+	if derr == nil {
+		return
+	}
+	res := BehaviorResult{
+		ID:             generateID("bres"),
+		EventID:        task.notification.EventID,
+		SubscriberID:   task.sessionID,
+		SubscriptionID: task.subscriptionID,
+		BehaviorID:     BehaviorIDHarnessNotify,
+		Point:          "notification",
+		Status:         BehaviorAccepted,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := s.insertBehaviorResult(ctx, res); err != nil {
+		return
+	}
+	_ = s.finishBehaviorResult(ctx, res.ID, behaviorStatus(derr), errorText(derr))
+}
+
+func behaviorStatus(err error) string {
+	if err == nil {
+		return BehaviorSucceeded
+	}
+	if errors.Is(err, ErrBehaviorUnreachable) {
+		return BehaviorUnavailable
+	}
+	return BehaviorFailed
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Service) insertBehaviorResult(ctx context.Context, res BehaviorResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO behavior_results (id, event_id, subscriber_id, subscription_id, behavior_id, point, status, error, created_at, completed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+	`, res.ID, res.EventID, res.SubscriberID, res.SubscriptionID, res.BehaviorID, res.Point, res.Status, res.Error, res.CreatedAt)
+	return err
+}
+
+func (s *Service) finishBehaviorResult(ctx context.Context, id, status, errMsg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_results SET status = ?, error = ?, completed_at = ? WHERE id = ?
+	`, status, errMsg, time.Now().UTC(), id)
+	return err
+}
+
+// BehaviorResults returns recorded downstream behavior outcomes for a subscriber.
+func (s *Service) BehaviorResults(ctx context.Context, subscriberID string) ([]BehaviorResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+
+	cutoff := time.Now().UTC().Add(-s.retention)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT br.id, br.event_id, br.subscriber_id, br.subscription_id, br.behavior_id, br.point, br.status, br.error, br.created_at, br.completed_at
+		FROM behavior_results br
+		JOIN events e ON e.id = br.event_id
+		WHERE br.subscriber_id = ? AND e.received_at >= ?
+		ORDER BY br.created_at DESC
+	`, subscriberID, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query behavior results: %w", err)
+	}
+
+	var result []BehaviorResult
+	for rows.Next() {
+		var r BehaviorResult
+		var subID, errStr sql.NullString
+		var completed sql.NullTime
+		if err := rows.Scan(&r.ID, &r.EventID, &r.SubscriberID, &subID, &r.BehaviorID, &r.Point, &r.Status, &errStr, &r.CreatedAt, &completed); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to scan behavior result: %w", err)
+		}
+		if subID.Valid {
+			r.SubscriptionID = subID.String
+		}
+		if errStr.Valid {
+			r.Error = errStr.String
+		}
+		if completed.Valid {
+			t := completed.Time
+			r.CompletedAt = &t
+		}
+		result = append(result, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("behavior result rows error: %w", err)
+	}
+	rows.Close()
+
+	return result, nil
+}
+
+// dispatchAndIndexTx writes an event index, all per-subscriber state, trigger
+// records, and the advanced checkpoint inside one transaction, so a failure can
+// never leave a half-distributed event or an advanced cursor.
+func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint64, event model.Event, cutoff time.Time, mode indexMode) ([]notifyTask, []dispatchTask, []launchTask, error) {
 	if event.DedupKey != "" {
 		_, err := tx.ExecContext(ctx, `
 			DELETE FROM event_states WHERE event_id IN (SELECT id FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?);
 			DELETE FROM notifications WHERE event_id IN (SELECT id FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?);
 			DELETE FROM triggers WHERE event_id IN (SELECT id FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?);
+			DELETE FROM behavior_results WHERE event_id IN (SELECT id FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?);
 			DELETE FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?;
 		`, event.AppID, event.DedupKey, cutoff,
+			event.AppID, event.DedupKey, cutoff,
 			event.AppID, event.DedupKey, cutoff,
 			event.AppID, event.DedupKey, cutoff,
 			event.AppID, event.DedupKey, cutoff)
@@ -65,10 +394,14 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		return nil, nil, nil, fmt.Errorf("failed to insert event: %w", err)
 	}
 
+	if err := advanceCheckpoint(ctx, tx, jsSeq); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to advance checkpoint: %w", err)
+	}
+
 	type sessionRow struct {
 		id string
 	}
-	sessRows, err := tx.QueryContext(ctx, `SELECT id FROM subscribers WHERE kind = 'session' AND status != 'ended'`)
+	sessRows, err := tx.QueryContext(ctx, `SELECT id FROM subscribers WHERE kind = 'session' AND status != 'ended' AND created_at <= ?`, event.ReceivedAt)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to query active sessions: %w", err)
 	}
@@ -98,6 +431,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 
 	type subRow struct {
+		id         string
 		channel    string
 		conditions []model.Condition
 		notify     bool
@@ -111,20 +445,21 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		isDirect := event.AppID == "agent_message" && targetSession != "" && targetSession == sess.id
 
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT channel, conditions_json, notify, behaviors_json
+			SELECT id, channel, conditions_json, notify, behaviors_json
 			FROM subscriptions
-			WHERE session_id = ? AND (app_id = ? OR app_id = '')
-		`, sess.id, event.AppID)
+			WHERE session_id = ? AND (app_id = ? OR app_id = '') AND created_at <= ?
+		`, sess.id, event.AppID, event.ReceivedAt)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to query subscriptions for %s: %w", sess.id, err)
 		}
 
 		var subs []subRow
 		for qRows.Next() {
+			var subID string
 			var ch sql.NullString
 			var condJSON, behavJSON string
 			var notifyInt int
-			if err := qRows.Scan(&ch, &condJSON, &notifyInt, &behavJSON); err != nil {
+			if err := qRows.Scan(&subID, &ch, &condJSON, &notifyInt, &behavJSON); err != nil {
 				qRows.Close()
 				return nil, nil, nil, fmt.Errorf("failed to scan subscription: %w", err)
 			}
@@ -133,6 +468,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			var behavs []string
 			_ = json.Unmarshal([]byte(behavJSON), &behavs)
 			subs = append(subs, subRow{
+				id:         subID,
 				channel:    ch.String,
 				conditions: conds,
 				notify:     notifyInt != 0,
@@ -147,7 +483,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 
 		matched := isDirect
 		notify := false
-		var behaviors []string
+		var matchedSubs []subRow
 
 		for _, sub := range subs {
 			if !matchChannel(sub.channel, event.Channel) {
@@ -156,12 +492,25 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			condMatch, _ := MatchesConditions(event, sub.conditions)
 			if condMatch {
 				matched = true
+				matchedSubs = append(matchedSubs, sub)
 				if sub.notify {
 					notify = true
 				}
-				behaviors = append(behaviors, sub.behaviors...)
 			}
 		}
+
+		notifySubscriptionID := ""
+		for _, sub := range matchedSubs {
+			if sub.notify {
+				notifySubscriptionID = sub.id
+				break
+			}
+		}
+		if notifySubscriptionID == "" && len(matchedSubs) > 0 {
+			notifySubscriptionID = matchedSubs[0].id
+		}
+
+		var notifForSession *model.Notification
 
 		if matched {
 			notifyInt := 0
@@ -215,25 +564,34 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 					Summary:    event.Summary,
 					ReceivedAt: event.ReceivedAt,
 				}
-				notifyTasks = append(notifyTasks, notifyTask{sessionID: sess.id, notification: *notif})
+				notifForSession = notif
+				notifyTasks = append(notifyTasks, notifyTask{
+					sessionID:      sess.id,
+					subscriptionID: notifySubscriptionID,
+					notification:   *notif,
+				})
+			}
 
-				if len(behaviors) > 0 {
-					dispatchTasks = append(dispatchTasks, dispatchTask{
-						point:        "notification",
-						subscriberID: sess.id,
-						behaviorIDs:  behaviors,
-						event:        event,
-						notification: notif,
-					})
+			// Each selected behavior is dispatched as its own task, attributed to
+			// the subscription that selected it, so behaviors fail independently.
+			for _, sub := range matchedSubs {
+				point := "subscription_match"
+				var notif *model.Notification
+				if sub.notify {
+					point = "notification"
+					notif = notifForSession
 				}
-			} else {
-				if len(behaviors) > 0 {
+				for _, behaviorID := range sub.behaviors {
+					if behaviorID == "" {
+						continue
+					}
 					dispatchTasks = append(dispatchTasks, dispatchTask{
-						point:        "subscription_match",
-						subscriberID: sess.id,
-						behaviorIDs:  behaviors,
-						event:        event,
-						notification: nil,
+						point:          point,
+						subscriberID:   sess.id,
+						subscriptionID: sub.id,
+						behaviorID:     behaviorID,
+						event:          event,
+						notification:   notif,
 					})
 				}
 			}
@@ -246,11 +604,20 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		conditions  []model.Condition
 		instruction string
 	}
+	// Match the rule revision that was in effect when the event was received, so
+	// a later condition edit never retroactively applies to older events.
 	rRows, err := tx.QueryContext(ctx, `
-		SELECT id, agent_id, conditions_json, instruction
-		FROM persistent_rules
-		WHERE enabled = 1 AND app_id = ? AND enabled_at <= ?
-	`, event.AppID, event.ReceivedAt)
+		SELECT rv.rule_id, rv.agent_id, rv.conditions_json, rv.instruction
+		FROM rule_revisions rv
+		JOIN persistent_rules r ON r.id = rv.rule_id
+		WHERE rv.app_id = ?
+		  AND rv.enabled = 1
+		  AND rv.effective_at <= ?
+		  AND rv.revision = (
+		      SELECT MAX(r2.revision) FROM rule_revisions r2
+		      WHERE r2.rule_id = rv.rule_id AND r2.effective_at <= ?
+		  )
+	`, event.AppID, event.ReceivedAt, event.ReceivedAt)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to query persistent rules: %w", err)
 	}
@@ -304,12 +671,23 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		trgID := generateID("trg")
 		settingsBytes, _ := json.Marshal(settings)
 
+		// Recovery records the trigger without executing it: an unindexed event's
+		// original launch intent is preserved and visible, but never re-fired.
+		status := "launching"
+		if mode == modeRecovery {
+			status = "pending"
+		}
+
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO triggers (id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'launching', ?)
-		`, trgID, event.ID, rule.id, rule.agentID, string(settingsBytes), string(summaryBytes), rule.instruction, time.Now().UTC())
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, trgID, event.ID, rule.id, rule.agentID, string(settingsBytes), string(summaryBytes), rule.instruction, status, time.Now().UTC())
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to insert trigger record: %w", err)
+		}
+
+		if mode == modeRecovery {
+			continue
 		}
 
 		launchTasks = append(launchTasks, launchTask{
@@ -338,27 +716,35 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	return notifyTasks, dispatchTasks, launchTasks, nil
 }
 
+// Ingest admits an event: normalize, deduplicate, publish to JetStream, then
+// index and distribute it. The whole publish -> checkpoint -> index pipeline is
+// serialized by pipelineMu so the persistent checkpoint always advances strictly
+// in stream order.
 func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return event, ErrClosed
 	}
+	s.mu.Unlock()
+
+	s.pipelineMu.Lock()
+	defer s.pipelineMu.Unlock()
 
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			s.mu.Unlock()
 			return event, fmt.Errorf("normalize failed: %w", err)
 		}
 		event = normalized
 	}
 
+	// Inbound timestamps are never trusted: the gateway stamps reception.
 	event.ReceivedAt = time.Now().UTC()
 	if event.ID == "" {
 		event.ID = generateID("evt")
 	}
-	if event.OccurredAt.IsZero() {
+	if event.OccurredAt.IsZero() || event.OccurredAt.After(event.ReceivedAt) {
 		event.OccurredAt = event.ReceivedAt
 	}
 
@@ -382,19 +768,15 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 			_ = json.Unmarshal([]byte(sourceJSON), &existing.Source)
 			rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", jsSeq)
 			if jsErr != nil {
-				s.mu.Unlock()
 				return event, fmt.Errorf("failed to fetch deduplicated event payload from jetstream: %w", jsErr)
 			}
 			var fullEvt model.Event
 			if unmarshalErr := json.Unmarshal(rawMsg.Data, &fullEvt); unmarshalErr != nil {
-				s.mu.Unlock()
 				return event, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
 			}
 			existing.Data = fullEvt.Data
-			s.mu.Unlock()
 			return existing, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			s.mu.Unlock()
 			return event, fmt.Errorf("failed to query dedup: %w", err)
 		}
 	}
@@ -403,7 +785,6 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	msg := nats.NewMsg(subj)
 	msgBytes, err := json.Marshal(event)
 	if err != nil {
-		s.mu.Unlock()
 		return event, fmt.Errorf("failed to marshal event: %w", err)
 	}
 	msg.Data = msgBytes
@@ -415,80 +796,59 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 
 	pubAck, err := s.js.PublishMsg(msg)
 	if err != nil {
-		s.mu.Unlock()
 		return event, fmt.Errorf("jetstream publish failed: %w", err)
 	}
 
 	if pubAck.Duplicate {
+		// The message is already in JetStream but this attempt must still guarantee
+		// it ends up indexed: an earlier attempt may have published successfully and
+		// then failed before indexing. Complete it in strict order first.
 		rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", pubAck.Sequence)
 		if jsErr != nil {
-			s.mu.Unlock()
 			return event, fmt.Errorf("failed to fetch duplicate pubAck original payload: %w", jsErr)
 		}
 		var origEvt model.Event
 		if unmarshalErr := json.Unmarshal(rawMsg.Data, &origEvt); unmarshalErr != nil {
-			s.mu.Unlock()
 			return event, fmt.Errorf("failed to unmarshal duplicate pubAck original payload: %w", unmarshalErr)
 		}
-		s.mu.Unlock()
+		if catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
+			return origEvt, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
+		}
 		return origEvt, nil
 	}
 
 	jsSeq := pubAck.Sequence
 
+	// Never bypass an unindexed sequence: close every earlier gap first, then
+	// index this event. The checkpoint therefore advances strictly by one.
+	if jsSeq > 1 {
+		if catchUpErr := s.catchUpToSeq(ctx, jsSeq-1, cutoff, modeAdmission); catchUpErr != nil {
+			return event, fmt.Errorf("failed to catch up gaps before sequence %d: %w", jsSeq, catchUpErr)
+		}
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		s.mu.Unlock()
 		return event, fmt.Errorf("failed to begin ingest tx: %w", err)
 	}
 
-	notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff)
+	notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
 	if err != nil {
 		_ = tx.Rollback()
-		s.mu.Unlock()
 		return event, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		s.mu.Unlock()
 		return event, fmt.Errorf("failed to commit ingest tx: %w", err)
 	}
 
-	s.mu.Unlock()
-
 	for _, task := range notifyTasks {
 		s.notifyWaiters(task.sessionID, &task.notification)
-		if s.launcher != nil {
-			_ = s.launcher.Notify(ctx, task.sessionID, task.notification)
-		}
+		s.notifyHarness(ctx, task)
 	}
 
-	for _, task := range dispatchTasks {
-		if s.catalog != nil {
-			_ = s.catalog.Dispatch(ctx, model.BehaviorEvent{
-				Point:        task.point,
-				SubscriberID: task.subscriberID,
-				BehaviorIDs:  task.behaviorIDs,
-				Event:        task.event,
-				Notification: task.notification,
-			})
-		}
-	}
-
-	for _, task := range launchTasks {
-		if s.launcher != nil {
-			go func(t launchTask) {
-				res, launchErr := s.launcher.Launch(context.Background(), t.req)
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				if launchErr != nil {
-					_, _ = s.db.Exec(`UPDATE triggers SET status = 'failed', error = ? WHERE id = ? AND status = 'launching'`, launchErr.Error(), t.trigger.ID)
-				} else {
-					_, _ = s.db.Exec(`UPDATE triggers SET status = 'started', session_id = ? WHERE id = ? AND status = 'launching'`, res.SessionID, t.trigger.ID)
-				}
-			}(task)
-		}
-	}
+	s.runBehaviors(ctx, dispatchTasks)
+	s.launchTriggers(launchTasks)
 
 	return event, nil
 }
@@ -639,6 +999,12 @@ func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings m
 	return nil
 }
 
+// PutRule records a rule configuration. A changed configuration appends an
+// immutable revision whose effective time is the server clock (clients may not
+// back-date or pre-date an enable), so an older event is always matched against
+// the revision that was actually in effect when it arrived. Re-submitting an
+// identical configuration is a no-op: the existing revision and enable time are
+// preserved, so a restart or re-sync never resets the effective time.
 func (s *Service) PutRule(ctx context.Context, rule model.PersistentRule) (model.PersistentRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -655,12 +1021,6 @@ func (s *Service) PutRule(ctx context.Context, rule model.PersistentRule) (model
 	if rule.ID == "" {
 		rule.ID = generateID("prule")
 	}
-	if rule.CreatedAt.IsZero() {
-		rule.CreatedAt = time.Now().UTC()
-	}
-	if rule.Enabled && rule.EnabledAt.IsZero() {
-		rule.EnabledAt = time.Now().UTC()
-	}
 
 	condBytes, err := json.Marshal(rule.Conditions)
 	if err != nil {
@@ -672,19 +1032,81 @@ func (s *Service) PutRule(ctx context.Context, rule model.PersistentRule) (model
 		enabledInt = 1
 	}
 
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO persistent_rules (id, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	var prevRev int
+	var prevAgentID, prevAppID, prevCondJSON, prevInstruction string
+	var prevEnabledInt int
+	var prevCreatedAt, prevEnabledAt time.Time
+	exists := false
+	err = s.db.QueryRowContext(ctx, `
+		SELECT revision, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at
+		FROM persistent_rules WHERE id = ?
+	`, rule.ID).Scan(&prevRev, &prevAgentID, &prevAppID, &prevCondJSON, &prevInstruction, &prevEnabledInt, &prevCreatedAt, &prevEnabledAt)
+	if err == nil {
+		exists = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return rule, fmt.Errorf("failed to read rule: %w", err)
+	}
+
+	if exists &&
+		prevAgentID == rule.AgentID &&
+		prevAppID == rule.AppID &&
+		prevCondJSON == string(condBytes) &&
+		prevInstruction == rule.Instruction &&
+		prevEnabledInt == enabledInt {
+		// Unchanged: keep the stored revision and effective time untouched.
+		rule.CreatedAt = prevCreatedAt
+		rule.EnabledAt = prevEnabledAt
+		return rule, nil
+	}
+
+	now := time.Now().UTC()
+	if !exists && rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+	if exists {
+		rule.CreatedAt = prevCreatedAt
+	}
+	rule.EnabledAt = now
+
+	rev := 1
+	if exists {
+		rev = prevRev + 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return rule, fmt.Errorf("failed to begin put rule tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO persistent_rules (id, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			agent_id = excluded.agent_id,
+			app_id = excluded.app_id,
 			conditions_json = excluded.conditions_json,
 			instruction = excluded.instruction,
 			enabled = excluded.enabled,
-			enabled_at = excluded.enabled_at
-	`, rule.ID, rule.AgentID, rule.AppID, string(condBytes), rule.Instruction, enabledInt, rule.CreatedAt, rule.EnabledAt)
-
+			enabled_at = excluded.enabled_at,
+			revision = excluded.revision
+	`, rule.ID, rule.AgentID, rule.AppID, string(condBytes), rule.Instruction, enabledInt, rule.CreatedAt, rule.EnabledAt, rev)
 	if err != nil {
 		return rule, fmt.Errorf("failed to put rule: %w", err)
 	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO rule_revisions (rule_id, revision, agent_id, app_id, conditions_json, instruction, enabled, effective_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, rule.ID, rev, rule.AgentID, rule.AppID, string(condBytes), rule.Instruction, enabledInt, now)
+	if err != nil {
+		return rule, fmt.Errorf("failed to insert rule revision: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return rule, fmt.Errorf("failed to commit put rule tx: %w", err)
+	}
+
 	return rule, nil
 }
 

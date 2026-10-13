@@ -1,0 +1,10 @@
+{
+  "id": "slack_forwarder",
+  "name": "Slack Downstream Forwarder",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "main.go"],
+  "apps": [],
+  "behaviors": ["slack_forward"]
+}

@@ -133,6 +133,7 @@ type EventDetail struct {
 	Event Event `json:"event"`
 	State EventState `json:"state"`
 	Triggers []Trigger `json:"triggers"`
+	BehaviorResults []BehaviorResult `json:"behavior_results"`
 }
 
 type ClearRequest struct {

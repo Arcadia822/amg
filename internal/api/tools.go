@@ -45,6 +45,7 @@ func ToolSpecs() []ToolSpec {
 
 func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any,error) {
 	if sessionID == "" { return nil, errors.New("AMG Session ID is required") }
+	subscribers,err:=t.Core.Subscribers(ctx);if err!=nil{return nil,err};known:=false;for _,subscriber:=range subscribers{if subscriber.ID==sessionID&&subscriber.Kind=="session"{known=true;break}};if !known{return nil,errors.New("unknown AMG Session ID")}
 	var spec *ToolSpec
 	for _, s := range ToolSpecs() { if s.Name == name { spec=&s; break } }
 	if spec == nil { return nil, fmt.Errorf("unknown tool %q",name) }

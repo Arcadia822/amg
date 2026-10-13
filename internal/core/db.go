@@ -28,7 +28,20 @@ func initSchema(db *sql.DB) error {
 		instruction TEXT NOT NULL,
 		enabled INTEGER NOT NULL DEFAULT 1,
 		created_at TIMESTAMP NOT NULL,
-		enabled_at TIMESTAMP NOT NULL
+		enabled_at TIMESTAMP NOT NULL,
+		revision INTEGER NOT NULL DEFAULT 1
+	);
+
+	CREATE TABLE IF NOT EXISTS rule_revisions (
+		rule_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		agent_id TEXT NOT NULL,
+		app_id TEXT NOT NULL,
+		conditions_json TEXT NOT NULL,
+		instruction TEXT NOT NULL,
+		enabled INTEGER NOT NULL,
+		effective_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (rule_id, revision)
 	);
 
 	CREATE TABLE IF NOT EXISTS subscriptions (
@@ -92,6 +105,25 @@ func initSchema(db *sql.DB) error {
 		created_at TIMESTAMP NOT NULL
 	);
 
+	CREATE TABLE IF NOT EXISTS behavior_results (
+		id TEXT PRIMARY KEY,
+		event_id TEXT NOT NULL,
+		subscriber_id TEXT NOT NULL,
+		subscription_id TEXT,
+		behavior_id TEXT NOT NULL,
+		point TEXT NOT NULL,
+		status TEXT NOT NULL,
+		error TEXT,
+		created_at TIMESTAMP NOT NULL,
+		completed_at TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS stream_checkpoints (
+		stream_name TEXT PRIMARY KEY,
+		last_processed_seq INTEGER NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(app_id, dedup_key) WHERE dedup_key != '';
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_event_rule ON triggers(event_id, rule_id);
 	CREATE INDEX IF NOT EXISTS idx_events_app_seq ON events(app_id, seq);
@@ -101,6 +133,8 @@ func initSchema(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_notifications_merge ON notifications(subscriber_id, app_id, merge_key) WHERE merge_key != '';
 	CREATE INDEX IF NOT EXISTS idx_subscriptions_sess ON subscriptions(session_id);
 	CREATE INDEX IF NOT EXISTS idx_rules_agent ON persistent_rules(agent_id);
+	CREATE INDEX IF NOT EXISTS idx_rule_revisions_lookup ON rule_revisions(app_id, effective_at);
+	CREATE INDEX IF NOT EXISTS idx_behavior_results_sub ON behavior_results(subscriber_id, event_id);
 	`
 
 	if _, err := db.Exec(schema); err != nil {

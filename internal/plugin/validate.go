@@ -1,0 +1,282 @@
+package plugin
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/arcadia/amg/internal/model"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+)
+
+// ValidateCompiledConditions validates conditions against the compiled app catalog.
+// Field values are validated by the compiled subschemas themselves, so declared
+// types, nullable type arrays, enums, const, items/minItems and numeric bounds are
+// all enforced without re-implementing JSON Schema.
+func ValidateCompiledConditions(c *CompiledApp, conditions []model.Condition) error {
+	for i, cond := range conditions {
+		if cond.Op != "eq" && cond.Op != "in" {
+			return fmt.Errorf("condition[%d]: invalid operator %q, only \"eq\" and \"in\" are supported", i, cond.Op)
+		}
+		if cond.Path == "" {
+			return fmt.Errorf("condition[%d]: empty field path", i)
+		}
+
+		fv, ok := c.Fields[cond.Path]
+		if !ok {
+			return fmt.Errorf("condition[%d]: unknown field path %q for app %q", i, cond.Path, c.App.ID)
+		}
+		if err := validateConditionValue(i, cond.Path, cond.Op, fv, cond.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateConditionValue(idx int, path, op string, fv *FieldValidator, raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("condition[%d] (%s %s): empty value", idx, path, op)
+	}
+
+	if op == "in" {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return fmt.Errorf("condition[%d] (%s in): operator \"in\" requires a JSON array, got %s", idx, path, string(trimmed))
+		}
+		if len(arr) == 0 {
+			return fmt.Errorf("condition[%d] (%s in): operator \"in\" requires a non-empty JSON array", idx, path)
+		}
+		for j, elem := range arr {
+			value, err := jsonschema.UnmarshalJSON(bytes.NewReader(elem))
+			if err != nil {
+				return fmt.Errorf("condition[%d] (%s in): element [%d] is not valid JSON: %w", idx, path, j, err)
+			}
+			if err := fv.Validate(value); err != nil {
+				return fmt.Errorf("condition[%d] (%s in): element [%d] %s violates schema: %w", idx, path, j, string(elem), err)
+			}
+		}
+		return nil
+	}
+
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(trimmed))
+	if err != nil {
+		return fmt.Errorf("condition[%d] (%s eq): value is not valid JSON: %w", idx, path, err)
+	}
+	if err := fv.Validate(value); err != nil {
+		return fmt.Errorf("condition[%d] (%s eq): value %s violates schema: %w", idx, path, string(trimmed), err)
+	}
+	return nil
+}
+
+// ExpandTemplateCompiled validates parameters and substitutes them into template
+// conditions. Missing parameters, undeclared parameters and type/enum violations
+// are rejected; the expanded conditions are validated before being returned.
+func ExpandTemplateCompiled(c *CompiledApp, tmplID string, params map[string]json.RawMessage) ([]model.Condition, error) {
+	var tmpl *model.RuleTemplate
+	for i := range c.App.Templates {
+		if c.App.Templates[i].ID == tmplID {
+			tmpl = &c.App.Templates[i]
+			break
+		}
+	}
+	if tmpl == nil {
+		return nil, fmt.Errorf("template %q not found in app %q", tmplID, c.App.ID)
+	}
+
+	declared := make(map[string]bool, len(tmpl.Parameters))
+	for _, p := range tmpl.Parameters {
+		declared[p.Path] = true
+	}
+	for key := range params {
+		if !declared[key] {
+			return nil, fmt.Errorf("unknown parameter %q for template %q", key, tmplID)
+		}
+	}
+
+	values := make(map[string]json.RawMessage, len(tmpl.Parameters))
+	for _, p := range tmpl.Parameters {
+		raw, ok := params[p.Path]
+		if !ok || len(bytes.TrimSpace(raw)) == 0 {
+			return nil, fmt.Errorf("missing required parameter %q for template %q", p.Path, tmplID)
+		}
+		fv, ok := c.Fields[p.Path]
+		if !ok {
+			return nil, fmt.Errorf("parameter %q is not a declared field of app %q", p.Path, c.App.ID)
+		}
+		value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("parameter %q is not valid JSON: %w", p.Path, err)
+		}
+		if err := fv.Validate(value); err != nil {
+			return nil, fmt.Errorf("parameter %q value %s violates schema: %w", p.Path, string(raw), err)
+		}
+		values[p.Path] = bytes.TrimSpace(raw)
+	}
+
+	expanded := make([]model.Condition, len(tmpl.Conditions))
+	for i, cond := range tmpl.Conditions {
+		value, err := substituteParams(cond.Value, values)
+		if err != nil {
+			return nil, fmt.Errorf("template %q condition[%d]: %w", tmplID, i, err)
+		}
+		expanded[i] = model.Condition{Path: cond.Path, Op: cond.Op, Value: value}
+	}
+
+	if err := ValidateCompiledConditions(c, expanded); err != nil {
+		return nil, fmt.Errorf("expanded template %q is invalid: %w", tmplID, err)
+	}
+	return expanded, nil
+}
+
+// substituteParams replaces a single {{field.path}} placeholder with the raw JSON
+// of the matching parameter; other values are returned unchanged.
+func substituteParams(value json.RawMessage, params map[string]json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(value)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return value, nil
+	}
+
+	var literal string
+	if err := json.Unmarshal(trimmed, &literal); err != nil {
+		return nil, fmt.Errorf("decode value: %w", err)
+	}
+	literal = strings.TrimSpace(literal)
+	if !strings.HasPrefix(literal, "{{") || !strings.HasSuffix(literal, "}}") {
+		return value, nil
+	}
+
+	key := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(literal, "{{"), "}}"))
+	raw, ok := params[key]
+	if !ok {
+		return nil, fmt.Errorf("placeholder {{%s}} has no matching parameter", key)
+	}
+	return raw, nil
+}
+
+// ExtractPathValue navigates the full event envelope: top-level metadata fields and
+// "data.<path>" payload fields. Root-level fallbacks are intentionally absent.
+func ExtractPathValue(event model.Event, path string) (any, bool) {
+	switch path {
+	case "id":
+		return event.ID, true
+	case "app_id":
+		return event.AppID, true
+	case "type":
+		return event.Type, true
+	case "channel":
+		return event.Channel, true
+	case "dedup_key":
+		return event.DedupKey, true
+	case "merge_key":
+		return event.MergeKey, true
+	}
+
+	if !strings.HasPrefix(path, "data.") || len(event.Data) == 0 {
+		return nil, false
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(event.Data))
+	dec.UseNumber()
+	var dataMap map[string]any
+	if err := dec.Decode(&dataMap); err != nil {
+		return nil, false
+	}
+
+	var current any = dataMap
+	for _, part := range strings.Split(strings.TrimPrefix(path, "data."), ".") {
+		m, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		val, exists := m[part]
+		if !exists {
+			return nil, false
+		}
+		current = val
+	}
+	return current, true
+}
+
+// MatchCondition evaluates a condition against an event. A missing field never
+// matches; a present null only matches an explicit null value.
+func MatchCondition(cond model.Condition, event model.Event) bool {
+	actual, exists := ExtractPathValue(event, cond.Path)
+	if !exists {
+		return false
+	}
+
+	switch cond.Op {
+	case "eq":
+		return matchEqual(actual, cond.Value)
+	case "in":
+		return matchIn(actual, cond.Value)
+	default:
+		return false
+	}
+}
+
+func matchEqual(actual any, expectedRaw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(expectedRaw)
+	if actual == nil {
+		return bytes.Equal(trimmed, []byte("null"))
+	}
+	expected, err := jsonschema.UnmarshalJSON(bytes.NewReader(trimmed))
+	if err != nil {
+		return false
+	}
+	return equalJSON(actual, expected)
+}
+
+func matchIn(actual any, expectedRaw json.RawMessage) bool {
+	if actual == nil {
+		return false
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(expectedRaw, &arr); err != nil {
+		return false
+	}
+	for _, item := range arr {
+		if matchEqual(actual, item) {
+			return true
+		}
+	}
+	return false
+}
+
+// equalJSON compares JSON values without using Go == on maps/slices.
+// Numbers compare numerically; everything else compares by canonical encoding.
+func equalJSON(a, b any) bool {
+	an, aIsNum := toJSONNumber(a)
+	bn, bIsNum := toJSONNumber(b)
+	if aIsNum && bIsNum {
+		af, errA := an.Float64()
+		bf, errB := bn.Float64()
+		if errA == nil && errB == nil {
+			return af == bf
+		}
+		return an.String() == bn.String()
+	}
+
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
+func toJSONNumber(v any) (json.Number, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return n, true
+	case float64:
+		return json.Number(fmt.Sprintf("%v", n)), true
+	case int:
+		return json.Number(fmt.Sprintf("%d", n)), true
+	case int64:
+		return json.Number(fmt.Sprintf("%d", n)), true
+	}
+	return "", false
+}

@@ -1,0 +1,58 @@
+{
+  "id": "sentry",
+  "name": "Sentry Error Monitoring",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "main.go"],
+  "apps": [
+    {
+      "id": "sentry",
+      "name": "Sentry",
+      "icon": "sentry.png",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SentryEvent",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["issue.created", "issue.resolved"],
+            "description": "Sentry event type"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["created", "resolved"],
+                "description": "Webhook action"
+              },
+              "issue": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string", "description": "Sentry Issue ID" },
+                  "title": { "type": ["string", "null"], "description": "Issue error title" },
+                  "level": {
+                    "type": ["string", "null"],
+                    "enum": ["fatal", "error", "warning", "info", null],
+                    "description": "Severity level"
+                  },
+                  "project": {
+                    "type": "object",
+                    "properties": {
+                      "slug": { "type": "string", "description": "Project slug" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "title_template": "[Sentry] {{data.issue.level}} in {{data.issue.project.slug}}",
+      "body_template": "{{data.issue.title}}"
+    }
+  ],
+  "behaviors": []
+}

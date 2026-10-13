@@ -10,15 +10,17 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	nats "github.com/nats-io/nats.go"
 )
 
 // mockLauncher implements model.Launcher for behavioral testing.
 type mockLauncher struct {
-	mu          sync.Mutex
-	launches    []model.LaunchRequest
-	launchErr   error
-	launchCb    func(req model.LaunchRequest) (model.LaunchResult, error)
-	notifs      []model.Notification
+	mu        sync.Mutex
+	launches  []model.LaunchRequest
+	launchErr error
+	launchCb  func(req model.LaunchRequest) (model.LaunchResult, error)
+	notifs    []model.Notification
+	notifyErr error
 }
 
 func (m *mockLauncher) Launch(ctx context.Context, req model.LaunchRequest) (model.LaunchResult, error) {
@@ -44,7 +46,7 @@ func (m *mockLauncher) Notify(ctx context.Context, sessionID string, notif model
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.notifs = append(m.notifs, notif)
-	return nil
+	return m.notifyErr
 }
 
 // TestSessionIsolation verifies that two sessions subscribing to the same event
@@ -529,6 +531,8 @@ func TestRestartRecovery(t *testing.T) {
 type mockCatalog struct {
 	apps        []model.App
 	validateErr error
+	dispatchErr map[string]error
+	mu          sync.Mutex
 	dispatched  []model.BehaviorEvent
 }
 
@@ -543,8 +547,23 @@ func (m *mockCatalog) Recognize(ctx context.Context, headers map[string]string, 
 	return model.Event{}, nil
 }
 func (m *mockCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
+	m.mu.Lock()
 	m.dispatched = append(m.dispatched, be)
+	m.mu.Unlock()
+	for _, id := range be.BehaviorIDs {
+		if m.dispatchErr != nil {
+			if err, ok := m.dispatchErr[id]; ok {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func (m *mockCatalog) dispatchedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.dispatched)
 }
 
 // TestCatalogValidation verifies that PutRule and Subscribe strictly enforce
@@ -651,5 +670,666 @@ func TestConditionPathEnvelope(t *testing.T) {
 	})
 	if err != nil || matched {
 		t.Fatalf("expected condition on 'action' without data. prefix to fail, matched=%v", matched)
+	}
+}
+
+// TestCheckpointGapRecovery verifies that a message which reached JetStream but
+// was never indexed (simulated publish-before-index failure) is recovered on the
+// next service start via the persistent stream_checkpoints cursor, without
+// rescanning already-indexed history.
+func TestCheckpointGapRecovery(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc1, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to start svc1: %v", err)
+	}
+
+	// Publish one normal indexed event so the checkpoint advances past seq 1.
+	if _, err := svc1.Ingest(ctx, model.Event{
+		AppID:   "github",
+		Type:    "issue",
+		Summary: model.Summary{Title: "Indexed", Body: "ok"},
+	}); err != nil {
+		t.Fatalf("failed to ingest indexed event: %v", err)
+	}
+
+	// Simulate a publish that succeeded but whose indexing never happened.
+	orphan := model.Event{
+		ID:         "evt_orphan_1",
+		AppID:      "github",
+		Type:       "issue",
+		Summary:    model.Summary{Title: "Orphan", Body: "not indexed"},
+		Data:       json.RawMessage(`{"action":"opened"}`),
+		OccurredAt: time.Now().UTC(),
+		ReceivedAt: time.Now().UTC(),
+	}
+	rawBytes, err := json.Marshal(orphan)
+	if err != nil {
+		t.Fatalf("failed to marshal orphan: %v", err)
+	}
+	rawMsg := nats.NewMsg("amg.events.github.issue")
+	rawMsg.Data = rawBytes
+	if _, err := svc1.js.PublishMsg(rawMsg); err != nil {
+		t.Fatalf("failed to publish orphan to jetstream: %v", err)
+	}
+
+	var orphanIndexed int
+	if err := svc1.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id = ?`, "evt_orphan_1").Scan(&orphanIndexed); err != nil {
+		t.Fatalf("failed to count orphan: %v", err)
+	}
+	if orphanIndexed != 0 {
+		t.Fatalf("expected orphan to be unindexed before restart, got %d", orphanIndexed)
+	}
+
+	cpBefore, err := getCheckpoint(ctx, svc1.db)
+	if err != nil {
+		t.Fatalf("failed to read checkpoint: %v", err)
+	}
+	if cpBefore != 1 {
+		t.Fatalf("expected checkpoint at 1 before orphan recovery, got %d", cpBefore)
+	}
+
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("failed to close svc1: %v", err)
+	}
+
+	svc2, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to start svc2: %v", err)
+	}
+	defer svc2.Close()
+
+	var recovered int
+	if err := svc2.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id = ?`, "evt_orphan_1").Scan(&recovered); err != nil {
+		t.Fatalf("failed to count recovered orphan: %v", err)
+	}
+	if recovered != 1 {
+		t.Fatalf("expected orphan recovered exactly once, got %d", recovered)
+	}
+
+	cpAfter, err := getCheckpoint(ctx, svc2.db)
+	if err != nil {
+		t.Fatalf("failed to read checkpoint after recovery: %v", err)
+	}
+	if cpAfter != 2 {
+		t.Fatalf("expected checkpoint advanced to 2 after recovery, got %d", cpAfter)
+	}
+}
+
+// TestSubscriptionBoundaryNoBackfill verifies that a subscription or rule created
+// after an event was received never matches that older event, so recovery never
+// back-fills historical events into newer subscribers.
+// TestSubscriptionBoundaryNoBackfill verifies that a subscription or rule created
+// after an event was received never matches that older event, so neither live
+// admission nor recovery back-fills historical events into newer subscribers.
+func TestSubscriptionBoundaryNoBackfill(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	sess, _ := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_boundary", Title: "Boundary"})
+
+	// Subscription created strictly after the event will arrive: it must not match.
+	future := time.Now().UTC().Add(time.Hour)
+	if _, err := svc.Subscribe(ctx, sess.ID, model.Subscription{
+		AppID:     "github",
+		Notify:    true,
+		CreatedAt: future,
+	}); err != nil {
+		t.Fatalf("failed to subscribe: %v", err)
+	}
+
+	if _, err := svc.Ingest(ctx, model.Event{
+		AppID:   "github",
+		Type:    "issue",
+		Summary: model.Summary{Title: "Old Event", Body: "arrived before subscribe"},
+	}); err != nil {
+		t.Fatalf("failed to ingest: %v", err)
+	}
+
+	notifs, err := svc.Notifications(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("failed to list notifications: %v", err)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected no notification for pre-subscription event, got %d", len(notifs))
+	}
+
+	badges, err := svc.Apps(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("failed to list badges: %v", err)
+	}
+	for _, b := range badges {
+		if b.App.ID == "github" && b.UnreadCount != 0 {
+			t.Fatalf("expected github unread 0 for pre-subscription event, got %d", b.UnreadCount)
+		}
+	}
+
+	// A rule created after an already-indexed event never retro-triggers it.
+	agentID := "agent_boundary"
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp"}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+	if _, err := svc.PutRule(ctx, model.PersistentRule{
+		AgentID: agentID,
+		AppID:   "github",
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+
+	trgs, err := svc.Triggers(ctx, agentID)
+	if err != nil {
+		t.Fatalf("failed to list triggers: %v", err)
+	}
+	if len(trgs) != 0 {
+		t.Fatalf("expected no trigger for a rule created after the event, got %d", len(trgs))
+	}
+}
+
+// TestRuleEnabledTimeServerNow verifies the rule enable time is server-stamped and
+// that a client cannot back-date or pre-date it.
+func TestRuleEnabledTimeServerNow(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	agentID := "agent_time"
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp"}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+
+	backdated := time.Now().UTC().Add(-48 * time.Hour)
+	if _, err := svc.PutRule(ctx, model.PersistentRule{
+		AgentID:   agentID,
+		AppID:     "github",
+		Enabled:   true,
+		EnabledAt: backdated, // must be ignored
+	}); err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+	future := time.Now().UTC().Add(48 * time.Hour)
+	if _, err := svc.PutRule(ctx, model.PersistentRule{
+		AgentID:   agentID,
+		AppID:     "gitlab",
+		Enabled:   true,
+		EnabledAt: future, // must be ignored
+	}); err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+
+	rules, err := svc.Rules(ctx, agentID)
+	if err != nil || len(rules) != 2 {
+		t.Fatalf("expected 2 rules, got %d (err %v)", len(rules), err)
+	}
+	now := time.Now().UTC()
+	for _, r := range rules {
+		if diff := now.Sub(r.EnabledAt); diff > time.Minute || diff < -time.Minute {
+			t.Fatalf("rule %s enabled_at %v is not server-now (diff %v)", r.ID, r.EnabledAt, diff)
+		}
+	}
+}
+
+// TestRuleRevisionMatchesEventTime verifies an event is matched against the rule
+// revision that was effective when it arrived, not the latest conditions.
+func TestRuleRevisionMatchesEventTime(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc1, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to start svc1: %v", err)
+	}
+
+	agentID := "agent_rev"
+	if err := svc1.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp"}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+	// Revision 1 matches action=opened.
+	rule, err := svc1.PutRule(ctx, model.PersistentRule{
+		AgentID:    agentID,
+		AppID:      "github",
+		Enabled:    true,
+		Conditions: []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"opened"`)}},
+	})
+	if err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+
+	// Publish an orphan event (arrives while revision 1 is effective) that is not
+	// indexed, so the next start recovers it.
+	orphan := model.Event{
+		ID:         "evt_rev_1",
+		AppID:      "github",
+		Type:       "pull_request",
+		Summary:    model.Summary{Title: "Opened PR", Body: "x"},
+		Data:       json.RawMessage(`{"action":"opened"}`),
+		OccurredAt: time.Now().UTC(),
+		ReceivedAt: time.Now().UTC(),
+	}
+	rawBytes, _ := json.Marshal(orphan)
+	rawMsg := nats.NewMsg("amg.events.github.pull_request")
+	rawMsg.Data = rawBytes
+	if _, err := svc1.js.PublishMsg(rawMsg); err != nil {
+		t.Fatalf("failed to publish orphan: %v", err)
+	}
+
+	// Revision 2 changes the condition to action=closed.
+	if _, err := svc1.PutRule(ctx, model.PersistentRule{
+		ID:         rule.ID,
+		AgentID:    agentID,
+		AppID:      "github",
+		Enabled:    true,
+		Conditions: []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"closed"`)}},
+	}); err != nil {
+		t.Fatalf("failed to update rule: %v", err)
+	}
+
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("failed to close svc1: %v", err)
+	}
+
+	svc2, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to start svc2: %v", err)
+	}
+	defer svc2.Close()
+
+	// The event arrived while revision 1 (action=opened) was effective, so it must
+	// have matched then even though the current revision is action=closed.
+	trgs, err := svc2.Triggers(ctx, agentID)
+	if err != nil {
+		t.Fatalf("failed to list triggers: %v", err)
+	}
+	if len(trgs) != 1 {
+		t.Fatalf("expected 1 trigger matched by the effective revision, got %d", len(trgs))
+	}
+	if trgs[0].Status != "pending" {
+		t.Fatalf("expected recovery to record a non-executed 'pending' trigger, got %q", trgs[0].Status)
+	}
+}
+
+// TestRecoveryDoesNotExecute verifies recovery completes local state without
+// re-running historical side effects: no new Session and no behavior execution.
+func TestRecoveryDoesNotExecute(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	launcher := &mockLauncher{}
+	cat := &mockCatalog{}
+
+	svc1, err := New(ctx, Options{DataDir: tmpDir, Launcher: launcher, Catalog: cat})
+	if err != nil {
+		t.Fatalf("failed to start svc1: %v", err)
+	}
+
+	agentID := "agent_rec"
+	if err := svc1.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp"}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+	if _, err := svc1.PutRule(ctx, model.PersistentRule{AgentID: agentID, AppID: "github", Enabled: true}); err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+	sess, _ := svc1.RegisterSession(ctx, model.Subscriber{ID: "sess_rec", Title: "Session"})
+	if _, err := svc1.Subscribe(ctx, sess.ID, model.Subscription{
+		AppID:     "github",
+		Notify:    true,
+		Behaviors: []string{"forward"},
+	}); err != nil {
+		t.Fatalf("failed to subscribe: %v", err)
+	}
+
+	orphan := model.Event{
+		ID:         "evt_rec_1",
+		AppID:      "github",
+		Type:       "issue",
+		Summary:    model.Summary{Title: "Orphan", Body: "x"},
+		Data:       json.RawMessage(`{"action":"opened"}`),
+		OccurredAt: time.Now().UTC(),
+		ReceivedAt: time.Now().UTC(),
+	}
+	rawBytes, _ := json.Marshal(orphan)
+	rawMsg := nats.NewMsg("amg.events.github.issue")
+	rawMsg.Data = rawBytes
+	if _, err := svc1.js.PublishMsg(rawMsg); err != nil {
+		t.Fatalf("failed to publish orphan: %v", err)
+	}
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("failed to close svc1: %v", err)
+	}
+
+	svc2, err := New(ctx, Options{DataDir: tmpDir, Launcher: launcher, Catalog: cat})
+	if err != nil {
+		t.Fatalf("failed to start svc2: %v", err)
+	}
+	defer svc2.Close()
+
+	// Indexed locally, so it is readable.
+	if _, err := svc2.Detail(ctx, sess.ID, "evt_rec_1", false); err != nil {
+		t.Fatalf("expected recovered event readable: %v", err)
+	}
+	// But no historical side effects were re-run.
+	launcher.mu.Lock()
+	launchCount := len(launcher.launches)
+	launcher.mu.Unlock()
+	if launchCount != 0 {
+		t.Fatalf("recovery must not launch new Sessions, got %d launches", launchCount)
+	}
+	if n := cat.dispatchedCount(); n != 0 {
+		t.Fatalf("recovery must not execute downstream behaviors, got %d dispatches", n)
+	}
+}
+
+// TestBehaviorFailurePerBehaviorContinues verifies that each selected behavior is
+// recorded independently and one failing behavior never stops the others.
+func TestBehaviorFailurePerBehaviorContinues(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	cat := &mockCatalog{
+		dispatchErr: map[string]error{"b_fail": errors.New("target refused connection")},
+	}
+	svc, err := New(ctx, Options{DataDir: tmpDir, Catalog: cat})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	sess, _ := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_b", Title: "Session"})
+	if _, err := svc.Subscribe(ctx, sess.ID, model.Subscription{
+		AppID:     "github",
+		Notify:    true,
+		Behaviors: []string{"b_fail", "b_ok"},
+	}); err != nil {
+		t.Fatalf("failed to subscribe: %v", err)
+	}
+
+	if _, err := svc.Ingest(ctx, model.Event{
+		AppID:   "github",
+		Type:    "issue",
+		Summary: model.Summary{Title: "T", Body: "B"},
+	}); err != nil {
+		t.Fatalf("failed to ingest: %v", err)
+	}
+
+	results, err := svc.BehaviorResults(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("failed to list behavior results: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected one result per selected behavior, got %d", len(results))
+	}
+	byID := map[string]BehaviorResult{}
+	for _, r := range results {
+		byID[r.BehaviorID] = r
+		if r.SubscriberID != sess.ID {
+			t.Fatalf("behavior result not attributed to subscriber: %+v", r)
+		}
+	}
+	if got := byID["b_fail"].Status; got != BehaviorFailed {
+		t.Fatalf("expected b_fail status failed, got %q", got)
+	}
+	if got := byID["b_fail"].Error; got == "" {
+		t.Fatalf("expected b_fail error recorded")
+	}
+	if got := byID["b_ok"].Status; got != BehaviorSucceeded {
+		t.Fatalf("expected b_ok status success, got %q", got)
+	}
+	if n := cat.dispatchedCount(); n != 2 {
+		t.Fatalf("expected both behaviors attempted, got %d dispatches", n)
+	}
+}
+
+// TestDuplicateRetryCompletesIndexing verifies that re-sending an event whose
+// earlier attempt published to JetStream but failed before indexing still ends up
+// indexed (via the Duplicate pubAck path), with no lost state.
+func TestDuplicateRetryCompletesIndexing(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	sess, _ := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_dup", Title: "Session"})
+	if _, err := svc.Subscribe(ctx, sess.ID, model.Subscription{AppID: "github", Notify: true}); err != nil {
+		t.Fatalf("failed to subscribe: %v", err)
+	}
+
+	// Simulate the earlier attempt: published to JetStream with the same dedup key
+	// but never indexed in SQLite.
+	orphan := model.Event{
+		ID:         "evt_dup_1",
+		AppID:      "github",
+		Type:       "issue",
+		DedupKey:   "dup-key-1",
+		Summary:    model.Summary{Title: "Dup", Body: "x"},
+		Data:       json.RawMessage(`{}`),
+		OccurredAt: time.Now().UTC(),
+		ReceivedAt: time.Now().UTC(),
+	}
+	rawBytes, _ := json.Marshal(orphan)
+	rawMsg := nats.NewMsg("amg.events.github.issue")
+	rawMsg.Data = rawBytes
+	rawMsg.Header.Set("Nats-Msg-Id", "github:dup-key-1")
+	if _, err := svc.js.PublishMsg(rawMsg); err != nil {
+		t.Fatalf("failed to publish orphan: %v", err)
+	}
+
+	var indexed int
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id = ?`, "evt_dup_1").Scan(&indexed); err != nil {
+		t.Fatalf("failed to count: %v", err)
+	}
+	if indexed != 0 {
+		t.Fatalf("expected orphan unindexed before retry")
+	}
+
+	// Retry with the same dedup key: JetStream reports Duplicate.
+	retried, err := svc.Ingest(ctx, model.Event{
+		AppID:    "github",
+		Type:     "issue",
+		DedupKey: "dup-key-1",
+		Summary:  model.Summary{Title: "Dup", Body: "x"},
+		Data:     json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("retry ingest failed: %v", err)
+	}
+	if retried.ID != "evt_dup_1" {
+		t.Fatalf("expected original event returned, got %q", retried.ID)
+	}
+
+	// The duplicate path must have completed indexing and distribution.
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id = ?`, "evt_dup_1").Scan(&indexed); err != nil {
+		t.Fatalf("failed to count after retry: %v", err)
+	}
+	if indexed != 1 {
+		t.Fatalf("expected retry to complete indexing, got %d rows", indexed)
+	}
+
+	notifs, err := svc.Notifications(ctx, sess.ID)
+	if err != nil || len(notifs) != 1 {
+		t.Fatalf("expected 1 notification after completed admission, got %d (err %v)", len(notifs), err)
+	}
+}
+
+// TestRuleUnchangedConfigKeepsEffectiveTime verifies that re-submitting an
+// identical rule configuration (as a restart or re-sync may do) neither appends a
+// revision nor resets the enable time.
+func TestRuleUnchangedConfigKeepsEffectiveTime(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	agentID := "agent_idem"
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp"}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+	rule, err := svc.PutRule(ctx, model.PersistentRule{
+		AgentID:    agentID,
+		AppID:      "github",
+		Enabled:    true,
+		Conditions: []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"opened"`)}},
+	})
+	if err != nil {
+		t.Fatalf("failed to put rule: %v", err)
+	}
+
+	firstEnabledAt := rule.EnabledAt
+
+	var rev1 int
+	if err := svc.db.QueryRowContext(ctx, `SELECT revision FROM persistent_rules WHERE id = ?`, rule.ID).Scan(&rev1); err != nil {
+		t.Fatalf("failed to read revision: %v", err)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+
+	again, err := svc.PutRule(ctx, model.PersistentRule{
+		ID:         rule.ID,
+		AgentID:    agentID,
+		AppID:      "github",
+		Enabled:    true,
+		Conditions: []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"opened"`)}},
+	})
+	if err != nil {
+		t.Fatalf("failed to re-put rule: %v", err)
+	}
+	if !again.EnabledAt.Equal(firstEnabledAt) {
+		t.Fatalf("unchanged config must preserve enabled_at: %v -> %v", firstEnabledAt, again.EnabledAt)
+	}
+
+	var rev2, revCount int
+	if err := svc.db.QueryRowContext(ctx, `SELECT revision FROM persistent_rules WHERE id = ?`, rule.ID).Scan(&rev2); err != nil {
+		t.Fatalf("failed to read revision: %v", err)
+	}
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM rule_revisions WHERE rule_id = ?`, rule.ID).Scan(&revCount); err != nil {
+		t.Fatalf("failed to count revisions: %v", err)
+	}
+	if rev2 != rev1 || revCount != 1 {
+		t.Fatalf("unchanged config must not append a revision: rev %d->%d count %d", rev1, rev2, revCount)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if _, err := svc.PutRule(ctx, model.PersistentRule{
+		ID:         rule.ID,
+		AgentID:    agentID,
+		AppID:      "github",
+		Enabled:    true,
+		Conditions: []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"closed"`)}},
+	}); err != nil {
+		t.Fatalf("failed to change rule: %v", err)
+	}
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM rule_revisions WHERE rule_id = ?`, rule.ID).Scan(&revCount); err != nil {
+		t.Fatalf("failed to count revisions: %v", err)
+	}
+	if revCount != 2 {
+		t.Fatalf("expected exactly 2 revisions after a real change, got %d", revCount)
+	}
+}
+
+// TestHarnessNotifyFailureVisible verifies a failed notification injection is
+// surfaced as a harness_notify behavior result without adding wider telemetry.
+func TestHarnessNotifyFailureVisible(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	launcher := &mockLauncher{notifyErr: errors.New("harness session unreachable")}
+	svc, err := New(ctx, Options{DataDir: tmpDir, Launcher: launcher})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	defer svc.Close()
+
+	sess, _ := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify", Title: "Session"})
+	sub, err := svc.Subscribe(ctx, sess.ID, model.Subscription{AppID: "github", Notify: true})
+	if err != nil {
+		t.Fatalf("failed to subscribe: %v", err)
+	}
+
+	if _, err := svc.Ingest(ctx, model.Event{
+		AppID:   "github",
+		Type:    "issue",
+		Summary: model.Summary{Title: "T", Body: "B"},
+	}); err != nil {
+		t.Fatalf("failed to ingest: %v", err)
+	}
+
+	results, err := svc.BehaviorResults(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("failed to list behavior results: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected exactly one harness_notify result, got %d", len(results))
+	}
+	r := results[0]
+	if r.BehaviorID != BehaviorIDHarnessNotify {
+		t.Fatalf("expected behavior id %q, got %q", BehaviorIDHarnessNotify, r.BehaviorID)
+	}
+	if r.Status != BehaviorFailed {
+		t.Fatalf("expected status failed, got %q", r.Status)
+	}
+	if r.Error == "" {
+		t.Fatalf("expected injection error recorded")
+	}
+	if r.SubscriptionID != sub.ID {
+		t.Fatalf("expected subscription attribution %q, got %q", sub.ID, r.SubscriptionID)
+	}
+	if r.CompletedAt == nil {
+		t.Fatalf("expected completed_at set for a finished behavior result")
 	}
 }
