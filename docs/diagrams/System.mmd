@@ -1,0 +1,51 @@
+---
+config:
+  layout: elk
+  theme: redux
+---
+flowchart TB
+    platform["GitHub / Linear 等外部平台"]
+    temporary["临时或协作 Agent 会话"]
+    transport["第三方 Webhook 转发<br/>可选且可替换"]
+    subgraph amg["Project AMG：逻辑职责（不代表进程拓扑）"]
+        apps["来源与应用<br/>内置：Agent 消息 / 通用 Webhook<br/>三方插件：识别归属 / 解析字段 / 概要模板 / 合并与去重键"]
+        events["事件归一与渐进式披露<br/>模板摘要 / 概要截断 / 去重合并 / 字段过滤"]
+        broker["成熟 Broker（具体选型未定）<br/>事件存储 / 频道通配 / 历史回放 / 默认 30 天有限保留"]
+        state["AMG 会话状态（按会话独立维护）<br/>静默事件只计红点 / 可选摘要通知 / 已看与清除"]
+        tools["Agent 工具接口（单会话可直接接入）<br/>MCP / CLI / API"]
+        management["共享管理界面与视图查询 API<br/>订阅（统一 Pad） / 来源 / 接入引导"]
+        agent_settings["Agent 设定：执行参数<br/>harness / workspace / args"]
+        subscriptions["持久订阅规则<br/>应用与字段条件 / 处理指令 / 启停"]
+        triggers["事件触发记录<br/>事件与规则关联 / 启动状态 / 新 Session 标识"]
+    end
+    plugin["Harness 适配器<br/>登记会话 / 注入通知 / 按 Agent 设定创建新 Session"]
+    agent["已有或新建 Session 中的 Agent<br/>读取事件详情，管理会话订阅，决定行动"]
+    owner["用户（Human）<br/>Mac App / 服务器浏览器"]
+    platform -->|账户连接| apps
+    platform --> transport
+    transport -->|Webhook：保留正文与关键请求头| apps
+    temporary -->|amg_send| tools
+    tools -->|发布消息| apps
+    apps -->|归属应用与模板| events
+    events -->|统一 Event| broker
+    broker -->|订阅匹配与回放| state
+    broker -->|匹配持久订阅规则| subscriptions
+    subscriptions -->|匹配事件与处理指令| triggers
+    agent_settings -->|harness / workspace / args| triggers
+    triggers -->|启动请求：Agent 设定与事件初始输入| plugin
+    plugin -->|创建结果：Session 标识或失败| triggers
+    plugin -->|按 Agent 设定创建新 Session| agent
+    triggers -->|关联触发事件与新 Session| state
+    state -->|开启通知：独立推送| plugin
+    plugin -->|按 Harness 能力注入通知| agent
+    state -->|开启通知：独立返回 amg_wait| tools
+    tools -->|红点计数 → 事件摘要 → 按需完整详情| agent
+    agent -->|amg_apps / amg_app / amg_open / amg_wait| tools
+    tools -->|变更订阅与会话状态| state
+    plugin -->|登记会话与传递标识| state
+    owner -->|浏览 Pad / 配置 Agent 设定与订阅规则| management
+    management -.->|只读查询会话状态与事件详情| state
+    management -->|维护 Agent 设定| agent_settings
+    management -->|配置 / 启停持久订阅规则| subscriptions
+    management -.->|查看事件触发与启动关联| triggers
+    management -->|安装插件 / 连接平台账户| apps

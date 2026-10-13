@@ -1,0 +1,1207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMG 界面原型 · 用户旅程</title>
+<style>
+:root {
+  --canvas: oklch(0.955 0.007 70);
+  --window: oklch(0.985 0.004 70);
+  --rail: oklch(0.925 0.009 70);
+  --list: oklch(0.965 0.006 70);
+  --surface: oklch(0.998 0.002 70);
+  --ink: oklch(0.25 0.012 60);
+  --ink-2: oklch(0.42 0.012 60);
+  --muted: oklch(0.56 0.012 60);
+  --line: oklch(0.895 0.008 70);
+  --line-soft: oklch(0.93 0.006 70);
+  --dot: oklch(0.62 0.205 33);
+  --dot-soft: oklch(0.95 0.035 33);
+  --ok: oklch(0.58 0.12 150);
+  --ok-soft: oklch(0.95 0.035 150);
+  --idle: oklch(0.7 0.11 75);
+  --grey: oklch(0.75 0.01 60);
+  --sel: oklch(0.915 0.016 60);
+  --wall: oklch(0.905 0.024 75);
+  --r1: 6px; --r2: 10px; --r3: 14px;
+  --sans: -apple-system, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--canvas); color: var(--ink); font: 14px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; transition-property: transform, background-color, color; transition-duration: 120ms; }
+button:active { transform: scale(0.96); }
+button:focus-visible { outline: 2px solid var(--dot); outline-offset: 2px; }
+code, .mono { font-family: var(--mono); font-size: 12px; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* journey */
+.journey { max-width: 1320px; margin: 24px auto 14px; padding: 0 20px; }
+.journey h1 { font-size: 15px; font-weight: 600; margin: 0 0 2px; }
+.journey p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+.steps { display: flex; gap: 6px; flex-wrap: wrap; }
+.step { display: flex; align-items: baseline; gap: 6px; padding: 6px 12px 6px 10px; border-radius: 999px; color: var(--ink-2); font-size: 13px; }
+.step b { font-weight: 600; color: var(--muted); font-size: 12px; }
+.step:hover { background: var(--rail); }
+.step.on { background: var(--ink); color: var(--window); }
+.step.on b { color: oklch(0.8 0.01 60); }
+.note { margin-top: 10px; font-size: 13px; color: var(--ink-2); min-height: 22px; }
+
+/* window */
+.window { max-width: 1320px; height: 800px; margin: 0 auto 40px; background: var(--window); border-radius: 12px; box-shadow: 0 0 0 1px oklch(0.85 0.01 70), 0 24px 60px -20px oklch(0.4 0.03 60 / 0.25); display: grid; grid-template-columns: 68px 300px 1fr; overflow: hidden; }
+.window.wide { grid-template-columns: 68px 1fr; }
+.rail { background: var(--rail); display: flex; flex-direction: column; align-items: center; padding: 14px 0; gap: 4px; }
+.lights { display: flex; gap: 7px; margin-bottom: 18px; }
+.lights i { width: 11px; height: 11px; border-radius: 50%; background: oklch(0.8 0.01 70); }
+.navbtn { width: 48px; height: 48px; border-radius: var(--r2); display: grid; place-items: center; color: var(--muted); position: relative; }
+.navbtn svg { width: 20px; height: 20px; }
+.navbtn:hover { background: oklch(0.89 0.01 70); color: var(--ink); }
+.navbtn.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px oklch(0.4 0.02 60 / 0.12); }
+.navbtn .badge { top: 6px; right: 6px; }
+
+/* icons */
+.av { width: 38px; height: 38px; border-radius: var(--r2); flex: none; object-fit: cover; outline: 1px solid oklch(0 0 0 / 0.08); outline-offset: -1px; }
+.av.sm { width: 30px; height: 30px; border-radius: 8px; }
+.aico { --s: 34px; width: var(--s); height: var(--s); border-radius: calc(var(--s) * 0.26); display: grid; place-items: center; flex: none; object-fit: cover; box-shadow: 0 0 0 1px oklch(0 0 0 / 0.07); background: var(--surface); }
+.aico svg { width: 58%; height: 58%; }
+.aico.xs { --s: 26px; }
+.aico.sm { --s: 30px; }
+.aico.md { --s: 38px; }
+.aico.xl { --s: 64px; box-shadow: 0 2px 8px oklch(0.3 0.03 60 / 0.22); }
+.badge { position: absolute; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--dot); color: white; font-size: 11px; font-weight: 600; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.st { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; }
+.st.ok { background: var(--ok); } .st.idle { background: var(--idle); } .st.off { background: var(--grey); }
+
+/* list column */
+.col { background: var(--list); display: flex; flex-direction: column; min-height: 0; box-shadow: inset -1px 0 0 var(--line); }
+.colhead { padding: 14px 16px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.colhead h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.colhead h2 span { color: var(--muted); font-weight: 400; }
+.convs { overflow: auto; padding: 0 8px 8px; flex: 1; }
+.conv { display: grid; grid-template-columns: 38px 1fr auto; gap: 10px; align-items: center; padding: 9px 8px; border-radius: var(--r2); width: 100%; text-align: left; }
+.conv:hover, .conv.on { background: var(--sel); }
+.conv .t1 { display: block; font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv .t3 { display: block; font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv.quiet .t1, .conv.quiet .t3 { opacity: 0.6; }
+.conv .side { display: flex; align-items: center; font-size: 11px; color: var(--muted); }
+.colgroup { padding: 10px 16px 4px; font-size: 11.5px; color: var(--muted); }
+.avwrap { position: relative; width: 38px; height: 38px; }
+.avwrap .badge { top: -6px; right: -8px; box-shadow: 0 0 0 2px var(--list); }
+.conv.on .avwrap .badge, .conv:hover .avwrap .badge { box-shadow: 0 0 0 2px var(--sel); }
+.aico.plugico { color: var(--ink-2); }
+.aico.plugico svg { width: 55%; height: 55%; }
+
+/* main */
+.main { display: grid; grid-template-columns: 1fr; min-width: 0; min-height: 0; }
+.chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.tag { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 999px; background: var(--rail); color: var(--ink-2); white-space: nowrap; }
+.tag.dot { background: var(--dot-soft); color: oklch(0.48 0.17 33); }
+.tag.ok { background: var(--ok-soft); color: oklch(0.42 0.1 150); }
+.empty { padding: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+
+/* pad */
+.padwrap { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 22px 26px 12px; gap: 10px; }
+.pad { flex: 1; min-height: 0; background: oklch(0.27 0.01 60); border-radius: 30px; padding: 11px; box-shadow: 0 18px 40px -20px oklch(0.3 0.03 60 / 0.5); }
+.screen { position: relative; height: 100%; border-radius: 20px; overflow: hidden; background: var(--wall); display: flex; flex-direction: column; user-select: none; }
+.sbar { height: 34px; flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 10px 0 18px; font-size: 12px; touch-action: none; cursor: grab; }
+.ghost { font-size: 12px; color: var(--ink-2); padding: 2px 10px; border-radius: 999px; }
+.ghost:hover, .ghost.on { background: oklch(1 0 0 / 0.55); color: var(--ink); }
+.sbar .r { justify-self: end; display: flex; align-items: center; gap: 4px; }
+.home { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, 96px); align-content: start; gap: 28px 12px; padding: 36px 34px; }
+.icon { display: flex; flex-direction: column; align-items: center; gap: 7px; position: relative; }
+.icon .lbl { font-size: 12px; }
+.icon .badge { top: -7px; left: 66px; min-width: 22px; height: 22px; font-size: 12px; }
+
+/* notification card and event row share one shape */
+.ncard, .erow { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 0 12px; align-items: center; text-align: left; width: 100%; }
+.ncard { background: var(--surface); border-radius: 14px; padding: 10px 14px; box-shadow: 0 1px 3px oklch(0.4 0.02 60 / 0.12); max-width: 560px; margin: 0 auto; }
+button.ncard:active { transform: scale(0.98); }
+.ntx { min-width: 0; }
+.nt, .nb { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nt { font-weight: 600; font-size: 13.5px; }
+.nb { font-size: 13px; color: var(--ink-2); }
+.tm { font-size: 12px; color: var(--muted); }
+.erow { padding: 10px 18px; box-shadow: inset 0 -1px 0 var(--line-soft); }
+.erow:hover { background: var(--list); }
+.erow:active { transform: none; }
+.erow:not(.unseen) .nt { font-weight: 500; color: var(--ink-2); }
+.icowrap { position: relative; width: 34px; height: 34px; }
+.udot { position: absolute; top: -3px; right: -3px; width: 11px; height: 11px; border-radius: 50%; background: var(--dot); box-shadow: 0 0 0 2px var(--window); }
+
+.nc { position: absolute; inset: 0; z-index: 3; background: oklch(0.9 0.012 70 / 0.97); display: flex; flex-direction: column; transform: translateY(-100%); transition: transform 260ms cubic-bezier(0.16, 1, 0.3, 1); pointer-events: none; }
+.nc.open { transform: none; pointer-events: auto; }
+.nc.open.anim { animation: ncin 300ms cubic-bezier(0.16, 1, 0.3, 1); }
+@keyframes ncin { from { transform: translateY(-100%); } }
+.nchead { padding: 18px 20px 10px; font-weight: 600; font-size: 15px; }
+.nlist { flex: 1; overflow: auto; padding: 0 16px 8px; display: flex; flex-direction: column; gap: 8px; }
+.handle { width: 48px; height: 5px; border-radius: 3px; background: oklch(0.72 0.01 60); margin: 8px auto 12px; flex: none; }
+.banner { position: absolute; z-index: 4; top: 40px; left: 50%; width: min(440px, calc(100% - 28px)); transform: translateX(-50%); box-shadow: 0 10px 30px -10px oklch(0.3 0.03 60 / 0.45); animation: bin 320ms cubic-bezier(0.16, 1, 0.3, 1); }
+@keyframes bin { from { transform: translate(-50%, -24px); opacity: 0; } }
+.sheet { position: absolute; z-index: 3; top: 34px; right: 0; bottom: 0; width: min(460px, 88%); background: var(--surface); border-top: 1px solid var(--line-soft); box-shadow: -14px 0 34px -20px oklch(0.3 0.03 60 / 0.5); display: flex; flex-direction: column; animation: sin 260ms cubic-bezier(0.16, 1, 0.3, 1); user-select: text; }
+@keyframes sin { from { transform: translateX(28px); opacity: 0; } }
+.sheet header { padding: 16px 18px 10px; border-bottom: 1px solid var(--line-soft); }
+.sheet h3 { margin: 0; font-size: 15px; }
+.sheet .meta { font-size: 12px; color: var(--muted); }
+.srules { overflow: auto; flex: 1; }
+.srule { display: grid; grid-template-columns: 30px 1fr; gap: 0 12px; padding: 11px 18px; box-shadow: inset 0 1px 0 var(--line-soft); }
+.srule:first-child { box-shadow: none; }
+.srule .t { font-weight: 600; font-size: 13.5px; }
+.sbody { overflow: auto; flex: 1; padding: 14px 18px 20px; display: flex; flex-direction: column; gap: 12px; }
+.chipline { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 4px; }
+
+.appv { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--window); }
+.apphead { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; box-shadow: inset 0 -1px 0 var(--line-soft); }
+.iconbtn { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; color: var(--ink-2); }
+.iconbtn:hover { background: var(--rail); }
+.iconbtn svg { width: 20px; height: 20px; }
+.elist { overflow: auto; flex: 1; }
+.dv { padding: 18px 22px; overflow: auto; flex: 1; user-select: text; }
+.dv .dt { font-size: 17px; font-weight: 600; }
+.dv .db { color: var(--ink-2); margin: 4px 0 6px; }
+.dv .dm { font-size: 12px; color: var(--muted); margin-bottom: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dv h4 { margin: 18px 0 8px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.dv pre { margin: 0; font: 11.5px/1.6 var(--mono); background: var(--list); padding: 12px; border-radius: var(--r2); overflow-x: auto; }
+
+.kv { display: grid; grid-template-columns: 88px 1fr; gap: 6px 10px; font-size: 12.5px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; word-break: break-all; }
+.btn { padding: 5px 11px; border-radius: var(--r1); font-size: 12px; background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
+.btn:hover { background: var(--window); }
+.btn.pri { background: var(--ink); color: var(--window); box-shadow: none; }
+
+/* lists */
+.rows { background: var(--surface); border-radius: var(--r3); box-shadow: 0 1px 3px oklch(0.4 0.02 60 / 0.1), 0 0 0 1px var(--line-soft); }
+.row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; box-shadow: inset 0 -1px 0 var(--line-soft); }
+.row:last-child { box-shadow: none; }
+.row .grow { flex: 1; min-width: 0; }
+.row .t { font-weight: 600; font-size: 13px; }
+.row .d { font-size: 12px; color: var(--muted); }
+.row.ended { opacity: 0.55; }
+
+/* pages */
+.page { overflow: auto; padding: 26px 34px 40px; min-height: 0; }
+.page h2 { margin: 0; font-size: 20px; font-weight: 600; }
+.page .lead { color: var(--muted); margin: 4px 0 22px; font-size: 13px; max-width: 72ch; }
+.page h4 { margin: 24px 0 8px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.cap { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
+.tpl { font: 12px var(--mono); color: var(--ink-2); }
+.tplh { font-size: 11.5px; color: var(--muted); }
+.cmp { display: grid; grid-template-columns: 1fr 24px 1fr; gap: 10px; align-items: start; }
+.cmp pre { margin: 0; font: 11.5px/1.6 var(--mono); background: var(--surface); padding: 12px; border-radius: var(--r2); box-shadow: 0 1px 2px oklch(0.4 0.02 60 / 0.08); white-space: pre-wrap; max-height: 200px; overflow: hidden; }
+.cmp .arrow { display: grid; place-items: center; color: var(--muted); align-self: center; }
+.cmp small { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
+.guide { counter-reset: g; display: flex; flex-direction: column; gap: 22px; max-width: 900px; }
+.gstep { display: grid; grid-template-columns: 30px 1fr; gap: 14px; }
+.gstep::before { counter-increment: g; content: counter(g); width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: var(--window); font-size: 12.5px; font-weight: 600; display: grid; place-items: center; }
+.gstep h3 { margin: 2px 0 4px; font-size: 15px; }
+.gstep p { margin: 0 0 10px; font-size: 13px; color: var(--ink-2); }
+.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.opt { padding: 14px 16px; }
+.opt .t { font-weight: 600; font-size: 13.5px; margin-bottom: 2px; }
+.opt p { font-size: 12.5px; margin: 0 0 10px; }
+.snip { margin: 0; font: 12px/1.65 var(--mono); background: var(--list); color: var(--ink); padding: 10px 14px; border-radius: var(--r2); white-space: pre; overflow-x: auto; }
+.tools { max-width: 900px; }
+.tools .t { width: 170px; flex: none; font: 12.5px var(--mono); }
+.oknote { background: var(--ok-soft); color: oklch(0.38 0.1 150); padding: 8px 12px; border-radius: 8px; font-size: 12px; }
+.flbl { width: 78px; flex: none; font-weight: 600; font-size: 12.5px; color: var(--ink); }
+.finp, .fsel, .ftxt { flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: var(--ink); background: var(--list); border: 1px solid var(--line); border-radius: var(--r1); padding: 6px 9px; outline: none; }
+.ftxt { resize: vertical; min-height: 62px; line-height: 1.5; }
+.finp:focus-visible, .fsel:focus-visible, .ftxt:focus-visible { outline: 2px solid var(--dot); background: var(--surface); }
+.actbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<section class="journey" aria-label="用户旅程">
+  <h1>AMG 界面原型 · 按用户旅程浏览</h1>
+  <p>两大核心能力并列：一是<strong>事件渐进式披露</strong>（静默订阅只累红点不唤醒、事件完整保留不丢失；桌面红点计数 → 应用内模板概要列表 → <code>amg_open</code> 按需读取字段与原始负载；通知仅送确定性模板摘要与事件标识，非模型摘要）；二是<strong>持久订阅按显式规则启动新会话</strong>（所有订阅者统一在同一列表与桌面查看事件；仅 Agent 级订阅提供「Agent 设定」，配置 Harness、Workspace 与 Args；两类订阅共用「订阅规则」列表，展示应用范围、事件类型、红点与通知）。以下连接、消息与 Harness 启动均为原型演示。</p>
+  <nav class="steps" id="steps"></nav>
+  <div class="note" id="note"></div>
+</section>
+<main class="window" id="win"></main>
+
+<script>
+const ICON = {
+  sess: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M10 18h4"/></svg>',
+  apps: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>',
+  plug: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
+};
+const APP_SVG = {
+  ag: '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14v9.5h-8.5L6.5 19v-3.5H5z"/></svg>',
+  hook: '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="6.5" r="2.5"/><circle cx="6" cy="17" r="2.5"/><circle cx="18" cy="17" r="2.5"/><path d="M10.8 8.7 7.3 14.8M13.2 8.7l3.5 6.1M8.5 17h7"/></svg>',
+};
+
+const mins = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const escapeAttr = s => String(s ?? '').replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const LIMIT = { title: 40, body: 120 };
+const trunc = (s, n) => [...s].length > n ? [...s].slice(0, n - 1).join('') + '…' : s;
+
+/* 统一订阅者列表（含会话订阅者与持久规则订阅者，共享同一行与同一 pad 桌面） */
+const INIT_SESS = {
+  a: {
+    title: 'PR #12 已读游标',
+    h: 'OMP',
+    harness: 'OMP',
+    proj: 'amg',
+    workspace: '/Users/arcadia/Documents/amg',
+    args: '--model claude-sonnet-4-6\n--session a',
+    tone: 'ok',
+    plugin: true,
+  },
+  f: {
+    title: '修复重连测试',
+    h: 'OMP',
+    harness: 'OMP',
+    proj: 'amg · e2b 沙盒',
+    workspace: '/Users/arcadia/Documents/amg',
+    args: '--sandbox e2b\n--branch fix/reconnect',
+    tone: 'ok',
+    plugin: true,
+  },
+  b: {
+    title: 'Safari 渲染错位',
+    h: 'OMP',
+    harness: 'OMP',
+    proj: 'taco',
+    workspace: '/Users/arcadia/Documents/taco',
+    args: '--model claude-sonnet-4-6',
+    tone: 'ok',
+    plugin: true,
+  },
+  d: {
+    title: 'ACL 重构',
+    h: 'Codex',
+    harness: 'Codex',
+    proj: 'dsh-message-gateway',
+    workspace: '/Users/arcadia/Documents/dsh-message-gateway',
+    args: '--model gpt-5-codex',
+    tone: 'ok',
+    waiting: true,
+  },
+  e: {
+    title: '帮我盯 Review',
+    h: 'Muse',
+    harness: 'Muse',
+    proj: '企业微信私聊',
+    workspace: '/Users/arcadia/Documents/amg',
+    args: '--channel wecom-dm',
+    tone: 'ok',
+  },
+  c: {
+    title: '发布 taco 0.9.2',
+    h: 'Claude Code',
+    harness: 'Claude Code',
+    proj: 'taco',
+    workspace: '/Users/arcadia/Documents/taco',
+    args: '--permission-mode default',
+    tone: 'idle',
+  },
+  s7: {
+    title: '审查 PR #12',
+    h: '临时沙盒',
+    harness: 'OMP',
+    proj: 'e2b',
+    workspace: '/tmp/e2b-sandbox-7',
+    args: '--ephemeral',
+    tone: 'off',
+    ended: true,
+  },
+  wb: {
+    title: '跟进客户报价',
+    h: 'WorkBuddy',
+    harness: 'WorkBuddy',
+    proj: '客户协作 · OPC',
+    workspace: '/Users/arcadia/Workspace/opc-sales',
+    args: '--profile sales-followup\n--timeout 15m',
+    tone: 'ok',
+    waiting: true,
+  },
+  db: {
+    title: '等同事补充周报',
+    h: '豆包工作',
+    harness: '豆包工作',
+    proj: '团队周报',
+    workspace: '/Users/arcadia/Workspace/weekly-report',
+    args: '--doc weekly-summary',
+    tone: 'ok',
+  },
+  ds: {
+    title: '整理反馈给办公助手',
+    h: 'dsh',
+    harness: 'dsh',
+    proj: '跨会话协作',
+    workspace: '/Users/arcadia/Workspace/feedback-hub',
+    args: '--bridge workbuddy',
+    tone: 'ok',
+    waiting: true,
+  },
+  he: {
+    title: '留意消息和到账',
+    h: 'Hermes',
+    harness: 'Hermes',
+    proj: '客户服务 · OPC',
+    workspace: '/Users/arcadia/Workspace/opc-service',
+    args: '--watch whatsapp,stripe',
+    tone: 'idle',
+  },
+  oc: {
+    title: '关注用户反馈',
+    h: 'OpenClaw',
+    harness: 'OpenClaw',
+    proj: '社媒运营 · OPC',
+    workspace: '/Users/arcadia/Workspace/social-ops',
+    args: '--watch twitter',
+    tone: 'ok',
+  },
+  id_amg: {
+    title: 'AMG 主仓 CI 与阻塞巡检',
+    h: 'OMP',
+    harness: 'OMP',
+    proj: '/Users/arcadia/Documents/amg',
+    workspace: '/Users/arcadia/Documents/amg',
+    args: '--model claude-sonnet-4-6\n--worktree isolated\n--timeout 30m',
+    tone: 'ok',
+    persistent: true,
+    enabled: true,
+    rules: [
+      {
+        id: 'r_amg_ci',
+        enabled: true,
+        src: 'gh',
+        cond: 'repo=Arcadia822/amg · branch=main,hotfix/* · conclusion=failure',
+        ev: ['CI 结果', 'Review'],
+        instruction: '先调用 amg_open 读取完整 CI 失败日志与提交信息，在独立 worktree 复现失败单测并提交最小修复草案。',
+      },
+      {
+        id: 'r_amg_lin',
+        enabled: true,
+        src: 'lin',
+        cond: 'team=AMG · priority=urgent · state=Triage',
+        ev: ['状态', '评论'],
+        instruction: '调用 amg_open 读取 Issue 全文，梳理受影响模块并在评论区给出初步排查结论。',
+      },
+    ],
+  },
+  id_taco: {
+    title: 'Taco 部署回归接应',
+    h: 'Claude Code',
+    harness: 'Claude Code',
+    proj: '/Users/arcadia/Documents/taco',
+    workspace: '/Users/arcadia/Documents/taco',
+    args: '--model claude-sonnet-4-6\n--permission-mode acceptEdits\n--timeout 20m',
+    tone: 'ok',
+    persistent: true,
+    enabled: true,
+    rules: [
+      {
+        id: 'r_taco_vc',
+        enabled: true,
+        src: 'vc',
+        cond: 'project=taco · target=production,preview · state=ERROR',
+        ev: ['部署失败'],
+        instruction: '调用 amg_open 获取完整部署错误日志，核对最近一次提交的构建产物差异。',
+      },
+    ],
+  },
+  id_gateway: {
+    title: '网关沙盒故障值守',
+    h: 'Codex',
+    harness: 'Codex',
+    proj: '/srv/worktrees/dsh-message-gateway',
+    workspace: '/srv/worktrees/dsh-message-gateway',
+    args: '--model gpt-5-codex\n--sandbox e2b-remote\n--network restricted',
+    tone: 'ok',
+    persistent: true,
+    enabled: true,
+    simFail: true,
+    failReason: 'Codex 远端沙盒未连接 (ECONNREFUSED 127.0.0.1:17480)',
+    rules: [
+      {
+        id: 'r_gw_ci',
+        enabled: true,
+        src: 'gh',
+        cond: 'repo=Arcadia822/dsh-message-gateway · conclusion=failure',
+        ev: ['CI 结果'],
+        instruction: '调用 amg_open 读取网关超时单测日志，排查 ACL 锁竞争。',
+      },
+    ],
+  },
+};
+let SESS = clone(INIT_SESS);
+const live = () => Object.keys(SESS).filter(k => !SESS[k].ended);
+const AVATAR = { OMP: 'avatars/omp.png', 'Claude Code': 'avatars/claude-code.png', Codex: 'avatars/codex.png', Muse: 'avatars/muse.jpg', '临时沙盒': 'avatars/omp.png', WorkBuddy: 'avatars/workbuddy.png', '豆包工作': 'avatars/doubao.png', dsh: 'avatars/dsh.png', Hermes: 'avatars/hermes.png', OpenClaw: 'avatars/openclaw.png' };
+const HARNESS_LIST = ['OMP', 'Claude Code', 'Codex', 'Hermes', 'WorkBuddy', 'OpenClaw', 'dsh', 'Muse', '豆包工作'];
+const avatar = (k) => `<img class="av" src="${AVATAR[SESS[k].h] || AVATAR.OMP}" alt="${SESS[k].h}" width="38" height="38">`;
+
+/* 应用：Agent 消息、Webhook 是内置应用；其余是三方应用（插件） */
+const SRC = {
+  ag:   { name: 'Agent 消息', key: 'agent', color: 'oklch(0.6 0.12 150)', sub: '内置应用', hidden: 0 },
+  hook: { name: 'Webhook', key: 'webhook', color: 'oklch(0.5 0.02 60)', sub: '内置应用 · 未识别的请求', hidden: 9 },
+  gh:   { name: 'GitHub', key: 'github', icon: 'icons/github.png', sub: 'Arcadia822 · 3 个仓库', via: '账户连接', hidden: 31 },
+  lin:  { name: 'Linear', key: 'linear', icon: 'icons/linear.png', sub: 'AMG 团队', via: '账户连接', hidden: 6 },
+  vc:   { name: 'Vercel', key: 'vercel', icon: 'icons/vercel.png', sub: 'Webhook 识别', via: 'Webhook 识别', hidden: 3 },
+  wc:   { name: '企业微信', key: 'wecom', icon: 'icons/wecom.png', sub: '原型演示 · 团队与客户协作消息', via: '演示连接', hidden: 0 },
+  tw:   { name: 'Twitter', key: 'twitter', icon: 'icons/twitter.png', sub: '原型演示 · 品牌提及与回复', via: '演示连接', hidden: 0 },
+  wa:   { name: 'WhatsApp', key: 'whatsapp', icon: 'icons/whatsapp.png', sub: '原型演示 · 客户消息', via: '演示连接', hidden: 0 },
+  st:   { name: 'Stripe', key: 'stripe', icon: 'icons/stripe.png', sub: '原型演示 · 付款与订阅事件', via: '演示连接', hidden: 0 },
+};
+const PLUGINS = ['gh', 'lin', 'vc', 'wc', 'tw', 'wa', 'st'];
+const DESK = [...PLUGINS, 'ag', 'hook'];
+const appIcon = (k, size = '') => { const x = SRC[k]; return x.icon
+  ? `<img class="aico ${size}" src="${x.icon}" alt="${x.name}">`
+  : `<span class="aico ${size}" style="background:${x.color}" role="img" aria-label="${x.name}">${APP_SVG[k]}</span>`; };
+
+const RAW_CI = `{
+  "action": "completed",
+  "workflow_run": {
+    "id": 11420938571,
+    "name": "ci",
+    "head_branch": "feat/inbox-cursor",
+    "head_sha": "a3f9c21e8b0d…",
+    "conclusion": "success",
+    "pull_requests": [{ "number": 12, … }],
+    "actor": { "login": "Arcadia822", … 31 fields },
+    "repository": { … 96 fields }
+  },
+  "sender": { … },
+  "installation": { "id": 5521093 }
+}`;
+
+/* 事件。title 可选，缺省用应用名；mk 是合并键 */
+const INIT_EV = {
+  t1: { src: 'gh', time: '09:12', scope: 'taco · PR #88', title: 'PR #88 Review 通过', body: '周屿：LGTM，可以合并' },
+  e1: { src: 'gh', time: '10:31', scope: 'taco · PR #88', title: 'PR #88 CI 失败', body: '5ac93f0 · binaryVersion 与 package.json 不一致', mk: 'pr:88:ci' },
+  e2: { src: 'gh', time: '11:07', scope: 'amg · PR #12', title: 'PR #12 CI 失败', body: '7c01e5d · test_cursor_resume', mk: 'pr:12:ci' },
+  t2: { src: 'gh', time: '11:20', scope: 'taco · PR #88', title: 'PR #88 CI 通过', body: 'e1d07b2 · release smoke', mk: 'pr:88:ci' },
+  t3: { src: 'gh', time: '11:26', scope: 'taco · Issue #91', title: 'Issue #91 新评论', body: 'Nadia Rahman：OpenAPI 渲染在 Safari 下错位' },
+  x1: { src: 'ag', time: '11:28', scope: '直达 · 来自 PR #12 已读游标', title: 'PR #12 已读游标', body: '审查 PR #12 的 inbox 模型，结果发到 amg/review/12' },
+  c0: { src: 'gh', time: '11:31', scope: 'amg · PR #12', title: 'PR #12 新评论', body: '何以宁：游标要不要按会话隔离？' },
+  l1: { src: 'lin', time: '11:40', scope: 'AMG-7', title: 'AMG-7 状态变为 In Review', body: '收件箱与已读状态' },
+  e3: { src: 'gh', time: '11:52', scope: 'amg · PR #12', title: 'PR #12 CI 失败', body: '9b4d2aa · flaky test_ws_reconnect', mk: 'pr:12:ci',
+        fields: [['仓库', 'Arcadia822/amg'], ['PR', '#12 feat/inbox-cursor'], ['提交', '9b4d2aa'], ['结论', 'failure'], ['发生', '11:52:10']] },
+  l2: { src: 'lin', time: '11:58', scope: 'AMG-7', title: 'AMG-7 新评论', body: '何以宁：会话结束时还有没看过的事件，这些红点是跟着会话一起失效，还是留在历史里给下一个会话查？我倾向直接失效，但要先确认 Harness 恢复同一个会话时不会被当成新会话，否则用户回到会话会发现之前的红点全没了，这个体验很怪，需要在接口设计里写清楚会话标识从哪里来。' },
+  s1: { src: 'ag', time: '12:20', scope: '频道 amg/review/12', title: 'sandbox-7', body: '审查完成 · 3 个问题，1 个阻塞：会话重连时已读游标会回退。报告 review-12.md' },
+  d1: { src: 'gh', time: '12:30', scope: 'dsh-message-gateway · PR #5', title: 'PR #5 CI 失败', body: 'e5f20b1 · acl_test 超时 · 远端沙盒启动失败已保留事件', mk: 'pr:5:ci',
+        fields: [['仓库', 'Arcadia822/dsh-message-gateway'], ['PR', '#5 refactor/acl'], ['提交', 'e5f20b1'], ['结论', 'failure'], ['触发状态', '启动失败（事件已保留，未创建会话）'], ['发生', '12:30:04']] },
+  w1: { src: 'hook', time: '12:31', scope: '/hooks/in', body: 'POST · sentry-hook-resource: issue · 2.1 KB' },
+  b1: { src: 'vc', time: '12:35', scope: 'taco · 预览', body: 'taco 预览部署完成 · taco-git-fix-safari.vercel.app', mk: 'deploy:taco:preview' },
+  k1: { src: 'gh', time: '12:38', scope: 'amg · PR #14', title: 'PR #14 CI 通过', body: '0c8e7d4 · 连续 20 次通过', mk: 'pr:14:ci' },
+  g2: { src: 'gh', time: '12:41', scope: 'amg · PR #12', title: 'PR #12 CI 通过', body: 'a3f9c21 · ci / test (macos-14) · 4m12s', mk: 'pr:12:ci', tokens: [38, 4812], raw: RAW_CI,
+        fields: [['仓库', 'Arcadia822/amg'], ['PR', '#12 feat/inbox-cursor'], ['提交', 'a3f9c21'], ['结论', 'success'], ['合并键', 'pr:12:ci'], ['来源', '账户连接 · 已验证'], ['发生', '12:41:21'], ['AMG 接收', '12:41:23']] },
+  g3: { src: 'gh', time: '12:44', scope: 'amg · PR #12', title: 'PR #12 Review：需要修改', body: '林知远：已读游标放在 Broker 侧还是 AMG 侧？另有 2 条行内评论', tokens: [36, 2290] },
+  g4: { src: 'gh', time: '12:46', scope: 'amg · PR #12', title: 'PR #12 Review：通过', body: '林知远：改完了，可以合并' },
+  office1: { src: 'wc', time: '12:32', scope: '团队周报 · 群消息', title: '同事补充了本周进展', body: '陈楠：客户访谈记录已补齐，可以继续整理周报。' },
+  office2: { src: 'ag', time: '12:42', scope: '直达 · 来自 WorkBuddy', title: 'WorkBuddy 发来客户背景', body: '客户主要关心交付周期；请把本周反馈整理好，发回这个会话。' },
+  office3: { src: 'ag', time: '12:43', scope: '直达 · 来自 dsh', title: 'dsh 发回反馈整理结果', body: '已整理 6 条客户反馈，其中 2 条涉及报价。摘要已发给办公助手。' },
+  office4: { src: 'wc', time: '12:38', scope: '客户协作 · 群消息', title: '同事更新了客户报价', body: '同事：交付周期已确认，请把更新后的报价发给客户。' },
+  office5: { src: 'wc', time: '12:39', scope: '客户协作 · 群消息', title: '客户确认了交付范围', body: 'Maya：这版范围没问题，请补充预计交付日期。' },
+  office6: { src: 'tw', time: '12:40', scope: '@品牌账号 · 用户提及', title: '有人询问企业版价格', body: '用户：可以按团队人数订阅吗？希望了解付款方式。' },
+  office7: { src: 'wa', time: '12:44', scope: '客户 Maya · 新消息', title: '客户发来报价反馈', body: 'Maya：报价已收到，想确认周五前能否交付。' },
+  office8: { src: 'st', time: '12:45', scope: '订单 INV-1042', title: '客户付款已到账', body: 'Maya · ¥2,800 · 服务订阅首期付款成功。' },
+  office9: { src: 'ag', time: '12:46', scope: '直达 · 来自 Hermes', title: 'Hermes 发来客户进展', body: '款已到账，客户追问交付日期，请跟进 WhatsApp。' },
+  office10: { src: 'tw', time: '12:41', scope: '@品牌账号 · 用户回复', title: '发布后收到用户反馈', body: '用户：试用流程已跑通，希望支持团队共享。' },
+  office11: { src: 'ag', time: '12:33', scope: '直达 · 来自 OpenClaw', title: 'OpenClaw 发来社媒反馈', body: '今天有 3 条反馈询问团队版，请结合报价整理一份回复建议。' },
+};
+let EV = clone(INIT_EV);
+
+const CANDIDATE_EV = {
+  g5: {
+    src: 'gh', time: '12:46', scope: 'amg · PR #19', title: 'PR #19 热修分支 CI 失败',
+    body: 'f41d8c2 · test_cursor_wal_recovery panic · 无运行会话订阅此 PR', mk: 'pr:19:ci', tokens: [41, 5120],
+    fields: [['仓库', 'Arcadia822/amg'], ['PR', '#19 hotfix/wal-recovery'], ['提交', 'f41d8c2'], ['结论', 'failure'], ['触发方式', '持久订阅规则匹配 → 按 Agent 设定启动新会话'], ['发生', '12:46:08'], ['AMG 接收', '12:46:09']],
+    raw: `{\n  "action": "completed",\n  "workflow_run": {\n    "id": 11420999102,\n    "name": "ci",\n    "head_branch": "hotfix/wal-recovery",\n    "head_sha": "f41d8c2901a…",\n    "conclusion": "failure",\n    "pull_requests": [{ "number": 19 }]\n  }\n}`,
+  },
+  g6: {
+    src: 'gh', time: '12:46', scope: 'amg · PR #20', title: 'PR #20 迁移脚本 CI 失败',
+    body: '3b19a0e · migration_v4_idx 锁冲突 · 第二个新匹配事件', mk: 'pr:20:ci',
+    fields: [['仓库', 'Arcadia822/amg'], ['PR', '#20 feat/migration-v4'], ['提交', '3b19a0e'], ['结论', 'failure'], ['发生', '12:46:35']],
+  },
+  d2: {
+    src: 'gh', time: '12:45', scope: 'dsh-message-gateway · PR #8', title: 'PR #8 冒烟测试失败',
+    body: '89a1c04 · token_bucket_race panic · 命中网关沙盒故障值守规则', mk: 'pr:8:ci',
+    fields: [['仓库', 'Arcadia822/dsh-message-gateway'], ['PR', '#8 fix/rate-limiter'], ['结论', 'failure'], ['发生', '12:45:12']],
+  },
+  vc2: {
+    src: 'vc', time: '12:44', scope: 'taco · 生产部署', title: 'taco 生产部署失败',
+    body: 'Edge Function 构建退出码 1 · OpenAPI 路由表溢出', mk: 'deploy:taco:prod',
+    fields: [['项目', 'taco'], ['环境', 'production'], ['状态', 'ERROR'], ['发生', '12:44:19']],
+  },
+  vc3: {
+    src: 'vc', time: '12:43', scope: 'taco · 预览部署', title: 'taco 预览部署失败',
+    body: 'Edge Function 构建退出码 1 · preview 环境部署中断', mk: 'deploy:taco:preview',
+    fields: [['项目', 'taco'], ['环境', 'preview'], ['状态', 'ERROR'], ['发生', '12:43:02']],
+  },
+};
+
+/* 订阅规则。红点默认开启；notify 是可开启的通知行为 */
+const INIT_SUBS = {
+  a: [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: 'gh', what: 'amg · PR #12', ev: ['CI 结果', 'Review'], notify: true },
+    { src: 'gh', what: 'amg · PR #12', ev: ['评论'], notify: false },
+    { src: 'lin', what: 'AMG-7', ev: ['评论', '状态'], notify: false },
+    { src: 'ag', what: '频道 amg/review/12', ev: ['消息'], notify: true },
+  ],
+  f: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'gh', what: 'amg · PR #14', ev: ['CI 结果'], notify: true }],
+  b: [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: 'gh', what: 'taco · Issue #91', ev: ['评论'], notify: true },
+    { src: 'vc', what: 'taco', ev: ['部署完成'], notify: true },
+    { src: 'hook', what: '/hooks/in', ev: ['未识别请求'], notify: false },
+  ],
+  d: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'gh', what: 'dsh-message-gateway · PR #5', ev: ['CI 结果'], notify: true }],
+  e: [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: 'gh', what: 'Arcadia822/* · 任意 PR', ev: ['Review'], notify: true },
+    { src: 'ag', what: '频道 amg/review/*', ev: ['消息'], notify: true },
+  ],
+  c: [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: 'gh', what: 'taco · 全部 PR', ev: ['CI 结果', 'Review'], notify: true },
+    { src: 'gh', what: 'taco · Issue', ev: ['评论'], notify: false },
+  ],
+  wb: [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: 'wc', what: '客户协作', ev: ['群消息'], notify: false },
+    { src: 'tw', what: '@品牌账号', ev: ['提及', '回复'], notify: false },
+    { src: 'wa', what: '客户 Maya', ev: ['消息'], notify: true },
+    { src: 'st', what: '订单 INV-1042', ev: ['付款成功'], notify: true },
+  ],
+  db: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'wc', what: '团队周报', ev: ['群消息'], notify: true }],
+  ds: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'wc', what: '客户协作', ev: ['群消息'], notify: false }],
+  he: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'wa', what: '客户 Maya', ev: ['消息'], notify: true }, { src: 'st', what: '订单 INV-1042', ev: ['付款成功'], notify: true }],
+  oc: [{ src: 'ag', what: '直达消息', ev: [], notify: true }, { src: 'tw', what: '@品牌账号', ev: ['提及', '回复'], notify: true }],
+  id_amg: [
+    { src: 'gh', what: 'Arcadia822/amg · main,hotfix/*', ev: ['CI 结果', 'Review'], notify: true },
+    { src: 'lin', what: 'AMG 团队 · urgent', ev: ['状态', '评论'], notify: true },
+  ],
+  id_taco: [
+    { src: 'vc', what: 'taco · production,preview', ev: ['部署失败'], notify: true },
+  ],
+  id_gateway: [
+    { src: 'gh', what: 'Arcadia822/dsh-message-gateway', ev: ['CI 结果'], notify: true },
+  ],
+  s7: [],
+};
+let SUBS = clone(INIT_SUBS);
+
+/* 订阅者收到的事件。seen：Agent 打开过详情；cleared：Agent 清除了通知 */
+const INIT_INBOX = {
+  a: [
+    { ev: 'e2', notify: true, seen: true },
+    { ev: 'c0' },
+    { ev: 'l1' },
+    { ev: 'e3', notify: true },
+    { ev: 'l2' },
+    { ev: 's1', notify: true, seen: true },
+    { ev: 'g2', notify: true, inject: 'done' },
+    { ev: 'g3', notify: true, inject: 'queued' },
+  ],
+  f: [{ ev: 'k1', notify: true, inject: 'done' }],
+  b: [{ ev: 't3', notify: true, seen: true }, { ev: 'w1' }, { ev: 'b1', notify: true, inject: 'done' }],
+  d: [{ ev: 'd1', notify: true }],
+  e: [{ ev: 's1', notify: true, seen: true }, { ev: 'g3', notify: true, seen: true }],
+  c: [{ ev: 't1', notify: true }, { ev: 'e1', notify: true }, { ev: 't2', notify: true }, { ev: 't3' }],
+  s7: [{ ev: 'x1', notify: true, seen: true }],
+  wb: [{ ev: 'office3', notify: true, seen: true }, { ev: 'office4' }, { ev: 'office5' }, { ev: 'office6' }, { ev: 'office7', notify: true }, { ev: 'office8', notify: true }, { ev: 'office9', notify: true }],
+  db: [{ ev: 'office1', notify: true }, { ev: 'office11', notify: true }],
+  ds: [{ ev: 'office5' }, { ev: 'office2', notify: true }],
+  he: [{ ev: 'office7', notify: true }, { ev: 'office8', notify: true }],
+  oc: [{ ev: 'office6', notify: true }, { ev: 'office10', notify: true }],
+  id_amg: [{ ev: 'e2', notify: true, seen: true }, { ev: 'l1' }, { ev: 'e3', notify: true }],
+  id_taco: [{ ev: 'b1', notify: true, seen: true }],
+  id_gateway: [{ ev: 'd1', notify: true }],
+};
+
+const INIT_TRIGGERS = [
+  {
+    id: 'tr_id_amg_e3',
+    identityId: 'id_amg',
+    ruleId: 'r_amg_ci',
+    cond: 'repo=Arcadia822/amg · branch=main,hotfix/* · conclusion=failure',
+    agentSnap: 'OMP · /Users/arcadia/Documents/amg · --model claude-sonnet-4-6 --worktree isolated --timeout 30m',
+    evId: 'e3',
+    time: '11:52',
+    status: 'started',
+    sess: 'f',
+    instruction: '先调用 amg_open 读取完整 CI 失败日志与提交信息，在独立 worktree 复现失败单测并提交最小修复草案。',
+    replays: 0,
+  },
+  {
+    id: 'tr_id_gateway_d1',
+    identityId: 'id_gateway',
+    ruleId: 'r_gw_ci',
+    cond: 'repo=Arcadia822/dsh-message-gateway · conclusion=failure',
+    agentSnap: 'Codex · /srv/worktrees/dsh-message-gateway · --model gpt-5-codex --sandbox e2b-remote --network restricted',
+    evId: 'd1',
+    time: '12:30',
+    status: 'failed',
+    sess: null,
+    instruction: '调用 amg_open 读取网关超时单测日志，排查 ACL 锁竞争。',
+    error: 'Codex 远端沙盒未连接 (ECONNREFUSED 127.0.0.1:17480)',
+    replays: 0,
+  },
+];
+
+let INBOX = clone(INIT_INBOX), TRIGGERS = clone(INIT_TRIGGERS), liveToken = 0;
+function resetState() {
+  SESS = clone(INIT_SESS);
+  SUBS = clone(INIT_SUBS);
+  INBOX = clone(INIT_INBOX);
+  EV = clone(INIT_EV);
+  TRIGGERS = clone(INIT_TRIGGERS);
+  liveToken++;
+}
+
+function triggersOf(evId) { return TRIGGERS.filter(t => t.evId === evId); }
+function formatArgs(args) { return String(args || '').trim().replace(/\s+/g, ' '); }
+function agentSnapOf(sub) { return `${sub.h} · ${sub.workspace} · ${formatArgs(sub.args)}`; }
+
+/* 持久订阅匹配外部事件：按当前订阅者的 Agent 设定模拟启动新会话，或记录停用/去重/失败 */
+function triggerIdentityEvent(idKey, evId, opts = {}) {
+  const sub = SESS[idKey];
+  if (!sub || !sub.rules) return null;
+  if (!EV[evId] && CANDIDATE_EV[evId]) EV[evId] = clone(CANDIDATE_EV[evId]);
+  const e = EV[evId];
+  const rule = sub.rules.find(r => r.src === e.src) || sub.rules[0];
+
+  if (!INBOX[idKey]) INBOX[idKey] = [];
+  const existingInbox = INBOX[idKey].find(m => m.ev === evId);
+  if (!existingInbox) INBOX[idKey].push({ ev: evId, notify: true, seen: false });
+  else if (opts.forceReset) existingInbox.seen = false;
+
+  if (sub.enabled === false || !rule || rule.enabled === false) {
+    let rec = TRIGGERS.find(t => t.identityId === idKey && t.evId === evId && t.status === 'skipped_disabled');
+    if (!rec) {
+      rec = {
+        id: `tr_${idKey}_${evId}_skip`,
+        identityId: idKey,
+        ruleId: rule ? rule.id : '-',
+        cond: rule ? rule.cond : '-',
+        agentSnap: agentSnapOf(sub),
+        evId,
+        time: e.time,
+        status: 'skipped_disabled',
+        sess: null,
+        instruction: rule ? rule.instruction : '',
+        note: sub.enabled === false ? '订阅已停用：启停仅控制未来触发，本次事件已保留但未创建新会话' : '规则已停用：本次事件已保留但未创建新会话',
+      };
+      TRIGGERS.unshift(rec);
+    }
+    S.simNotice = `已停用不触发：「${sub.title}」处于停用状态，事件 ${evId} 已保留在应用内但未启动新会话。`;
+    return rec;
+  }
+
+  const existing = TRIGGERS.find(t => t.identityId === idKey && t.ruleId === rule.id && t.evId === evId && (t.status === 'started' || t.status === 'failed'));
+  if (existing && !opts.forceReset && !opts.forceFail) {
+    existing.replays = (existing.replays || 0) + 1;
+    existing.lastReplay = `同一事件 ${evId} 第 ${existing.replays + 1} 次投递已幂等忽略，不重复触发同一订阅规则`;
+    S.simNotice = `幂等去重：事件 ${evId} 已触发过规则「${rule.cond}」，重送不会重复创建新会话${existing.sess ? `（仍关联 ${SESS[existing.sess]?.title || existing.sess}）` : ''}。`;
+    return existing;
+  }
+
+  const shouldFail = opts.forceFail || sub.simFail || evId === 'd2';
+  if (shouldFail) {
+    const rec = {
+      id: `tr_${idKey}_${evId}`,
+      identityId: idKey,
+      ruleId: rule.id,
+      cond: rule.cond,
+      agentSnap: agentSnapOf(sub),
+      evId,
+      time: e.time,
+      status: 'failed',
+      sess: null,
+      instruction: rule.instruction,
+      error: sub.failReason || `${sub.h} 启动失败：远端沙盒未连接 (ECONNREFUSED 127.0.0.1:17480)`,
+      replays: 0,
+    };
+    TRIGGERS = [rec, ...TRIGGERS.filter(t => t.id !== rec.id)];
+    S.simNotice = `启动失败（已保留事件 ${evId} 与失败记录）：${rec.error}。不伪报成功，不自动重试。`;
+    return rec;
+  }
+
+  const sessKey = evId === 'g5' ? 's_new' : `s_${evId}`;
+  const sessTitle = evId === 'g5' ? '热修 PR #19 CI 排障' : `接续 ${ntitle(e)}`;
+  SESS[sessKey] = {
+    title: sessTitle,
+    h: sub.h,
+    harness: sub.h,
+    proj: `${sub.title} · ${sub.workspace}`,
+    workspace: sub.workspace,
+    args: sub.args,
+    tone: 'ok',
+    plugin: true,
+    spawnedBy: {
+      identityId: idKey,
+      identityName: sub.title,
+      ruleId: rule.id,
+      cond: rule.cond,
+      harness: sub.h,
+      workspace: sub.workspace,
+      args: sub.args,
+      evId,
+      summary: `${ntitle(e)} · ${nbody(e)}`,
+      instruction: rule.instruction,
+    },
+  };
+  SUBS[sessKey] = [
+    { src: 'ag', what: '直达消息', ev: [], notify: true },
+    { src: e.src, what: e.scope, ev: rule.ev.length ? [...rule.ev] : ['事件'], notify: true },
+  ];
+  INBOX[sessKey] = [{ ev: evId, notify: true, seen: false, inject: 'done', fromIdentity: idKey }];
+
+  const rec = {
+    id: `tr_${idKey}_${evId}`,
+    identityId: idKey,
+    ruleId: rule.id,
+    cond: rule.cond,
+    agentSnap: agentSnapOf(sub),
+    evId,
+    time: e.time,
+    status: 'started',
+    sess: sessKey,
+    instruction: rule.instruction,
+    replays: 0,
+  };
+  TRIGGERS = [rec, ...TRIGGERS.filter(t => t.id !== rec.id)];
+  S.simNotice = `模拟 Harness 启动完成：已按「${sub.title}」的 Agent 设定（${sub.h} · ${sub.workspace} · ${formatArgs(sub.args)}）创建新会话「${sessTitle}」（${sessKey}），初始输入含事件概要、事件标识 ${evId} 与处理指令；完整事件需调用 amg_open 读取，关联不标已看。`;
+  return rec;
+}
+
+const replaced = (k, m) => { const e = EV[m.ev]; if (!e || !e.mk) return false; const l = INBOX[k] || []; return l.slice(l.indexOf(m) + 1).some(x => x.notify && EV[x.ev]?.mk === e.mk); };
+const activeNotifs = (k) => (INBOX[k] || []).filter(m => m.notify && !m.seen && !m.cleared && !replaced(k, m));
+const isBadge = (m) => !m.seen && !m.bcleared;
+const badges = (k, app) => (INBOX[k] || []).filter(m => isBadge(m) && (!app || EV[m.ev]?.src === app)).length;
+const deskApps = (k) => {
+  const s = new Set([
+    ...(SUBS[k] || []).map(x => x.src),
+    ...((SESS[k]?.rules) || []).map(r => r.src),
+    ...(INBOX[k] || []).map(m => EV[m.ev]?.src).filter(Boolean),
+  ]);
+  return DESK.filter(a => s.has(a));
+};
+const ntitle = (e) => trunc(e.title || SRC[e.src].name, LIMIT.title);
+const nbody = (e) => trunc(e.body, LIMIT.body);
+const lastOf = (k) => (INBOX[k] || [])[(INBOX[k] || []).length - 1];
+function fired(k, m) {
+  const s = SESS[k];
+  if (s?.persistent) {
+    const tr = TRIGGERS.find(t => t.identityId === k && t.evId === m.ev);
+    if (tr) return tr.status === 'started' ? `已启动新会话 ${tr.sess}` : tr.status === 'failed' ? '启动失败（事件已保留）' : '规则已停用未触发';
+    return '规则匹配保留';
+  }
+  const out = [];
+  if (s?.plugin) out.push(m.inject === 'queued' ? '本轮结束后注入' : '已注入');
+  if (s?.waiting) out.push('等待已返回');
+  return out.length ? out.join(' · ') : '未唤醒';
+}
+const subscribersOf = (src) => live().filter(k => (SUBS[k] || []).some(s => s.src === src) || (SESS[k].rules || []).some(r => r.src === src));
+
+/* 旅程里的 Agent 动作：只用于演示状态变化，人在界面上没有这些操作 */
+function agentOpen(k, id) { const m = (INBOX[k] || []).find(m => m.ev === id); if (m) m.seen = true; }
+function agentClearNotif(k, id) { const m = (INBOX[k] || []).find(m => m.ev === id); if (m) m.cleared = true; }
+
+const STEPS = [
+  { k: 'connect', t: '接入引导', note: '核心一：事件渐进式披露（红点计数→概要列表→按需详情）；核心二：Agent 级订阅按执行设定与持久规则启动新会话。', go: () => set({ view: 'connect' }) },
+  { k: 'plugins', t: '安装应用', note: '来源页前三项固定：Agent 消息、Webhook、插件目录；下面是已安装的三方应用。', go: () => set({ view: 'sources', page: 'plugins' }) },
+  { k: 'appdef', t: '三方应用', note: '三方应用定义解析规则、可订阅字段和确定性通知模板（非模型摘要）；标题可选，超长内容由 AMG 截断。', go: () => set({ view: 'sources', page: 'gh' }) },
+  { k: 'hook', t: 'Webhook 识别', note: '被插件识别的请求归入对应应用，不再出现在 Webhook 里；识别不了的留在 Webhook。', go: () => set({ view: 'sources', page: 'hook' }) },
+  { k: 'subs', t: '会话订阅规则', note: '桌面右上角查看当前订阅者的订阅规则：静默订阅只累红点不唤醒（事件完整保留不丢失），开了通知的另外标出。', go: () => set({ view: 'sess', sess: 'a', pad: 'home', sheet: 'rules' }) },
+  { k: 'home', t: '桌面红点', note: '渐进式披露第 1 层（桌面计数）：静默订阅默认只计入应用角标红点、不唤醒 Agent，静默事件完整保留不丢失。', go: () => set({ view: 'sess', sess: 'wb', pad: 'home', sheet: false }) },
+  { k: 'live', t: '实时通知', note: '开了通知的事件到达时，只送模板摘要与事件标识：弹横幅、进通知中心、插件注入、等待中的 amg_wait 返回同时发生。', go: () => { set({ view: 'sess', sess: 'a', pad: 'home', sheet: false }); deliverLive(); } },
+  { k: 'nc', t: '通知中心', note: '从状态栏往下拉，或点中间的提示，拉出通知中心；点卡片以外的任何地方收起。', go: () => set({ view: 'sess', sess: 'a', pad: 'home', sheet: false, nc: true, ncAnim: true }) },
+  { k: 'app', t: '应用内事件', note: '渐进式披露第 2 层（amg_app 概要列表）：应用内保留全部事件（含未开通知的静默事件），未看事件标红点。点右上角应用图标进插件详情。', go: () => set({ view: 'sess', sess: 'a', pad: 'app', papp: 'gh', sheet: false }) },
+  { k: 'open', t: 'Agent 打开详情', note: 'Agent 读取完整事件后，事件变为已看，红点减一，对应通知消失；人查看详情不改变状态。', go: () => { agentOpen('a', 'g2'); set({ view: 'sess', sess: 'a', pad: 'app', papp: 'gh', sheet: false }); } },
+  { k: 'clear', t: 'Agent 清除通知', note: 'Agent 清除通知后，通知消失，红点不变。', go: () => { agentClearNotif('a', 'g3'); set({ view: 'sess', sess: 'a', pad: 'home', sheet: false, nc: true, ncAnim: true }); } },
+  { k: 'idle', t: '未运行的订阅', note: '没装插件、也没有等待中的 amg_wait，通知唤醒不了它；下次进入时查红点。', go: () => set({ view: 'sess', sess: 'c', pad: 'home', sheet: false, nc: true, ncAnim: true }) },
+  { k: 'agent', t: 'Agent 设定', note: '仅 Agent 级订阅在「订阅规则」左侧提供「Agent 设定」，配置 Harness、Workspace 与多行 Args；Session 级订阅不显示此入口。', go: () => set({ view: 'sess', sess: 'id_amg', pad: 'home', sheet: 'agent', savedMsg: null }) },
+  { k: 'rules', t: '订阅规则', note: 'Agent 与 Session 级订阅复用同一规则列表：按应用展示订阅范围、事件类型、红点与通知。', go: () => set({ view: 'sess', sess: 'id_amg', pad: 'home', sheet: 'rules', savedMsg: null }) },
+  { k: 'spawn', t: '匹配事件启动新会话', note: '事件 g5 命中「AMG 主仓 CI 与阻塞巡检」规则，按其 Agent 设定启动新会话 s_new；初始输入仅送模板概要+事件标识+处理指令，完整详情按需 amg_open 读取（关联不标已看）。', go: () => {
+    SESS.id_amg.enabled = true;
+    SESS.id_amg.rules[0].enabled = true;
+    triggerIdentityEvent('id_amg', 'g5', { forceReset: true });
+    set({ view: 'sess', sess: 's_new', pad: 'home', sheet: false });
+  } },
+  { k: 'fail_mute', t: '失败记录与停用/去重', note: '启动失败时保留事件 d2 与失败记录，在应用内事件详情查看；停用订阅仅控制未来触发（事件 vc2 不触发新会话）；同事件重送不重复触发。', go: () => {
+    triggerIdentityEvent('id_amg', 'g5');
+    triggerIdentityEvent('id_amg', 'g5');
+    triggerIdentityEvent('id_gateway', 'd2', { forceReset: true, forceFail: true });
+    SESS.id_taco.enabled = false;
+    triggerIdentityEvent('id_taco', 'vc2', { forceReset: true });
+    set({ view: 'sess', sess: 'id_gateway', pad: 'app', papp: 'gh', sheet: false });
+  } },
+];
+
+const BASE = { view: 'sess', sess: 'wb', pad: 'home', papp: null, pev: null, nc: false, ncAnim: false, sheet: false, banner: null, page: 'gh', step: 'home', savedMsg: null, simNotice: null };
+let S = { ...BASE };
+function set(p) { S = { ...S, ...p }; render(); }
+
+function deliverLive() {
+  const tok = liveToken;
+  setTimeout(() => {
+    if (tok !== liveToken) return;
+    if (!INBOX.a.some(m => m.ev === 'g4')) INBOX.a.push({ ev: 'g4', notify: true, inject: 'queued' });
+    set({ banner: 'g4' });
+    setTimeout(() => { if (tok === liveToken && S.banner === 'g4') set({ banner: null }); }, 4200);
+  }, 700);
+}
+
+function rail() {
+  const nav = [['sess', 'sess', '订阅'], ['sources', 'apps', '来源'], ['connect', 'plug', '接入引导']];
+  const total = live().reduce((n, k) => n + badges(k), 0);
+  return `<nav class="rail" aria-label="主导航"><div class="lights"><i></i><i></i><i></i></div>
+    ${nav.map(([v, i, l]) => `<button class="navbtn ${S.view === v ? 'on' : ''}" data-view="${v}" aria-label="${l}" title="${l}">${ICON[i]}${v === 'sess' && total ? `<span class="badge">${total}</span>` : ''}</button>`).join('')}</nav>`;
+}
+
+/* 通知卡片与事件行同一形状：图标 · 标题/正文 · 时间 */
+function summary(id) { const e = EV[id]; return `<span class="ntx"><span class="nt">${ntitle(e)}</span><span class="nb">${nbody(e)}</span></span><span class="tm num">${e.time}</span>`; }
+function ncard(id, cls = '', tag = 'button') { return `<${tag} class="ncard ${cls}" ${tag === 'button' ? `data-nopen="${id}"` : ''}>${appIcon(EV[id].src)}${summary(id)}</${tag}>`; }
+function erow(m) {
+  const u = isBadge(m), tr = triggersOf(m.ev);
+  const failed = tr.some(t => t.status === 'failed' && t.identityId === S.sess);
+  const started = tr.some(t => t.status === 'started' && t.identityId === S.sess);
+  const e = EV[m.ev];
+  const tagHtml = failed ? ' <span class="tag dot">启动失败</span>' : started ? ' <span class="tag ok">已启动新会话</span>' : '';
+  return `<button class="erow ${u ? 'unseen' : ''}" data-erow="${m.ev}"><span class="icowrap">${appIcon(e.src)}${u ? '<i class="udot" aria-label="未看"></i>' : ''}</span><span class="ntx"><span class="nt">${ntitle(e)}${tagHtml}</span><span class="nb">${nbody(e)}</span></span><span class="tm num">${e.time}</span></button>`;
+}
+
+/* ---------- 统一订阅列表 ---------- */
+function sessList() {
+  const ks = live().sort((x, y) => {
+    const lx = lastOf(x), ly = lastOf(y);
+    const tx = lx && EV[lx.ev] ? mins(EV[lx.ev].time) : 0;
+    const ty = ly && EV[ly.ev] ? mins(EV[ly.ev].time) : 0;
+    return ty - tx;
+  });
+  const sRows = ks.map(k => {
+    const s = SESS[k], lastItem = lastOf(k), last = lastItem ? EV[lastItem.ev] : null, u = badges(k);
+    const subLine = last ? (last.title || last.body) : s.proj;
+    return `<button class="conv ${S.sess === k ? 'on' : ''} ${s.enabled === false ? 'quiet' : ''}" data-sess="${k}">
+      <span class="avwrap">${avatar(k)}${u ? `<span class="badge">${u}</span>` : ''}</span>
+      <span style="min-width:0"><span class="t1">${escapeAttr(s.h)} · ${escapeAttr(s.title)}${s.spawnedBy ? ' <span class="tag ok">事件启动</span>' : ''}</span><span class="t3">${escapeAttr(subLine)}</span></span><span></span>
+    </button>`;
+  }).join('');
+  return `<section class="col"><div class="colhead">
+      <h2>订阅 <span>${ks.length}</span></h2>
+    </div>
+    <div class="convs">${sRows}</div></section>`;
+}
+
+
+function agentSheet(k) {
+  const s = SESS[k];
+  return `<aside class="sheet" data-sheet-panel="agent">
+    <header>
+      <h3>Agent 设定</h3>
+      <div class="meta">${escapeAttr(s.title)}</div>
+    </header>
+    <div class="sbody">
+      ${S.savedMsg ? `<div class="oknote" data-saved-banner>${escapeAttr(S.savedMsg)}</div>` : ''}
+      <div class="rows">
+        <div class="row">
+          <label class="flbl" for="agent-harness">Harness</label>
+          <select id="agent-harness" class="fsel" data-afield="harness" aria-label="Harness">
+            ${HARNESS_LIST.map(h => `<option value="${h}" ${h === s.h ? 'selected' : ''}>${h}</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <label class="flbl" for="agent-workspace">Workspace</label>
+          <input id="agent-workspace" class="finp mono" data-afield="workspace" aria-label="Workspace" value="${escapeAttr(s.workspace || '')}">
+        </div>
+        <div class="row" style="align-items:flex-start">
+          <label class="flbl" for="agent-args" style="padding-top:6px">Args</label>
+          <textarea id="agent-args" class="ftxt mono" rows="4" data-afield="args" aria-label="Args" placeholder="--model ...\n--worktree ...">${escapeAttr(s.args || '')}</textarea>
+        </div>
+      </div>
+      <div class="actbar" style="justify-content:flex-end">
+        <button class="btn pri" data-agent-save="${k}">保存 Agent 设定</button>
+      </div>
+    </div>
+  </aside>`;
+}
+
+function rulesSheet(k) {
+  const s = SESS[k];
+  return `<aside class="sheet" data-sheet-panel="rules"><header><h3>订阅规则</h3><div class="meta">${escapeAttr(s.h)} · ${escapeAttr(s.workspace || s.proj)}${s.rules ? '' : ` · ${s.plugin ? '插件接入' : 'MCP 接入'}${s.waiting ? ' · 等待通知中' : ''}${s.spawnedBy ? ` · 由「${escapeAttr(s.spawnedBy.identityName)}」启动` : ''}`}</div></header>
+    <div class="srules">${(SUBS[k] || []).map(x => `<div class="srule">${appIcon(x.src, 'sm')}<div><div class="t">${escapeAttr(x.what)}</div>
+      <div class="chipline">${x.ev.map(v => `<span class="tag">${escapeAttr(v)}</span>`).join('')}<span class="tag dot">红点</span>${x.notify ? '<span class="tag ok">通知</span>' : ''}</div></div></div>`).join('') || '<div class="empty">暂无订阅规则</div>'}</div></aside>`;
+}
+
+function pad(k) {
+  const notifs = activeNotifs(k).slice().reverse();
+  const sbar = `<div class="sbar"><span class="num">12:46</span><button class="ghost" data-pull>${notifs.length ? `${notifs.length} 条通知` : '没有通知'}</button><div class="r">${SESS[k].rules ? `<button class="ghost ${S.sheet === 'agent' ? 'on' : ''}" data-agent-sheet>Agent 设定</button>` : ''}<button class="ghost ${S.sheet === 'rules' ? 'on' : ''}" data-sheet>订阅规则</button></div></div>`;
+  let body;
+  if (S.pad === 'app') {
+    const list = (INBOX[k] || []).filter(m => EV[m.ev]?.src === S.papp).slice().reverse();
+    body = `<div class="appv"><div class="apphead"><button class="iconbtn" data-home aria-label="返回桌面">${ICON.back}</button><button class="iconbtn" data-plugin="${S.papp}" aria-label="${SRC[S.papp].name} 详情">${appIcon(S.papp, 'xs')}</button></div>
+      <div class="elist">${list.map(erow).join('') || '<div class="empty">没有事件</div>'}</div></div>`;
+  } else if (S.pad === 'detail') {
+    const e = EV[S.pev], x = SRC[e.src], m = (INBOX[k] || []).find(i => i.ev === S.pev) || { ev: S.pev, notify: true, seen: false };
+    const fields = e.fields || [['应用', x.name], ['范围', e.scope], ['发生', e.time]];
+    const state = [isBadge(m) ? 'Agent 未看' : 'Agent 已看', m.notify ? `通知 · ${fired(k, m)}` : '仅红点'].join(' · ');
+    const trs = triggersOf(S.pev);
+    const trigHtml = trs.length ? `<h4>触发记录与关联会话</h4><div class="rows">${trs.map(t => `<div class="row" data-detail-trigger="${t.id}">
+      <div class="grow">
+        <div class="t">${escapeAttr(SESS[t.identityId]?.title || t.identityId)} · 条件 <code>${escapeAttr(t.cond)}</code></div>
+        <div class="d">Agent 设定：<code>${escapeAttr(t.agentSnap)}</code></div>
+        <div class="chipline">
+          ${t.status === 'started' ? `<span class="tag ok">已启动新会话：${escapeAttr(SESS[t.sess]?.title || t.sess)} (${t.sess})</span><span class="tag">初始输入：概要 + ID ${t.evId} + 指令</span><span class="tag ${badges(t.sess) ? 'dot' : 'ok'}">${badges(t.sess) ? '新会话未看' : 'Agent 已看'}</span>` : t.status === 'failed' ? `<span class="tag dot">启动失败</span><span class="tag">事件已保留</span><span class="d">${escapeAttr(t.error)}</span>` : `<span class="tag">已停用未触发</span><span class="d">${escapeAttr(t.note || '')}</span>`}
+          ${t.replays ? `<span class="tag dot">重送去重 ×${t.replays}</span>` : ''}
+        </div>
+      </div>
+      ${t.sess && SESS[t.sess] ? `<button class="btn pri" data-sess="${t.sess}">进入新会话 (${t.sess})</button>` : ''}
+    </div>`).join('')}</div>` : '';
+    body = `<div class="appv"><div class="apphead"><button class="iconbtn" data-icon="${e.src}" aria-label="返回 ${x.name}">${ICON.back}</button><button class="iconbtn" data-plugin="${e.src}" aria-label="${x.name} 详情">${appIcon(e.src, 'xs')}</button></div>
+      <div class="dv"><div class="dt">${escapeAttr(e.title || x.name)}</div><div class="db">${escapeAttr(e.body)}</div>
+        <div class="dm"><span>${escapeAttr(e.scope)} · ${e.time} · ${state}</span></div>
+        <dl class="kv">${fields.map(([a, b]) => `<dt>${escapeAttr(a)}</dt><dd>${escapeAttr(b)}</dd>`).join('')}</dl>
+        ${trigHtml}
+        <h4>原始事件</h4><pre>${e.raw || `{ "app": "${x.key}", "scope": "${e.scope}", … }`}</pre></div></div>`;
+  } else {
+    body = `<div class="home">${deskApps(k).map(a => { const u = badges(k, a); return `<button class="icon" data-icon="${a}">${appIcon(a, 'xl')}${u ? `<span class="badge">${u}</span>` : ''}<span class="lbl">${SRC[a].name}</span></button>`; }).join('')}</div>`;
+  }
+  const nc = `<div class="nc ${S.nc ? 'open' : ''} ${S.nc && S.ncAnim ? 'anim' : ''}"><div class="nchead">通知中心</div>
+      <div class="nlist">${notifs.map(m => ncard(m.ev)).join('') || '<div class="empty">没有通知</div>'}</div><div class="handle"></div></div>`;
+  const sheet = S.sheet === 'agent' && SESS[k].rules ? agentSheet(k) : S.sheet === 'rules' ? rulesSheet(k) : '';
+  const banner = S.banner && k === 'a' && !S.nc ? ncard(S.banner, 'banner') : '';
+  return `<div class="padwrap"><div class="pad"><div class="screen">${sbar}${body}${nc}${sheet}${banner}</div></div></div>`;
+}
+
+/* ---------- 来源 ---------- */
+const DEF = {
+  gh: {
+    conn: [['账户', 'Arcadia822 · 已验证'], ['范围', 'amg、taco、dsh-message-gateway'], ['Webhook', '也识别 Webhook 收到的 GitHub 请求']],
+    parse: [['识别', '请求头 x-github-event'], ['事件类型', 'x-github-event 加 action'], ['去重', 'delivery ID；账户连接和 Webhook 收到的同一事件只记一次']],
+    fields: ['repo', 'pr', 'branch', 'event', 'conclusion', 'author'],
+    tpl: [['CI 结果', 'PR #{pr} CI {结论}', '{sha} · {job} · {耗时}', 'pr:{pr}:ci'], ['Review', 'PR #{pr} Review：{状态}', '{审查人}：{首段}', ''], ['评论', 'PR #{pr} 新评论', '{作者}：{首段}', ''], ['Issue 评论', 'Issue #{n} 新评论', '{作者}：{首段}', ''], ['Push', '', '{branch} 收到 {k} 个提交', '']],
+  },
+  lin: {
+    conn: [['账户', 'AMG 团队 · 已验证'], ['范围', '全部 Issue']],
+    parse: [['识别', '请求头 linear-event'], ['事件类型', 'type 加 action']],
+    fields: ['issue', 'team', 'event', 'state', 'author'],
+    tpl: [['评论', '{issue} 新评论', '{作者}：{首段}', ''], ['状态', '{issue} 状态变为 {新状态}', '{标题}', 'issue:{id}:state']],
+  },
+  vc: {
+    conn: [['接入', '只做 Webhook 识别，不连接账户'], ['验证', '未验证来源']],
+    parse: [['识别', '请求头 x-vercel-signature'], ['事件类型', '正文 type 字段']],
+    fields: ['project', 'target', 'state'],
+    tpl: [['部署完成', '', '{项目} {环境}部署完成 · {url}', 'deploy:{项目}:{环境}'], ['部署失败', '{项目} 部署失败', '{阶段} · {错误首行}', 'deploy:{项目}:{环境}']],
+  },
+  wc: {
+    conn: [['状态', '原型演示'], ['范围', '团队周报、客户协作群']],
+    fields: ['chat', 'event', 'author'],
+    tpl: [['群消息', '{群} 有新消息', '{作者}：{正文}', '']],
+  },
+  tw: {
+    conn: [['状态', '原型演示'], ['范围', '@品牌账号 · 提及与回复']],
+    fields: ['account', 'post', 'event', 'author'],
+    tpl: [['提及', '有人提及 {账号}', '{作者}：{正文}', ''], ['回复', '{账号} 收到用户回复', '{作者}：{正文}', '']],
+  },
+  wa: {
+    conn: [['状态', '原型演示'], ['范围', '客户 Maya · 客户服务消息']],
+    fields: ['contact', 'conversation', 'event'],
+    tpl: [['消息', '{联系人} 发来新消息', '{正文}', '']],
+  },
+  st: {
+    conn: [['状态', '原型演示'], ['范围', '订单 INV-1042 · 付款与订阅']],
+    fields: ['customer', 'invoice', 'event', 'status', 'amount', 'currency'],
+    tpl: [['付款成功', '客户付款已到账', '{客户} · {金额} · {订单}', ''], ['付款失败', '客户付款失败', '{客户} · {订单} · {原因}', '']],
+  },
+  ag: {
+    conn: [['直达', '发给指定订阅者，默认开启'], ['频道', '无需创建，订阅即可收到']],
+    fields: ['channel', 'from'],
+    tpl: [['消息', '{发送方}', '{正文}', '']],
+  },
+  hook: {
+    conn: [['地址', 'https://amg.local/hooks/in'], ['验证', '不验证签名，来源标为未验证']],
+    fields: ['path', 'content-type', 'header'],
+    tpl: [['未识别请求', '', '{method} · {content-type} · {大小}', '']],
+  },
+};
+const CATALOG = [['icons/sentry.png', 'Sentry', 'Webhook 识别 · 告警'], ['icons/gitlab.png', 'GitLab', '账户连接 · MR 与流水线'], ['icons/jira.png', 'Jira', '账户连接 · Issue'], ['icons/buildkite.png', 'Buildkite', 'Webhook 识别 · 构建']];
+const HOOKLOG = [['12:35', 'x-vercel-signature · deployment.succeeded', 'vc'], ['12:31', 'sentry-hook-resource: issue', null], ['12:12', 'x-github-event: workflow_run', 'gh'], ['11:50', 'application/json · 42 B', null]];
+
+const srcRow = (k, sub) => `<button class="conv ${S.page === k ? 'on' : ''}" data-page="${k}">${appIcon(k, 'md')}<span style="min-width:0"><span class="t1">${SRC[k].name}</span><span class="t3">${sub}</span></span><span></span></button>`;
+const kvRows = (rows) => `<div class="rows">${rows.map(([t, d]) => `<div class="row"><div class="t" style="width:84px;flex:none">${t}</div><div class="grow d" style="font-size:13px;color:var(--ink-2)">${d}</div></div>`).join('')}</div>`;
+
+function sourcesList() {
+  return `<section class="col"><div class="colhead"><h2>来源</h2></div>
+    <div class="convs"><div class="colgroup">内置</div>${srcRow('ag', '直达与频道')}${srcRow('hook', '通用入口')}
+      <button class="conv ${S.page === 'plugins' ? 'on' : ''}" data-page="plugins"><span class="aico md plugico">${ICON.plug}</span><span style="min-width:0"><span class="t1">插件目录</span><span class="t3">${CATALOG.length} 个可安装</span></span><span></span></button>
+      <div class="colgroup">三方应用</div>${PLUGINS.map(k => srcRow(k, SRC[k].via)).join('')}</div></section>`;
+}
+function sourcesPage() { return `<section class="page">${S.page === 'plugins' ? catalogBody() : sourceBody(S.page)}</section>`; }
+
+function catalogBody() {
+  return `<h2>插件目录</h2><p class="lead">一个插件就是一个三方应用：定义解析规则、可订阅字段和通知模板。</p>
+    <div class="rows">${CATALOG.map(([ic, n, d]) => `<div class="row"><img class="aico sm" src="${ic}" alt="${n}"><div class="grow"><div class="t">${n}</div><div class="d">${d}</div></div><button class="btn">安装</button></div>`).join('')}</div>`;
+}
+
+function sourceBody(k) {
+  const a = SRC[k], d = DEF[k], subs = subscribersOf(k);
+  return `<h2>${a.name}</h2><p class="lead">${a.sub}</p>
+    ${kvRows(d.conn)}
+    ${k === 'hook' ? `<h4>最近请求</h4><div class="rows">${HOOKLOG.map(([t, h, p]) => `<div class="row"><span class="num d" style="width:42px">${t}</span><div class="grow tpl">${h}</div>${p ? `<span class="tag">归入 ${SRC[p].name}</span>` : '<span class="tag dot">留在 Webhook</span>'}</div>`).join('')}</div>` : ''}
+    ${d.parse ? `<h4>解析规则</h4>${kvRows(d.parse)}` : ''}
+    <h4>可订阅字段</h4><div class="chipline">${d.fields.map(f => `<span class="tag mono">${f}</span>`).join('')}</div>
+    <h4>通知模板</h4><div class="rows">
+      <div class="row"><div class="tplh" style="width:84px;flex:none">事件</div><div class="tplh" style="flex:1">标题</div><div class="tplh" style="flex:1.3">正文</div><div class="tplh" style="width:150px;flex:none">合并键</div></div>
+      ${d.tpl.map(([t, ti, b, mk]) => `<div class="row"><div class="t" style="width:84px;flex:none">${t}</div><div class="tpl" style="flex:1">${ti || `<span class="tplh">缺省：${a.name}</span>`}</div><div class="tpl" style="flex:1.3">${b}</div><div class="tpl" style="width:150px;flex:none">${mk}</div></div>`).join('')}</div>
+    <p class="cap">标题不超过 ${LIMIT.title} 字，正文不超过 ${LIMIT.body} 字，超出由 AMG 截断。</p>
+    ${k === 'gh' ? `<h4>压缩预览</h4><div class="cmp"><div><small>原始 · 4,812 tokens</small><pre>${RAW_CI}</pre></div><div class="arrow">→</div><div><small>通知 · 38 tokens</small>${ncard('g2', '', 'div')}</div></div>` : ''}
+    <h4>当前订阅（${subs.length}）</h4>
+    <div class="rows">${subs.length ? subs.map(sk => {
+      const s = SESS[sk];
+      const ruleTxt = (SUBS[sk] || []).filter(x => x.src === k).map(x => `${x.what}${x.notify ? ' · 通知' : ''}`).join('；');
+      return `<div class="row"><i class="st ${s.enabled === false ? 'off' : s.tone}"></i><div class="grow"><div class="t">${escapeAttr(s.h)} · ${escapeAttr(s.title)}</div><div class="d">${escapeAttr(ruleTxt)}</div></div><button class="btn" data-sesssubs="${sk}">查看订阅</button></div>`;
+    }).join('') : '<div class="row"><div class="grow d">暂无</div></div>'}</div>`;
+}
+
+/* ---------- 接入引导 ---------- */
+const TOOLS = [
+  ['amg_apps', '渐进式披露第 1 层（桌面计数）：看当前订阅各应用的未看红点数'],
+  ['amg_app', '渐进式披露第 2 层（概要列表）：打开一个应用，浏览模板摘要列表（含静默保留事件）'],
+  ['amg_open', '渐进式披露第 3 层（按需详情）：按事件标识读取结构化字段与分页原始详情，并标为已看'],
+  ['amg_notifications', '下拉通知中心（仅含开启通知的事件，只送模板摘要与事件标识，非模型摘要）'],
+  ['amg_clear', '清除通知，或清除红点'],
+  ['amg_wait', '等待下一条通知（补齐无内置监听能力的 Harness）'],
+  ['amg_subscribe', '会话内临时订阅：静默红点默认（只累积红点不唤醒、事件完整保留），可开通知；随会话结束失效，绝不启动新会话'],
+  ['amg_send', '在 Agent 消息里发消息'],
+];
+function connectPage() {
+  return `<section class="page"><h2>接入引导</h2><p class="lead">AMG 并列提供两大核心能力：<strong>事件渐进式披露</strong>（静默红点不打断、模板摘要压缩、按需 <code>amg_open</code> 读取完整详情）与<strong>持久订阅按显式规则接续新会话</strong>（Agent 级订阅的事件命中规则时，按 Agent 设定启动新会话）。</p>
+    <div class="guide">
+      <div class="gstep"><div><h3>查看订阅规则与 Agent 设定</h3><p>在「订阅」页选中订阅者，通过「订阅规则」查看应用范围、事件类型、红点与通知。Agent 级订阅另有「Agent 设定」，配置 Harness、Workspace 与多行 Args；Session 级订阅不显示此入口。两类订阅复用同一种规则列表，当前原型不提供规则编辑面板。事件命中持久规则时按 Agent 设定启动新会话，初始输入仅送模板概要、事件标识与处理指令，完整详情由新会话按需调用 <code>amg_open</code> 读取。</p>
+        <p style="margin-top:8px"><button class="btn pri" data-view="sess">去订阅页</button></p></div></div>
+      <div class="gstep"><div><h3>事件渐进式披露（计数 → 概要 → 按需详情）</h3><p>通知与初始输入只送确定性模板摘要与事件标识（非模型摘要）；未开通知的静默事件只累红点不唤醒 Agent，完整保留在应用列表里，由 Agent 空闲时按 <code>amg_apps</code> → <code>amg_app</code> → <code>amg_open</code> 逐层按需读取。</p></div></div>
+      <div class="gstep"><div><h3>选择接入方式与注册会话临时订阅</h3>
+        <div class="opts">
+          <div class="rows opt"><div class="t">Harness 插件</div><p>整个实例接入；通知会注入当前会话。</p><pre class="snip">omp plugin install @amg/omp</pre></div>
+          <div class="rows opt"><div class="t">MCP</div><p>单个会话接入；Agent 自己调用工具。</p><pre class="snip">{ "mcpServers": { "amg": {
+    "url": "http://localhost:17420/mcp" } } }</pre></div>
+        </div>
+        <p style="margin-top:10px">会话内临时订阅默认静默只亮红点，加 <code>--notify</code> 才发通知；随会话结束失效，不会意外启动新会话：</p>
+        <pre class="snip">amg subscribe github --repo Arcadia822/amg --pr 12 --events ci,review --notify</pre></div></div>
+      <div class="gstep"><div><h3>没装插件时等待通知 / 发送跨会话消息</h3><p>无内置监听的 Harness 可在异步任务里调用 <code>amg wait</code>，收到通知即返回。</p><pre class="snip">amg wait --timeout 30m
+amg send --to-session 4f2a "ping"</pre></div></div>
+    </div>
+    <h4>Agent 工具</h4><div class="rows tools">${TOOLS.map(([t, d]) => `<div class="row"><div class="t">${t}</div><div class="grow d" style="font-size:13px;color:var(--ink-2)">${d}</div></div>`).join('')}</div></section>`;
+}
+
+function render() {
+  const win = document.getElementById('win');
+  const step = STEPS.find(s => s.k === S.step);
+  document.getElementById('steps').innerHTML = STEPS.map((s, i) => `<button class="step ${S.step === s.k ? 'on' : ''}" data-step="${s.k}"><b>${i + 1}</b>${s.t}</button>`).join('');
+  document.getElementById('note').textContent = step ? step.note : '';
+  if (S.view === 'sess') {
+    win.className = 'window';
+    win.innerHTML = rail() + sessList() + `<div class="main"><section class="chat">${pad(S.sess)}</section></div>`;
+  } else if (S.view === 'sources') {
+    win.className = 'window';
+    win.innerHTML = rail() + sourcesList() + `<div class="main">${sourcesPage()}</div>`;
+  } else {
+    win.className = 'window wide';
+    win.innerHTML = rail() + connectPage();
+  }
+}
+
+/* 收起覆盖层：通知中心带收起动画 */
+function closeOverlays(rerender) {
+  const el = S.nc && document.querySelector('.nc');
+  S.nc = false; S.sheet = false; S.ncAnim = false;
+  if (!rerender) return;
+  if (el) { el.classList.remove('open', 'anim'); setTimeout(render, 260); } else render();
+}
+
+let suppressClick = false;
+document.addEventListener('click', (e) => {
+  if (suppressClick) { suppressClick = false; return; }
+  const t = e.target.closest('button'), d = t ? t.dataset : {};
+  const inCard = e.target.closest('.ncard'), inSheet = e.target.closest('.sheet');
+  const isSbarBtn = t && ('agentSheet' in d || 'sheet' in d || 'pull' in d);
+  const prevSheet = S.sheet;
+  if ((S.nc && !inCard) || (S.sheet && !inSheet)) {
+    const passThrough = (t && !e.target.closest('.screen')) || isSbarBtn;
+    closeOverlays(!passThrough);
+    if (!passThrough) return;
+  }
+  if (!t) return;
+  if (d.step) { resetState(); S = { ...BASE, step: d.step, sess: SESS[S.sess] ? S.sess : BASE.sess }; STEPS.find(s => s.k === d.step).go(); return; }
+  const clear = { step: null, savedMsg: null, simNotice: null };
+  if (d.view) return set({ ...clear, view: d.view, sheet: false });
+  if ('agentSheet' in d && SESS[S.sess].rules) return set({ ...clear, sheet: prevSheet === 'agent' ? false : 'agent', nc: false });
+  if ('sheet' in d) return set({ ...clear, sheet: prevSheet === 'rules' ? false : 'rules', nc: false });
+  if ('pull' in d) return set({ ...clear, sheet: false, nc: true, ncAnim: true, banner: null });
+  if (d.agentSave) {
+    const s = SESS[d.agentSave];
+    if (!s?.rules) return;
+    const hEl = document.querySelector('[data-afield="harness"]');
+    const wEl = document.querySelector('[data-afield="workspace"]');
+    const aEl = document.querySelector('[data-afield="args"]');
+    if (hEl && hEl.value) { s.h = hEl.value; s.harness = hEl.value; }
+    if (wEl && wEl.value.trim()) s.workspace = wEl.value.trim();
+    if (aEl) s.args = aEl.value.trim();
+    return set({ sheet: 'agent', savedMsg: `已保存「${s.title}」的 Agent 设定（${s.h} · ${s.workspace} · ${formatArgs(s.args)}）` });
+  }
+  if (d.sesssubs) return set({ ...clear, view: 'sess', sess: d.sesssubs, pad: 'home', sheet: 'rules' });
+  if (d.sess) return set({ ...clear, view: 'sess', sess: d.sess, pad: 'home', sheet: false, banner: null });
+  if (d.page) return set({ ...clear, page: d.page });
+  if (d.plugin) return set({ ...clear, view: 'sources', page: d.plugin, sheet: false });
+  if (d.icon) return set({ ...clear, pad: 'app', papp: d.icon, sheet: false });
+  if ('home' in d) return set({ ...clear, pad: 'home', sheet: false });
+  if (d.erow || d.nopen) { const id = d.erow || d.nopen; return set({ ...clear, pad: 'detail', pev: id, papp: EV[id].src, nc: false, sheet: false, banner: null }); }
+});
+
+document.addEventListener('change', e => {
+  if (e.target.dataset.afield === 'harness') {
+    const s = SESS[S.sess];
+    if (s) { s.h = e.target.value; s.harness = e.target.value; render(); }
+    return;
+  }
+});
+document.addEventListener('input', e => {
+  if (e.target.dataset.afield) {
+    const s = SESS[S.sess], k = e.target.dataset.afield;
+    if (s) {
+      if (k === 'harness') { s.h = e.target.value; s.harness = e.target.value; }
+      else s[k] = e.target.value;
+    }
+    return;
+  }
+});
+
+/* 从状态栏往下拖，或在触控板上往下滑，拉出通知中心 */
+let drag = null, wheelAcc = 0, wheelTimer = 0;
+document.addEventListener('pointerdown', (e) => {
+  if (S.view !== 'sess' || S.nc || S.sheet || !e.target.closest('.sbar') || e.target.closest('button')) return;
+  drag = { y0: e.clientY, dy: 0, el: document.querySelector('.nc') };
+});
+document.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  drag.dy = Math.max(0, e.clientY - drag.y0);
+  if (drag.dy > 4) { drag.el.style.transition = 'none'; drag.el.style.transform = `translateY(calc(-100% + ${drag.dy}px))`; }
+});
+document.addEventListener('pointerup', () => {
+  if (!drag) return;
+  const { dy, el } = drag; drag = null;
+  if (dy <= 4) return;
+  suppressClick = true; setTimeout(() => { suppressClick = false; }, 0);
+  if (dy > 70) return set({ nc: true, ncAnim: false, banner: null, step: null });
+  el.style.transition = ''; el.style.transform = '';
+});
+document.addEventListener('wheel', (e) => {
+  if (S.view !== 'sess' || S.nc || S.sheet || !e.target.closest('.screen')) return;
+  const sc = e.target.closest('.elist, .dv');
+  if (sc && sc.scrollTop > 0) return;
+  if (e.deltaY >= 0) { wheelAcc = 0; return; }
+  wheelAcc += e.deltaY; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelAcc = 0; }, 200);
+  if (wheelAcc < -80) { wheelAcc = 0; set({ nc: true, ncAnim: true, banner: null, step: null }); }
+}, { passive: true });
+render();
+</script>
+</body>
+</html>

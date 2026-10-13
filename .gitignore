@@ -1,0 +1,8 @@
+.DS_Store
+.worktrees/
+.amg/run/
+.amg/sessions/
+.amg/logs/
+bin/
+dist/
+node_modules/

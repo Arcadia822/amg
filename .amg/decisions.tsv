@@ -1,0 +1,6 @@
+ts	phase	decision	why	evidence	result
+2026-10-13T08:35:00Z	启动	以 M0 已完成作为开发前提，启动 M1 至 M4	用户明确更正并授权	当前用户会话	进行中
+2026-10-13T08:35:00Z	协调	所有独立工作改为 herdr Session，禁止 subagent	用户指定可见的独立 Session 与跨 Session 通讯	.amg/standing-orders.md	已停止两个原研究 subagent
+2026-10-13T08:35:00Z	环境	初始化本地 Git 仓库以支持独立 worktree	原目录无 Git 元数据	git init -b main	成功
+2026-10-13T08:35:00Z	环境	记录 Go 已安装、完整 Xcode 不可用	桌面选型必须考虑当前工具链	artifact://317	待选型
+2026-10-13T08:39:18Z	审计	纠正前四行时间戳与工具链证据	前四行使用估计时间，工具链 artifact 引用未经核实	当前会话 bg_28 输出及 date 命令	前四行时间仅近似；实际事实是 Go 1.27.1 已安装，xcodebuild 报仅有 CommandLineTools
