@@ -7,7 +7,7 @@ core-trigger	M1	持久规则启动真实 OMP 新 Session，概要/事件 ID/指�
 core-failure	M1	启动失败保留事件并记录原因不伪报成功	make smoke	pending	0
 core-message	M1	直达与频道跨 Session 消息，回复由 Agent 显式发送	make smoke	pending	0
 transport	M1	CLI、stdio MCP、remote MCP 共用真实工具语义	make smoke	pending	0
-ui-approval	M2	整体设计用户明确通过后才实现生产 UI	user explicit approval	pending	0
+ui-approval	M2	整体设计用户明确通过后才实现生产 UI；不新增人工规则配置表单	user explicit approval	passed	0
 ui-surface	M2	三页真实数据、Pad、来源与配置、接入引导且浏览只读	actual browser walkthrough	pending	0
 mac-lifecycle	M2	实际 Mac App 菜单栏常驻、关窗不退出、明确退出清理	actual native walkthrough	pending	0
 harness-omp	M3	OMP 实际能力与适用接入验证记录	actual installed Harness evidence	pending	0

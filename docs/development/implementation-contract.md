@@ -1,10 +1,10 @@
 # AMG M1～M4 实施契约
 
-状态：M0 已完成，M1～M4 已授权。协调者选择 Go 单模块 `github.com/arcadia/amg`，嵌入官方 NATS JetStream，SQLite 保存关系状态。此为实施决定，不代表构建、平台接入或 UI 已通过。Mac 采用 AppKit/WebKit 薄壳，必须实际验证。Rust 候选关于构建与 DMG 的实证已撤回。整体 UI 待用户明确批准，后端独立推进。
+状态：M0 已完成，M1～M4 已授权。协调者选择 Go 单模块 `github.com/arcadia/amg`，嵌入官方 NATS JetStream，SQLite 保存关系状态。此为实施决定，不代表构建或平台接入已通过。Mac 采用 AppKit/WebKit 薄壳，必须实际验证。Rust 候选关于构建与 DMG 的实证已撤回。用户已批准之前三页、统一 Pad 与接入引导；不新增人工规则配置表单，配置文件/CLI 的规则与实际结果须解析并只读展示。
 
 ## 数据与模块所有权
 
-协调者拥有 `go.mod`、`internal/model/`、`contracts/`、`schemas/`、`internal/api/`、`cmd/amg/`、`Makefile` 和最终集成。amg-design-go 拥有 `internal/core/`（嵌入 Broker、SQLite、规则分发与状态查询）。amg-design-rust 转任插件实现，拥有 `internal/plugin/`、`examples/plugins/` 和插件 SDK 文档，使用 Go 实现。amg-harness 拥有 `internal/harness/`、`extensions/` 和 Harness 能力文档。amg-ui-review 只做可评审设计；未批准前不得生产 UI。
+协调者拥有 `go.mod`、`internal/model/`、`contracts/`、`schemas/`、`internal/api/`、`cmd/amg/`、`Makefile` 和最终集成。amg-design-go 拥有 `internal/core/`（嵌入 Broker、SQLite、规则分发与状态查询）。amg-design-rust 转任插件实现，拥有 `internal/plugin/`、`examples/plugins/` 和插件 SDK 文档，使用 Go 实现。amg-harness 拥有 `internal/harness/`、`extensions/` 和 Harness 能力文档。amg-ui-review 拥有已批准范围的生产 `web/`，规则与结果只读展示，无人工规则配置表单。
 
 共同类型位于 `internal/model/model.go`。依赖方向：model 无项目依赖；plugin/harness/core 依赖 model；core 接收 model.Catalog、model.Launcher；api 依赖 core；cmd 组装插件、launcher、core、API。不得创建另一套状态机、模型或用户工具语义。
 
