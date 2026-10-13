@@ -153,6 +153,7 @@ type Field struct {
 	Path string `json:"path"`
 	Type string `json:"type"`
 	Description string `json:"description"`
+	Enum []json.RawMessage `json:"enum,omitempty"`
 }
 
 type RuleTemplate struct {
@@ -168,6 +169,7 @@ type App struct {
 	Icon string `json:"icon,omitempty"`
 	PluginID string `json:"plugin_id"`
 	Enabled bool `json:"enabled"`
+	Schema json.RawMessage `json:"schema"`
 	EventTypes []string `json:"event_types"`
 	Fields []Field `json:"fields"`
 	Templates []RuleTemplate `json:"templates"`

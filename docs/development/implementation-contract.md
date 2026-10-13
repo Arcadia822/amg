@@ -28,7 +28,7 @@ Detail(false) 纯只读，人类接口只用 false；Agent amg_open 使用 true�
 
 `plugin.New(ctx,plugin.Options{DataDir}) (*plugin.Registry,error)`；Registry 实现 model.Catalog：Apps() []model.App；Validate(appID string,conditions []model.Condition) error；Normalize(appID string,event model.Event) (model.Event,error)；Recognize(ctx,headers map[string]string,body json.RawMessage) (model.Event,error)；Dispatch(ctx,model.BehaviorEvent) error。Close() error。另提供 Install(ctx,path string) error；SetEnabled(ctx,id string,enabled bool) error；Uninstall(ctx,id string) error；Plugins() []model.PluginInfo。
 
-App 声明字段目录、事件类型、参数化规则模板、概要模板。概要统一 title 40/body 120 Unicode 字符；不调用模型。内置 agent_message/webhook，GitHub/Linear 同时实现。Recognize 无插件匹配时归 webhook，格式识别标未验证。Registry.Normalize 为核心 Ingest 处理统一概要/归属/去重字段，不复制载荷。外部插件 stdio JSON-RPC，清晰协议、进程故障隔离、显式启用的无 App 下游行为；示例新增 App 与无 App 插件可实际运行。生命周期保持历史 Event 和状态，禁用只影响后续。专业事件目录与字段/eq/in 校验共用声明。
+每个 App 提供标准 JSON Schema 2020-12（`App.Schema`，作用于完整 Event 信封），作为可订阅字段、类型和枚举值的权威声明；`Fields` 和 `EventTypes` 是从 Schema 解析出的目录视图，不维护平行真相。平台 `type`、`data.action`、结论和状态等字段明确声明 enum，nullable 按 Schema 定义。规则解析按该 App Schema 校验 eq 值、in 数组逐项的类型和枚举；未知字段、无效枚举或混合类型拒绝，并返回路径和允许值。不同事件类型的限制按 Schema 分支解释。Schema 用于规则发现与校验，事件原始数据完整保留，不因目录删未知正文。外部 App 同样必须声明 Schema；只提供 App 图标与泛型条件不足以通过验收。参数化规则模板、配置文件解析、amg_catalog/amg_validate 与界面只读目录共用这一 Schema。概要统一 title 40/body 120 Unicode 字符；不调用模型。内置 agent_message/webhook，GitHub/Linear 同时实现。Recognize 无插件匹配时归 webhook，格式识别标未验证。Registry.Normalize 处理统一概要/归属/去重字段，不复制载荷。外部插件 stdio JSON-RPC，显式启用的无 App 下游行为与故障隔离；示例新增 App 与无 App 插件可实际运行。生命周期保持历史 Event 和状态，禁用只影响后续。
 
 ## Harness 接口
 
