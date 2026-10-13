@@ -83,7 +83,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/stream",func(w http.ResponseWriter,r *http.Request){
 		flusher,ok:=w.(http.Flusher);if !ok{reply(w,nil,errors.New("streaming unavailable"));return};w.Header().Set("Content-Type","text/event-stream");w.Header().Set("Cache-Control","no-cache")
 		ticker:=time.NewTicker(time.Second);defer ticker.Stop()
-		for{if _,err:=fmt.Fprint(w,"event: refresh\ndata: {}\n\n");err!=nil{return};flusher.Flush();select{case <-r.Context().Done():return;case <-ticker.C:}}
+		for{if _,err:=fmt.Fprint(w,"data: {}\n\n");err!=nil{return};flusher.Flush();select{case <-r.Context().Done():return;case <-ticker.C:}}
 	})
 	server:=NewMCP(func(ctx context.Context,req *mcp.CallToolRequest,name string,args json.RawMessage)(any,error){id:="";if req.Extra!=nil{id=req.Extra.Header.Get("X-AMG-Session-ID")};return s.Tools.Call(ctx,id,name,args)})
 	s.mux.Handle("/mcp",mcp.NewStreamableHTTPHandler(func(*http.Request)*mcp.Server{return server},&mcp.StreamableHTTPOptions{JSONResponse:true}))

@@ -152,6 +152,7 @@ type SendRequest struct {
 type Field struct {
 	Path string `json:"path"`
 	Type string `json:"type"`
+	Types []string `json:"types,omitempty"`
 	Description string `json:"description"`
 	Enum []json.RawMessage `json:"enum,omitempty"`
 }
@@ -194,6 +195,19 @@ type BehaviorEvent struct {
 	BehaviorIDs []string `json:"behavior_ids"`
 	Event Event `json:"event"`
 	Notification *Notification `json:"notification,omitempty"`
+}
+
+type BehaviorResult struct {
+	ID string `json:"id"`
+	EventID string `json:"event_id"`
+	SubscriberID string `json:"subscriber_id"`
+	SubscriptionID string `json:"subscription_id"`
+	BehaviorID string `json:"behavior_id"`
+	Point string `json:"point"`
+	Status string `json:"status"`
+	Error string `json:"error,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
 type Catalog interface {

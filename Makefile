@@ -14,4 +14,4 @@ smoke: build
 
 mac: build
 	go build -o bin/amg-mac ./cmd/amg-mac
-	sh scripts/package-mac.sh
+	bash scripts/package-mac.sh

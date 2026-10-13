@@ -1,0 +1,27 @@
+{
+  "agents": [
+    {
+      "id": "amg-ci",
+      "title": "AMG CI 巡检",
+      "settings": {
+        "harness": "omp",
+        "workspace": ".",
+        "args": []
+      }
+    }
+  ],
+  "rules": [
+    {
+      "id": "github-ci-failure",
+      "agent_id": "amg-ci",
+      "app_id": "github",
+      "conditions": [
+        {"path": "type", "op": "eq", "value": "check_run.completed"},
+        {"path": "data.check_run.conclusion", "op": "eq", "value": "failure"}
+      ],
+      "instruction": "调用 amg_open 读取事件，核对仓库与提交后向用户报告失败原因。",
+      "enabled": false
+    }
+  ],
+  "plugins": []
+}

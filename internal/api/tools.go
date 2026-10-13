@@ -39,7 +39,7 @@ func ToolSpecs() []ToolSpec {
 		{"amg_unsubscribe", "取消当前会话的一条订阅，不影响持久规则。", map[string]any{"subscription_id":str("订阅标识")}, []string{"subscription_id"}},
 		{"amg_send", "显式发送Agent消息，target直达或channel频道二选一。", map[string]any{"target":str("目标会话ID"),"channel":str("频道地址"),"content":str("消息正文"),"mentions":map[string]any{"type":"array","items":map[string]any{"type":"string"}},"dedup_key":str("可选发布去重键")}, []string{"content"}},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id":str("可选应用标识")}, nil},
-		{"amg_validate", "按应用声明校验eq/in条件，不创建订阅。", map[string]any{"app_id":str("应用标识"),"conditions":map[string]any{"type":"array","items":map[string]any{"type":"object"}}}, []string{"app_id","conditions"}},
+		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id":str("应用标识"),"conditions":map[string]any{"type":"array","items":map[string]any{"type":"object"}},"template_id":str("目录中的模板标识"),"parameters":map[string]any{"type":"object","additionalProperties":true}}, []string{"app_id"}},
 	}
 }
 
@@ -87,7 +87,13 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 	case "amg_catalog":
 		var p struct{AppID string `json:"app_id"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};apps:=t.Catalog.Apps();if p.AppID==""{return apps,nil};for _,app:=range apps{if app.ID==p.AppID{return app,nil}};return nil,errors.New("unknown app")
 	case "amg_validate":
-		var p struct{AppID string `json:"app_id"`;Conditions []model.Condition `json:"conditions"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};if err:=t.Catalog.Validate(p.AppID,p.Conditions);err!=nil{return nil,err};return map[string]any{"valid":true},nil
+		var p struct{AppID string `json:"app_id"`;Conditions []model.Condition `json:"conditions"`;TemplateID string `json:"template_id"`;Parameters map[string]json.RawMessage `json:"parameters"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err}
+		if p.TemplateID!="" {
+			if _,ok:=fields["conditions"];ok{return nil,errors.New("conditions and template_id are mutually exclusive")}
+			expander,ok:=t.Catalog.(interface{ExpandTemplate(string,string,map[string]json.RawMessage)([]model.Condition,error)});if !ok{return nil,errors.New("catalog does not support parameterized templates")}
+			conditions,err:=expander.ExpandTemplate(p.AppID,p.TemplateID,p.Parameters);if err!=nil{return nil,err};return map[string]any{"valid":true,"conditions":conditions},nil
+		}
+		if _,ok:=fields["parameters"];ok{return nil,errors.New("parameters requires template_id")};if _,ok:=fields["conditions"];!ok{return nil,errors.New("conditions or template_id is required")};if err:=t.Catalog.Validate(p.AppID,p.Conditions);err!=nil{return nil,err};return map[string]any{"valid":true,"conditions":p.Conditions},nil
 	}
 	return nil,errors.New("unhandled tool")
 }
