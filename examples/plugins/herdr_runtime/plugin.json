@@ -1,0 +1,28 @@
+{
+  "id": "herdr_runtime",
+  "name": "Herdr Runtime Provider",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "."],
+  "runtimes": [
+    {
+      "id": "local",
+      "name": "Local Herdr",
+      "harnesses": ["omp"],
+      "description": "Local Herdr runtime target"
+    },
+    {
+      "id": "host-c1",
+      "name": "host-c1 Herdr",
+      "harnesses": ["omp"],
+      "description": "Remote Herdr runtime on host-c1"
+    },
+    {
+      "id": "box-c1",
+      "name": "box-c1 Herdr",
+      "harnesses": ["omp"],
+      "description": "Remote Herdr runtime on box-c1"
+    }
+  ]
+}

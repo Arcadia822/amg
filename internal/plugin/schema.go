@@ -56,6 +56,14 @@ type CompiledApp struct {
 	// BranchFields maps a discriminated union selector (typically an event type)
 	// to the field validators that apply when that branch is selected.
 	BranchFields map[string]map[string]*FieldValidator
+	// BranchPath is the envelope path of the discriminator field (usually "type").
+	// It is empty when the schema declares no discriminated union.
+	BranchPath string
+	// CommonFields holds the paths declared outside every oneOf/anyOf branch:
+	// root properties, allOf entries and $ref siblings. Their validators live in
+	// Fields and hold for every branch, so selecting a branch narrows a field only
+	// through BranchFields and never makes a common field unavailable.
+	CommonFields map[string]bool
 }
 
 // CompileApp validates the app schema, derives the catalog from the compiled
@@ -71,7 +79,7 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 		return nil, fmt.Errorf("app %q root schema: %w", app.ID, err)
 	}
 
-	fields, eventTypes, validators, branches, err := deriveCatalog(root)
+	fields, eventTypes, validators, branches, branchPath, commonFields, err := deriveCatalog(root)
 	if err != nil {
 		return nil, fmt.Errorf("app %q schema catalog: %w", app.ID, err)
 	}
@@ -90,6 +98,8 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 		RootSchema:   root,
 		Fields:       validators,
 		BranchFields: branches,
+		BranchPath:   branchPath,
+		CommonFields: commonFields,
 	}, nil
 }
 
@@ -139,13 +149,14 @@ func CompileSchema(schemaRaw json.RawMessage) (*jsonschema.Schema, error) {
 
 // catalog accumulates derived information while walking the compiled graph.
 type catalog struct {
-	all    map[string][]*jsonschema.Schema
-	any    map[string][]*jsonschema.Schema
-	types  map[string]map[string]bool
-	conj   map[string][]json.RawMessage // enums from conjunctive contributors
-	disj   map[string][]json.RawMessage // enums seen only in union branches
-	descrs map[string]string
-	branch map[string]*catalog // discriminator value -> branch catalog
+	all        map[string][]*jsonschema.Schema
+	any        map[string][]*jsonschema.Schema
+	types      map[string]map[string]bool
+	conj       map[string][]json.RawMessage // enums from conjunctive contributors
+	disj       map[string][]json.RawMessage // enums seen only in union branches
+	descrs     map[string]string
+	branch     map[string]*catalog // discriminator value -> branch catalog
+	branchPath string              // envelope path of the discriminator field
 }
 
 func newCatalog() *catalog {
@@ -225,7 +236,16 @@ func (c *catalog) walk(prefix string, sch *jsonschema.Schema, unionDepth int, st
 			}
 			keys := discriminatorValues(branch)
 			if len(keys) == 0 {
-				continue
+				return fmt.Errorf("oneOf/anyOf at path %q has no type discriminator; a union without a type selector cannot be scoped to a selected event type", prefix)
+			}
+			discriminatorPath := "type"
+			if prefix != "" {
+				discriminatorPath = prefix + ".type"
+			}
+			if c.branchPath == "" {
+				c.branchPath = discriminatorPath
+			} else if c.branchPath != discriminatorPath {
+				return fmt.Errorf("union at path %q uses discriminator %q but %q is already in use", prefix, discriminatorPath, c.branchPath)
 			}
 			sub := newCatalog()
 			if err := sub.walk(prefix, branch, 1, map[*jsonschema.Schema]bool{}); err != nil {
@@ -317,17 +337,22 @@ func mergeCatalogs(dst, src *catalog) {
 	}
 }
 
-// deriveCatalog walks the compiled root and produces fields, event types,
-// field validators, and discriminated branch catalogs.
-func deriveCatalog(root *jsonschema.Schema) ([]model.Field, []string, map[string]*FieldValidator, map[string]map[string]*FieldValidator, error) {
+// deriveCatalog walks the compiled root and produces fields, event types, field
+// validators, discriminated branch catalogs, and the paths declared outside every
+// union branch.
+func deriveCatalog(root *jsonschema.Schema) ([]model.Field, []string, map[string]*FieldValidator, map[string]map[string]*FieldValidator, string, map[string]bool, error) {
 	c := newCatalog()
 	if err := c.walk("", root, 0, map[*jsonschema.Schema]bool{}); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, "", nil, err
 	}
 
+	// A conjunctive contribution is declared outside every union branch: it holds
+	// for every branch, so selecting one never makes the path unavailable.
+	commonFields := make(map[string]bool, len(c.all))
 	seen := map[string]bool{}
 	var paths []string
 	for p := range c.all {
+		commonFields[p] = true
 		if !seen[p] {
 			seen[p] = true
 			paths = append(paths, p)
@@ -347,7 +372,11 @@ func deriveCatalog(root *jsonschema.Schema) ([]model.Field, []string, map[string
 
 	for _, path := range paths {
 		types := sortedTypes(c.types[path])
-		validators[path] = &FieldValidator{All: c.all[path], Any: c.any[path]}
+		anySchemas := c.any[path]
+		if commonFields[path] && path != c.branchPath {
+			anySchemas = nil
+		}
+		validators[path] = &FieldValidator{All: c.all[path], Any: anySchemas}
 
 		field := model.Field{
 			Path:        path,
@@ -384,7 +413,7 @@ func deriveCatalog(root *jsonschema.Schema) ([]model.Field, []string, map[string
 		}
 	}
 
-	return fields, eventTypes, validators, branches, nil
+	return fields, eventTypes, validators, branches, c.branchPath, commonFields, nil
 }
 
 // mergeEnums prefers conjunctive enum values; when a path only appears inside

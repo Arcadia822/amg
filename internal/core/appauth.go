@@ -1,0 +1,439 @@
+package core
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/arcadia/amg/internal/model"
+)
+
+// The App access operations Core asks an authorizer for. Core holds no App-specific
+// rule of its own: it only distinguishes the lifecycle it is authorizing, so an App
+// may decide one operation differently from another.
+const (
+	appReadOperation      = "read"
+	appSubscribeOperation = "subscribe"
+	appPublishOperation   = "publish"
+)
+
+// authorizeApp resolves one request's access scope against the App catalog. Core
+// owns no App-specific knowledge: a protected App is decided either by the supplied
+// authorizer or, without one, by the App's own declaration in the catalog. An App
+// that is neither declared protected nor claimed by an authorizer is public, and a
+// declared App that is switched off keeps what a disabled App still serves - the
+// history it already holds - while new work into it, a subscription or a
+// publication, is refused.
+func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) (model.AppAccessScope, error) {
+	req.App = strings.TrimSpace(req.App)
+	if req.App == "" {
+		return model.AppAccessScope{}, fmt.Errorf("%w: app is required", ErrInvalid)
+	}
+	if s.apps != nil {
+		scope, err := s.apps.AuthorizeApp(ctx, req)
+		if err != nil {
+			return model.AppAccessScope{}, err
+		}
+		// An authorizer that refuses answers with no error and a scope that grants
+		// nothing. Such an answer is never authority: it fails closed here, so every
+		// read, subscription and publication asks the same question and gets the same
+		// answer instead of each path deciding for itself.
+		if !scopeGrantsAccess(scope) {
+			return model.AppAccessScope{}, fmt.Errorf("app %q authorized no access: %w", req.App, ErrForbidden)
+		}
+		return scope, nil
+	}
+	if app, ok := s.catalogAppLocked(req.App); ok {
+		if app.Protected {
+			return model.AppAccessScope{}, fmt.Errorf("protected app %q has no authorizer: %w", req.App, ErrForbidden)
+		}
+		// A disabled App is not a protected one: its retained history stays readable,
+		// and only the future it can no longer serve is refused.
+		if !app.Enabled && req.Operation != appReadOperation {
+			return model.AppAccessScope{}, fmt.Errorf("app %q is disabled: %w", req.App, ErrForbidden)
+		}
+	}
+	return model.AppAccessScope{App: req.App, Unrestricted: true}, nil
+}
+
+// catalogAppLocked reports the catalog record of one App. The caller must hold s.mu.
+func (s *Service) catalogAppLocked(appID string) (model.App, bool) {
+	if s.catalog == nil {
+		return model.App{}, false
+	}
+	for _, app := range s.catalog.Apps() {
+		if app.ID == appID {
+			return app, true
+		}
+	}
+	return model.App{}, false
+}
+
+// readGrants is the read authority of one request, resolved once so a single
+// request applies one consistent decision to every row it returns.
+type readGrants struct {
+	// all is set when no App restricts the request, so the common public case pays
+	// no per-row work.
+	all bool
+	// scopes is the authorized scope of every App the request may read.
+	scopes map[string]model.AppAccessScope
+}
+
+// scopeFor reports the authorized scope of one App. A missing entry means the
+// request may not read that App at all.
+func (g readGrants) scopeFor(appID string) (model.AppAccessScope, bool) {
+	if g.all {
+		return model.AppAccessScope{App: appID, Unrestricted: true}, true
+	}
+	scope, ok := g.scopes[appID]
+	return scope, ok
+}
+
+// placeholders renders n comma-separated SQL bind markers for an IN list whose
+// values are bound separately.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	out := strings.Repeat("?,", n)
+	return out[:len(out)-1]
+}
+
+// authorizedEventScopeLocked builds the SQL predicate restricting an event-keyed
+// statement to the events one request is authorized to read. It returns an empty
+// predicate when nothing restricts the request. An explicit app must itself be
+// authorized: a caller cannot narrow a write into an App it cannot read. The
+// caller must hold s.mu.
+func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) (string, []any, error) {
+	if appID = strings.TrimSpace(appID); appID != "" {
+		scope, err := s.authorizeAppRead(ctx, appID, "", nil)
+		if err != nil {
+			return "", nil, err
+		}
+		predicate := `app_id = ?`
+		args := []any{appID}
+		if !scope.Unrestricted && len(scope.Channels) > 0 {
+			predicate += ` AND channel IN (` + placeholders(len(scope.Channels)) + `)`
+			for _, channel := range scope.Channels {
+				args = append(args, channel)
+			}
+		}
+		return predicate, args, nil
+	}
+
+	grants := s.resolveReadGrants(ctx)
+	if grants.all {
+		return "", nil, nil
+	}
+	var (
+		clauses []string
+		args    []any
+	)
+	for grantedApp := range grants.scopes {
+		appScope := grants.scopes[grantedApp]
+		clause := `app_id = ?`
+		args = append(args, grantedApp)
+		if !appScope.Unrestricted && len(appScope.Channels) > 0 {
+			clause += ` AND channel IN (` + placeholders(len(appScope.Channels)) + `)`
+			for _, channel := range appScope.Channels {
+				args = append(args, channel)
+			}
+		}
+		clauses = append(clauses, "("+clause+")")
+	}
+	if len(clauses) == 0 {
+		// Nothing is authorized, so the predicate must match nothing.
+		return "0", nil, nil
+	}
+	return strings.Join(clauses, " OR "), args, nil
+}
+
+// allows reports whether the request may read one App channel.
+func (g readGrants) allows(appID, channel string) bool {
+	if g.all {
+		return true
+	}
+	scope, ok := g.scopes[appID]
+	if !ok {
+		return false
+	}
+	return scopeAllowsChannel(scope, channel)
+}
+
+// scopeAllowsChannel reports whether an authorized scope covers one channel. An
+// unrestricted scope covers every channel of its App; a restricted scope covers
+// exactly the canonical channels the authorizer returned, so a scope that names none
+// covers none.
+func scopeAllowsChannel(scope model.AppAccessScope, channel string) bool {
+	if scope.Unrestricted {
+		return true
+	}
+	for _, allowed := range scope.Channels {
+		if allowed == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeGrantsAccess reports whether an authorized scope grants anything at all. An
+// authorizer answers a refusal with an empty scope and no error, so a scope that
+// neither widens to every channel nor names one is no grant over the App: it is
+// refused wherever a scope is consumed rather than read as authority.
+func scopeGrantsAccess(scope model.AppAccessScope) bool {
+	return scope.Unrestricted || len(scope.Channels) > 0
+}
+
+// resolveReadGrants resolves the read authority of one request over the whole App
+// catalog. A protected App the request does not authorize is simply not readable,
+// so a listing never leaks it and never becomes an error for the caller.
+func (s *Service) resolveReadGrants(ctx context.Context) readGrants {
+	grants := readGrants{scopes: map[string]model.AppAccessScope{}}
+	if s.apps == nil && s.catalog == nil {
+		grants.all = true
+		return grants
+	}
+	declared := map[string]model.App{}
+	if s.catalog != nil {
+		for _, app := range s.catalog.Apps() {
+			declared[app.ID] = app
+		}
+	}
+	if s.apps == nil {
+		// Without an authorizer only a declared protected App is denied; every other
+		// App keeps the public behavior it had before authorization existed, and a
+		// disabled App keeps the history it still holds while a new subscription or
+		// publication into it is refused.
+		for id, app := range declared {
+			if app.Protected {
+				continue
+			}
+			grants.scopes[id] = model.AppAccessScope{App: id, Unrestricted: true}
+		}
+		// An App no catalog declares cannot be proven protected, and core owns no
+		// App-specific knowledge to decide otherwise.
+		for _, appID := range s.seenAppIDsLocked() {
+			if _, ok := grants.scopes[appID]; ok {
+				continue
+			}
+			if _, ok := declared[appID]; ok {
+				// Declared and still unauthorized: unreadable, never a fallback.
+				continue
+			}
+			grants.scopes[appID] = model.AppAccessScope{App: appID, Unrestricted: true}
+		}
+		return grants
+	}
+	for id := range declared {
+		scope, err := s.apps.AuthorizeApp(ctx, model.AppAccessRequest{App: id, Operation: appReadOperation})
+		if err != nil || !scopeGrantsAccess(scope) {
+			continue
+		}
+		grants.scopes[id] = scope
+	}
+	for _, appID := range s.seenAppIDsLocked() {
+		if _, ok := grants.scopes[appID]; ok {
+			continue
+		}
+		if _, ok := declared[appID]; ok {
+			// Declared and still unauthorized: unreadable, never a fallback.
+			continue
+		}
+		scope, err := s.apps.AuthorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: appReadOperation})
+		if err != nil || !scopeGrantsAccess(scope) {
+			continue
+		}
+		grants.scopes[appID] = scope
+	}
+	return grants
+}
+
+// seenAppIDsLocked lists every App that has a retained event in the current
+// retention window, so an App no catalog declares is still authorized explicitly
+// instead of being silently readable. The caller must hold s.mu.
+func (s *Service) seenAppIDsLocked() []string {
+	cutoff := s.retentionCutoff()
+	rows, err := s.db.Query(`SELECT DISTINCT app_id FROM events WHERE received_at >= ?`, cutoff)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// authorizeAppRead resolves the read scope of one App and one channel. A missing
+// credential is ErrUnauthorized and a credential that does not cover the requested
+// channel is ErrForbidden, so the two stay distinguishable to the caller.
+func (s *Service) authorizeAppRead(ctx context.Context, appID, channel string, filters []model.Condition) (model.AppAccessScope, error) {
+	return s.authorizeApp(ctx, model.AppAccessRequest{
+		App:       appID,
+		Operation: appReadOperation,
+		Channel:   channel,
+		Filters:   filters,
+	})
+}
+
+// authorizeSubscribe resolves the authority of one subscription request and returns
+// the canonical channel the subscription must be stored with. An authorized App
+// scope is the only source of that channel, so a subscription can never be stored
+// against a resource the request's credential does not authorize.
+//
+// The mode is part of the request because a resource-scoped App may authorize one
+// lifecycle and not the other; Core enforces whatever scope comes back without
+// knowing which App it is.
+func (s *Service) authorizeSubscribe(ctx context.Context, appID, mode, channel string, filters []model.Condition) (model.AppAccessScope, string, error) {
+	scope, err := s.authorizeApp(ctx, model.AppAccessRequest{
+		App:       appID,
+		Operation: appSubscribeOperation,
+		Channel:   channel,
+		Filters:   filters,
+		Mode:      mode,
+	})
+	if err != nil {
+		return model.AppAccessScope{}, "", err
+	}
+	canonical := strings.TrimSpace(channel)
+	if scope.Unrestricted {
+		return scope, canonical, nil
+	}
+	if len(scope.Channels) != 1 {
+		// A restricted scope that does not name exactly one canonical channel cannot
+		// be bound to one subscription row.
+		return model.AppAccessScope{}, "", fmt.Errorf("subscription scope for app %q does not name one channel: %w", appID, ErrForbidden)
+	}
+	if canonical != "" && canonical != scope.Channels[0] {
+		return model.AppAccessScope{}, "", fmt.Errorf("subscription channel %q is not the authorized channel %q: %w", canonical, scope.Channels[0], ErrForbidden)
+	}
+	return scope, scope.Channels[0], nil
+}
+
+// authorizePublish resolves the authority of one publication into an App and returns
+// the scope that authorized it. The request names the App and the channel the event
+// actually carries, and the answer must cover that channel: an authorized scope is
+// the only source of that authority, so a scope that names other channels - or none
+// at all, which is not authority over a channel-less event either - refuses the
+// publication instead of storing an event under a resource it never held.
+//
+// The caller must hold s.mu.
+func (s *Service) authorizePublish(ctx context.Context, appID, channel string) (model.AppAccessScope, error) {
+	scope, err := s.authorizeApp(ctx, model.AppAccessRequest{
+		App:       appID,
+		Operation: appPublishOperation,
+		Channel:   channel,
+	})
+	if err != nil {
+		return model.AppAccessScope{}, err
+	}
+	if scope.Unrestricted {
+		return scope, nil
+	}
+	canonical := strings.TrimSpace(channel)
+	for _, allowed := range scope.Channels {
+		if allowed == canonical && canonical != "" {
+			return scope, nil
+		}
+	}
+	return model.AppAccessScope{}, fmt.Errorf("channel %q is outside the authorized scope of app %q: %w", channel, appID, ErrForbidden)
+}
+
+// appRetainsHistoryLocked reports whether an App's own declaration opts into
+// retained history. An App that never opted in keeps the read boundary it had: only
+// the events delivered to the reader, never its full historical stream.
+func (s *Service) appRetainsHistoryLocked(appID string) bool {
+	app, ok := s.catalogAppLocked(appID)
+	return ok && app.RetainedHistory
+}
+
+// authorizeRetained resolves the retained-history authority of one request. Read
+// authorization is necessary but not sufficient: retained history is a capability
+// the App grants either through its authorized scope or through its own declaration.
+func (s *Service) authorizeRetained(ctx context.Context, appID, channel string, filters []model.Condition) (model.AppAccessScope, error) {
+	scope, err := s.authorizeAppRead(ctx, appID, channel, filters)
+	if err != nil {
+		return model.AppAccessScope{}, err
+	}
+	if !scope.Retained && !s.appRetainsHistoryLocked(appID) {
+		return model.AppAccessScope{}, fmt.Errorf("app %q does not retain history: %w", appID, ErrForbidden)
+	}
+	return scope, nil
+}
+
+// retainedCursor is one page boundary of a retained history read. It is bound to the
+// App and to the canonical channels that authorized the page, so a cursor can only
+// ever continue the stream it was issued for: reusing another resource's cursor is
+// rejected instead of silently skipping or mis-gapping that resource's history.
+type retainedCursor struct {
+	App      string   `json:"app"`
+	Channels []string `json:"channels,omitempty"`
+	Seq      int64    `json:"seq"`
+}
+
+// encodeRetainedCursor renders one page boundary as an opaque token.
+func encodeRetainedCursor(appID string, channels []string, seq int64) string {
+	payload, err := json.Marshal(retainedCursor{App: appID, Channels: channels, Seq: seq})
+	if err != nil {
+		// A cursor that cannot be marshalled would be a programming error; the
+		// sequence alone is still a usable, verifiable boundary for this App.
+		return strconv.FormatInt(seq, 10)
+	}
+	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+// decodeRetainedCursor reads one opaque page boundary and verifies it belongs to the
+// App and channel scope asking to continue.
+func decodeRetainedCursor(raw, appID string, channels []string) (int64, error) {
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("%w: retained cursor is not a retained-history cursor", ErrInvalid)
+	}
+	var cursor retainedCursor
+	if err := json.Unmarshal(payload, &cursor); err != nil {
+		return 0, fmt.Errorf("%w: retained cursor is malformed", ErrInvalid)
+	}
+	if cursor.App != appID {
+		return 0, fmt.Errorf("%w: retained cursor belongs to app %q, not %q", ErrForbidden, cursor.App, appID)
+	}
+	if !sameStringSet(cursor.Channels, channels) {
+		return 0, fmt.Errorf("%w: retained cursor was issued for a different channel scope", ErrForbidden)
+	}
+	return cursor.Seq, nil
+}
+
+// sameStringSet compares two channel sets irrespective of order.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, value := range a {
+		seen[value]++
+	}
+	for _, value := range b {
+		seen[value]--
+		if seen[value] < 0 {
+			return false
+		}
+	}
+	for _, count := range seen {
+		if count != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// retentionCutoff is the oldest instant the current retention window serves.
+func (s *Service) retentionCutoff() time.Time {
+	return time.Now().UTC().Add(-s.retention)
+}

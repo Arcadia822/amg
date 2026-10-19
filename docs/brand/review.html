@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080B11">
+  <title>AMG · 品牌定义评审</title>
+  <link rel="icon" type="image/svg+xml" href="assets/amg-mark-micro.svg">
+  <link rel="stylesheet" href="tokens.css">
+  <style>
+    * { box-sizing: border-box; }
+    html { background: var(--amg-canvas); color: var(--amg-text); }
+    body { margin: 0; font: 15px/1.65 var(--amg-font); -webkit-font-smoothing: antialiased; }
+    a, button, select { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    a { color: var(--amg-cyan); text-decoration-thickness: 1px; text-underline-offset: 4px; }
+    a:hover { color: var(--amg-text); }
+    :focus-visible { outline: 2px solid var(--amg-focus); outline-offset: 5px; }
+    .skip { position: absolute; left: 24px; top: -80px; padding: 10px 16px; background: var(--amg-raised); z-index: 2; }
+    .skip:focus { top: 12px; }
+    .shell { width: min(1080px, calc(100% - 64px)); margin-inline: auto; }
+    .topbar { display: flex; justify-content: space-between; gap: 24px; align-items: center; padding: 28px 0; color: var(--amg-muted); font-size: 12px; }
+    .topbar nav { display: flex; gap: 24px; flex-wrap: wrap; }
+    .topbar a { color: var(--amg-muted); text-decoration: none; }
+    .topbar a:hover { color: var(--amg-text); }
+    .brand-board { position: relative; padding: 32px 36px 30px; border: 1px solid var(--amg-border); border-radius: 20px; background: radial-gradient(ellipse at 90% 0%, rgb(46 218 212 / .045), transparent 50%), var(--amg-canvas); }
+    .board-heading { display: flex; justify-content: space-between; gap: 24px; align-items: center; margin-bottom: 26px; }
+    .eyebrow { color: var(--amg-muted); font: 11px/1.5 var(--amg-font-mono); letter-spacing: .11em; }
+    h1 { font-size: clamp(25px, 3.3vw, 37px); font-weight: 600; letter-spacing: -.045em; line-height: 1.3; margin: 10px 0; text-wrap: balance; }
+    h2 { font-size: 23px; font-weight: 600; letter-spacing: -.025em; line-height: 1.4; margin: 0 0 10px; text-wrap: balance; scroll-margin-top: 24px; }
+    p { margin: 0; }
+    .subtle { color: var(--amg-muted); }
+    .wordmark { width: 110px; height: auto; flex: none; }
+    .variants { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-block: 1px solid var(--amg-border); }
+    figure { margin: 0; min-width: 0; }
+    .variant { text-align: center; padding: 20px 12px 23px; }
+    .variant + .variant { border-left: 1px solid var(--amg-border); }
+    .logo-stage { display: grid; place-items: center; height: 242px; }
+    .logo-stage img { display: block; width: 224px; height: 224px; }
+    .variant:first-child .logo-stage img { width: min(184px, 100%); height: auto; }
+    .variant h2 { font-size: 15px; margin: 0 0 5px; }
+    .variant p { font-size: 12px; color: var(--amg-muted); }
+    .variant .number { color: var(--amg-muted); font: 11px var(--amg-font-mono); margin-right: 6px; }
+    .size-section { display: grid; grid-template-columns: 180px minmax(0, 1fr); align-items: center; gap: 24px; padding: 23px 0; }
+    .minor-heading { font-size: 14px; margin: 0 0 5px; font-weight: 600; }
+    .minor-copy { color: var(--amg-muted); font-size: 12px; }
+    .sizes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 12px; text-align: center; }
+    .size-frame { display: grid; place-items: center; height: 101px; }
+    .sizes img { display: block; }
+    .sizes figcaption { color: var(--amg-muted); font: 11px var(--amg-font-mono); margin-top: 3px; }
+    .palette { display: grid; grid-template-columns: 180px minmax(0, 1fr); align-items: center; gap: 24px; padding-top: 22px; border-top: 1px solid var(--amg-border); }
+    .swatches { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .swatch { height: 18px; border-radius: 4px; margin-bottom: 9px; }
+    .swatches strong { display: block; font-size: 11px; font-weight: 500; color: var(--amg-muted); }
+    .swatches code { display: block; font: 11px/1.8 var(--amg-font-mono); }
+    .swatch.dark { background: var(--amg-canvas); border: 1px solid var(--amg-border); }
+    .swatch.violet { background: var(--amg-violet); }
+    .swatch.blue { background: var(--amg-blue); }
+    .swatch.cyan { background: var(--amg-cyan); }
+    .board-note { color: var(--amg-muted); font-size: 11px; margin-top: 23px; }
+    .inspection { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px; padding: 56px 0 40px; }
+    .inspection-copy > p { color: var(--amg-muted); max-width: 400px; font-size: 14px; }
+    .controls { display: flex; gap: 14px; flex-wrap: wrap; margin: 24px 0 18px; }
+    label { display: grid; gap: 7px; color: var(--amg-muted); font-size: 12px; }
+    select { min-width: 110px; min-height: 42px; padding: 8px 30px 8px 11px; color: var(--amg-text); background: var(--amg-surface); border: 1px solid var(--amg-border); border-radius: 7px; font: 13px var(--amg-font); cursor: pointer; }
+    select:hover { border-color: var(--amg-muted); }
+    .variant-caption { color: var(--amg-cyan); font: 12px/1.6 var(--amg-font-mono); }
+    .inspection-stage { display: grid; place-items: center; min-height: 260px; border: 1px solid var(--amg-border); border-radius: 14px; background: var(--amg-surface); }
+    .inspection-stage[data-surface="light"] { background: #F3F5F8; }
+    .inspection-stage img { display: block; max-width: 100%; }
+    .white-ink { filter: invert(1); }
+    .principles { padding: 28px 0 40px; border-top: 1px solid var(--amg-border); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; }
+    .principles h2 { font-size: 15px; margin-bottom: 10px; }
+    .principles p { color: var(--amg-muted); font-size: 13px; }
+    .footer { display: flex; justify-content: space-between; gap: 20px; border-top: 1px solid var(--amg-border); padding: 22px 0 32px; color: var(--amg-muted); font-size: 12px; }
+    .footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
+    @media (pointer: fine) { html { overscroll-behavior: none; } }
+    @media (max-width: 760px) {
+      .shell { width: calc(100% - 32px); }
+      .topbar { padding: 22px 0; }
+      .topbar nav { gap: 14px; }
+      .brand-board { padding: 24px 20px; border-radius: 14px; }
+      .board-heading { gap: 14px; align-items: start; }
+      .wordmark { width: 70px; margin-top: 8px; }
+      .variants { grid-template-columns: 1fr; }
+      .variant { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; align-items: center; text-align: left; padding: 12px 0; }
+      .variant + .variant { border-left: 0; border-top: 1px solid var(--amg-border); }
+      .logo-stage { height: 120px; }
+      .logo-stage img { width: 120px; height: 120px; }
+      .size-section, .palette { grid-template-columns: 1fr; gap: 10px; }
+      .sizes { grid-template-columns: repeat(4, minmax(0, 1fr)) 96px; gap: 4px; }
+      .swatches { gap: 10px; }
+      .inspection { grid-template-columns: 1fr; gap: 22px; padding-top: 36px; }
+      .principles { grid-template-columns: 1fr; gap: 24px; }
+      .footer { flex-direction: column; }
+    }
+    @media (max-width: 390px) { .board-heading .wordmark { display: none; } .brand-board { padding-inline: 15px; } .controls { gap: 10px; } select { min-width: 100px; } }
+    @media print { .topbar, .inspection, .principles, .footer { display: none; } .shell { width: 100%; } .brand-board { break-inside: avoid; print-color-adjust: exact; -webkit-print-color-adjust: exact; } }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">跳到品牌评审内容</a>
+  <header class="topbar shell">
+    <span translate="no">AMG / BRAND REFINEMENT</span>
+    <nav aria-label="评审资料"><a href="assets/reference-promo.png">完整原稿</a><a href="README.md">品牌规范</a></nav>
+  </header>
+  <main id="main" class="shell">
+    <section class="brand-board" id="brand-board" aria-labelledby="board-title">
+      <div class="board-heading">
+        <div><p class="eyebrow">AGENT MESSAGE GATEWAY · 品牌定义 / 待确认</p><h1 id="board-title">恢复原稿的轻盈与连接节奏。</h1><p class="subtle">六个空心节点 · 四条选择性连线 · 独立核心渐变。</p></div>
+        <img class="wordmark" src="assets/amg-wordmark.svg" width="110" height="36" alt="AMG 字标" fetchpriority="high">
+      </div>
+      <div class="variants">
+        <figure class="variant">
+          <div class="logo-stage"><img src="assets/reference-mark.png" width="184" height="184" alt="原稿：六个空心节点围绕中心菱形网关" fetchpriority="high"></div>
+          <figcaption><h2><span class="number">01</span>原稿</h2><p>六个空心节点 · 细线连接</p></figcaption>
+        </figure>
+        <figure class="variant">
+          <div class="logo-stage"><img src="assets/amg-mark.svg" width="224" height="224" alt="修正版：六个空心节点，四条细线接近较小的渐变核心，右上与左下节点不连中心" fetchpriority="high"></div>
+          <figcaption><h2><span class="number">02</span>空心节点修正版</h2><p>六个空心节点 · 只连接四处 · 收紧中心间距</p></figcaption>
+        </figure>
+      </div>
+      <div class="size-section">
+        <div><h2 class="minor-heading">按实际尺寸呈现</h2><p class="minor-copy">所有尺寸保留同一拓扑。<br>统一节点与线条比例。</p></div>
+        <div class="sizes" aria-label="Logo 实际像素尺寸对照">
+          <figure><div class="size-frame"><img src="assets/amg-mark-micro.svg" width="16" height="16" alt="16 像素紧凑版"></div><figcaption>16 px</figcaption></figure>
+          <figure><div class="size-frame"><img src="assets/amg-mark-micro.svg" width="24" height="24" alt="24 像素紧凑版"></div><figcaption>24 px</figcaption></figure>
+          <figure><div class="size-frame"><img src="assets/amg-mark.svg" width="32" height="32" alt="32 像素标准版"></div><figcaption>32 px</figcaption></figure>
+          <figure><div class="size-frame"><img src="assets/amg-mark.svg" width="48" height="48" alt="48 像素标准版"></div><figcaption>48 px</figcaption></figure>
+          <figure><div class="size-frame"><img src="assets/amg-mark.svg" width="96" height="96" alt="96 像素六节点标准版"></div><figcaption>96 px</figcaption></figure>
+        </div>
+      </div>
+      <div class="palette">
+        <div><h2 class="minor-heading">紫 · 蓝 · 青</h2><p class="minor-copy">以近黑背景衬托柔和渐变。</p></div>
+        <div class="swatches" aria-label="品牌基础色">
+          <div><div class="swatch dark"></div><strong>冷调近黑</strong><code>#080B11</code></div>
+          <div><div class="swatch violet"></div><strong>柔紫</strong><code>#9B8AFB</code></div>
+          <div><div class="swatch blue"></div><strong>清蓝</strong><code>#69B7FF</code></div>
+          <div><div class="swatch cyan"></div><strong>亮青</strong><code>#2EDAD4</code></div>
+        </div>
+      </div>
+      <p class="board-note">统一造型：轨道 3.2、连线 3.0、节点轮廓 3.4 单位；空心节点半径 7.3。六节点、四连线、两处留白不变，中心仍为 24 单位。</p>
+    </section>
+    <section class="inspection" aria-labelledby="inspection-title">
+      <div class="inspection-copy">
+        <h2 id="inspection-title">检查小尺寸与单色表现</h2>
+        <p>预览始终以实际像素显示。浅底自动使用单色版；深底根据尺寸选择紧凑或标准版，均保持六节点结构。</p>
+        <div class="controls">
+          <label for="size">尺寸<select id="size" name="size"><option value="16">16 px</option><option value="24">24 px</option><option value="32">32 px</option><option value="48">48 px</option><option value="96" selected>96 px</option><option value="160">160 px</option></select></label>
+          <label for="surface">背景<select id="surface" name="surface"><option value="dark">深底</option><option value="light">浅底</option></select></label>
+          <label for="rendering">样式<select id="rendering" name="rendering"><option value="auto">自动适配</option><option value="mono">单色</option></select></label>
+        </div>
+        <p class="variant-caption" id="variant-caption" role="status" aria-live="polite">96 px · 标准版 · 深底</p>
+      </div>
+      <div class="inspection-stage" id="inspection-stage" data-surface="dark"><img id="inspection-icon" src="assets/amg-mark.svg" width="96" height="96" alt="AMG 96 像素六节点标准版"></div>
+    </section>
+    <section class="principles" aria-label="下一轮界面的视觉约束">
+      <article><h2>保留选择性连接</h2><p>六个空心节点中只有四个连向核心。右上与左下留白，避免六根辐条形成齿轮感。核心独立呈现紫—蓝—青渐变。</p></article>
+      <article><h2>渐变保留给品牌</h2><p>界面以冷调深色分层。正文使用中性色，主要操作使用青色；渐变限制在 Logo 与少量品牌强调处。</p></article>
+      <article><h2>状态使用独立语义色</h2><p>在线、警告与错误继续用独立的绿、琥珀与红色表达。每种状态同时提供文字或图标说明。</p></article>
+    </section>
+  </main>
+  <footer class="footer shell"><span>品牌提案待确认。当前产品界面尚未应用。</span><nav aria-label="品牌素材"><a href="assets/amg-mark.svg" download>标准 SVG</a><a href="assets/amg-mark-micro.svg" download>紧凑 SVG</a><a href="tokens.css" download>主题 Tokens</a></nav></footer>
+  <script>
+    (() => {
+      const controls = ['size', 'surface', 'rendering'].map(id => document.getElementById(id));
+      const params = new URLSearchParams(location.search);
+      for (const control of controls) {
+        const value = params.get(control.name);
+        if ([...control.options].some(option => option.value === value)) control.value = value;
+      }
+      function update() {
+        const [sizeControl, surfaceControl, renderingControl] = controls;
+        const size = Number(sizeControl.value);
+        const light = surfaceControl.value === 'light';
+        const mono = light || renderingControl.value === 'mono';
+        const micro = size < 32;
+        const variant = mono ? (micro ? 'micro-mono' : 'mono') : micro ? 'micro' : '';
+        const name = mono ? (micro ? '紧凑单色版' : '单色版') : micro ? '紧凑版' : '标准版';
+        const icon = document.getElementById('inspection-icon');
+        icon.src = 'assets/amg-mark' + (variant ? '-' + variant : '') + '.svg';
+        icon.width = size;
+        icon.height = size;
+        icon.alt = 'AMG ' + size + ' 像素' + name;
+        icon.classList.toggle('white-ink', mono && !light);
+        document.getElementById('inspection-stage').dataset.surface = surfaceControl.value;
+        document.getElementById('variant-caption').textContent = size + ' px · ' + name + ' · ' + (light ? '浅底' : '深底');
+      }
+      for (const control of controls) control.addEventListener('change', () => {
+        const url = new URL(location.href);
+        for (const item of controls) url.searchParams.set(item.name, item.value);
+        history.replaceState(null, '', url);
+        update();
+      });
+      update();
+    })();
+  </script>
+</body>
+</html>

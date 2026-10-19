@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/arcadia/amg/internal/model"
@@ -673,4 +675,615 @@ func findField(t *testing.T, compiled *CompiledApp, path string) model.Field {
 	}
 	t.Fatalf("field %q not found in derived catalog", path)
 	return model.Field{}
+}
+
+const branchSchema = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "type": { "type": "string", "enum": ["alpha", "beta"] }
+  },
+  "oneOf": [
+    { "type": "object", "properties": {
+        "type": { "const": "alpha" },
+        "alphaField": { "type": "string" },
+        "mode": { "type": "string", "enum": ["x"] } } },
+    { "type": "object", "properties": {
+        "type": { "const": "beta" },
+        "betaField": { "type": "number" },
+        "mode": { "type": "string", "enum": ["y"] } } }
+  ]
+}`
+
+func TestBranchSelectedConditions(t *testing.T) {
+	compiled := mustCompileApp(t, branchSchema)
+
+	if compiled.BranchPath != "type" {
+		t.Fatalf("expected discriminator path 'type', got %q", compiled.BranchPath)
+	}
+
+	ok := func(name, value string, conds ...model.Condition) {
+		t.Helper()
+		if err := compiledValidate(compiled, conds); err != nil {
+			t.Errorf("%s: expected pass, got %v", name, err)
+		}
+	}
+	rejected := func(name string, conds ...model.Condition) {
+		t.Helper()
+		if err := compiledValidate(compiled, conds); err == nil {
+			t.Errorf("%s: expected rejection", name)
+		}
+	}
+
+	eq := func(path, raw string) model.Condition {
+		return model.Condition{Path: path, Op: "eq", Value: json.RawMessage(raw)}
+	}
+
+	ok("alpha field on alpha", "", eq("type", `"alpha"`), eq("alphaField", `"ok"`))
+	ok("beta field on beta", "", eq("type", `"beta"`), eq("betaField", `5`))
+
+	// A beta-only field must be rejected once alpha is selected.
+	rejected("betaField selected as alpha", eq("type", `"alpha"`), eq("betaField", `5`))
+	rejected("alphaField selected as beta", eq("type", `"beta"`), eq("alphaField", `"ok"`))
+
+	// Same path, branch-specific enums.
+	ok("mode x under alpha", "", eq("type", `"alpha"`), eq("mode", `"x"`))
+	rejected("mode y under alpha", eq("type", `"alpha"`), eq("mode", `"y"`))
+	ok("mode y under beta", "", eq("type", `"beta"`), eq("mode", `"y"`))
+
+	// in-selector over both branches allows both branch fields.
+	ok("in selector covers both", "",
+		model.Condition{Path: "type", Op: "in", Value: json.RawMessage(`["alpha","beta"]`)},
+		eq("betaField", `7`))
+
+	// Unknown type is rejected by the compiled type enum.
+	rejected("unknown type", eq("type", `"gamma"`))
+}
+
+func TestSchemaRejectsUnionWithoutDiscriminator(t *testing.T) {
+	schema := `{
+	  "$schema": "https://json-schema.org/draft/2020-12/schema",
+	  "type": "object",
+	  "properties": { "type": { "type": "string" } },
+	  "oneOf": [
+	    { "properties": { "a": { "type": "string" } } },
+	    { "properties": { "b": { "type": "number" } } }
+	  ]
+	}`
+	if _, err := CompileApp(model.App{ID: "nodisc", Schema: json.RawMessage(schema)}); err == nil {
+		t.Error("expected a union without a type discriminator to be rejected")
+	}
+}
+
+func TestCatalogOrderingIsStable(t *testing.T) {
+	reg := newRegistry(t)
+
+	first := reg.Apps()
+	second := reg.Apps()
+	if len(first) != len(second) {
+		t.Fatalf("app count changed between calls: %d vs %d", len(first), len(second))
+	}
+	for i := range first {
+		if first[i].ID != second[i].ID {
+			t.Errorf("Apps() order not stable at %d: %q vs %q", i, first[i].ID, second[i].ID)
+		}
+		if i > 0 && first[i-1].ID >= first[i].ID {
+			t.Errorf("Apps() not sorted by id: %q before %q", first[i-1].ID, first[i].ID)
+		}
+		for j := 1; j < len(first[i].Fields); j++ {
+			if first[i].Fields[j-1].Path >= first[i].Fields[j].Path {
+				t.Errorf("app %q fields not sorted: %q before %q", first[i].ID, first[i].Fields[j-1].Path, first[i].Fields[j].Path)
+			}
+		}
+	}
+
+	p1 := reg.Plugins()
+	p2 := reg.Plugins()
+	if len(p1) != len(p2) {
+		t.Fatalf("plugin count changed: %d vs %d", len(p1), len(p2))
+	}
+	for i := range p1 {
+		if p1[i].ID != p2[i].ID {
+			t.Errorf("Plugins() order not stable at %d: %q vs %q", i, p1[i].ID, p2[i].ID)
+		}
+		if i > 0 && p1[i-1].ID >= p1[i].ID {
+			t.Errorf("Plugins() not sorted by id: %q before %q", p1[i-1].ID, p1[i].ID)
+		}
+	}
+}
+
+func compiledValidate(c *CompiledApp, conditions []model.Condition) error {
+	return ValidateCompiledConditions(c, conditions)
+}
+
+// writeDeclarativePlugin writes a schema-only plugin manifest (no subprocess).
+func writeDeclarativePlugin(t *testing.T, pluginID, appID string) string {
+	t.Helper()
+	dir := t.TempDir()
+	manifest := map[string]any{
+		"id":               pluginID,
+		"name":             pluginID,
+		"version":          "1.0.0",
+		"protocol_version": 1,
+		"apps": []any{map[string]any{
+			"id":   appID,
+			"name": appID,
+			"schema": map[string]any{
+				"$schema": Draft202012,
+				"type":    "object",
+				"properties": map[string]any{
+					"type": map[string]any{"type": "string", "enum": []string{appID + ".ping"}},
+					"data": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"status": map[string]any{"type": "string", "enum": []string{"ok"}},
+						},
+					},
+				},
+			},
+		}},
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	path := filepath.Join(dir, "plugin.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	return path
+}
+
+func TestReinstallAfterUninstallSameOwner(t *testing.T) {
+	reg := newRegistry(t)
+	ctx := context.Background()
+	path := writeDeclarativePlugin(t, "repro", "repro_app")
+
+	if err := reg.Install(ctx, path); err != nil {
+		t.Fatalf("first install: %v", err)
+	}
+	if err := reg.Uninstall(ctx, "repro"); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+
+	// History is retained as a disabled directory entry, and the host is gone.
+	retired, ok := reg.Compiled("repro_app")
+	if !ok {
+		t.Fatal("expected the retired app schema to remain for historical reads")
+	}
+	if retired.App.Enabled {
+		t.Error("expected the retired app to be marked disabled")
+	}
+	for _, p := range reg.Plugins() {
+		if p.ID == "repro" {
+			t.Error("uninstalled plugin must no longer be listed")
+		}
+	}
+
+	// Re-installing the same plugin id must succeed and reactivate the app.
+	if err := reg.Install(ctx, path); err != nil {
+		t.Fatalf("re-install after uninstall must succeed, got: %v", err)
+	}
+	reinstalled, ok := reg.Compiled("repro_app")
+	if !ok {
+		t.Fatal("expected the reapplied app in the catalog")
+	}
+	if !reinstalled.App.Enabled {
+		t.Error("expected the re-installed app to be enabled")
+	}
+	if err := reg.Validate("repro_app", []model.Condition{
+		{Path: "data.status", Op: "eq", Value: json.RawMessage(`"ok"`)},
+	}); err != nil {
+		t.Errorf("expected re-installed app to validate, got %v", err)
+	}
+}
+
+func TestInstallCollisionRules(t *testing.T) {
+	reg := newRegistry(t)
+	ctx := context.Background()
+
+	// Builtin/official ids are always protected.
+	if err := reg.Install(ctx, writeDeclarativePlugin(t, "impostor", "github")); err == nil {
+		t.Error("expected claiming a builtin app id to be rejected")
+	}
+
+	// Active external owner blocks its app id.
+	owner := writeDeclarativePlugin(t, "owner", "owner_app")
+	if err := reg.Install(ctx, owner); err != nil {
+		t.Fatalf("install owner: %v", err)
+	}
+	if err := reg.Install(ctx, writeDeclarativePlugin(t, "rival", "owner_app")); err == nil {
+		t.Error("expected claiming an active plugin's app id to be rejected")
+	}
+
+	// A retired owner's directory may not be hijacked by a different plugin id.
+	if err := reg.Uninstall(ctx, "owner"); err != nil {
+		t.Fatalf("uninstall owner: %v", err)
+	}
+	if err := reg.Install(ctx, writeDeclarativePlugin(t, "rival", "owner_app")); err == nil {
+		t.Error("expected a retired directory to stay owned by its own plugin id")
+	}
+}
+
+// probeSchemaJSON is a permissive schema for the concurrency probe app.
+const probeSchemaJSON = `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"type":{"type":"string"},"data":{"type":"object"}}}`
+
+// probePluginSource is a real stdio JSON-RPC 2.0 peer used by the concurrency
+// tests. It answers out of order on purpose: normalize sleeps for PROBE token ms
+// and echoes the token it received, so a mis-routed reply is detectable.
+const probePluginSource = `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+type req struct {
+	JSONRPC string          ` + "`json:\"jsonrpc\"`" + `
+	ID      int64           ` + "`json:\"id\"`" + `
+	Method  string          ` + "`json:\"method\"`" + `
+	Params  json.RawMessage ` + "`json:\"params\"`" + `
+}
+
+func main() {
+	if ms, _ := strconv.Atoi(os.Getenv("PROBE_INIT_DELAY_MS")); ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	out := bufio.NewWriter(os.Stdout)
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	for in.Scan() {
+		line := in.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var r req
+		if err := json.Unmarshal(line, &r); err != nil {
+			continue
+		}
+		var result any
+		switch r.Method {
+		case "initialize":
+			result = map[string]any{"protocol_version": 1, "plugin_id": "probe"}
+		case "apps":
+			result = []any{}
+		case "normalize":
+			var p struct {
+				AppID string         ` + "`json:\"app_id\"`" + `
+				Event map[string]any ` + "`json:\"event\"`" + `
+			}
+			_ = json.Unmarshal(r.Params, &p)
+			data, _ := p.Event["data"].(map[string]any)
+			if data == nil {
+				data = map[string]any{}
+			}
+			token, _ := data["token"].(string)
+			if n, err := strconv.Atoi(token); err == nil {
+				time.Sleep(time.Duration(n) * time.Millisecond)
+			}
+			data["echo"] = token
+			p.Event["data"] = data
+			result = map[string]any{"event": p.Event}
+		default:
+			result = map[string]any{}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": r.ID, "result": result})
+		out.Write(b)
+		out.WriteByte('\n')
+		out.Flush()
+	}
+	if err := in.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "probe exiting: "+err.Error())
+	}
+}
+`
+
+// writeProbePlugin materialises the probe fixture in a temp module.
+func writeProbePlugin(t *testing.T, initDelayMS int) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module probe\n\ngo 1.27.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(probePluginSource), 0o644); err != nil {
+		t.Fatalf("write probe main.go: %v", err)
+	}
+	manifest := fmt.Sprintf(
+		`{"id":"probe","name":"Probe","version":"1.0.0","protocol_version":1,"command":"go","args":["run","."],"env":{"PROBE_INIT_DELAY_MS":"%d"},"apps":[{"id":"probe_app","name":"Probe App","schema":%s}]}`,
+		initDelayMS, probeSchemaJSON)
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write probe manifest: %v", err)
+	}
+	return dir
+}
+
+// TestConcurrentPluginCallsAreMatchedByID issues overlapping RPCs that complete out
+// of order; every caller must receive its own reply, never another's payload.
+func TestConcurrentPluginCallsAreMatchedByID(t *testing.T) {
+	reg := newRegistry(t)
+	if err := reg.Install(context.Background(), writeProbePlugin(t, 0)); err != nil {
+		t.Fatalf("install probe: %v", err)
+	}
+
+	tokens := []string{"5", "10", "15", "20", "25", "30", "35", "40"}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(tokens))
+
+	for _, token := range tokens {
+		wg.Add(1)
+		go func(token string) {
+			defer wg.Done()
+			event := model.Event{
+				ID:    "evt-" + token,
+				AppID: "probe_app",
+				Type:  "probe.ping",
+				Data:  json.RawMessage(`{"token":"` + token + `"}`),
+			}
+			out, err := reg.Normalize("probe_app", event)
+			if err != nil {
+				errs <- fmt.Errorf("token %s: %w", token, err)
+				return
+			}
+			var data map[string]any
+			if err := json.Unmarshal(out.Data, &data); err != nil {
+				errs <- fmt.Errorf("token %s: decode reply: %w", token, err)
+				return
+			}
+			if got, _ := data["echo"].(string); got != token {
+				errs <- fmt.Errorf("response cross-talk: caller %s received reply for %q", token, got)
+			}
+		}(token)
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// TestSlowPluginStartDoesNotBlockCatalog proves a plugin that is slow to answer
+// initialize cannot stall catalog reads or builtin validation.
+func TestSlowPluginStartDoesNotBlockCatalog(t *testing.T) {
+	reg := newRegistry(t)
+	dir := writeProbePlugin(t, 2000)
+
+	done := make(chan error, 1)
+	go func() { done <- reg.Install(context.Background(), dir) }()
+
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	observed := 0
+	for time.Now().Before(deadline) {
+		start := time.Now()
+		apps := reg.Apps()
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("Apps() blocked %v while a plugin was starting", elapsed)
+		}
+		if len(apps) == 0 {
+			t.Fatal("catalog unexpectedly empty")
+		}
+		if err := reg.Validate("github", []model.Condition{
+			{Path: "type", Op: "eq", Value: json.RawMessage(`"pull_request.opened"`)},
+		}); err != nil {
+			t.Fatalf("builtin validation failed while plugin was starting: %v", err)
+		}
+		observed++
+		time.Sleep(50 * time.Millisecond)
+	}
+	if observed == 0 {
+		t.Fatal("never observed the catalog while the plugin was starting")
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("install eventually failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("install never completed")
+	}
+
+	if _, ok := reg.Compiled("probe_app"); !ok {
+		t.Error("expected probe_app in the catalog after install")
+	}
+}
+
+// writeEnvManifest writes a minimal declarative plugin manifest carrying the
+// given env map. No command: the host reaches hostRunning without a subprocess,
+// and the loaded manifest is exactly what a real spawn would apply.
+func writeEnvManifest(t *testing.T, path string, env map[string]string) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"id":               "herdr_runtime",
+		"name":             "Herdr Runtime",
+		"version":          "1.0.0",
+		"protocol_version": 1,
+		"env":              env,
+	})
+	if err != nil {
+		t.Fatalf("marshal env manifest: %v", err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write env manifest: %v", err)
+	}
+}
+
+// TestConfiguredReapplyAfterRestartKeepsIdentityAndAppliesChanges verifies the
+// restart contract of `serve --config` on an already-provisioned data dir: the
+// same plugin id from the same manifest file re-applies instead of failing with
+// "already installed", the changed manifest env reaches the restored host, the
+// configured enabled value converges, no duplicate plugin entry or child is
+// created, and the explicit `plugin install` duplicate rejection still holds.
+func TestConfiguredReapplyAfterRestartKeepsIdentityAndAppliesChanges(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	pluginPath := filepath.Join(t.TempDir(), "plugin.json")
+	writeEnvManifest(t, pluginPath, map[string]string{"HERDR_URL": "http://127.0.0.1:56001"})
+	enabled, disabled := true, false
+
+	// Fresh startup: the declarative config installs and enables the plugin.
+	first, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("fresh startup: %v", err)
+	}
+	if err := first.ApplyConfigured(ctx, pluginPath, &enabled); err != nil {
+		t.Fatalf("fresh config apply: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close fresh registry: %v", err)
+	}
+
+	// The config source manifest gains a new env entry; the path stays identical.
+	writeEnvManifest(t, pluginPath, map[string]string{
+		"HERDR_URL":              "http://127.0.0.1:56001",
+		"AMG_GATEWAY_URL_BOX_C1": "http://[::1]:56011",
+	})
+
+	// Reopen the same data dir: restoration persists the plugin, then the same
+	// config must reapply successfully instead of failing as a duplicate.
+	second, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("reopen data dir: %v", err)
+	}
+	defer second.Close()
+	if err := second.ApplyConfigured(ctx, pluginPath, &enabled); err != nil {
+		t.Fatalf("reapply after restart must succeed, got: %v", err)
+	}
+
+	second.mu.RLock()
+	host := second.hosts["herdr_runtime"]
+	paths := append([]string(nil), second.installedPaths...)
+	second.mu.RUnlock()
+	if host == nil {
+		t.Fatal("expected the plugin host to survive the restart")
+	}
+	if !host.isEnabled() {
+		t.Error("expected the plugin to stay enabled through the reapply")
+	}
+	if got := host.manifest.Env["AMG_GATEWAY_URL_BOX_C1"]; got != "http://[::1]:56011" {
+		t.Errorf("expected the changed manifest env on the restored host, got %v", host.manifest.Env)
+	}
+	if len(paths) != 1 || paths[0] != pluginPath {
+		t.Errorf("expected exactly the configured installed path, got %v", paths)
+	}
+	listed := 0
+	for _, p := range second.Plugins() {
+		if p.ID == "herdr_runtime" {
+			listed++
+		}
+	}
+	if listed != 1 {
+		t.Errorf("expected exactly one live plugin entry, got %d", listed)
+	}
+
+	// The explicit install path still rejects a duplicate of the same plugin.
+	err = second.Install(ctx, pluginPath)
+	if err == nil || !strings.Contains(err.Error(), "already installed") {
+		t.Errorf("expected explicit duplicate install rejection, got %v", err)
+	}
+
+	// The configured enabled value converges the restored state.
+	if err := second.ApplyConfigured(ctx, pluginPath, &disabled); err != nil {
+		t.Fatalf("reapply with enabled:false: %v", err)
+	}
+	second.mu.RLock()
+	host = second.hosts["herdr_runtime"]
+	second.mu.RUnlock()
+	if host.isEnabled() {
+		t.Error("expected reapply with enabled:false to disable the plugin")
+	}
+
+	// A different manifest file claiming the same plugin id fails clearly.
+	rival := filepath.Join(t.TempDir(), "plugin.json")
+	writeEnvManifest(t, rival, map[string]string{"HERDR_URL": "http://127.0.0.1:56099"})
+	if err := second.ApplyConfigured(ctx, rival, &enabled); err == nil {
+		t.Error("expected same-id different-manifest reapply to fail as a collision")
+	}
+}
+
+// TestRuntimeOnlyPluginDisabledStateSurvivesRestart verifies that a plugin which
+// declares no apps — only a Runtime — keeps its own enabled bit across a data-dir
+// restart: disabling it through the CLI/API path (SetEnabled) must persist, or
+// the restored registry would resume a plugin the operator turned off.
+func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	pluginPath := filepath.Join(t.TempDir(), "plugin.json")
+	raw, err := json.Marshal(map[string]any{
+		"id":               "herdr_runtime",
+		"name":             "Herdr Runtime",
+		"version":          "1.0.0",
+		"protocol_version": 1,
+		"runtimes":         []any{map[string]any{"id": "herdr_target", "name": "Herdr Target"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := os.WriteFile(pluginPath, raw, 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	first, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("fresh startup: %v", err)
+	}
+	if err := first.Install(ctx, pluginPath); err != nil {
+		t.Fatalf("install runtime-only plugin: %v", err)
+	}
+	if err := first.SetEnabled(ctx, "herdr_runtime", false); err != nil {
+		t.Fatalf("disable runtime-only plugin: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	second, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("reopen data dir: %v", err)
+	}
+	defer second.Close()
+	second.mu.RLock()
+	host := second.hosts["herdr_runtime"]
+	second.mu.RUnlock()
+	if host == nil {
+		t.Fatal("expected the runtime-only plugin to stay installed")
+	}
+	if host.isEnabled() {
+		t.Error("expected the disabled runtime-only plugin to stay disabled after restart")
+	}
+	for _, p := range second.Plugins() {
+		if p.ID == "herdr_runtime" && p.Enabled {
+			t.Error("expected Plugins() to report the plugin disabled")
+		}
+	}
+	// The disabled plugin's runtime must not be dispatchable: no live claim.
+	if _, ok := second.Runtime("herdr_target"); ok {
+		t.Error("expected the disabled plugin's runtime to be unresolvable")
+	}
+
+	// The disabled state is the baseline ApplyConfigured must preserve, and an
+	// explicit enabled value still converges it.
+	if err := second.ApplyConfigured(ctx, pluginPath, nil); err != nil {
+		t.Fatalf("reapply with enabled:nil: %v", err)
+	}
+	second.mu.RLock()
+	host = second.hosts["herdr_runtime"]
+	second.mu.RUnlock()
+	if host == nil || host.isEnabled() {
+		t.Error("expected enabled:nil to preserve the disabled state")
+	}
+	enabled := true
+	if err := second.ApplyConfigured(ctx, pluginPath, &enabled); err != nil {
+		t.Fatalf("reapply with enabled:true: %v", err)
+	}
+	second.mu.RLock()
+	host = second.hosts["herdr_runtime"]
+	second.mu.RUnlock()
+	if host == nil || !host.isEnabled() {
+		t.Error("expected enabled:true to enable the plugin")
+	}
 }

@@ -1,0 +1,21 @@
+:root {
+  color-scheme: dark;
+  --amg-violet: #9B8AFB;
+  --amg-blue: #69B7FF;
+  --amg-cyan: #2EDAD4;
+  --amg-gradient: linear-gradient(110deg, var(--amg-violet), var(--amg-blue) 50%, var(--amg-cyan));
+  --amg-canvas: #080B11;
+  --amg-surface: #10151F;
+  --amg-raised: #171E2A;
+  --amg-border: #283442;
+  --amg-text: #EAF0F8;
+  --amg-muted: #93A3B8;
+  --amg-action: var(--amg-cyan);
+  --amg-on-action: #081417;
+  --amg-focus: var(--amg-violet);
+  --amg-success: #47CC8C;
+  --amg-warning: #F2B96B;
+  --amg-error: #F07B87;
+  --amg-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --amg-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}

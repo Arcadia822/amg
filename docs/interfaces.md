@@ -3,91 +3,111 @@ title: 接口语义
 ---
 # 接口语义
 
-本页记录已确认的行为。HTTP 路径、MCP 工具最终命名、CLI 参数、错误码、分页格式和消息传输协议尚未确定，当前没有可调用的 AMG 接口。工具名沿用[界面原型](prototype/app.html)中的暂定名称。
+本页记录已确认的行为。**订阅只有一个公开契约**：Agent 用 `amg_subscribe` 创建统一 `Subscription`，`mode` 为 `in-session`（默认）或 `new-session`；两种模式共用发现、取消和只读展示。HTTP 基础路径为 `/api/v1`，另有 `POST /webhook`、`GET /health`、SSE `GET /api/v1/stream` 与静态页面 `/`；MCP 支持 stdio 和 Streamable HTTP `/mcp`，与 CLI 共用工具实现。`GET /api/v1/tool-schemas` 合并通用工具及 App 工具，是扩展注册工具的唯一来源；订阅的 `filters` 按 App 提供字段与枚举，网关运行期校验仍为权威。**调用方用 `X-AMG-Session-ID` 标明会话**，该标识与 MCP 传输会话分离；受保护 App 的凭据通过 `Authorization: Bearer <token>` 或 CLI `--token-file` 提供。CLI 包括 `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <name> --session <id> --token-file <path> --json <object>`、`amg mcp --url --session --token-file`、`amg session register/end`、`amg agent set`、`amg subscription put/delete`、`amg plugin install/enable/disable/uninstall`。Core 不持有 Harness 启动器；new-session 通过显式注册的 Runtime 执行。实现及本轮验证状态见 [README](../README.md)。
 
 ## 会话与接入
 
-AMG 界面统一呈现为订阅者与同一套 Pad 交互，内部区分两类接收主体生命周期：**持久订阅**与**会话（Session）**。
+AMG 界面统一呈现为订阅者与同一套 Pad 交互。订阅只有一个公开契约：Agent 用 `amg_subscribe` 创建的统一 `Subscription`，`mode` 取 `in-session` 或 `new-session`，两种模式共用同一记录形状、同一发现（`amg_subscriptions`）与取消（`amg_unsubscribe`）入口，内部按 `mode` 决定生命周期与归属。
 
-- **Agent 设定**：仅 Agent 级订阅者的 Pad 在“订阅规则”左侧提供该入口，Session 级订阅者不显示；仅包含 `harness`、`workspace`、`args` 三个执行参数；Agent 展示名称沿用订阅者标题，不设独立名称或就绪状态控件。
-- **持久订阅**：独立于单次 Session 的持久接收者，包含由人配置和启停的订阅规则（应用、字段条件、处理指令），并引用该订阅者当前的 Agent 设定。新事件匹配启用中的规则时，按 Agent 设定启动新 Session。修改 Agent 设定只影响之后新建 Session 的执行参数，不改变已运行 Session 的启动事实，也不迁移会话事件状态。
-- **会话**：Agent 在 Harness 中的一次工作上下文，可以是人直接启动的会话，也可以是持久订阅规则 on event 启动的新会话。会话订阅和会话事件状态（红点、通知、已看）都按会话计，Harness 实例是运行这些会话的宿主。
+- **稳定订阅身份（`owner_id`）**：`new-session` 订阅归属一个稳定身份，而不是某一次会话行；持久订阅者不能是一条会话记录。身份由网关解析后持久化，取自登记的 `owner_id` 或触发上下文优先；调用方只持临时会话身份、没有可用启动上下文时，由网关按显式解析出的 harness 与规范化 workspace 派生并保存。它不由模型任意填写，且在注册响应中把解析结果回读给客户端。恢复连接不得静默替换已持久化的 owner 与绑定。因此创建它的会话结束后订阅仍然有效，并可被同一身份的后续会话发现与取消。
+- **Agent 设定**：仅 Agent 级订阅者的 Pad 在“订阅规则”左侧提供该入口，Session 级订阅者不显示；仅包含执行目标 `runtime` 与 `harness`、`workspace`、`args` 四个执行参数；Agent 展示名称沿用订阅者标题，不设独立名称或就绪状态控件。Agent 设定只在订阅创建时提供默认值，不是匹配时的实时读取来源。
+- **`new-session` 订阅**：`amg_subscribe` 带 `mode: "new-session"` 创建，匹配事件时按创建时快照的启动配置启动全新 Session。启动快照在订阅创建时固定并随所选修订一起保存，之后修改 Agent 设定不会隐式重写已创建订阅的启动配置。每个新匹配事件启动一次，同一事件对同一订阅不重复触发。
+- **`in-session` 订阅**：默认模式，归属调用的会话本身，随该会话结束失效；匹配事件只计入该会话红点，`enable-notify: true` 时才投递通知。它不会因创建它的会话结束而触发任何新会话。
+- **会话**：Agent 在 Harness 中的一次工作上下文，可以是人直接启动的会话，也可以是 `new-session` 订阅 on event 启动的新会话。两种模式订阅的状态（红点、通知、已看）都按会话计，Harness 实例是运行这些会话的宿主。
 
 | 接入方式 | 范围 | 已确认行为 |
 | --- | --- | --- |
-| Harness 适配器（启动与插件） | Harness 实例与新会话创建 | 在持久订阅规则匹配新事件时，按 Agent 设定（`harness`、`workspace`、`args`）启动新 Session（传入事件概要 + 事件标识 + 规则处理指令）并返回会话标识；同时为实例内每个会话自动登记、代传会话标识，并在会话订阅通知到达时向当前会话注入消息 |
-| MCP 或 CLI | 单个会话 | 已启动的新会话或已有会话自己调用工具（如 `amg_open` 读取完整事件、`amg_subscribe` 管理会话订阅），没有插件注入 |
+| Runtime 与 Harness 扩展 | 新会话创建与会话内接入 | Runtime 按订阅快照的 `runtime`、`harness`、`workspace` 和 `instruction` 创建交互式 Session，回报真实会话引用和入口；Harness 扩展负责权威会话登记、代传会话标识、实时概要注入与结束上报。扩展绑定当前 Runtime、harness 和 workspace，网关拒绝覆盖绑定 |
+| MCP 或 CLI | 单个会话 | 已启动的新会话或已有会话自己调用工具（如 `amg_open` 读取完整事件、`amg_subscribe` 创建或管理订阅），没有插件注入；无绑定上下文时可显式给出 setup |
 
-沙盒里的 Harness 实例同样适用：镜像预装插件，实例随沙盒创建和销毁。AMG 只在匹配持久订阅规则时通过 Harness 适配器按 Agent 设定创建全新 Session，不恢复已结束的旧 Session，也不做通用任务调度器。OMP 是首个专用 Harness 适配器对象。
+沙盒里的 Harness 实例同样适用：镜像预装扩展，由 Runtime 托管实例生命周期。AMG 只在 `new-session` 订阅匹配事件时向指定 Runtime 交付创建请求，不直接运行 Harness，不恢复已结束的旧 Session。OMP 是本轮真实用户旅程的 Harness；其他接入的历史事实不作为本轮 Runtime 集成证据。
 
-会话标识的来源是待验证的前提：Harness 适配器在启动新 Session 或登记实例会话时可直接提供；仅用 MCP 时默认一个 MCP 连接对应一个会话，并允许显式传入会话标识；CLI 读取环境变量。需在 OMP、Claude Code、Codex 上核实 MCP 连接是否随 Agent 会话变化、CLI 能否拿到会话环境变量。核实前，这一前提不能视为成立。
+会话标识显式传递：HTTP 与 MCP 工具读取 `X-AMG-Session-ID`，CLI 使用 `--session` 或 `AMG_SESSION_ID`，与 MCP 传输层 session 分离。会话登记另用 `owner_id`（稳定归属）、`launch_settings`（可继承的 `runtime` / `harness` / `workspace` / `args`）与 `launch_bound`（标记插件绑定：插件登记为 true，通用 CLI 登记不设绑定）；`settings` 保留给 Agent 级 UI 设定，两者语义分离。与已登记绑定冲突的 `runtime` / `harness` / `workspace` / `args` 由网关显式拒绝，不静默丢弃。OMP 权威登记、托管启动、模型内 amg_open/amg_send 已实测；pi 扩展登记、模型内 amg_apps 与结束上报通过；Codex 从 thread.started 获取权威 ID，托管登记与结束上报通过。Codex queue/模型内工具、pi 托管注入及其余 Harness 未验证能力见 [能力记录](development/harness-capabilities.md)，不从启动能力推导注入支持。
+
+### Runtime 执行目标（已批准；2026-10-16 当轮验收通过，通用协议）
+
+`new-session-setup` 增加 `runtime`，指定由插件注册的 Runtime。每次新会话创建都必须确定 Runtime，本机执行同样适用。已绑定启动身份的会话可省略 `runtime`（沿用该会话的启动绑定），没有启动上下文的独立调用方必须在 setup 中显式给出已注册 Runtime；解析顺序是请求字段、创建会话的启动绑定与登记上下文，然后才是归属 Agent 设定的默认值。`runtime` 与 `harness`、`workspace`、`instruction` 一起进入订阅创建时的启动快照，后续注册或配置变更不能静默替换既有订阅的执行目标。
+
+Runtime 负责创建、托管和结束会话，并提供会话的展示与交互入口。`harness` 指定在 Runtime 内使用的 Agent 宿主，`workspace` 由选定 Runtime 按其执行环境解释。AMG 保存订阅、匹配事件、交付创建请求并关联启动结果，不执行 Harness 进程，也不提供本机 runner 兜底。
+
+插件通过现有 stdio JSON-RPC 声明 Runtime。网关后台持续探测 `runtime.status`；只有成功的在线报告更新最后心跳，失败保留最后成功时间并显示离线。创建使用 `runtime.create_session`，不确定结果通过只读 `runtime.request_status` 查询原请求。心跳、交付尝试、创建回执与 Harness 登记开始执行分别记录。Runtime 创建结果的取值是 `created`（含真实 `session_ref` 与合法 `entry`）、`rejected`（Runtime 明确拒绝）与 `unknown`；触发记录自身的取值是 `pending`（索引恢复时保留触发意图、不执行交付）、`launching`（已交付、结果未定）、`started`（Harness 已按 trigger 登记）、`failed`（发送前已知不可达或 Runtime 明确拒绝）与 `unknown`（写后丢失回执）。
+
+创建请求 ID 随触发稳定保存。Runtime 回报 `created` 必须提供真实 `session_ref` 和可校验的入口对象 `entry`（`kind` 为 `url` 时带非空 `url`，`kind` 为 `command` 时带非空 `command` 命令行参数数组）；创建回执与 Harness 登记是两个独立事实，Harness 按 trigger 登记后才另记 `started`。入口只需对本机用户真实可用，不要求直接连到会话所在主机：远端会话可以由 Runtime 返回本机客户端的命令（例如本机 Tern 窗口切换到该会话），而只读核对与清理由 Runtime 自己的引用按目标主机建立连接。发送前已知不可达或 Runtime 明确拒绝记 `failed`，发送后丢失回执记 `unknown`；只查询原请求，不自动重发创建，不退回网关 runner。旧 `new-session` 快照缺少 Runtime 时保留启用状态与历史，后续匹配给出可见失败，不自动改派任一具体 Runtime。
+
+Runtime 提供方是独立可选插件，互不依赖，Core 不依赖任一具体 Runtime。2026-10-15 批准的通用协议在 2026-10-16 当轮以 Herdr 作为临时适配执行目标，覆盖本机 OMP 与 `host-c1` / `box-c1`，并通过当轮验收；该结论不延续到新增提供方。新增 Tern Runtime Provider（`examples/plugins/tern_runtime`）正按同一通用协议实施，使用独立 Runtime ID（`tern-local` / `tern-host-c1` / `tern-box-c1`）以映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，因此不复用旧 ID，旧快照与历史保持原样。设备侧卸载仅使对应目标不可用，不等于卸载或删除插件。当轮环境基线位于 `.amg/logs/verify-amg/journey-preflight/runtime-environment-current.json`；Herdr 当轮实现与真实交互结果已于 2026-10-16 记录：本机 D、`host-c1` V6 与 `box-c1` V8 原生旅程通过自主首轮、返回入口交互、去重与取消，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/final-runtime-matrix.json`，不沿用旧 runner 的通过结论。Tern 的真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。
 
 ## 红点与通知
 
-AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生成模板概要本身不触发模型，只有会话订阅开启通知或匹配显式的持久订阅规则才唤醒已有会话或启动新 Session，且主动送入上下文的都只是概要与标识，完整原始事件按需通过 `amg_open` 读取。
+AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生成模板概要本身不触发模型，只有订阅开启通知或 `new-session` 订阅匹配事件才唤醒已有会话或启动新 Session，且主动送入上下文的都只是概要与标识，完整原始事件按需通过 `amg_open` 读取。
 
-### 持久订阅触发新 Session
+### new-session 订阅触发新 Session
 
-持久订阅规则显式配置为匹配事件时创建新会话。当新事件匹配启用中的持久订阅规则时：
+`mode: "new-session"` 的订阅在匹配事件时创建新会话。当新事件匹配启用中的 `new-session` 订阅时：
 
-- 默认每个新匹配事件触发创建一次新 Session；同一事件重送（或去重合并后）不会对同一持久订阅规则重复触发。
-- AMG 记录事件触发关联，调用对应 Harness 适配器按 Agent 设定（`harness`、`workspace`、`args`）启动新 Session，初始输入只传入**事件概要 + 事件标识 + 规则处理指令**，不直接注入完整原始事件。
-- 触发事件与新创建的 Session 建立关联，并在该新会话中计入对应应用的未看红点；建立关联或传入初始输入不算已看，新会话中的 Agent 调用 `amg_open` 读取完整事件后才标为已看。
-- 若 Harness 适配器不可用或启动失败，保留原始事件并记录失败状态与原因，不伪报成功，也不引入自动重试或复杂并发策略。
+- 默认每个新匹配事件触发创建一次新 Session；同一事件重送（或去重合并后）不会对同一订阅重复触发。取消订阅只停止未来动作，不终止已经启动的会话。
+- AMG 记录事件触发关联，向快照指定的 Runtime 交付创建请求。启动配置固定为创建订阅时解析的 `runtime`、`harness`、`workspace`、`instruction`，`args` 沿用已有配置；初始输入只传入**事件概要 + 事件标识 + 处理指令**，原事件按需读取。
+- Harness 权威登记后，触发事件与新 Session 建立关联，并在新会话中计入未看红点。建立关联或传入初始输入不算已看；新会话的 Agent 调用 `amg_open` 或清除红点时标已看。
+- `enable-notify` 只控制通知，不控制是否启动：`false`（默认）仍然启动新会话，只是不为该触发事件建立通知；`true` 会额外为触发事件在新会话中建立一条通知。已作为初始输入传入的触发事件不会被 Harness 再注入一次。
+- Runtime 不可达、快照无效或创建被明确拒绝时，保留原事件与可见失败；发出请求后回执丢失记结果未知，不伪报成功，也不自动重试创建。
 
 ### 会话内的静默红点与通知
 
 会话内的事件交付借用手机的两种机制，支持从 `amg_apps`（未看计数）→ `amg_app` / `amg_notifications`（模板概要列表）→ `amg_open`（字段与分页原始详情）逐级披露：
 
-- **红点（静默 Event）**是会话订阅的默认行为：订阅到的每条事件都计入对应应用的未看数，完整保留在应用事件列表中，不唤醒 Agent，也不会因未开启通知而丢失。
-- **通知**是会话订阅上可开启的行为：事件到达时携带模板概要与事件标识尝试唤醒已有会话中的 Agent。以后可以在订阅上增加其他行为，红点始终存在。
+- **红点（静默 Event）**是 `in-session` 订阅的默认行为：订阅到的每条事件都计入对应应用的未看数，完整保留在应用事件列表中，不唤醒 Agent，也不会因未开启通知而丢失。
+- **通知**是订阅上可开启的行为（`enable-notify`）：事件到达时携带模板概要与事件标识尝试唤醒已有会话中的 Agent。以后可以在订阅上增加其他行为，红点始终存在。
 
-会话通知被触发时，以下动作同时发生，彼此独立，不是互相替代的分支：
+会话通知触发时，持久展示与实时概要输入分别处理：
 
 - 事件进入该会话的通知列表；
-- 会话所在实例装有插件时，插件向当前会话追加消息或系统提醒，时机由插件按 Harness 能力决定，例如在本轮结束时注入；
+- 会话扩展正在监听时，尝试向当前会话注入模板概要和事件标识；忙时使用宿主串行 follow-up 队列，已被宿主接受的输入不会因清除或合并而撤回；
 - 会话有等待中的 `amg_wait` 调用时，该调用返回这条通知。
 
-两者都不存在时，通知只留在列表里，Agent 下次查看时才看到，不恢复已结束的旧会话。被推送、被 `amg_wait` 返回或作为新会话初始输入传入，都不算看过，红点保留。
+没有监听或断线期间错过的实时通知不补投；重新监听、查询通知或历史、重建索引均不重新注入。通知展示和保留期内事件仍可主动查询。宿主接受、失败与结果未知据实际回执区分，网络写入成功不等于宿主接受。注入、wait 返回或新会话初始输入不算已看；已看及通知接受均不表示业务完成。
 
 ## Agent 工具
 
 | 工具 | 对应手机行为 | 返回或作用 | 改变的状态 |
 | --- | --- | --- | --- |
 | `amg_apps` | 看桌面 | 各应用的未看数 | 无 |
-| `amg_app` | 打开一个应用 | 该应用的事件概要列表，包含没开通知的事件，未看的标出 | 无 |
+| `amg_app` | 打开一个应用 | 默认 `scope: received` 查看当前会话收到的概要；显式 `retained` 按 App 授权范围分页补取保留历史 | 无 |
 | `amg_open` | 点开一条事件 | 字段与分页的原始事件 | 事件标为已看，红点减一，它的通知一并消失 |
 | `amg_notifications` | 下拉通知中心 | 当前通知的概要列表 | 无 |
-| `amg_clear` | 清除 | 按条或全部清除通知；按应用或全部清除红点 | 只清除指定的一种：清除通知不影响红点 |
+| `amg_clear` | 清除 | 按事件、应用或全部清除通知或红点 | 清通知不标已看；清红点将对应授权范围的事件标已看 |
 | `amg_wait` | 亮屏 | 有界等待下一条通知，返回通知概要和事件标识 | 无 |
-| `amg_subscribe` / `amg_unsubscribe` | 通知设置 | 管理当前会话的订阅：应用、可订阅字段条件、是否开启通知 | 会话订阅 |
-| `amg_send` | 内置 Agent 消息应用 | 发直达消息或频道消息 | 无 |
+| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（默认 `in-session`，或 `new-session`）、`filters`、`enable-notify`；`new-session-setup` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
+| `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
+| `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
+| `amg_send` | 发送消息 | 默认发 Agent 直达或频道消息；指定 `app`、`target` 和内容时由 App 构造事件 | 写入事件，由普通订阅决定接收 |
+| `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
+| `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
-CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。持久订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件；持久订阅规则以只读列表在管理界面 Pad 中展示，Agent 设定仅在 Agent 级订阅者显示，两者都不由会话内的 `amg_subscribe` 修改，规则配置管理细节待设计。
+CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示，Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `new-session-setup`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
 
 ## 通知概要
 
 通知和应用内的事件列表使用同一种概要：标题加正文，由应用的模板生成，不调用模型。
 
 - 标题可选，缺省时使用应用名。
-- 标题与正文超出长度上限时由 AMG 截断，插件不必自己处理。原型使用标题 40 字、正文 120 字，最终上限未定。
+- 标题与正文超出长度上限时由 AMG 截断，插件不必自己处理。实现上限为标题 40、正文 120 个 Unicode 字符（常量 `plugin.MaxTitleRunes` / `MaxBodyRunes`），对所有订阅者与通知通道一致。
 - 完整内容通过 `amg_open` 获取。
 
 同一应用里，合并键相同的新通知替换旧通知。旧事件仍在应用的事件列表和历史中，红点不受替换影响。这样 Agent 回来时看到的是最新的 CI 结果，而不是已经过时的失败。
 
 ## 订阅与交付契约
 
-- **持久订阅规则**独立于单次 Session，包含由人配置、修改与启停的规则条件（应用、字段条件、处理指令）与 Agent 设定（`harness`、`workspace`、`args`）；单个 Session 结束不会取消或停用持久订阅规则，规则启停仅控制未来到达的事件是否触发新 Session。
-- **会话订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束，会话结束如何判定尚未确定，候选方案是 Harness 显式结束或长时间无活动。
+- **统一订阅记录**：两种模式共用 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at` 与既有 `channel` / `behaviors`（仅 `in-session`）；空字段在输出中省略。`enable-notify` 只决定通知，不决定是否启动新会话。非法组合被拒绝：`new-session` 带 `channel` / `behaviors`、`in-session` 带 `new-session-setup`、或在 setup 中给 `args`（`args` 由归属的 Agent 设定继承，不作为模型输入）。
+- **`new-session` 订阅**归属稳定 `owner_id`，而不是某次会话行：创建它的会话结束后订阅继续生效。启动配置是订阅创建时的快照，之后修改 Agent 设定不会隐式重写它。停用或取消只影响未来到达的事件是否触发新 Session，不终止已经启动的会话。
+- **`in-session` 订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束；实现只把 Harness 显式结束（`POST /api/v1/sessions/{id}/end`）置为 `ended` 且不可恢复，`idle` 与无活动阈值尚未实现。
 - 每个会话默认订阅发给自己的直达消息。
-- 会话订阅由会话用 `amg_subscribe` 注册和调整，管理界面对会话订阅只读展示；持久订阅规则在 Pad 内以只读列表展示（复用会话订阅原有的规则列表逻辑），本轮配置管理细节待设计，管理界面不提供规则编辑入口。
-- 多个接收者（多个会话或持久订阅规则）匹配同一事件时各自独立处理：各会话独立维护红点与通知状态，各命中的启用持久订阅规则按对应 Agent 设定独立触发一次新 Session，不采用竞争消费。
+- 订阅由会话用 `amg_subscribe` 创建和调整（`new-session` 需要稳定身份），`amg_subscriptions` 发现、`amg_unsubscribe` 取消，管理界面对所有订阅只读展示（复用原会话订阅的规则列表逻辑），配置经 JSON 配置文件与 CLI 写入，管理界面不提供编辑入口。
+- 多个接收者（多个会话或 `new-session` 订阅）匹配同一事件时各自独立处理：各会话独立维护红点与通知状态，各命中的启用 `new-session` 订阅按各自快照独立触发一次新 Session，不采用竞争消费。
 - 同一应用按网关接收顺序交付，不承诺跨应用全局顺序。
-- 默认只交付订阅或启用规则建立之后的事件。更早的事件通过历史查询获取，不计入红点，也不补触发新 Session。
-- 交付、通知、注入或按 Agent 设定启动新 Session 并传入初始输入，都不证明 Agent 已看、已开始处理或已完成任务。“已看”只表示会话中的 Agent 调用过 `amg_open`。
-- **人作为接收者的集中提问（Ask User Question，待设计）**：多个沙盒或后台 Session 经 Mac App 或 IM 向人发起提问时，Question 是需回答的结构化 Event（概念状态含未回答、已回答、返回失败，待设计），绑定持久问题标识与原提问 Session 标识，按“问题概要 → 选项与详情”渐进披露；人回答后只回传给原提问 Session 并由对应 Harness 适配器继续（不混入持久订阅启动规则），若原 Session 已结束或不可达则记录返回失败，不伪报成功，也不自动转为启动新 Session。普通 Event 通知不等于已实现 Question 闭环，Mac App 回答入口与 IM 双向适配待验证，本轮原型未覆盖集中问答。
+- 默认只交付订阅建立（或配置启用）之后的事件。更早的事件通过历史查询获取，不计入红点，也不补触发新 Session。
+- 交付、通知、注入及 Runtime 创建回执不证明 Agent 已看或业务完成。已看表示该 Session 已确认事件不再需要关注，由 `amg_open` 或清红点产生；业务请求、进度与完成由显式载荷及 Factory/Runtime 解释。
+- **人作为接收者的集中提问（Ask User Question，待设计）**：多个沙盒或后台 Session 经 Mac App 或 IM 向人发起提问时，Question 是需回答的结构化 Event（概念状态含未回答、已回答、返回失败，待设计），绑定持久问题标识与原提问 Session 标识，按“问题概要 → 选项与详情”渐进披露；人回答后只回传给原提问 Session 并由对应 Harness 适配器继续（不混入 `new-session` 订阅启动规则），若原 Session 已结束或不可达则记录返回失败，不伪报成功，也不自动转为启动新 Session。普通 Event 通知不等于已实现 Question 闭环，Mac App 回答入口与 IM 双向适配待验证，本轮原型未覆盖集中问答。
 
-过滤支持嵌套字段的 `eq` 和 `in`，多个条件全部满足。匹配严格区分类型，字段缺失不匹配。可用字段由应用声明，过滤表达式的路径语法与序列化结构尚未确定。
+过滤支持嵌套字段的 `eq` 和 `in`，多个条件全部满足，在订阅与工具参数中即为 `filters`（`[{path, op, value}]`，空数组表示该应用全部事件）。匹配严格区分类型：JSON 数值按数值比较（不受字面表示影响），字段缺失不匹配且与 JSON `null` 不同（`null` 只匹配 `null`）。路径为作用于完整 Event JSON 的点分路径（如 `data.check_run.conclusion`），可用字段由应用的 JSON Schema 声明，未知字段与错误类型在入口拒绝。工具 schema 按 `app` 判别分支给出字段与取值枚举；工作区自定义取值保持自由输入，分支限制仍由网关严格校验。
 
 ## 应用
 
@@ -95,9 +115,29 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 | --- | --- | --- |
 | 内置 | Agent 消息 | 直达消息发给指定会话；频道无需创建，订阅即可收到，发送方是会话自述的身份 |
 | 内置 | Webhook | 通用入口收到的、没有被任何插件识别的请求 |
+| 内置 | Inbox | App 维护命名资源、稳定地址、关闭状态与 token；接收仍为普通 `in-session` 订阅 |
 | 三方 | GitHub、Linear 等插件 | 定义解析规则、可订阅字段、通知模板与合并键 |
 
 定时任务以后可以作为内置应用加入，首版不做，多数 Agent 已在内部实现。
+
+### Inbox 契约（已批准，2026-10-16 已验收）
+
+Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者或 Core 绑定表。本轮按以下已批准契约实施，并已于 2026-10-16 完成实现并通过验收（专用 Inbox transport 40/40，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/inbox-transports/report.json`），真实验收结果与实现状态仍分开记录：
+
+- Inbox 应用提供独立创建工具。Agent 可以在创建时提供 `name`，用于展示和发现。创建结果向创建者下发该 Inbox 的订阅 token，不额外要求外部管理审批，也不自动建立订阅。
+- 其他 Agent 调用 AMG 的发现能力时，能够查询已申请的 Inbox，并取得名称、稳定标识和投递所需信息。发现不以预先知道 Inbox 标识、已订阅或已收到消息为前提，发现结果不包含 token。
+- Agent 可根据发现结果向选定 Inbox 主动投递，申请方也可以自行公布投递信息。投递须能区分不同 Inbox 实例，不只定位到内置应用。独立程序投递不要求活跃的发送方模型会话。
+- 接收统一调用 `amg_subscribe`，指定 Inbox 应用和实例过滤条件。本轮只考虑 `in-session`，复用现有过滤、通知和订阅生命周期，不增加 Inbox 订阅者类型、独立绑定体系或默认的单接收者限制。
+- 所有接收 Session 均须在订阅请求中证明持有该 Inbox 的有效 token，包括创建者。token 通过标准请求鉴权通道提供，不作为 `amg_subscribe` 或其他业务工具的参数。创建者可直接使用创建结果中的 token，不需要额外审批或授权交换。
+- 非创建者必须从创建者或其他外部渠道取得 token，不能通过 AMG 工具领取、查询或补发。除创建时下发外，Agent 工具不返回 token；人在管理界面可以查看。Inbox 名称、标识、`owner_id`、harness 和 workspace 均不能代替 token 授权。
+- Inbox 的注册、生命周期和实例权限由 Inbox 应用维护。地址和已保存消息独立于接收 Session。协调者开新 Session 后，携带从外部取得的同一 Inbox token，通过 `amg_subscribe` 重新接收，无需重新创建 Inbox 或修改发送地址。
+- 新会话重新订阅不恢复旧会话的执行上下文，不迁移其他订阅，不清空历史、不自动标记已读或业务处理完成。保存期内遗漏的消息仍须能按游标补取；历史查询与详情读取同样不得绕过 Inbox 权限。
+
+创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token}`；名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session` 与 `data.inbox_id` 的 eq 条件，App 验证 token 后写入规范化 channel；调用方不能伪造内部授权范围。发送沿用 `amg_send` 的 App 目标或独立程序 `POST /api/v1/events`，重试用实例范围内的原有 `dedup_key`。
+
+HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。管理者凭私有目录内 0600 的 `management.key`，通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；Session、同源或收件 token 不能替代管理凭据。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
+
+`amg_app {app_id: "inbox", scope: "retained"}` 及 HTTP `scope=retained` 查询只覆盖本次授权资源，按事件索引升序分页。游标绑定 App、channel 和位置，越权或跨资源游标被拒绝；超过保留范围明确返回历史缺口。查询不产生历史红点或实时输入，新 Session 重订阅也不回放旧通知。Core 使用通用 App 权限与历史能力，不维护 Inbox 专有历史表。
 
 ## 平台接入契约
 
@@ -107,24 +147,26 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 此路径不要求 secret，不验证平台签名，来源标为未验证。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
-OAuth 本机回调和 Webhook 公网入口是独立链路。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
+OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 
 ## 管理界面
 
-2026-10-13，项目发起者授权统一订阅交互与三字段 Agent 设定（仅 Agent 级订阅者显示），原型使用演示数据，正在同步走查，真实链路待验证。管理界面面向人提供三页结构：**订阅规则在 Pad 内以只读列表展示（应用范围、事件类型、红点或通知），仅 Agent 级订阅者另显示 Agent 设定入口，人不对规则做编辑**，但对运行会话的订阅、红点和通知保持只读，人点开事件或查看 Pad 不会改变 Agent 的已看状态。规则配置管理细节待设计，本轮不提供编辑面板、触发记录面板或模拟按钮 UI。原型中的旅程步骤以演示数据展示 Agent 调用工具及 Harness 适配器按 Agent 设定启动新 Session 的效果，不代表真实适配器调用已实现。
+2026-10-13 授权统一订阅交互与三字段 Agent 设定（仅 Agent 级订阅者显示）；2026-10-14 授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式）。生产三页界面已实现并由网关内置静态服务提供（`web/`），[界面原型](prototype/app.html)保留为演示数据。管理界面面向人提供三页结构：**订阅在 Pad 内以只读列表展示（应用范围、事件类型、红点或通知），仅 Agent 级订阅者另显示 Agent 设定入口，人不对订阅做编辑**；运行会话的订阅、红点和通知对人也保持只读，人点开事件或查看 Pad 不会改变 Agent 的已看状态。订阅由 Agent 工具创建，持久配置由 JSON 配置文件与 CLI 维护，界面不提供编辑面板、触发记录面板或模拟按钮 UI。原型中的旅程步骤以演示数据展示 Agent 调用工具及 **Runtime 插件**按订阅快照创建新 Session 的效果。
 
 | 页面 | 内容 |
 | --- | --- |
-| 订阅 | 左侧统一列出订阅者（界面不区分会话或 Agent 分栏），头像右上角显示未看数角标；右侧统一通过 Pad 查看该订阅者订阅到的事件（应用桌面、应用红点、顶部通知中心、新通知横幅，进入应用查看事件概要与详情）；每个订阅者的 Pad 都提供“订阅规则”，以只读列表展示规则（应用范围、事件类型、红点或通知），复用会话订阅原有的规则列表逻辑；仅 Agent 级订阅者的 Pad 在“订阅规则”左侧显示“Agent 设定”，含 `harness`、`workspace`、`args` 三个字段（展示名称沿用订阅者标题，不设独立名称或就绪状态控件），Session 级订阅者不显示该入口 |
-| 来源 | 内置应用、插件目录与已安装的三方应用分组展示，列表与订阅页采用一致布局；详情展示接入信息、事件类型、概要模板、合并规则及订阅情况，会话订阅列表只读 |
-| 接入引导 | 说明 Agent 级订阅者的 Agent 设定与持久订阅触发新 Session、Harness 实例装适配器插件，以及单个会话通过 MCP/CLI 接入的使用路径 |
+| 订阅 | 左侧统一列出订阅者（界面不区分会话或 Agent 分栏），头像右上角显示未看数角标；右侧统一通过 Pad 查看该订阅者订阅到的事件（应用桌面、应用红点、顶部通知中心、新通知横幅，进入应用查看事件概要与详情）；每个订阅者的 Pad 都提供“订阅规则”，以只读列表展示该订阅者的统一订阅（应用范围、事件类型、红点或通知），复用会话订阅原有的规则列表逻辑，数据取自 `GET /api/v1/subscribers/{id}/rules` 返回的 `{subscriptions:[...]}`（该路由是现有 UI 读路径，不是第二份可编辑契约）；仅 Agent 级订阅者的 Pad 在“订阅规则”左侧显示“Agent 设定”，含 `runtime`、`harness`、`workspace`、`args` 四个字段（展示名称沿用订阅者标题，不设独立名称或就绪状态控件），Session 级订阅者不显示该入口 |
+| 来源 | 内置应用、插件目录与已安装的三方应用分组展示，以及只读的 Runtime 目录（Agent 设定 Runtime 选项的来源）；列表与订阅页采用一致布局；详情展示接入信息、事件类型、概要模板、合并规则及订阅情况，会话订阅列表只读 |
+| 接入引导 | 说明统一订阅的两种模式（`in-session` / `new-session`）与 Agent 设定、Harness 实例装适配器插件，以及单个会话通过 MCP/CLI 接入的使用路径 |
 
 通知横幅、通知中心卡片与应用内事件行统一采用左应用图标、中间标题与正文、右侧时间的布局。应用内未看事件用图标角标提示。事件详情在 Pad 内直接打开，可查看通知概要、结构化字段、原始载荷及触发关联。界面的文本省略只影响展示，完整内容仍可通过详情获取；原型中的长度、视窗和样例标识不规定正式线协议。
 
-会话订阅、红点和通知只能由 Agent 通过工具改变，界面不提供修改入口；订阅规则对所有订阅者在 Pad 内只读展示，仅 Agent 级订阅者的 Pad 提供 Agent 设定（`harness`、`workspace`、`args`）入口，Session 级订阅者不显示该入口，规则配置管理细节待设计。修改 Agent 设定只更新该订阅者的执行参数，不改动已运行 Session 的启动事实、会话订阅或事件状态。界面不提供一般聊天或人工发布普通事件的入口；目标场景中的集中问答（Ask User Question）是针对挂起提问的专门回答回传能力，不等于自由聊天，其 UI 与接口待后续设计。插件安装、账户连接与来源范围属于接入配置，不修改运行会话订阅；原型只演示现有三页入口与本地状态变化，后端管理接口与真实 Harness 启动尚未实现。插件 API、查询分页和显示偏好的保存方式待实施设计确定。
+订阅、红点和通知只能由 Agent 通过工具改变，界面不提供修改入口；统一订阅对所有订阅者在 Pad 内只读展示，仅 Agent 级订阅者的 Pad 提供 Agent 设定（`runtime`、`harness`、`workspace`、`args`）入口，Session 级订阅者不显示该入口。修改 Agent 设定只更新该订阅者之后新建 Session 的默认执行参数，不改动已创建订阅的启动快照、已运行 Session 的启动事实或事件状态。界面不提供一般聊天或人工发布普通事件的入口；目标场景中的集中问答（Ask User Question）是针对挂起提问的专门回答回传能力，不等于自由聊天，其 UI 与接口尚未实现。插件安装、账户连接与来源范围属于接入配置，不修改运行会话订阅；后端管理接口与 Harness 启动链路已实现（OMP 已实测登记、启动与 `amg_open`；统一订阅协议的端到端证据已于 2026-10-16 补齐并通过验收），账户连接因 OAuth 未实现而不可用；查询分页与显示偏好的保存方式待实施设计确定。
 
-插件扩展与专业平台规则发现能力在 [M4](Roadmap.md#m4插件体系设计与扩展验证) 定稿：按能力声明 App、事件源、事件/字段目录、参数化订阅模板、概要、下游行为与 Harness 适配。Agent 可发现平台事件与字段、生成并校验订阅规则后接入现有监听；过滤仍采用既有 `eq` / `in` 语义，不新增平行规则语言。新增行为须显式启用并声明触发点，执行结果不等于已看或业务完成。M4 定义传输协议与配置 Schema 后再提供可调用接口，当前不指定工具名或 HTTP 路径。
+插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格 eq/in 校验。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
 
-接口定稿后增加 `contracts/openapi.yaml` 作为 HTTP 唯一定义。事件或长连接协议使用独立消息 Schema，MCP 与 CLI 的使用说明引用同一套语义，避免复制字段定义。
+管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭另需独立管理鉴权，不以本机来源代替。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
+
+字段与接口的权威定义就是实现本身：Go 类型（`internal/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
 
 相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[界面原型](prototype/app.html)。

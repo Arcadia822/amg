@@ -2,11 +2,16 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
@@ -24,9 +29,11 @@ const (
 	modeRecovery
 )
 
-type launchTask struct {
+// runtimeTask carries one resolved new-session launch: the trigger row already
+// recording the delivery, and the creation request a Runtime is asked to fulfil.
+type runtimeTask struct {
 	trigger model.Trigger
-	req     model.LaunchRequest
+	req     model.RuntimeCreateRequest
 }
 
 type notifyTask struct {
@@ -127,7 +134,7 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			return txErr
 		}
 
-		notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
+		notifyTasks, dispatchTasks, runtimeTasks, err := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
 		if err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, err)
@@ -137,20 +144,19 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 		}
 
 		if mode == modeRecovery {
-			// Completing an admission only restores local state; notifications are
-			// replayed to in-memory waiters but no external behavior is executed.
-			for _, task := range notifyTasks {
-				s.notifyWaiters(task.sessionID, &task.notification)
-			}
+			// Completing an admission restores local state only: no external side
+			// effect is re-run. Recovery must not wake in-memory waiters either, because
+			// a live amg_wait long-poll would inject the recovered notification into a
+			// running session; and it must not launch or dispatch anything. The
+			// notification rows stay visible through the query paths.
 			continue
 		}
 
 		for _, task := range notifyTasks {
 			s.notifyWaiters(task.sessionID, &task.notification)
-			s.notifyHarness(ctx, task)
 		}
 		s.runBehaviors(ctx, dispatchTasks)
-		s.launchTriggers(launchTasks)
+		s.deliverRuntimeRequests(runtimeTasks)
 	}
 
 	return nil
@@ -168,31 +174,58 @@ func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
 	return tx.Commit()
 }
 
-// launchTriggers starts each pending launch independently. A failure in one
-// launch never blocks the others, and each trigger row is resolved to
-// started/failed exactly once.
-func (s *Service) launchTriggers(tasks []launchTask) {
-	if s.launcher == nil {
+// deliverRuntimeRequests delivers each pending creation request independently. A
+// failure in one never blocks the others, each trigger row records exactly one
+// outcome, and nothing is retried: an unavailable Runtime is a recorded failure,
+// never a reason to start a session locally.
+//
+// A transport outcome the runtime never answered is deliberately not a failure. The
+// request may have been accepted before the answer was lost, so the trigger stays
+// resolving and is later settled by querying the original request id - never by
+// sending a second creation request.
+func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
+	if len(tasks) == 0 {
 		return
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	directory := s.runtimes
+	if directory == nil {
+		// A gateway without a runtime directory can never resolve a target, so the
+		// rows are resolved explicitly instead of being left silently pending.
+		s.mu.Unlock()
+		for _, t := range tasks {
+			s.recordLaunchFailure(t.trigger.ID, "this gateway has no runtime directory")
+		}
+		return
+	}
+	s.mu.Unlock()
+
 	for _, task := range tasks {
-		s.launchWG.Add(1)
-		go func(t launchTask) {
-			defer s.launchWG.Done()
+		s.deliveryWG.Add(1)
+		go func(t runtimeTask) {
+			defer s.deliveryWG.Done()
 
-			res, launchErr := s.launcher.Launch(s.ctx, t.req)
-
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.closed {
-				// Shutting down: leave the row for next-start reconciliation.
+			result, err := directory.CreateRuntimeSession(s.ctx, t.req)
+			if err != nil {
+				var delivery model.RuntimeDeliveryError
+				if errors.As(err, &delivery) && delivery.Dispatched {
+					// The request reached the runtime but its answer did not come
+					// back. Whether a session exists is unknown, and only the
+					// original request id may be asked.
+					s.recordLaunchUnknown(t.trigger.ID, fmt.Sprintf("%s（%v）", unknownLaunchOutcome, err))
+					return
+				}
+				s.recordLaunchFailure(t.trigger.ID, err.Error())
 				return
 			}
-			if launchErr != nil {
-				_, _ = s.db.Exec(`UPDATE triggers SET status = 'failed', error = ? WHERE id = ? AND status = 'launching'`, launchErr.Error(), t.trigger.ID)
-				return
-			}
-			_, _ = s.db.Exec(`UPDATE triggers SET status = 'started', session_id = ? WHERE id = ? AND status = 'launching'`, res.SessionID, t.trigger.ID)
+			// A creation receipt records the Runtime's own session and entry. It is
+			// deliberately not 'started': only a Harness registration against this
+			// trigger id establishes the authoritative AMG Session ID.
+			s.recordLaunchOutcome(t.trigger.ID, result)
 		}(task)
 	}
 }
@@ -235,39 +268,14 @@ func (s *Service) runBehaviors(ctx context.Context, tasks []dispatchTask) {
 	}
 }
 
-// notifyHarness injects a notification into the subscriber's Harness instance.
-// An injection failure is recorded as a harness_notify behavior result so it is
-// visible, while introducing no broader telemetry.
-func (s *Service) notifyHarness(ctx context.Context, task notifyTask) {
-	if s.launcher == nil {
-		return
-	}
-	derr := s.launcher.Notify(ctx, task.sessionID, task.notification)
-	if derr == nil {
-		return
-	}
-	res := BehaviorResult{
-		ID:             generateID("bres"),
-		EventID:        task.notification.EventID,
-		SubscriberID:   task.sessionID,
-		SubscriptionID: task.subscriptionID,
-		BehaviorID:     BehaviorIDHarnessNotify,
-		Point:          "notification",
-		Status:         BehaviorAccepted,
-		CreatedAt:      time.Now().UTC(),
-	}
-	if err := s.insertBehaviorResult(ctx, res); err != nil {
-		return
-	}
-	_ = s.finishBehaviorResult(ctx, res.ID, behaviorStatus(derr), errorText(derr))
-}
-
+// behaviorStatus maps a downstream catalog dispatch outcome to the result
+// vocabulary. Core cannot interpret plugin error kinds, so any error is failed,
+// which keeps plugins free of any core import. Mid-session notification delivery is
+// the Harness extension's own amg_wait path, not a gateway-side injection, so no
+// capability gap is reported here.
 func behaviorStatus(err error) string {
 	if err == nil {
 		return BehaviorSucceeded
-	}
-	if errors.Is(err, ErrBehaviorUnreachable) {
-		return BehaviorUnavailable
 	}
 	return BehaviorFailed
 }
@@ -304,6 +312,54 @@ func (s *Service) finishBehaviorResult(ctx context.Context, id, status, errMsg s
 	return err
 }
 
+const behaviorResultColumns = `id, event_id, subscriber_id, subscription_id, behavior_id, point, status, error, created_at, completed_at`
+
+// scanBehaviorResults materializes behavior result rows. Callers must have
+// finished with any other statement on the same connection first.
+func scanBehaviorResults(rows *sql.Rows) ([]BehaviorResult, error) {
+	defer rows.Close()
+
+	var result []BehaviorResult
+	for rows.Next() {
+		var r BehaviorResult
+		var subID, errStr sql.NullString
+		var completed sql.NullTime
+		if err := rows.Scan(&r.ID, &r.EventID, &r.SubscriberID, &subID, &r.BehaviorID, &r.Point, &r.Status, &errStr, &r.CreatedAt, &completed); err != nil {
+			return nil, fmt.Errorf("failed to scan behavior result: %w", err)
+		}
+		if subID.Valid {
+			r.SubscriptionID = subID.String
+		}
+		if errStr.Valid {
+			r.Error = errStr.String
+		}
+		if completed.Valid {
+			t := completed.Time
+			r.CompletedAt = &t
+		}
+		result = append(result, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("behavior result rows error: %w", err)
+	}
+	return result, nil
+}
+
+// behaviorResultsForEvent reads the behavior outcomes recorded for one event and
+// one subscriber. The caller must hold s.mu.
+func (s *Service) behaviorResultsForEvent(ctx context.Context, subscriberID, eventID string) ([]BehaviorResult, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+behaviorResultColumns+`
+		FROM behavior_results
+		WHERE subscriber_id = ? AND event_id = ?
+		ORDER BY created_at ASC
+	`, subscriberID, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query behavior results for event: %w", err)
+	}
+	return scanBehaviorResults(rows)
+}
+
 // BehaviorResults returns recorded downstream behavior outcomes for a subscriber.
 func (s *Service) BehaviorResults(ctx context.Context, subscriberID string) ([]BehaviorResult, error) {
 	s.mu.Lock()
@@ -324,41 +380,13 @@ func (s *Service) BehaviorResults(ctx context.Context, subscriberID string) ([]B
 	if err != nil {
 		return nil, fmt.Errorf("failed to query behavior results: %w", err)
 	}
-
-	var result []BehaviorResult
-	for rows.Next() {
-		var r BehaviorResult
-		var subID, errStr sql.NullString
-		var completed sql.NullTime
-		if err := rows.Scan(&r.ID, &r.EventID, &r.SubscriberID, &subID, &r.BehaviorID, &r.Point, &r.Status, &errStr, &r.CreatedAt, &completed); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("failed to scan behavior result: %w", err)
-		}
-		if subID.Valid {
-			r.SubscriptionID = subID.String
-		}
-		if errStr.Valid {
-			r.Error = errStr.String
-		}
-		if completed.Valid {
-			t := completed.Time
-			r.CompletedAt = &t
-		}
-		result = append(result, r)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, fmt.Errorf("behavior result rows error: %w", err)
-	}
-	rows.Close()
-
-	return result, nil
+	return scanBehaviorResults(rows)
 }
 
 // dispatchAndIndexTx writes an event index, all per-subscriber state, trigger
 // records, and the advanced checkpoint inside one transaction, so a failure can
 // never leave a half-distributed event or an advanced cursor.
-func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint64, event model.Event, cutoff time.Time, mode indexMode) ([]notifyTask, []dispatchTask, []launchTask, error) {
+func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint64, event model.Event, cutoff time.Time, mode indexMode) ([]notifyTask, []dispatchTask, []runtimeTask, error) {
 	if event.DedupKey != "" {
 		_, err := tx.ExecContext(ctx, `
 			DELETE FROM event_states WHERE event_id IN (SELECT id FROM events WHERE app_id = ? AND dedup_key = ? AND received_at < ?);
@@ -444,11 +472,23 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	for _, sess := range sessions {
 		isDirect := event.AppID == "agent_message" && targetSession != "" && targetSession == sess.id
 
+		// Match the subscription revision that was in effect when the event was
+		// received, so an older event is always matched against the configuration
+		// that actually applied at that moment.
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT id, channel, conditions_json, notify, behaviors_json
-			FROM subscriptions
-			WHERE session_id = ? AND (app_id = ? OR app_id = '') AND created_at <= ?
-		`, sess.id, event.AppID, event.ReceivedAt)
+			SELECT s.id, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json
+			FROM subscriptions s
+			JOIN subscription_revisions rv ON rv.subscription_id = s.id
+			WHERE s.mode = ?
+			  AND s.owner_id = ?
+			  AND (rv.app_id = ? OR rv.app_id = '')
+			  AND rv.enabled = 1
+			  AND rv.effective_at <= ?
+			  AND rv.revision = (
+			      SELECT MAX(r2.revision) FROM subscription_revisions r2
+			      WHERE r2.subscription_id = s.id AND r2.effective_at <= ?
+			  )
+		`, model.SubscriptionModeInSession, sess.id, event.AppID, event.ReceivedAt, event.ReceivedAt)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to query subscriptions for %s: %w", sess.id, err)
 		}
@@ -518,8 +558,8 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				notifyInt = 1
 			}
 			_, err = tx.ExecContext(ctx, `
-				INSERT INTO event_states (subscriber_id, event_id, seen, badge_cleared, notification_cleared, notification_replaced, notify)
-				VALUES (?, ?, 0, 0, 0, 0, ?)
+				INSERT INTO event_states (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+				VALUES (?, ?, 0, 0, 0, ?)
 				ON CONFLICT(subscriber_id, event_id) DO UPDATE SET notify = max(notify, excluded.notify)
 			`, sess.id, event.ID, notifyInt)
 			if err != nil {
@@ -527,48 +567,17 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			}
 
 			if notify {
-				if event.MergeKey != "" {
-					var oldEventID string
-					errMerge := tx.QueryRowContext(ctx, `
-						SELECT event_id FROM notifications WHERE subscriber_id = ? AND app_id = ? AND merge_key = ?
-					`, sess.id, event.AppID, event.MergeKey).Scan(&oldEventID)
-					if errMerge == nil && oldEventID != "" {
-						_, err = tx.ExecContext(ctx, `
-							UPDATE event_states SET notification_replaced = 1 WHERE subscriber_id = ? AND event_id = ?
-						`, sess.id, oldEventID)
-						if err != nil {
-							return nil, nil, nil, fmt.Errorf("failed to update old notification state: %w", err)
-						}
-						_, err = tx.ExecContext(ctx, `
-							DELETE FROM notifications WHERE subscriber_id = ? AND app_id = ? AND merge_key = ?
-						`, sess.id, event.AppID, event.MergeKey)
-						if err != nil {
-							return nil, nil, nil, fmt.Errorf("failed to delete replaced notification: %w", err)
-						}
-					}
-				}
-
-				notifID := generateID("notif")
-				_, err = tx.ExecContext(ctx, `
-					INSERT INTO notifications (id, subscriber_id, event_id, app_id, summary_json, received_at, merge_key)
-					VALUES (?, ?, ?, ?, ?, ?, ?)
-				`, notifID, sess.id, event.ID, event.AppID, string(summaryBytes), event.ReceivedAt, event.MergeKey)
+				// One writer for notifications keeps live matching and the trigger link
+				// of a launched session on identical merge and retention semantics.
+				notif, err := insertNotificationTx(ctx, tx, sess.id, event.ID, event.AppID, string(summaryBytes), event.ReceivedAt, event.MergeKey)
 				if err != nil {
-					return nil, nil, nil, fmt.Errorf("failed to insert notification: %w", err)
+					return nil, nil, nil, err
 				}
-
-				notif := &model.Notification{
-					ID:         notifID,
-					EventID:    event.ID,
-					AppID:      event.AppID,
-					Summary:    event.Summary,
-					ReceivedAt: event.ReceivedAt,
-				}
-				notifForSession = notif
+				notifForSession = &notif
 				notifyTasks = append(notifyTasks, notifyTask{
 					sessionID:      sess.id,
 					subscriptionID: notifySubscriptionID,
-					notification:   *notif,
+					notification:   notif,
 				})
 			}
 
@@ -598,128 +607,229 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
-	type ruleRow struct {
+	type newSessionRow struct {
 		id          string
-		agentID     string
-		conditions  []model.Condition
+		ownerID     string
+		filters     []model.Condition
 		instruction string
+		notify      bool
+		setup       model.NewSessionSetup
 	}
-	// Match the rule revision that was in effect when the event was received, so
-	// a later condition edit never retroactively applies to older events.
-	rRows, err := tx.QueryContext(ctx, `
-		SELECT rv.rule_id, rv.agent_id, rv.conditions_json, rv.instruction
-		FROM rule_revisions rv
-		JOIN persistent_rules r ON r.id = rv.rule_id
-		WHERE rv.app_id = ?
+	// Match the subscription revision that was in effect when the event was
+	// received, so a later filter, instruction or launch-setup change never applies
+	// retroactively to an older event. The launch configuration is read from that
+	// revision, never from the owner's current Agent settings.
+	nRows, err := tx.QueryContext(ctx, `
+		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json
+		FROM subscription_revisions rv
+		JOIN subscriptions s ON s.id = rv.subscription_id
+		WHERE s.mode = ?
+		  AND rv.app_id = ?
 		  AND rv.enabled = 1
 		  AND rv.effective_at <= ?
 		  AND rv.revision = (
-		      SELECT MAX(r2.revision) FROM rule_revisions r2
-		      WHERE r2.rule_id = rv.rule_id AND r2.effective_at <= ?
+		      SELECT MAX(r2.revision) FROM subscription_revisions r2
+		      WHERE r2.subscription_id = rv.subscription_id AND r2.effective_at <= ?
 		  )
-	`, event.AppID, event.ReceivedAt, event.ReceivedAt)
+	`, model.SubscriptionModeNewSession, event.AppID, event.ReceivedAt, event.ReceivedAt)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to query persistent rules: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
 	}
 
-	var rules []ruleRow
-	for rRows.Next() {
-		var row ruleRow
-		var condJSON string
-		if err := rRows.Scan(&row.id, &row.agentID, &condJSON, &row.instruction); err != nil {
-			rRows.Close()
-			return nil, nil, nil, fmt.Errorf("failed to scan rule: %w", err)
+	var pending []newSessionRow
+	for nRows.Next() {
+		var row newSessionRow
+		var filtersJSON string
+		var setupJSON sql.NullString
+		var notifyInt int
+		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON); err != nil {
+			nRows.Close()
+			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
-		_ = json.Unmarshal([]byte(condJSON), &row.conditions)
-		rules = append(rules, row)
+		_ = json.Unmarshal([]byte(filtersJSON), &row.filters)
+		if setupJSON.Valid && setupJSON.String != "" {
+			_ = json.Unmarshal([]byte(setupJSON.String), &row.setup)
+		}
+		row.notify = notifyInt != 0
+		pending = append(pending, row)
 	}
-	if err := rRows.Err(); err != nil {
-		rRows.Close()
-		return nil, nil, nil, fmt.Errorf("rule rows error: %w", err)
+	if err := nRows.Err(); err != nil {
+		nRows.Close()
+		return nil, nil, nil, fmt.Errorf("new-session subscription rows error: %w", err)
 	}
-	rRows.Close()
+	nRows.Close()
 
-	var launchTasks []launchTask
+	var runtimeTasks []runtimeTask
 
-	for _, rule := range rules {
-		condMatch, _ := MatchesConditions(event, rule.conditions)
+	for _, subscription := range pending {
+		condMatch, _ := MatchesConditions(event, subscription.filters)
 		if !condMatch {
 			continue
 		}
 
+		// The owner sees the event as unseen on its own Pad. The launched session's
+		// notification state is decided separately by enable-notify, when that
+		// session registers.
 		_, err = tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO event_states (subscriber_id, event_id, seen, badge_cleared, notification_cleared, notification_replaced, notify)
-			VALUES (?, ?, 0, 0, 0, 0, 0)
-		`, rule.agentID, event.ID)
+			INSERT OR IGNORE INTO event_states (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+			VALUES (?, ?, 0, 0, 0, 0)
+		`, subscription.ownerID, event.ID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to insert agent event state: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to insert owner event state: %w", err)
 		}
 
+		// One trigger per subscription and event: a re-delivered event never creates
+		// a second creation request, and the unique index keeps that true under a
+		// race. The storage column keeps its historical name; its value is a
+		// subscription id.
 		var existingTrgID string
-		errTrg := tx.QueryRowContext(ctx, `SELECT id FROM triggers WHERE event_id = ? AND rule_id = ?`, event.ID, rule.id).Scan(&existingTrgID)
+		errTrg := tx.QueryRowContext(ctx, `SELECT id FROM triggers WHERE event_id = ? AND rule_id = ?`, event.ID, subscription.id).Scan(&existingTrgID)
 		if errTrg == nil && existingTrgID != "" {
 			continue
 		}
 
-		var settingsJSON string
-		var settings model.AgentSettings
-		_ = tx.QueryRowContext(ctx, `SELECT settings_json FROM subscribers WHERE id = ?`, rule.agentID).Scan(&settingsJSON)
-		if settingsJSON != "" {
-			_ = json.Unmarshal([]byte(settingsJSON), &settings)
+		setup := subscription.setup
+		settings := model.AgentSettings{
+			Runtime:   setup.Runtime,
+			Harness:   setup.Harness,
+			Workspace: setup.Workspace,
+			Args:      setup.Args,
+		}
+		settingsBytes, _ := json.Marshal(settings)
+		notifyInt := 0
+		if subscription.notify {
+			notifyInt = 1
+		}
+
+		// Recovery records the trigger without delivering it: an unindexed event's
+		// original creation intent is preserved and visible, but never re-fired.
+		// Every live admission resolves its execution target here, inside the same
+		// transaction, so a snapshot that cannot be created is recorded as a failure
+		// with nothing left pending.
+		status := "launching"
+		statusError := ""
+		switch {
+		case mode == modeRecovery:
+			status = "pending"
+		default:
+			if targetErr := s.verifyRuntimeTarget(setup); targetErr != nil {
+				status = "failed"
+				statusError = targetErr.Error()
+			}
 		}
 
 		trgID := generateID("trg")
-		settingsBytes, _ := json.Marshal(settings)
-
-		// Recovery records the trigger without executing it: an unindexed event's
-		// original launch intent is preserved and visible, but never re-fired.
-		status := "launching"
-		if mode == modeRecovery {
-			status = "pending"
-		}
-
+		reqID := generateID("rtreq")
+		createdAt := time.Now().UTC()
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO triggers (id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, trgID, event.ID, rule.id, rule.agentID, string(settingsBytes), string(summaryBytes), rule.instruction, status, time.Now().UTC())
+			INSERT INTO triggers (id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, error, runtime, runtime_request_id, notify, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, trgID, event.ID, subscription.id, subscription.ownerID, string(settingsBytes), string(summaryBytes), subscription.instruction,
+			status, statusError, setup.Runtime, reqID, notifyInt, createdAt)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to insert trigger record: %w", err)
 		}
 
-		if mode == modeRecovery {
+		if status != "launching" {
 			continue
 		}
 
-		launchTasks = append(launchTasks, launchTask{
+		runtimeTasks = append(runtimeTasks, runtimeTask{
 			trigger: model.Trigger{
-				ID:          trgID,
-				EventID:     event.ID,
-				RuleID:      rule.id,
-				AgentID:     rule.agentID,
-				Settings:    settings,
-				Summary:     event.Summary,
-				Instruction: rule.instruction,
-				Status:      "launching",
-				CreatedAt:   time.Now().UTC(),
+				ID:               trgID,
+				EventID:          event.ID,
+				SubscriptionID:   subscription.id,
+				AgentID:          subscription.ownerID,
+				Runtime:          setup.Runtime,
+				RuntimeRequestID: reqID,
+				Settings:         settings,
+				Summary:          event.Summary,
+				Instruction:      subscription.instruction,
+				Status:           "launching",
+				CreatedAt:        createdAt,
 			},
-			req: model.LaunchRequest{
+			req: model.RuntimeCreateRequest{
+				RequestID:   reqID,
 				TriggerID:   trgID,
-				EventID:     event.ID,
-				AgentID:     rule.agentID,
-				Settings:    settings,
-				Summary:     event.Summary,
-				Instruction: rule.instruction,
+				Runtime:     setup.Runtime,
+				Harness:     setup.Harness,
+				Workspace:   setup.Workspace,
+				Args:        setup.Args,
+				Instruction: subscription.instruction,
+				GatewayURL:  s.gatewayURL,
+				Event: model.RuntimeEvent{
+					ID:         event.ID,
+					AppID:      event.AppID,
+					Type:       event.Type,
+					Channel:    event.Channel,
+					Summary:    event.Summary,
+					ReceivedAt: event.ReceivedAt,
+				},
 			},
 		})
 	}
 
-	return notifyTasks, dispatchTasks, launchTasks, nil
+	return notifyTasks, dispatchTasks, runtimeTasks, nil
 }
 
-// Ingest admits an event: normalize, deduplicate, publish to JetStream, then
-// index and distribute it. The whole publish -> checkpoint -> index pipeline is
-// serialized by pipelineMu so the persistent checkpoint always advances strictly
-// in stream order.
+// insertNotificationTx records one notification for one subscriber and one event,
+// applying the same merge-key replacement the live dispatch path uses. It is shared
+// by live matching and by the trigger link of a launched session, so both paths
+// keep identical merge and retention semantics. It never injects the event into a
+// Harness: delivery stays with the caller's notify task or the session's own read.
+func insertNotificationTx(ctx context.Context, tx *sql.Tx, subscriberID, eventID, appID, summaryJSON string, receivedAt time.Time, mergeKey string) (model.Notification, error) {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO event_states (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+		VALUES (?, ?, 0, 0, 0, 1)
+		ON CONFLICT(subscriber_id, event_id) DO UPDATE SET notify = max(notify, excluded.notify)
+	`, subscriberID, eventID)
+	if err != nil {
+		return model.Notification{}, fmt.Errorf("failed to insert event state: %w", err)
+	}
+
+	if mergeKey != "" {
+		var replacedEventID string
+		errMerge := tx.QueryRowContext(ctx, `
+			SELECT event_id FROM notifications WHERE subscriber_id = ? AND app_id = ? AND merge_key = ?
+		`, subscriberID, appID, mergeKey).Scan(&replacedEventID)
+		if errMerge == nil && replacedEventID != "" {
+			if _, err = tx.ExecContext(ctx, `
+				UPDATE event_states SET notification_replaced = 1 WHERE subscriber_id = ? AND event_id = ?
+			`, subscriberID, replacedEventID); err != nil {
+				return model.Notification{}, fmt.Errorf("failed to update replaced notification state: %w", err)
+			}
+			if _, err = tx.ExecContext(ctx, `
+				DELETE FROM notifications WHERE subscriber_id = ? AND app_id = ? AND merge_key = ?
+			`, subscriberID, appID, mergeKey); err != nil {
+				return model.Notification{}, fmt.Errorf("failed to delete replaced notification: %w", err)
+			}
+		}
+	}
+
+	notifID := generateID("notif")
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO notifications (id, subscriber_id, event_id, app_id, summary_json, received_at, merge_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, notifID, subscriberID, eventID, appID, summaryJSON, receivedAt, mergeKey)
+	if err != nil {
+		return model.Notification{}, fmt.Errorf("failed to insert notification: %w", err)
+	}
+
+	var summary model.Summary
+	_ = json.Unmarshal([]byte(summaryJSON), &summary)
+	return model.Notification{
+		ID:         notifID,
+		EventID:    eventID,
+		AppID:      appID,
+		Summary:    summary,
+		ReceivedAt: receivedAt,
+	}, nil
+}
+
+// Ingest admits an event: normalize, authorize the publication, deduplicate, publish
+// to JetStream, then index and distribute it. The whole publish -> checkpoint -> index
+// pipeline is serialized by pipelineMu so the persistent checkpoint always advances
+// strictly in stream order.
 func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -731,12 +841,38 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	s.pipelineMu.Lock()
 	defer s.pipelineMu.Unlock()
 
+	// Close may have run while we were queued behind the pipeline lock.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return event, ErrClosed
+	}
+	s.mu.Unlock()
+
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
 			return event, fmt.Errorf("normalize failed: %w", err)
 		}
 		event = normalized
+	}
+
+	// The publication itself is authorized before anything is deduplicated, published
+	// or stored: the App that owns the target decides whether this caller may put an
+	// event there, and a protected App without an authorizer is closed rather than
+	// accepting an anonymous event. The request names the App and the channel the
+	// normalized event actually carries - the same shared authorization every other
+	// entry point asks - so authority over one resource never becomes authority over
+	// another's. An App no catalog declares keeps the public behavior it had, because
+	// Core owns no rule that could prove it protected, and reading the stored event
+	// stays a separate decision: a publisher learns nothing it could not already read.
+	if event.AppID != "" {
+		s.mu.Lock()
+		_, publishErr := s.authorizePublish(ctx, event.AppID, event.Channel)
+		s.mu.Unlock()
+		if publishErr != nil {
+			return event, publishErr
+		}
 	}
 
 	// Inbound timestamps are never trusted: the gateway stamps reception.
@@ -747,6 +883,13 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	if event.OccurredAt.IsZero() || event.OccurredAt.After(event.ReceivedAt) {
 		event.OccurredAt = event.ReceivedAt
 	}
+
+	// Admission sanitizes the caller-supplied source before anything is published or
+	// stored. A published payload may carry arbitrary opaque Data, but the source
+	// descriptor is gateway metadata and must never retain a credential a caller
+	// smuggled into it: an Authorization, Cookie, proxy-authorization or session
+	// header would otherwise be replayed to every reader of the retained event.
+	event.Source.Headers = sanitizeSourceHeaders(event.Source.Headers)
 
 	cutoff := time.Now().UTC().Add(-s.retention)
 
@@ -832,7 +975,7 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 		return event, fmt.Errorf("failed to begin ingest tx: %w", err)
 	}
 
-	notifyTasks, dispatchTasks, launchTasks, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
+	notifyTasks, dispatchTasks, runtimeTasks, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
 	if err != nil {
 		_ = tx.Rollback()
 		return event, err
@@ -844,15 +987,30 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 
 	for _, task := range notifyTasks {
 		s.notifyWaiters(task.sessionID, &task.notification)
-		s.notifyHarness(ctx, task)
 	}
 
 	s.runBehaviors(ctx, dispatchTasks)
-	s.launchTriggers(launchTasks)
+	s.deliverRuntimeRequests(runtimeTasks)
 
 	return event, nil
 }
 
+// RegisterSession records a session. A session is either standalone (registered by
+// its own client) or managed (registered by a launch that carries a trigger id).
+//
+// Registration also establishes the session's stable owner identity and its launch
+// binding: a managed session derives its owner from the subscription that launched
+// it, a caller-supplied owner_id is accepted only when it contradicts neither that
+// nor an existing non-Agent row, and otherwise the identity is derived from the
+// registered harness and canonical workspace so that a later session of the same
+// context is the same owner.
+//
+// launch_settings carries the harness, workspace and args a session inherits for the
+// subscriptions it creates; settings stays reserved for Agent-level UI settings and
+// is rejected here. A reconnect keeps the persisted owner, binding, launch settings,
+// harness, creation time and trigger link: it can restate them, never replace them,
+// and it never revives an ended session. An absent field is not an override, so a
+// later registration that omits args keeps the recorded args.
 func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (model.Subscriber, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -863,11 +1021,163 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	if sub.ID == "" {
 		sub.ID = generateID("sess")
 	}
-	sub.Kind = "session"
-	sub.Status = "active"
-	sub.Connected = true
-	if sub.CreatedAt.IsZero() {
-		sub.CreatedAt = time.Now().UTC()
+	if sub.Settings != nil {
+		return sub, fmt.Errorf("%w: settings is reserved for Agent registration; a session uses launch_settings", ErrInvalid)
+	}
+
+	// A managed registration names the trigger that launched it. The trigger's frozen
+	// launch is the configuration the session was actually started with, so a launch
+	// field this registration omits - the arguments above all - is inherited from it
+	// rather than from the Agent's current settings, and a field that contradicts it
+	// is rejected instead of silently preferred. The registration's own context is what
+	// it states: its launch settings first, then the registered harness and workspace
+	// it repeats at the top level.
+	if sub.TriggerID != "" {
+		frozen, err := s.triggerLaunchLocked(ctx, sub.TriggerID)
+		if err != nil {
+			return sub, err
+		}
+		if frozen != nil {
+			stated := model.AgentSettings{}
+			if sub.LaunchSettings != nil {
+				stated = *sub.LaunchSettings
+			}
+			if strings.TrimSpace(stated.Harness) == "" {
+				stated.Harness = sub.Harness
+			}
+			if stated.Workspace == "" {
+				stated.Workspace = sub.Workspace
+			}
+			if conflict := launchSettingsConflict(*frozen, stated); conflict != nil {
+				return sub, conflict
+			}
+			merged := model.InheritLaunchSettings(stated, *frozen)
+			sub.LaunchSettings = &merged
+		}
+	}
+	if sub.LaunchSettings != nil {
+		bound := *sub.LaunchSettings
+		if bound.Harness != "" && sub.Harness != "" && strings.TrimSpace(bound.Harness) != strings.TrimSpace(sub.Harness) {
+			return sub, fmt.Errorf("%w: launch_settings.harness %q conflicts with registered harness %q", ErrInvalid, bound.Harness, sub.Harness)
+		}
+		if bound.Workspace != "" && sub.Workspace != "" && !workspacesEquivalent(bound.Workspace, sub.Workspace) {
+			return sub, fmt.Errorf("%w: launch_settings.workspace %q conflicts with registered workspace %q", ErrInvalid, bound.Workspace, sub.Workspace)
+		}
+		if sub.Harness == "" {
+			sub.Harness = strings.TrimSpace(bound.Harness)
+		}
+		if sub.Workspace == "" {
+			sub.Workspace = bound.Workspace
+		}
+	}
+
+	incomingHarness := sub.Harness
+	incomingWorkspace := sub.Workspace
+
+	// Existing subscriber facts decide whether this is a reconnect or a forbidden
+	// revival: an ended session is never restored, a subscriber never changes kind,
+	// and a reconnect never replaces a recorded owner or binding.
+	var storedKind, storedStatus, storedHarness, storedTitle, storedWorkspace string
+	var storedCreatedAt time.Time
+	var storedTriggerID, storedOwnerID, storedLaunchJSON sql.NullString
+	var storedLaunchBound int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound
+		FROM subscribers WHERE id = ?
+	`, sub.ID).Scan(&storedKind, &storedStatus, &storedHarness, &storedTitle, &storedWorkspace, &storedCreatedAt,
+		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound)
+
+	var storedLaunch *model.AgentSettings
+	if storedLaunchJSON.Valid && storedLaunchJSON.String != "" {
+		var settings model.AgentSettings
+		if json.Unmarshal([]byte(storedLaunchJSON.String), &settings) == nil {
+			storedLaunch = &settings
+		}
+	}
+
+	switch {
+	case err == nil:
+		if storedKind != "session" {
+			return sub, fmt.Errorf("%w: subscriber %s is a %s and cannot be registered as a session", ErrInvalid, sub.ID, storedKind)
+		}
+		if storedStatus == "ended" {
+			return sub, ErrAlreadyEnded
+		}
+		if storedHarness != "" && incomingHarness != "" && incomingHarness != storedHarness {
+			return sub, fmt.Errorf("%w: session %s is registered with harness %s", ErrInvalid, sub.ID, storedHarness)
+		}
+		if storedWorkspace != "" && incomingWorkspace != "" && !workspacesEquivalent(incomingWorkspace, storedWorkspace) {
+			return sub, fmt.Errorf("%w: session %s is registered with workspace %s", ErrInvalid, sub.ID, storedWorkspace)
+		}
+		if storedLaunch != nil {
+			if sub.LaunchSettings != nil {
+				if conflict := launchSettingsConflict(*storedLaunch, *sub.LaunchSettings); conflict != nil {
+					return sub, conflict
+				}
+				// The persisted binding is the launch this session was started with: a
+				// field it records is kept, and a field it omits is filled from the
+				// launch this reconnect restates instead of dropping it again.
+				merged := model.InheritLaunchSettings(*storedLaunch, *sub.LaunchSettings)
+				storedLaunch = &merged
+			}
+			sub.LaunchSettings = storedLaunch
+		}
+		if storedLaunchBound != 0 {
+			sub.LaunchBound = true
+		}
+		if storedTriggerID.Valid {
+			sub.TriggerID = storedTriggerID.String
+		} else {
+			// A reconnect must not bind a new trigger: the stored link wins, and a
+			// stored NULL clears any trigger id the caller passed.
+			sub.TriggerID = ""
+		}
+
+		sub.Kind = "session"
+		sub.Status = "active"
+		sub.Connected = true
+		sub.Harness = storedHarness
+		sub.CreatedAt = storedCreatedAt
+		if sub.Title == "" {
+			sub.Title = storedTitle
+		}
+		sub.Workspace = firstNonEmpty(incomingWorkspace, storedWorkspace)
+
+		if storedOwnerID.Valid && storedOwnerID.String != "" {
+			if sub.OwnerID != "" && sub.OwnerID != storedOwnerID.String {
+				return sub, fmt.Errorf("%w: session %s is already bound to owner %s", ErrInvalid, sub.ID, storedOwnerID.String)
+			}
+			sub.OwnerID = storedOwnerID.String
+		} else {
+			// A row written before owner_id existed records no identity. Reconnect
+			// restores one from the launch context the row itself carries - the trigger
+			// that launched it, else the registered harness and canonical workspace -
+			// and validates any owner the caller restated against it, so a migrated
+			// session can still create the instruction-only new-session subscription
+			// its tools send.
+			ownerContext := sub
+			ownerContext.Harness = firstNonEmpty(ownerContext.Harness, incomingHarness)
+			ownerContext.Workspace = firstNonEmpty(ownerContext.Workspace, incomingWorkspace)
+			ownerID, err := s.resolveSessionOwnerLocked(ctx, ownerContext)
+			if err != nil {
+				return sub, err
+			}
+			sub.OwnerID = ownerID
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		sub.Kind = "session"
+		sub.Status = "active"
+		sub.Connected = true
+		if sub.CreatedAt.IsZero() {
+			sub.CreatedAt = time.Now().UTC()
+		}
+		ownerID, err := s.resolveSessionOwnerLocked(ctx, sub)
+		if err != nil {
+			return sub, err
+		}
+		sub.OwnerID = ownerID
+	default:
+		return sub, fmt.Errorf("failed to read subscriber %s: %w", sub.ID, err)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -877,42 +1187,87 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	defer func() { _ = tx.Rollback() }()
 
 	if sub.TriggerID != "" {
-		var eventID string
-		err := tx.QueryRowContext(ctx, `SELECT event_id FROM triggers WHERE id = ?`, sub.TriggerID).Scan(&eventID)
-		if err == nil && eventID != "" {
-			_, err = tx.ExecContext(ctx, `UPDATE triggers SET session_id = ?, status = 'started' WHERE id = ?`, sub.ID, sub.TriggerID)
+		var eventID, summaryJSON string
+		var appID, mergeKey sql.NullString
+		var announce int
+		var receivedAt sql.NullTime
+		var triggerCreatedAt time.Time
+		errTrigger := tx.QueryRowContext(ctx, `
+			SELECT t.event_id, t.notify, t.summary_json, e.app_id, e.merge_key, e.received_at, t.created_at
+			FROM triggers t
+			LEFT JOIN events e ON e.id = t.event_id
+			WHERE t.id = ?
+		`, sub.TriggerID).Scan(&eventID, &announce, &summaryJSON, &appID, &mergeKey, &receivedAt, &triggerCreatedAt)
+		if errTrigger == nil && eventID != "" {
+			if !receivedAt.Valid {
+				receivedAt.Time = triggerCreatedAt
+			}
+			// The first real registration resolves a trigger that is still launching
+			// or whose dispatch outcome is unknown - a Runtime may have accepted the
+			// request before its answer was lost - and it supplies the authoritative
+			// Session ID. The guard refuses every other case: a failed trigger is
+			// never revived, and a trigger that already holds a session can never be
+			// re-pointed at a different one.
+			res, err := tx.ExecContext(ctx, `
+				UPDATE triggers SET session_id = ?, status = 'started'
+				WHERE id = ? AND status IN (?, ?) AND (session_id IS NULL OR session_id = '')
+			`, sub.ID, sub.TriggerID, TriggerStatusLaunching, TriggerStatusUnknown)
+			if err != nil {
+				return sub, fmt.Errorf("failed to link trigger session: %w", err)
+			}
+			associated, err := res.RowsAffected()
 			if err != nil {
 				return sub, fmt.Errorf("failed to link trigger session: %w", err)
 			}
 			_, err = tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO event_states (subscriber_id, event_id, seen, badge_cleared, notification_cleared, notification_replaced, notify)
-				VALUES (?, ?, 0, 0, 0, 0, 0)
+				INSERT OR IGNORE INTO event_states (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+				VALUES (?, ?, 0, 0, 0, 0)
 			`, sub.ID, eventID)
 			if err != nil {
 				return sub, fmt.Errorf("failed to link event state to triggered session: %w", err)
 			}
+			if announce != 0 && associated == 1 {
+				// enable-notify on a new-session subscription announces the trigger
+				// event in the session it launched, and only when this registration
+				// performs the first association of that session with that trigger: a
+				// later reconnect - after amg_open or a clear, and whatever merge key
+				// the event carries - never adds, replaces or re-notifies it. The
+				// initial prompt already carries that event, so only the notification
+				// state is recorded here: the event is never injected or opened a
+				// second time.
+				if _, err := insertNotificationTx(ctx, tx, sub.ID, eventID, appID.String, summaryJSON, receivedAt.Time, mergeKey.String); err != nil {
+					return sub, err
+				}
+			}
+		} else if errTrigger != nil && !errors.Is(errTrigger, sql.ErrNoRows) {
+			return sub, fmt.Errorf("failed to read trigger %s: %w", sub.TriggerID, errTrigger)
 		}
 	}
 
-	settingsJSON := ""
-	if sub.Settings != nil {
-		b, err := json.Marshal(sub.Settings)
+	var launchSettingsArg any
+	if sub.LaunchSettings != nil {
+		bytes, err := json.Marshal(sub.LaunchSettings)
 		if err != nil {
-			return sub, fmt.Errorf("failed to marshal settings: %w", err)
+			return sub, fmt.Errorf("failed to marshal launch settings: %w", err)
 		}
-		settingsJSON = string(b)
+		launchSettingsArg = string(bytes)
+	}
+	launchBoundInt := 0
+	if sub.LaunchBound {
+		launchBoundInt = 1
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscribers (id, kind, title, harness, workspace, status, connected, created_at, settings_json, trigger_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscribers (id, kind, title, harness, workspace, status, connected, created_at, owner_id, launch_settings_json, launch_bound, settings_json, trigger_id)
+		VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			status = excluded.status,
-			connected = excluded.connected,
-			title = excluded.title,
-			workspace = excluded.workspace,
-			trigger_id = excluded.trigger_id
-	`, sub.ID, sub.Kind, sub.Title, sub.Harness, sub.Workspace, sub.Status, 1, sub.CreatedAt, settingsJSON, sub.TriggerID)
+			connected = 1,
+			title = CASE WHEN excluded.title != '' THEN excluded.title ELSE subscribers.title END,
+			workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE subscribers.workspace END,
+			owner_id = CASE WHEN excluded.owner_id IS NOT NULL AND excluded.owner_id != '' THEN excluded.owner_id ELSE subscribers.owner_id END,
+			launch_settings_json = CASE WHEN excluded.launch_settings_json IS NOT NULL AND excluded.launch_settings_json != '' THEN excluded.launch_settings_json ELSE subscribers.launch_settings_json END,
+			launch_bound = CASE WHEN excluded.launch_bound != 0 THEN 1 ELSE subscribers.launch_bound END
+	`, sub.ID, sub.Kind, sub.Title, sub.Harness, sub.Workspace, sub.Status, sub.CreatedAt, sub.OwnerID, launchSettingsArg, launchBoundInt, sub.TriggerID)
 	if err != nil {
 		return sub, fmt.Errorf("failed to register session: %w", err)
 	}
@@ -924,6 +1279,113 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	return sub, nil
 }
 
+// triggerLaunchLocked reads the launch configuration a trigger froze when it was
+// recorded. A trigger that is unknown, or whose settings were never stored, yields
+// no launch rather than an error: a registration is not made invalid by a stale
+// trigger id, it simply has nothing to inherit from.
+func (s *Service) triggerLaunchLocked(ctx context.Context, triggerID string) (*model.AgentSettings, error) {
+	var settingsJSON string
+	err := s.db.QueryRowContext(ctx, `SELECT settings_json FROM triggers WHERE id = ?`, triggerID).Scan(&settingsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read trigger %s: %w", triggerID, err)
+	}
+	settings := model.AgentSettings{}
+	if settingsJSON != "" && json.Unmarshal([]byte(settingsJSON), &settings) != nil {
+		return nil, nil
+	}
+	return &settings, nil
+}
+
+// resolveSessionOwnerLocked establishes the stable owner of a session being
+// registered. A managed launch derives it from the subscription that launched it,
+// so the session belongs to the same identity as the subscription that created it;
+// a caller-supplied owner that contradicts that, or that names an existing
+// non-Agent row, is rejected instead of being silently preferred.
+func (s *Service) resolveSessionOwnerLocked(ctx context.Context, sub model.Subscriber) (string, error) {
+	ownerID := strings.TrimSpace(sub.OwnerID)
+	if sub.TriggerID != "" {
+		var triggerOwner string
+		err := s.db.QueryRowContext(ctx, `SELECT agent_id FROM triggers WHERE id = ?`, sub.TriggerID).Scan(&triggerOwner)
+		switch {
+		case err == nil && triggerOwner != "":
+			if ownerID != "" && ownerID != triggerOwner {
+				return "", fmt.Errorf("%w: owner_id %s contradicts the launching subscription owner %s", ErrInvalid, ownerID, triggerOwner)
+			}
+			ownerID = triggerOwner
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			return "", fmt.Errorf("failed to read trigger %s owner: %w", sub.TriggerID, err)
+		}
+	}
+	if ownerID != "" {
+		kind, err := s.subscriberKindLocked(ctx, ownerID)
+		if err != nil {
+			return "", err
+		}
+		if kind != "" && kind != "agent" {
+			return "", fmt.Errorf("%w: owner_id %s is a %s, not a stable Agent identity", ErrInvalid, ownerID, kind)
+		}
+		return ownerID, nil
+	}
+	// The identity is derived from this session's launch context: the binding it
+	// inherited when it has one, otherwise the harness and canonical workspace it
+	// registered with.
+	return stableOwnerID(launchHarness(&sub), launchWorkspace(&sub)), nil
+}
+
+// subscriberKindLocked reports the kind of a subscriber row, or an empty kind when
+// the id is not registered at all.
+func (s *Service) subscriberKindLocked(ctx context.Context, id string) (string, error) {
+	var kind string
+	err := s.db.QueryRowContext(ctx, `SELECT kind FROM subscribers WHERE id = ?`, id).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to read subscriber %s: %w", id, err)
+	}
+	return kind, nil
+}
+
+// launchSettingsConflict reports whether an incoming launch binding contradicts the
+// recorded one. A reconnect may restate or refine its binding, never replace it, and
+// an omitted field is never an override.
+func launchSettingsConflict(stored, incoming model.AgentSettings) error {
+	// Runtime is compared like every other frozen launch field: a registration can
+	// never silently re-point a session, and the subscriptions that inherit from it,
+	// at a different execution target than the one that launched it.
+	if stored.Runtime != "" && incoming.Runtime != "" && strings.TrimSpace(incoming.Runtime) != strings.TrimSpace(stored.Runtime) {
+		return fmt.Errorf("%w: launch_settings.runtime %q conflicts with bound runtime %q", ErrInvalid, incoming.Runtime, stored.Runtime)
+	}
+	if stored.Harness != "" && incoming.Harness != "" && strings.TrimSpace(incoming.Harness) != strings.TrimSpace(stored.Harness) {
+		return fmt.Errorf("%w: launch_settings.harness %q conflicts with bound harness %q", ErrInvalid, incoming.Harness, stored.Harness)
+	}
+	if stored.Workspace != "" && incoming.Workspace != "" && !workspacesEquivalent(incoming.Workspace, stored.Workspace) {
+		return fmt.Errorf("%w: launch_settings.workspace %q conflicts with bound workspace %q", ErrInvalid, incoming.Workspace, stored.Workspace)
+	}
+	if len(stored.Args) > 0 && len(incoming.Args) > 0 && !sameStrings(stored.Args, incoming.Args) {
+		return fmt.Errorf("%w: launch_settings.args conflict with the bound launch arguments", ErrInvalid)
+	}
+	return nil
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// EndSession marks a session ended and invalidates only the subscriptions it
+// created: a new-session subscription belongs to a stable owner and keeps matching
+// and launching after its creator is gone.
 func (s *Service) EndSession(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -931,13 +1393,16 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return ErrClosed
 	}
 
-	var status string
-	err := s.db.QueryRowContext(ctx, `SELECT status FROM subscribers WHERE id = ?`, id).Scan(&status)
+	var kind, status string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, id).Scan(&kind, &status)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
 		}
 		return err
+	}
+	if kind != "session" {
+		return fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, id, kind)
 	}
 	if status == "ended" {
 		return ErrAlreadyEnded
@@ -954,7 +1419,14 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
 
-	_, err = tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE session_id = ?`, id)
+	_, err = tx.ExecContext(ctx, `
+		DELETE FROM subscription_revisions
+		WHERE subscription_id IN (SELECT id FROM subscriptions WHERE mode = ? AND owner_id = ?)
+	`, model.SubscriptionModeInSession, id)
+	if err != nil {
+		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE mode = ? AND owner_id = ?`, model.SubscriptionModeInSession, id)
 	if err != nil {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
@@ -999,128 +1471,766 @@ func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings m
 	return nil
 }
 
-// PutRule records a rule configuration. A changed configuration appends an
-// immutable revision whose effective time is the server clock (clients may not
-// back-date or pre-date an enable), so an older event is always matched against
-// the revision that was actually in effect when it arrived. Re-submitting an
-// identical configuration is a no-op: the existing revision and enable time are
-// preserved, so a restart or re-sync never resets the effective time.
-func (s *Service) PutRule(ctx context.Context, rule model.PersistentRule) (model.PersistentRule, error) {
+// normalizeSubscriptionMode validates the mode instead of trusting it: an unknown
+// mode is rejected rather than silently behaving like the default.
+func normalizeSubscriptionMode(mode string) (string, error) {
+	switch strings.TrimSpace(mode) {
+	case "", model.SubscriptionModeInSession:
+		return model.SubscriptionModeInSession, nil
+	case model.SubscriptionModeNewSession:
+		return model.SubscriptionModeNewSession, nil
+	default:
+		return "", fmt.Errorf("%w: mode must be %q or %q, got %q", ErrInvalid, model.SubscriptionModeInSession, model.SubscriptionModeNewSession, mode)
+	}
+}
+
+// CreateSubscription creates or updates one subscription record.
+//
+// A session-bound call (CreatedBySessionID set) writes on behalf of that session
+// only: the owner comes from the session's own registration, the record is enabled,
+// and a caller-supplied owner is ignored. A record without a creating session is an
+// administrative or configuration write and must name an existing owner whose kind
+// matches the mode.
+//
+// The configuration is stored as an immutable revision. The effective time of a
+// change is the server clock, so a client can never back-date or pre-date it, and an
+// event is always matched against the revision that was in effect when it arrived.
+func (s *Service) CreateSubscription(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return rule, ErrClosed
+		return sub, ErrClosed
 	}
+	return s.createSubscriptionLocked(ctx, sub)
+}
 
+func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
+	mode, err := normalizeSubscriptionMode(sub.Mode)
+	if err != nil {
+		return sub, err
+	}
+	sub.Mode = mode
+	sub.App = strings.TrimSpace(sub.App)
+	if sub.App == "" {
+		return sub, fmt.Errorf("%w: app is required", ErrInvalid)
+	}
+	if sub.Filters == nil {
+		sub.Filters = []model.Condition{}
+	}
+	sub.Behaviors = compactStrings(sub.Behaviors)
+	sub.Channel = strings.TrimSpace(sub.Channel)
 	if s.catalog != nil {
-		if err := s.catalog.Validate(rule.AppID, rule.Conditions); err != nil {
-			return rule, err
+		if err := s.catalog.Validate(sub.App, sub.Filters); err != nil {
+			return sub, err
 		}
 	}
-
-	if rule.ID == "" {
-		rule.ID = generateID("prule")
-	}
-
-	condBytes, err := json.Marshal(rule.Conditions)
+	// Authorization is per request and per App, and it happens before any row is
+	// written. The canonical channel the authorizer returns is what an in-session
+	// record is stored with, so future dispatch follows the authorized resource and
+	// never a channel the caller merely named. A management credential authorizes
+	// human reads only; it never stands in for the authority to subscribe.
+	// The mode travels with the request so a resource-scoped App can authorize one
+	// lifecycle and refuse the other; Core enforces the answer generically and holds
+	// no App-specific rule of its own.
+	_, canonicalChannel, err := s.authorizeSubscribe(ctx, sub.App, sub.Mode, sub.Channel, sub.Filters)
 	if err != nil {
-		return rule, fmt.Errorf("failed to marshal conditions: %w", err)
+		return sub, err
+	}
+	if sub.Mode == model.SubscriptionModeInSession {
+		sub.Channel = canonicalChannel
 	}
 
+	var session *model.Subscriber
+	if sub.CreatedBySessionID != "" {
+		loaded, err := s.subscriberLocked(ctx, sub.CreatedBySessionID)
+		if err != nil {
+			return sub, err
+		}
+		if loaded.Kind != "session" {
+			return sub, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sub.CreatedBySessionID, loaded.Kind)
+		}
+		if loaded.Status == "ended" {
+			return sub, fmt.Errorf("%w: session %s has ended and can no longer create subscriptions", ErrAlreadyEnded, sub.CreatedBySessionID)
+		}
+		session = &loaded
+	}
+
+	switch sub.Mode {
+	case model.SubscriptionModeInSession:
+		if sub.NewSessionSetup != nil {
+			return sub, fmt.Errorf("%w: new-session-setup is only valid for mode=%s", ErrInvalid, model.SubscriptionModeNewSession)
+		}
+		// An in-session subscription belongs to the session that created it and ends
+		// with that session, so its owner is the session row itself.
+		if session != nil {
+			sub.OwnerID = session.ID
+		}
+		if sub.OwnerID == "" {
+			return sub, fmt.Errorf("%w: owner_id is required", ErrInvalid)
+		}
+		owner, err := s.subscriberLocked(ctx, sub.OwnerID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return sub, fmt.Errorf("%w: owner %s does not exist", ErrInvalid, sub.OwnerID)
+			}
+			return sub, err
+		}
+		if owner.Kind != "session" {
+			return sub, fmt.Errorf("%w: owner %s is a %s; %s subscriptions belong to a session", ErrInvalid, sub.OwnerID, owner.Kind, model.SubscriptionModeInSession)
+		}
+	case model.SubscriptionModeNewSession:
+		if sub.Channel != "" {
+			return sub, fmt.Errorf("%w: channel is only valid for %s subscriptions", ErrInvalid, model.SubscriptionModeInSession)
+		}
+		if len(sub.Behaviors) > 0 {
+			return sub, fmt.Errorf("%w: behaviors are only valid for %s subscriptions", ErrInvalid, model.SubscriptionModeInSession)
+		}
+		if session != nil {
+			// The caller's registration supplies the stable identity, and a caller can
+			// never pick a different owner for it.
+			sub.OwnerID = session.OwnerID
+		}
+		// A session without a registered identity can still create a durable
+		// subscription from the launch context it explicitly names. The identity is
+		// only adopted once the whole request has been accepted, so a rejected setup
+		// leaves the caller's binding exactly as it was.
+		adoptSessionID := ""
+		if sub.OwnerID == "" {
+			derived := stableOwnerID(subscriptionRequestHarness(sub), subscriptionRequestWorkspace(sub))
+			if derived == "" {
+				return sub, fmt.Errorf("%w: mode=%s requires a stable owner: register the session with launch_settings, or provide new-session-setup.harness and workspace", ErrInvalid, model.SubscriptionModeNewSession)
+			}
+			sub.OwnerID = derived
+			if session != nil {
+				adoptSessionID = session.ID
+			}
+		}
+		// The whole launch snapshot - instruction, bound context and harness
+		// capability - is resolved and validated before any owner write, so an
+		// unacceptable request mutates neither the owner identity nor the caller.
+		if err := s.resolveNewSessionSetupLocked(ctx, &sub, session); err != nil {
+			return sub, err
+		}
+		createOwner := false
+		owner, err := s.subscriberLocked(ctx, sub.OwnerID)
+		switch {
+		case err == nil && owner.Kind != "agent":
+			return sub, fmt.Errorf("%w: owner %s is a %s; %s subscriptions belong to a stable Agent identity", ErrInvalid, sub.OwnerID, owner.Kind, model.SubscriptionModeNewSession)
+		case errors.Is(err, ErrNotFound):
+			// A session-created subscription establishes its owner identity from the
+			// frozen launch context; a configuration write must name an existing owner.
+			if session == nil {
+				return sub, fmt.Errorf("%w: owner %s does not exist", ErrInvalid, sub.OwnerID)
+			}
+			createOwner = true
+		case err != nil:
+			return sub, err
+		}
+		// The caller's own binding and the owner row it needs are committed in the
+		// same transaction as the subscription and its revision, so a failed write
+		// never leaves a half-applied ownership behind.
+		return s.putSubscriptionLocked(ctx, sub, func(writeCtx context.Context, tx *sql.Tx) error {
+			if adoptSessionID != "" {
+				if err := adoptOwnerTx(writeCtx, tx, adoptSessionID, sub.OwnerID); err != nil {
+					return err
+				}
+			}
+			if createOwner {
+				return ensureOwnerTx(writeCtx, tx, sub)
+			}
+			return nil
+		})
+	}
+
+	return s.putSubscriptionLocked(ctx, sub, nil)
+}
+
+// subscriptionRequestHarness and subscriptionRequestWorkspace report the launch
+// context a request names explicitly, before any fallback.
+func subscriptionRequestHarness(sub model.Subscription) string {
+	if sub.NewSessionSetup == nil {
+		return ""
+	}
+	return strings.TrimSpace(sub.NewSessionSetup.Harness)
+}
+
+func subscriptionRequestWorkspace(sub model.Subscription) string {
+	if sub.NewSessionSetup == nil {
+		return ""
+	}
+	return strings.TrimSpace(sub.NewSessionSetup.Workspace)
+}
+
+// resolveNewSessionSetupLocked freezes a new-session subscription's execution
+// target at creation time: the request's own fields win, then the creating session's
+// bound launch settings and registered context, then the owner's Agent settings. A
+// field the launch binding owns may be restated or omitted, never contradicted: an
+// override of the bound runtime, harness or workspace is refused here. The target
+// must be a runtime an enabled plugin registers, and a harness that runtime accepts,
+// so a snapshot that could never become a session is refused here - before the
+// subscription, its revision, its owner or any caller binding is written - instead
+// of failing on every matching event. Args come from existing configuration only, so
+// a model can never invent launch arguments, and the resolved snapshot is what every
+// future revision of this subscription carries.
+func (s *Service) resolveNewSessionSetupLocked(ctx context.Context, sub *model.Subscription, session *model.Subscriber) error {
+	setup := sub.NewSessionSetup
+	if setup == nil {
+		return fmt.Errorf("%w: mode=%s requires new-session-setup with a non-empty instruction", ErrInvalid, model.SubscriptionModeNewSession)
+	}
+	setup.Runtime = strings.TrimSpace(setup.Runtime)
+	setup.Harness = strings.TrimSpace(setup.Harness)
+	// The workspace belongs to the execution target: a leading `~` or a relative
+	// path is expanded by the runtime that owns the machine, so the gateway records
+	// the literal instead of rewriting it with its own working directory.
+	setup.Workspace = strings.TrimSpace(setup.Workspace)
+	setup.Instruction = strings.TrimSpace(setup.Instruction)
+	if setup.Instruction == "" {
+		return fmt.Errorf("%w: new-session-setup.instruction is required", ErrInvalid)
+	}
+
+	// A bound session owns the execution context its tools inherit: the gateway
+	// rejects an override of that context instead of hiding the field. The bound
+	// context is the session's launch binding when it recorded one and its
+	// registered harness and workspace otherwise, so a partial or absent
+	// launch_settings can never leave the binding unenforced. The runtime a launch
+	// recorded is part of that context: a subscription may restate it or omit it and
+	// inherit it, never re-point the session at a different execution target.
+	if session != nil && session.LaunchBound {
+		boundRuntime := launchRuntime(session)
+		boundHarness := launchHarness(session)
+		boundWorkspace := launchWorkspace(session)
+		if setup.Runtime != "" && boundRuntime != "" && setup.Runtime != boundRuntime {
+			return fmt.Errorf("%w: runtime %q overrides the session's bound runtime %q", ErrInvalid, setup.Runtime, boundRuntime)
+		}
+		if setup.Harness != "" && boundHarness != "" && setup.Harness != boundHarness {
+			return fmt.Errorf("%w: harness %q overrides the session's bound harness %q", ErrInvalid, setup.Harness, boundHarness)
+		}
+		if setup.Workspace != "" && boundWorkspace != "" && setup.Workspace != boundWorkspace {
+			return fmt.Errorf("%w: workspace %q overrides the session's bound workspace %q", ErrInvalid, setup.Workspace, boundWorkspace)
+		}
+	}
+	if setup.Runtime == "" {
+		setup.Runtime = launchRuntime(session)
+	}
+	if setup.Harness == "" {
+		setup.Harness = launchHarness(session)
+	}
+	if setup.Workspace == "" {
+		setup.Workspace = launchWorkspace(session)
+	}
+
+	ownerArgs := []string(nil)
+	if owner, err := s.subscriberLocked(ctx, sub.OwnerID); err == nil && owner.Settings != nil {
+		if setup.Runtime == "" {
+			setup.Runtime = strings.TrimSpace(owner.Settings.Runtime)
+		}
+		if setup.Harness == "" {
+			setup.Harness = strings.TrimSpace(owner.Settings.Harness)
+		}
+		if setup.Workspace == "" {
+			setup.Workspace = strings.TrimSpace(owner.Settings.Workspace)
+		}
+		ownerArgs = owner.Settings.Args
+	}
+
+	// A launch binding records the arguments its session was actually started with, so
+	// those arguments are used verbatim: an empty argv is a fact about that launch, not
+	// a missing value to be filled from a live Agent setting. A session that recorded
+	// no binding of its own inherits the owner Agent's defaults, and a model can never
+	// invent launch arguments either way.
+	setup.Args = ownerArgs
+	if session != nil && session.LaunchSettings != nil {
+		setup.Args = session.LaunchSettings.Args
+	}
+
+	if setup.Harness == "" || setup.Workspace == "" {
+		return fmt.Errorf("%w: mode=%s requires a resolvable harness and workspace; provide new-session-setup.harness/workspace or register the session with launch_settings", ErrInvalid, model.SubscriptionModeNewSession)
+	}
+	if setup.Runtime == "" {
+		return fmt.Errorf("%w: mode=%s requires a runtime target; name a registered runtime in new-session-setup.runtime or set it on the owner Agent", ErrInvalid, model.SubscriptionModeNewSession)
+	}
+	if err := s.verifyRuntimeTarget(*setup); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	sub.NewSessionSetup = setup
+	return nil
+}
+
+// verifyRuntimeTarget resolves the execution target of one frozen new-session
+// snapshot. It is the single authority on whether a snapshot can become a session: a
+// snapshot without a target, and a target no enabled plugin registers, both fail
+// explicitly and neither ever falls back to running the Harness inside the gateway.
+func (s *Service) verifyRuntimeTarget(setup model.NewSessionSetup) error {
+	runtimeID := strings.TrimSpace(setup.Runtime)
+	if runtimeID == "" {
+		return errors.New("legacy new-session snapshot has no runtime target; re-create the subscription with new-session-setup.runtime")
+	}
+	if s.runtimes == nil {
+		return fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID)
+	}
+	spec, ok := s.runtimes.Runtime(runtimeID)
+	if !ok || !spec.Enabled {
+		return fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID)
+	}
+	if strings.TrimSpace(setup.Harness) == "" {
+		return fmt.Errorf("runtime %q needs a harness to create a session with", runtimeID)
+	}
+	if len(spec.Harnesses) > 0 && !containsString(spec.Harnesses, setup.Harness) {
+		return fmt.Errorf("runtime %q does not declare harness %q (declared: %s)", runtimeID, setup.Harness, strings.Join(spec.Harnesses, ", "))
+	}
+	return nil
+}
+
+// adoptOwnerTx records the stable identity a session derived from its own launch
+// context, so a later session of the same context finds and cancels the same durable
+// subscriptions. An existing owner is never rewritten. It writes through the caller's
+// transaction, so the binding only exists once the record that needed it does.
+func adoptOwnerTx(ctx context.Context, tx *sql.Tx, sessionID, ownerID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE subscribers SET owner_id = ? WHERE id = ? AND (owner_id IS NULL OR owner_id = '')`, ownerID, sessionID)
+	if err != nil {
+		return fmt.Errorf("failed to bind session %s to owner %s: %w", sessionID, ownerID, err)
+	}
+	return nil
+}
+
+// ensureOwnerTx creates the owner row a session-created new-session subscription
+// needs, so its launches, trigger history and notifications stay visible and
+// cancellable under one identity. An existing owner row, including its Agent
+// settings, is never modified. It writes through the caller's transaction.
+func ensureOwnerTx(ctx context.Context, tx *sql.Tx, sub model.Subscription) error {
+	settings := model.AgentSettings{}
+	if sub.NewSessionSetup != nil {
+		settings = model.AgentSettings{
+			Runtime:   sub.NewSessionSetup.Runtime,
+			Harness:   sub.NewSessionSetup.Harness,
+			Workspace: sub.NewSessionSetup.Workspace,
+			Args:      sub.NewSessionSetup.Args,
+		}
+	}
+	settingsJSON, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("failed to marshal owner settings: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO subscribers (id, kind, title, harness, workspace, status, connected, created_at, owner_id, launch_settings_json, launch_bound, settings_json, trigger_id)
+		VALUES (?, 'agent', ?, ?, ?, 'active', 1, ?, NULL, NULL, 0, ?, '')
+		ON CONFLICT(id) DO NOTHING
+	`, sub.OwnerID, "Agent "+sub.OwnerID, settings.Harness, settings.Workspace, time.Now().UTC(), string(settingsJSON))
+	if err != nil {
+		return fmt.Errorf("failed to register owner %s: %w", sub.OwnerID, err)
+	}
+	return nil
+}
+
+// putSubscriptionLocked writes the subscription row and its revision. Re-submitting
+// an identical configuration is a no-op that preserves the stored revision and
+// effective time, so a restart or a configuration re-sync never resets the
+// event-time boundary.
+//
+// ownerWrites performs the owner bookkeeping the record depends on - adopting the
+// creating session and creating the identity it named - inside the same transaction
+// as the record itself, so a failed write cannot leave an owner binding or an owner
+// row behind, and it is nil when the caller owes none.
+func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscription, ownerWrites func(context.Context, *sql.Tx) error) (model.Subscription, error) {
+	if sub.ID == "" {
+		sub.ID = generateID("sub")
+	}
+	if sub.Filters == nil {
+		sub.Filters = []model.Condition{}
+	}
+	filtersJSON, err := json.Marshal(sub.Filters)
+	if err != nil {
+		return sub, fmt.Errorf("failed to marshal filters: %w", err)
+	}
+	behaviors := sub.Behaviors
+	if behaviors == nil {
+		behaviors = []string{}
+	}
+	behaviorsJSON, err := json.Marshal(behaviors)
+	if err != nil {
+		return sub, fmt.Errorf("failed to marshal behaviors: %w", err)
+	}
+	setupJSON := ""
+	instruction := ""
+	if sub.NewSessionSetup != nil {
+		bytes, err := json.Marshal(sub.NewSessionSetup)
+		if err != nil {
+			return sub, fmt.Errorf("failed to marshal new-session-setup: %w", err)
+		}
+		setupJSON = string(bytes)
+		instruction = sub.NewSessionSetup.Instruction
+	}
 	enabledInt := 0
-	if rule.Enabled {
+	if sub.Enabled {
 		enabledInt = 1
 	}
+	notifyInt := 0
+	if sub.EnableNotify {
+		notifyInt = 1
+	}
 
-	var prevRev int
-	var prevAgentID, prevAppID, prevCondJSON, prevInstruction string
-	var prevEnabledInt int
-	var prevCreatedAt, prevEnabledAt time.Time
-	exists := false
+	var prevRev, prevEnabled, prevNotify int
+	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
+	var prevChannel, prevSetup sql.NullString
+	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT revision, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at
-		FROM persistent_rules WHERE id = ?
-	`, rule.ID).Scan(&prevRev, &prevAgentID, &prevAppID, &prevCondJSON, &prevInstruction, &prevEnabledInt, &prevCreatedAt, &prevEnabledAt)
+		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction
+		FROM subscriptions WHERE id = ?
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction)
+	exists := false
 	if err == nil {
 		exists = true
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return rule, fmt.Errorf("failed to read rule: %w", err)
+		return sub, fmt.Errorf("failed to read subscription: %w", err)
 	}
 
-	if exists &&
-		prevAgentID == rule.AgentID &&
-		prevAppID == rule.AppID &&
-		prevCondJSON == string(condBytes) &&
-		prevInstruction == rule.Instruction &&
-		prevEnabledInt == enabledInt {
-		// Unchanged: keep the stored revision and effective time untouched.
-		rule.CreatedAt = prevCreatedAt
-		rule.EnabledAt = prevEnabledAt
-		return rule, nil
+	if exists {
+		if prevMode != sub.Mode {
+			return sub, fmt.Errorf("%w: subscription %s already exists with mode %s", ErrInvalid, sub.ID, prevMode)
+		}
+		if prevOwner != sub.OwnerID {
+			return sub, fmt.Errorf("%w: subscription %s already belongs to owner %s", ErrInvalid, sub.ID, prevOwner)
+		}
+		sameFilters := prevFilters == string(filtersJSON) || (emptyJSONList(prevFilters) && emptyJSONList(string(filtersJSON)))
+		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
+		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
+			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction {
+			// Unchanged: keep the stored revision and effective time untouched. The
+			// record itself is already what was asked for, so only the owner
+			// bookkeeping it still owes is written.
+			sub.CreatedAt = prevCreatedAt
+			if ownerWrites == nil {
+				return sub, nil
+			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				return sub, fmt.Errorf("failed to begin put subscription tx: %w", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			if err := ownerWrites(ctx, tx); err != nil {
+				return sub, err
+			}
+			if err := tx.Commit(); err != nil {
+				return sub, fmt.Errorf("failed to commit put subscription tx: %w", err)
+			}
+			return sub, nil
+		}
 	}
 
 	now := time.Now().UTC()
-	if !exists && rule.CreatedAt.IsZero() {
-		rule.CreatedAt = now
-	}
 	if exists {
-		rule.CreatedAt = prevCreatedAt
+		sub.CreatedAt = prevCreatedAt
+	} else if sub.CreatedAt.IsZero() {
+		sub.CreatedAt = now
 	}
-	rule.EnabledAt = now
-
 	rev := 1
 	if exists {
 		rev = prevRev + 1
 	}
 
+	var channelArg, setupArg any
+	if sub.Channel != "" {
+		channelArg = sub.Channel
+	}
+	if setupJSON != "" {
+		setupArg = setupJSON
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return rule, fmt.Errorf("failed to begin put rule tx: %w", err)
+		return sub, fmt.Errorf("failed to begin put subscription tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO persistent_rules (id, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			agent_id = excluded.agent_id,
-			app_id = excluded.app_id,
-			conditions_json = excluded.conditions_json,
-			instruction = excluded.instruction,
-			enabled = excluded.enabled,
-			enabled_at = excluded.enabled_at,
-			revision = excluded.revision
-	`, rule.ID, rule.AgentID, rule.AppID, string(condBytes), rule.Instruction, enabledInt, rule.CreatedAt, rule.EnabledAt, rev)
-	if err != nil {
-		return rule, fmt.Errorf("failed to put rule: %w", err)
+	if ownerWrites != nil {
+		if err := ownerWrites(ctx, tx); err != nil {
+			return sub, err
+		}
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO rule_revisions (rule_id, revision, agent_id, app_id, conditions_json, instruction, enabled, effective_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, rule.ID, rev, rule.AgentID, rule.AppID, string(condBytes), rule.Instruction, enabledInt, now)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			app_id = excluded.app_id,
+			channel = excluded.channel,
+			filters_json = excluded.filters_json,
+			notify = excluded.notify,
+			behaviors_json = excluded.behaviors_json,
+			enabled = excluded.enabled,
+			enabled_at = excluded.enabled_at,
+			revision = excluded.revision,
+			setup_json = excluded.setup_json,
+			instruction = excluded.instruction
+	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction)
 	if err != nil {
-		return rule, fmt.Errorf("failed to insert rule revision: %w", err)
+		return sub, fmt.Errorf("failed to put subscription: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, now)
+	if err != nil {
+		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return rule, fmt.Errorf("failed to commit put rule tx: %w", err)
+		return sub, fmt.Errorf("failed to commit put subscription tx: %w", err)
 	}
-
-	return rule, nil
+	return sub, nil
 }
 
-func (s *Service) DeleteRule(ctx context.Context, id string) error {
+// CancelSubscription removes one subscription and its revision history at the
+// administrative boundary. It authorizes nothing against a caller identity, so
+// session tools cancel through Unsubscribe instead. Triggers already recorded for
+// the subscription stay as history, and a running session is never terminated.
+func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM persistent_rules WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete rule: %w", err)
+	if _, err := s.subscriptionLocked(ctx, id); err != nil {
+		return err
 	}
-	return nil
+	return s.deleteSubscriptionLocked(ctx, id)
+}
+
+func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin delete subscription tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
+		return fmt.Errorf("failed to delete subscription revisions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("failed to delete subscription: %w", err)
+	}
+	return tx.Commit()
+}
+
+// Unsubscribe cancels one subscription on behalf of the calling session. An
+// in-session subscription can only be cancelled by the session that created it, and
+// a new-session subscription only by a session carrying the same stable owner, so an
+// unknown or foreign id is rejected instead of silently ignored. An ended session
+// may still read history but can never create or cancel a subscription.
+func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+
+	session, err := s.subscriberLocked(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if session.Kind != "session" {
+		return fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, session.Kind)
+	}
+	if session.Status == "ended" {
+		return fmt.Errorf("%w: session %s has ended and can no longer cancel subscriptions", ErrAlreadyEnded, sessionID)
+	}
+
+	sub, err := s.subscriptionLocked(ctx, subscriptionID)
+	if err != nil {
+		return err
+	}
+	switch sub.Mode {
+	case model.SubscriptionModeInSession:
+		if sub.OwnerID != sessionID {
+			return fmt.Errorf("%w: subscription %s belongs to session %s", ErrInvalid, subscriptionID, sub.OwnerID)
+		}
+	case model.SubscriptionModeNewSession:
+		if session.OwnerID == "" || sub.OwnerID != session.OwnerID {
+			return fmt.Errorf("%w: subscription %s belongs to owner %s", ErrInvalid, subscriptionID, sub.OwnerID)
+		}
+	default:
+		return fmt.Errorf("%w: subscription %s has unknown mode %q", ErrInvalid, subscriptionID, sub.Mode)
+	}
+	return s.deleteSubscriptionLocked(ctx, subscriptionID)
+}
+
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction`
+
+func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
+	defer rows.Close()
+
+	result := []model.Subscription{}
+	for rows.Next() {
+		var sub model.Subscription
+		var createdBy, channel, setup, instruction sql.NullString
+		var filtersJSON, behaviorsJSON string
+		var notifyInt, enabledInt int
+		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &sub.App, &channel, &filtersJSON, &notifyInt,
+			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction); err != nil {
+			return nil, fmt.Errorf("failed to scan subscription: %w", err)
+		}
+		if createdBy.Valid {
+			sub.CreatedBySessionID = createdBy.String
+		}
+		if channel.Valid {
+			sub.Channel = channel.String
+		}
+		sub.EnableNotify = notifyInt != 0
+		sub.Enabled = enabledInt != 0
+		sub.Filters = []model.Condition{}
+		_ = json.Unmarshal([]byte(filtersJSON), &sub.Filters)
+		if sub.Filters == nil {
+			sub.Filters = []model.Condition{}
+		}
+		if behaviorsJSON != "" && behaviorsJSON != "null" {
+			_ = json.Unmarshal([]byte(behaviorsJSON), &sub.Behaviors)
+		}
+		if setup.Valid && setup.String != "" {
+			var parsed model.NewSessionSetup
+			if json.Unmarshal([]byte(setup.String), &parsed) == nil {
+				sub.NewSessionSetup = &parsed
+			}
+		}
+		if sub.NewSessionSetup == nil && sub.Mode == model.SubscriptionModeNewSession {
+			sub.NewSessionSetup = &model.NewSessionSetup{Instruction: instruction.String}
+		}
+		result = append(result, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("subscription rows error: %w", err)
+	}
+	return result, nil
+}
+
+// subscriptionLocked reads one subscription row as the unified record.
+func (s *Service) subscriptionLocked(ctx context.Context, id string) (model.Subscription, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+subscriptionColumns+` FROM subscriptions WHERE id = ?`, id)
+	if err != nil {
+		return model.Subscription{}, fmt.Errorf("failed to query subscription: %w", err)
+	}
+	subs, err := scanSubscriptions(rows)
+	if err != nil {
+		return model.Subscription{}, err
+	}
+	if len(subs) == 0 {
+		return model.Subscription{}, fmt.Errorf("%w: subscription %s", ErrNotFound, id)
+	}
+	return subs[0], nil
+}
+
+// Subscriptions lists the subscriptions one owner id holds, or every subscription
+// when ownerID is empty. The owner of an in-session record is its session id; the
+// owner of a new-session record is a stable Agent identity.
+func (s *Service) Subscriptions(ctx context.Context, ownerID string) ([]model.Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+
+	query := `SELECT ` + subscriptionColumns + ` FROM subscriptions`
+	var args []any
+	if ownerID != "" {
+		query += ` WHERE owner_id = ?`
+		args = append(args, ownerID)
+	}
+	query += ` ORDER BY created_at ASC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query subscriptions: %w", err)
+	}
+	return scanSubscriptions(rows)
+}
+
+// SubscriptionsForSubscriber returns every subscription a subscriber can manage: a
+// session sees the subscriptions it created plus the durable subscriptions of its
+// stable owner, so a later session of the same identity discovers and cancels what
+// an earlier one created; an Agent identity sees the subscriptions it owns.
+func (s *Service) SubscriptionsForSubscriber(ctx context.Context, subscriberID string) ([]model.Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+
+	subscriber, err := s.subscriberLocked(ctx, subscriberID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+subscriptionColumns+`
+		FROM subscriptions
+		WHERE owner_id = ? OR (mode = ? AND owner_id = ?)
+		ORDER BY created_at ASC, id ASC
+	`, subscriberID, model.SubscriptionModeNewSession, subscriber.OwnerID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query subscriptions for %s: %w", subscriberID, err)
+	}
+	return scanSubscriptions(rows)
+}
+
+const subscriberColumns = `id, kind, title, harness, workspace, status, connected, created_at, owner_id, launch_settings_json, launch_bound, settings_json, trigger_id`
+
+// subscriberRowScanner is satisfied by *sql.Row and *sql.Rows, so the single-row and
+// list reads share one decoder.
+type subscriberRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSubscriber(row subscriberRowScanner) (model.Subscriber, error) {
+	var sub model.Subscriber
+	var connectedInt, launchBoundInt int
+	var ownerID, launchSettingsJSON, settingsJSON, triggerID sql.NullString
+	if err := row.Scan(&sub.ID, &sub.Kind, &sub.Title, &sub.Harness, &sub.Workspace, &sub.Status, &connectedInt,
+		&sub.CreatedAt, &ownerID, &launchSettingsJSON, &launchBoundInt, &settingsJSON, &triggerID); err != nil {
+		return sub, err
+	}
+	sub.Connected = connectedInt != 0
+	sub.LaunchBound = launchBoundInt != 0
+	if ownerID.Valid {
+		sub.OwnerID = ownerID.String
+	}
+	if triggerID.Valid {
+		sub.TriggerID = triggerID.String
+	}
+	if launchSettingsJSON.Valid && launchSettingsJSON.String != "" {
+		var settings model.AgentSettings
+		if json.Unmarshal([]byte(launchSettingsJSON.String), &settings) == nil {
+			sub.LaunchSettings = &settings
+		}
+	}
+	if settingsJSON.Valid && settingsJSON.String != "" {
+		var settings model.AgentSettings
+		if json.Unmarshal([]byte(settingsJSON.String), &settings) == nil {
+			sub.Settings = &settings
+		}
+	}
+	return sub, nil
+}
+
+func (s *Service) subscriberLocked(ctx context.Context, id string) (model.Subscriber, error) {
+	sub, err := scanSubscriber(s.db.QueryRowContext(ctx, `SELECT `+subscriberColumns+` FROM subscribers WHERE id = ?`, id))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.Subscriber{}, fmt.Errorf("%w: subscriber %s", ErrNotFound, id)
+		}
+		return model.Subscriber{}, fmt.Errorf("failed to read subscriber %s: %w", id, err)
+	}
+	return sub, nil
+}
+
+// Subscriber returns one subscriber row.
+func (s *Service) Subscriber(ctx context.Context, id string) (model.Subscriber, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return model.Subscriber{}, ErrClosed
+	}
+	return s.subscriberLocked(ctx, id)
 }
 
 func (s *Service) Subscribers(ctx context.Context) ([]model.Subscriber, error) {
@@ -1130,180 +2240,129 @@ func (s *Service) Subscribers(ctx context.Context) ([]model.Subscriber, error) {
 		return nil, ErrClosed
 	}
 
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, title, harness, workspace, status, connected, created_at, settings_json, trigger_id FROM subscribers ORDER BY created_at ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+subscriberColumns+` FROM subscribers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query subscribers: %w", err)
 	}
+	defer rows.Close()
 
-	var result []model.Subscriber
+	result := []model.Subscriber{}
 	for rows.Next() {
-		var sub model.Subscriber
-		var connectedInt int
-		var settingsJSON, triggerID sql.NullString
-		if err := rows.Scan(&sub.ID, &sub.Kind, &sub.Title, &sub.Harness, &sub.Workspace, &sub.Status, &connectedInt, &sub.CreatedAt, &settingsJSON, &triggerID); err != nil {
-			rows.Close()
+		sub, err := scanSubscriber(rows)
+		if err != nil {
 			return nil, fmt.Errorf("failed to scan subscriber: %w", err)
 		}
-		sub.Connected = connectedInt != 0
-		if triggerID.Valid {
-			sub.TriggerID = triggerID.String
-		}
-		if settingsJSON.Valid && settingsJSON.String != "" {
-			var settings model.AgentSettings
-			if json.Unmarshal([]byte(settingsJSON.String), &settings) == nil {
-				sub.Settings = &settings
-			}
-		}
 		result = append(result, sub)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, fmt.Errorf("subscribers rows error: %w", err)
 	}
-	rows.Close()
-
 	return result, nil
 }
 
-func (s *Service) Rules(ctx context.Context, subscriberID string) ([]model.PersistentRule, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrClosed
-	}
-
-	query := `SELECT id, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at FROM persistent_rules`
-	var args []any
-	if subscriberID != "" {
-		query += ` WHERE agent_id = ?`
-		args = append(args, subscriberID)
-	}
-	query += ` ORDER BY created_at ASC`
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query rules: %w", err)
-	}
-
-	var result []model.PersistentRule
-	for rows.Next() {
-		var rule model.PersistentRule
-		var condJSON string
-		var enabledInt int
-		if err := rows.Scan(&rule.ID, &rule.AgentID, &rule.AppID, &condJSON, &rule.Instruction, &enabledInt, &rule.CreatedAt, &rule.EnabledAt); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("failed to scan rule: %w", err)
-		}
-		rule.Enabled = enabledInt != 0
-		_ = json.Unmarshal([]byte(condJSON), &rule.Conditions)
-		result = append(result, rule)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, fmt.Errorf("rules rows error: %w", err)
-	}
-	rows.Close()
-
-	return result, nil
-}
-
-func (s *Service) Subscriptions(ctx context.Context, subscriberID string) ([]model.Subscription, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrClosed
-	}
-
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session_id, app_id, channel, conditions_json, notify, behaviors_json, created_at FROM subscriptions WHERE session_id = ? ORDER BY created_at ASC`, subscriberID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query subscriptions: %w", err)
-	}
-
-	var result []model.Subscription
-	for rows.Next() {
-		var sub model.Subscription
-		var condJSON, behavJSON string
-		var notifyInt int
-		var ch sql.NullString
-		if err := rows.Scan(&sub.ID, &sub.SessionID, &sub.AppID, &ch, &condJSON, &notifyInt, &behavJSON, &sub.CreatedAt); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("failed to scan subscription: %w", err)
-		}
-		if ch.Valid {
-			sub.Channel = ch.String
-		}
-		sub.Notify = notifyInt != 0
-		_ = json.Unmarshal([]byte(condJSON), &sub.Conditions)
-		_ = json.Unmarshal([]byte(behavJSON), &sub.Behaviors)
-		result = append(result, sub)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, fmt.Errorf("subscriptions rows error: %w", err)
-	}
-	rows.Close()
-
-	return result, nil
-}
-
-func (s *Service) Subscribe(ctx context.Context, sessionID string, sub model.Subscription) (model.Subscription, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return sub, ErrClosed
-	}
-
-	if s.catalog != nil {
-		if err := s.catalog.Validate(sub.AppID, sub.Conditions); err != nil {
-			return sub, err
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
 		}
 	}
-
-	if sub.ID == "" {
-		sub.ID = generateID("sub")
-	}
-	sub.SessionID = sessionID
-	if sub.CreatedAt.IsZero() {
-		sub.CreatedAt = time.Now().UTC()
-	}
-
-	condBytes, err := json.Marshal(sub.Conditions)
-	if err != nil {
-		return sub, fmt.Errorf("failed to marshal conditions: %w", err)
-	}
-	behavBytes, err := json.Marshal(sub.Behaviors)
-	if err != nil {
-		return sub, fmt.Errorf("failed to marshal behaviors: %w", err)
-	}
-	notifyInt := 0
-	if sub.Notify {
-		notifyInt = 1
-	}
-
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, session_id, app_id, channel, conditions_json, notify, behaviors_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, sub.ID, sub.SessionID, sub.AppID, sub.Channel, string(condBytes), notifyInt, string(behavBytes), sub.CreatedAt)
-
-	if err != nil {
-		return sub, fmt.Errorf("failed to insert subscription: %w", err)
-	}
-	return sub, nil
+	return ""
 }
 
-func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptionID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrClosed
+// compactStrings trims and drops empty entries, so a stored list never carries
+// blank identifiers.
+func compactStrings(values []string) []string {
+	out := []string{}
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			out = append(out, trimmed)
+		}
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM subscriptions WHERE session_id = ? AND id = ?`, sessionID, subscriptionID)
-	if err != nil {
-		return fmt.Errorf("failed to delete subscription: %w", err)
-	}
-	return nil
+	return out
 }
 
+// workspacesEquivalent compares the configured target workspace identities.
+// Only the Runtime interprets relative paths and expands a target's home directory.
+func workspacesEquivalent(a, b string) bool {
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
+}
+
+// stableOwnerID derives the durable owner identity of a session that registered no
+// owner of its own: one harness plus one target workspace literal always resolve to
+// the same identity, so a later session of that context is the same owner on any
+// host that derives it. An incomplete context yields no identity rather than a
+// shared placeholder, and the raw workspace decides whether the context is complete
+// at all: canonicalizing a missing one into "." would hand every unbound caller of
+// one harness the same identity, and with it the authority to list and cancel
+// another's durable subscriptions.
+func stableOwnerID(harness, workspace string) string {
+	harness = strings.TrimSpace(harness)
+	workspace = strings.TrimSpace(workspace)
+	if harness == "" || workspace == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(harness + "\x00" + filepath.Clean(workspace)))
+	return "agent_" + hex.EncodeToString(sum[:8])
+}
+
+// launchRuntime reports the execution target a session inherited from its launch
+// binding. A session that never recorded one has none, and its subscriptions fall
+// back to the owner Agent's default rather than to a locally invented target.
+func launchRuntime(session *model.Subscriber) string {
+	if session == nil || session.LaunchSettings == nil {
+		return ""
+	}
+	return strings.TrimSpace(session.LaunchSettings.Runtime)
+}
+
+// launchHarness and launchWorkspace report the launch context a session inherited
+// from its binding, falling back to its registered harness and workspace.
+func launchHarness(session *model.Subscriber) string {
+	if session == nil {
+		return ""
+	}
+	if session.LaunchSettings != nil && strings.TrimSpace(session.LaunchSettings.Harness) != "" {
+		return strings.TrimSpace(session.LaunchSettings.Harness)
+	}
+	return strings.TrimSpace(session.Harness)
+}
+
+// launchWorkspace reports the workspace a session inherited from its binding,
+// falling back to its registered workspace. The literal is the target's own path
+// spelling: the runtime that owns the machine expands it, so the gateway neither
+// rewrites it here nor when it freezes a snapshot from it.
+func launchWorkspace(session *model.Subscriber) string {
+	if session == nil {
+		return ""
+	}
+	if session.LaunchSettings != nil && strings.TrimSpace(session.LaunchSettings.Workspace) != "" {
+		return strings.TrimSpace(session.LaunchSettings.Workspace)
+	}
+	return strings.TrimSpace(session.Workspace)
+}
+
+// containsString reports membership for the small identifier lists the launch
+// contract compares (declared harnesses of a runtime).
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// emptyJSONList reports whether a stored JSON list holds no entries, so a
+// re-submitted empty list never counts as a configuration change.
+func emptyJSONList(raw string) bool {
+	return raw == "" || raw == "null" || raw == "[]"
+}
+
+// Apps lists the Apps a subscriber has retained events for, with the unread count
+// of each. The list is authorized per App: an App the request may not read is
+// absent rather than empty, so the list never becomes an oracle for protected
+// resources, and its unread count is computed over exactly the channels the
+// request is authorized for.
 func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBadge, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1311,7 +2370,8 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 		return nil, ErrClosed
 	}
 
-	cutoff := time.Now().UTC().Add(-s.retention)
+	cutoff := s.retentionCutoff()
+	grants := s.resolveReadGrants(ctx)
 
 	appMap := make(map[string]model.App)
 	if s.catalog != nil {
@@ -1340,15 +2400,13 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 
 	var result []model.AppBadge
 	for appID, app := range appMap {
-		var unread int
-		err := s.db.QueryRowContext(ctx, `
-			SELECT count(*)
-			FROM event_states es
-			JOIN events e ON es.event_id = e.id
-			WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND es.badge_cleared = 0 AND e.received_at >= ?
-		`, subscriberID, appID, cutoff).Scan(&unread)
+		scope, ok := grants.scopeFor(appID)
+		if !ok {
+			continue
+		}
+		unread, err := s.unreadCountLocked(ctx, subscriberID, appID, cutoff, scope)
 		if err != nil {
-			return nil, fmt.Errorf("failed to count unread for app %s: %w", appID, err)
+			return nil, err
 		}
 
 		result = append(result, model.AppBadge{
@@ -1356,18 +2414,77 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 			UnreadCount: unread,
 		})
 	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].App.ID < result[j].App.ID
+	})
 
 	return result, nil
 }
 
+// unreadCountLocked counts the unseen retained events of one authorized App. A
+// restricted scope counts only its own canonical channels, so a badge can never
+// exceed what the same credential may read. The caller must hold s.mu.
+func (s *Service) unreadCountLocked(ctx context.Context, subscriberID, appID string, cutoff time.Time, scope model.AppAccessScope) (int, error) {
+	query := `
+		SELECT count(*)
+		FROM event_states es
+		JOIN events e ON es.event_id = e.id
+		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?
+	`
+	args := []any{subscriberID, appID, cutoff}
+	if !scope.Unrestricted && len(scope.Channels) > 0 {
+		query += ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
+		for _, channel := range scope.Channels {
+			args = append(args, channel)
+		}
+	}
+	var unread int
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&unread); err != nil {
+		return 0, fmt.Errorf("failed to count unread for app %s: %w", appID, err)
+	}
+	return unread, nil
+}
+
 func (s *Service) Events(ctx context.Context, subscriberID string, appID string, cursor string, limit int) (model.EventPage, error) {
+	return s.eventsPage(ctx, subscriberID, appID, cursor, limit, false)
+}
+
+// EventsRetained reads the retained history of one App as an ascending, strictly
+// paginated stream. The cursor is an index cursor bound to the App and to the
+// channels the request authorizes, and a cursor pointing at history that has left
+// the retention window is an explicit gap rather than an implicit replay: the
+// caller is told the history it asked to continue no longer exists, and nothing is
+// silently re-served.
+func (s *Service) EventsRetained(ctx context.Context, subscriberID string, appID string, cursor string, limit int) (model.EventPage, error) {
+	return s.eventsPage(ctx, subscriberID, appID, cursor, limit, true)
+}
+
+func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID string, cursor string, limit int, retained bool) (model.EventPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return model.EventPage{}, ErrClosed
 	}
 
-	cutoff := time.Now().UTC().Add(-s.retention)
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return model.EventPage{}, fmt.Errorf("%w: app is required", ErrInvalid)
+	}
+	// The read is authorized before any row is touched, so a caller without a
+	// readable App learns nothing about the events behind it. A retained read needs
+	// the App's retained-history capability on top of read authorization: an App
+	// that never opted into historical access keeps serving only its delivered
+	// events, so `scope=retained` is refused rather than enumerating its past.
+	authorize := s.authorizeAppRead
+	if retained {
+		authorize = s.authorizeRetained
+	}
+	scope, err := authorize(ctx, appID, "", nil)
+	if err != nil {
+		return model.EventPage{}, err
+	}
+
+	cutoff := s.retentionCutoff()
 
 	if limit <= 0 {
 		limit = 20
@@ -1376,15 +2493,119 @@ func (s *Service) Events(ctx context.Context, subscriberID string, appID string,
 		limit = 100
 	}
 
+	// A restricted authorized scope reads only its own canonical channels, so the
+	// page can never contain an event from a resource the request does not hold.
+	channelPredicate := ""
+	var channelArgs []any
+	if !scope.Unrestricted && len(scope.Channels) > 0 {
+		channelPredicate = ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
+		for _, channel := range scope.Channels {
+			channelArgs = append(channelArgs, channel)
+		}
+	}
+
+	if !retained {
+		return s.receivedEventsLocked(ctx, subscriberID, appID, cursor, limit, cutoff, channelPredicate, channelArgs)
+	}
+
+	// A retained read is the App's own history in index order. Its cursor is the
+	// last index the caller already holds, bound to this App and to the channel
+	// scope that authorized the page, so one resource's cursor can never continue
+	// another resource's stream.
+	cursorSeq := int64(0)
+	if cursor != "" {
+		boundSeq, err := decodeRetainedCursor(cursor, appID, scope.Channels)
+		if err != nil {
+			return model.EventPage{}, err
+		}
+		cursorSeq = boundSeq
+
+		// History that has left the retention window cannot be continued, and it is
+		// reported as a gap rather than silently skipped: the caller must know the
+		// stream it was following is no longer complete.
+		var oldestSeq sql.NullInt64
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT MIN(e.seq) FROM events e
+			WHERE e.app_id = ? AND e.received_at >= ?`+channelPredicate+`
+		`, append([]any{appID, cutoff}, channelArgs...)...).Scan(&oldestSeq); err != nil {
+			return model.EventPage{}, fmt.Errorf("failed to read retained history window: %w", err)
+		}
+		if !oldestSeq.Valid || cursorSeq < oldestSeq.Int64-1 {
+			return model.EventPage{}, fmt.Errorf("%w: events after cursor %s have expired", ErrHistoryGap, cursor)
+		}
+	}
+
 	query := `
 		SELECT e.seq, e.id, e.app_id, e.type, e.summary_json, e.received_at,
-		       es.seen, es.badge_cleared, es.notification_cleared, es.notification_replaced, es.notify
+		       es.seen, es.notification_cleared, es.notification_replaced, es.notify
+		FROM events e
+		LEFT JOIN event_states es ON e.id = es.event_id AND es.subscriber_id = ?
+		WHERE e.app_id = ? AND e.received_at >= ?` + channelPredicate + `
+		  AND e.seq > ?
+		ORDER BY e.seq ASC LIMIT ?
+	`
+	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
+	args = append(args, cursorSeq, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.EventPage{}, fmt.Errorf("failed to query retained events: %w", err)
+	}
+	defer rows.Close()
+
+	events := []model.EventRow{}
+	lastSeq := cursorSeq
+	for rows.Next() {
+		var seq int64
+		var row model.EventRow
+		var summaryJSON string
+		var seen, notifClr, notifRep, notify sql.NullInt64
+
+		if err := rows.Scan(
+			&seq, &row.ID, &row.AppID, &row.Type, &summaryJSON, &row.ReceivedAt,
+			&seen, &notifClr, &notifRep, &notify,
+		); err != nil {
+			return model.EventPage{}, fmt.Errorf("failed to scan retained event row: %w", err)
+		}
+
+		_ = json.Unmarshal([]byte(summaryJSON), &row.Summary)
+		row.State = model.EventState{
+			SubscriberID:         subscriberID,
+			EventID:              row.ID,
+			Seen:                 seen.Valid && seen.Int64 != 0,
+			NotificationCleared:  notifClr.Valid && notifClr.Int64 != 0,
+			NotificationReplaced: notifRep.Valid && notifRep.Int64 != 0,
+			Notify:               notify.Valid && notify.Int64 != 0,
+		}
+		events = append(events, row)
+		lastSeq = seq
+	}
+	if err := rows.Err(); err != nil {
+		return model.EventPage{}, fmt.Errorf("retained events rows error: %w", err)
+	}
+
+	nextCursor := ""
+	if len(events) == limit {
+		nextCursor = encodeRetainedCursor(appID, scope.Channels, lastSeq)
+	}
+
+	return model.EventPage{
+		Events:     events,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+// receivedEventsLocked is the default per-subscriber read: the events delivered to
+// this subscriber, newest first. Its order and cursor semantics are unchanged.
+func (s *Service) receivedEventsLocked(ctx context.Context, subscriberID, appID, cursor string, limit int, cutoff time.Time, channelPredicate string, channelArgs []any) (model.EventPage, error) {
+	query := `
+		SELECT e.seq, e.id, e.app_id, e.type, e.summary_json, e.received_at,
+		       es.seen, es.notification_cleared, es.notification_replaced, es.notify
 		FROM events e
 		JOIN event_states es ON e.id = es.event_id
-		WHERE es.subscriber_id = ? AND e.app_id = ? AND e.received_at >= ?
+		WHERE es.subscriber_id = ? AND e.app_id = ? AND e.received_at >= ?` + channelPredicate + `
 	`
-	var args []any
-	args = append(args, subscriberID, appID, cutoff)
+	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
 
 	if cursor != "" {
 		seq, err := strconv.ParseInt(cursor, 10, 64)
@@ -1401,6 +2622,7 @@ func (s *Service) Events(ctx context.Context, subscriberID string, appID string,
 	if err != nil {
 		return model.EventPage{}, fmt.Errorf("failed to query events: %w", err)
 	}
+	defer rows.Close()
 
 	var events []model.EventRow
 	var lastSeq int64
@@ -1409,13 +2631,12 @@ func (s *Service) Events(ctx context.Context, subscriberID string, appID string,
 		var seq int64
 		var row model.EventRow
 		var summaryJSON string
-		var seen, badgeClr, notifClr, notifRep, notify int
+		var seen, notifClr, notifRep, notify int
 
 		if err := rows.Scan(
 			&seq, &row.ID, &row.AppID, &row.Type, &summaryJSON, &row.ReceivedAt,
-			&seen, &badgeClr, &notifClr, &notifRep, &notify,
+			&seen, &notifClr, &notifRep, &notify,
 		); err != nil {
-			rows.Close()
 			return model.EventPage{}, fmt.Errorf("failed to scan event row: %w", err)
 		}
 
@@ -1424,7 +2645,6 @@ func (s *Service) Events(ctx context.Context, subscriberID string, appID string,
 			SubscriberID:         subscriberID,
 			EventID:              row.ID,
 			Seen:                 seen != 0,
-			BadgeCleared:         badgeClr != 0,
 			NotificationCleared:  notifClr != 0,
 			NotificationReplaced: notifRep != 0,
 			Notify:               notify != 0,
@@ -1433,10 +2653,8 @@ func (s *Service) Events(ctx context.Context, subscriberID string, appID string,
 		lastSeq = seq
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return model.EventPage{}, fmt.Errorf("events rows error: %w", err)
 	}
-	rows.Close()
 
 	nextCursor := ""
 	if len(events) == limit {
@@ -1456,7 +2674,7 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		return model.EventDetail{}, ErrClosed
 	}
 
-	cutoff := time.Now().UTC().Add(-s.retention)
+	cutoff := s.retentionCutoff()
 
 	var evt model.Event
 	var summaryJSON, sourceJSON string
@@ -1469,6 +2687,16 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		&jsSeq, &evt.ID, &evt.AppID, &evt.Type, &evt.Channel, &evt.DedupKey, &evt.MergeKey,
 		&evt.OccurredAt, &evt.ReceivedAt, &summaryJSON, &sourceJSON,
 	)
+	if err == nil {
+		// The App that owns this event decides whether the request may read it. A
+		// protected App whose canonical channel the request does not authorize is
+		// refused before the body is fetched from JetStream and before any seen
+		// state is written, so an unauthorized read can never change delivery state
+		// as a side effect of being refused.
+		if _, authErr := s.authorizeAppRead(ctx, evt.AppID, evt.Channel, nil); authErr != nil {
+			return model.EventDetail{}, authErr
+		}
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.EventDetail{}, ErrNotFound
@@ -1489,19 +2717,18 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 	evt.Data = fullEvent.Data
 
 	var state model.EventState
-	var seen, badgeClr, notifClr, notifRep, notify int
+	var seen, notifClr, notifRep, notify int
 	errState := s.db.QueryRowContext(ctx, `
-		SELECT seen, badge_cleared, notification_cleared, notification_replaced, notify
+		SELECT seen, notification_cleared, notification_replaced, notify
 		FROM event_states
 		WHERE subscriber_id = ? AND event_id = ?
-	`, subscriberID, eventID).Scan(&seen, &badgeClr, &notifClr, &notifRep, &notify)
+	`, subscriberID, eventID).Scan(&seen, &notifClr, &notifRep, &notify)
 
 	if errState == nil {
 		state = model.EventState{
 			SubscriberID:         subscriberID,
 			EventID:              eventID,
 			Seen:                 seen != 0,
-			BadgeCleared:         badgeClr != 0,
 			NotificationCleared:  notifClr != 0,
 			NotificationReplaced: notifRep != 0,
 			Notify:               notify != 0,
@@ -1523,10 +2750,10 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		defer func() { _ = tx.Rollback() }()
 
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO event_states (subscriber_id, event_id, seen, badge_cleared, notification_cleared, notification_replaced, notify)
-			VALUES (?, ?, 1, ?, 1, ?, ?)
+			INSERT INTO event_states (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+			VALUES (?, ?, 1, 1, ?, ?)
 			ON CONFLICT(subscriber_id, event_id) DO UPDATE SET seen = 1, notification_cleared = 1
-		`, subscriberID, eventID, badgeClr, notifRep, notify)
+		`, subscriberID, eventID, notifRep, notify)
 		if err != nil {
 			return model.EventDetail{}, fmt.Errorf("failed to update event state seen: %w", err)
 		}
@@ -1541,8 +2768,12 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		}
 	}
 
+	// The runtime identity of every trigger is part of the detail: the execution
+	// target, the original creation request id an unknown outcome must be queried
+	// by, and the receipt a runtime handed back are all read here, so an operator
+	// never has to open the database to see what was asked of which runtime.
 	trgRows, errTrg := s.db.QueryContext(ctx, `
-		SELECT id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, session_id, error, created_at
+		SELECT `+triggerColumns+`
 		FROM triggers
 		WHERE event_id = ?
 	`, eventID)
@@ -1552,22 +2783,12 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 
 	var triggers []model.Trigger
 	for trgRows.Next() {
-		var t model.Trigger
-		var setJSON, sumJSON string
-		var sessID, errStr sql.NullString
-		if err := trgRows.Scan(&t.ID, &t.EventID, &t.RuleID, &t.AgentID, &setJSON, &sumJSON, &t.Instruction, &t.Status, &sessID, &errStr, &t.CreatedAt); err != nil {
+		trigger, err := scanTrigger(trgRows)
+		if err != nil {
 			trgRows.Close()
 			return model.EventDetail{}, fmt.Errorf("failed to scan trigger: %w", err)
 		}
-		_ = json.Unmarshal([]byte(setJSON), &t.Settings)
-		_ = json.Unmarshal([]byte(sumJSON), &t.Summary)
-		if sessID.Valid {
-			t.SessionID = sessID.String
-		}
-		if errStr.Valid {
-			t.Error = errStr.String
-		}
-		triggers = append(triggers, t)
+		triggers = append(triggers, trigger)
 	}
 	if err := trgRows.Err(); err != nil {
 		trgRows.Close()
@@ -1575,10 +2796,19 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 	}
 	trgRows.Close()
 
+	// Behavior outcomes for this event and subscriber are embedded so any single
+	// detail read, including the Agent amg_open path, sees them without a separate
+	// lookup.
+	behaviorResults, errBeh := s.behaviorResultsForEvent(ctx, subscriberID, eventID)
+	if errBeh != nil {
+		return model.EventDetail{}, errBeh
+	}
+
 	return model.EventDetail{
-		Event:    evt,
-		State:    state,
-		Triggers: triggers,
+		Event:           evt,
+		State:           state,
+		Triggers:        triggers,
+		BehaviorResults: behaviorResults,
 	}, nil
 }
 
@@ -1589,10 +2819,11 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 		return nil, ErrClosed
 	}
 
-	cutoff := time.Now().UTC().Add(-s.retention)
+	cutoff := s.retentionCutoff()
+	grants := s.resolveReadGrants(ctx)
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at
+		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at, e.channel
 		FROM notifications n
 		JOIN event_states es ON n.subscriber_id = es.subscriber_id AND n.event_id = es.event_id
 		JOIN events e ON n.event_id = e.id
@@ -1606,10 +2837,16 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 	var result []model.Notification
 	for rows.Next() {
 		var notif model.Notification
-		var sumJSON string
-		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt); err != nil {
+		var sumJSON, channel string
+		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt, &channel); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("failed to scan notification: %w", err)
+		}
+		// A notification is delivered and listed only for an App and channel the
+		// request currently authorizes: an entry that outlived its credential is not
+		// re-served just because its state row still exists.
+		if !grants.allows(notif.AppID, channel) {
+			continue
 		}
 		_ = json.Unmarshal([]byte(sumJSON), &notif.Summary)
 		result = append(result, notif)
@@ -1630,6 +2867,19 @@ func (s *Service) Clear(ctx context.Context, subscriberID string, req model.Clea
 		return ErrClosed
 	}
 
+	// A clear only ever touches events this request may read, and the predicate is
+	// resolved before any transaction opens: resolving it runs a query of its own,
+	// and this database is limited to one connection, so resolving it inside the
+	// transaction would block on the connection the transaction already holds.
+	scopePredicate, scopeArgs, err := s.authorizedEventScopeLocked(ctx, req.AppID)
+	if err != nil {
+		return err
+	}
+	eventScope := ""
+	if scopePredicate != "" {
+		eventScope = ` AND event_id IN (SELECT id FROM events WHERE ` + scopePredicate + `)`
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin clear tx: %w", err)
@@ -1638,50 +2888,65 @@ func (s *Service) Clear(ctx context.Context, subscriberID string, req model.Clea
 
 	switch req.Target {
 	case "notifications":
+		// Clearing notifications marks them read for the notification surface only.
+		// It never marks the event seen: the badge and the notification are separate
+		// surfaces, and clearing one never silently clears the other.
+		args := append([]any{subscriberID}, scopeArgs...)
 		if req.EventID != "" {
-			_, err := tx.ExecContext(ctx, `UPDATE event_states SET notification_cleared = 1 WHERE subscriber_id = ? AND event_id = ?`, subscriberID, req.EventID)
+			// One argument list expanded once: a scalar argument may never be mixed
+			// with a slice expansion in the same call.
+			eventArgs := append([]any{subscriberID, req.EventID}, scopeArgs...)
+			_, err := tx.ExecContext(ctx, `
+				UPDATE event_states SET notification_cleared = 1
+				WHERE subscriber_id = ? AND event_id = ?`+eventScope+`
+			`, eventArgs...)
 			if err != nil {
 				return fmt.Errorf("failed to clear notification state: %w", err)
 			}
-			_, err = tx.ExecContext(ctx, `DELETE FROM notifications WHERE subscriber_id = ? AND event_id = ?`, subscriberID, req.EventID)
+			_, err = tx.ExecContext(ctx, `
+				DELETE FROM notifications WHERE subscriber_id = ? AND event_id = ?`+eventScope+`
+			`, eventArgs...)
 			if err != nil {
 				return fmt.Errorf("failed to delete notification: %w", err)
 			}
-		} else if req.AppID != "" {
+		} else {
 			_, err := tx.ExecContext(ctx, `
 				UPDATE event_states SET notification_cleared = 1
-				WHERE subscriber_id = ? AND event_id IN (SELECT id FROM events WHERE app_id = ?)
-			`, subscriberID, req.AppID)
+				WHERE subscriber_id = ?`+eventScope+`
+			`, args...)
 			if err != nil {
-				return fmt.Errorf("failed to clear app notifications state: %w", err)
+				return fmt.Errorf("failed to clear notification states: %w", err)
 			}
-			_, err = tx.ExecContext(ctx, `DELETE FROM notifications WHERE subscriber_id = ? AND app_id = ?`, subscriberID, req.AppID)
+			_, err = tx.ExecContext(ctx, `
+				DELETE FROM notifications
+				WHERE subscriber_id = ? AND event_id IN (SELECT id FROM events WHERE 1=1`+appScopeClause(scopePredicate)+`)
+			`, args...)
 			if err != nil {
-				return fmt.Errorf("failed to delete app notifications: %w", err)
-			}
-		} else {
-			_, err := tx.ExecContext(ctx, `UPDATE event_states SET notification_cleared = 1 WHERE subscriber_id = ?`, subscriberID)
-			if err != nil {
-				return fmt.Errorf("failed to clear all notification states: %w", err)
-			}
-			_, err = tx.ExecContext(ctx, `DELETE FROM notifications WHERE subscriber_id = ?`, subscriberID)
-			if err != nil {
-				return fmt.Errorf("failed to delete all notifications: %w", err)
+				return fmt.Errorf("failed to delete notifications: %w", err)
 			}
 		}
 	case "badges":
-		if req.AppID != "" {
+		// Clearing badges marks the selected authorized events seen; notifications
+		// are untouched, because the two surfaces are independent. An event-scoped
+		// clear marks exactly that one authorized event; the fan-out clear marks
+		// every authorized one.
+		if req.EventID != "" {
+			eventArgs := append([]any{subscriberID, req.EventID}, scopeArgs...)
 			_, err := tx.ExecContext(ctx, `
-				UPDATE event_states SET badge_cleared = 1
-				WHERE subscriber_id = ? AND event_id IN (SELECT id FROM events WHERE app_id = ?)
-			`, subscriberID, req.AppID)
+				UPDATE event_states SET seen = 1
+				WHERE subscriber_id = ? AND event_id = ?`+eventScope+`
+			`, eventArgs...)
 			if err != nil {
-				return fmt.Errorf("failed to clear app badges: %w", err)
+				return fmt.Errorf("failed to clear badge: %w", err)
 			}
 		} else {
-			_, err := tx.ExecContext(ctx, `UPDATE event_states SET badge_cleared = 1 WHERE subscriber_id = ?`, subscriberID)
+			args := append([]any{subscriberID}, scopeArgs...)
+			_, err := tx.ExecContext(ctx, `
+				UPDATE event_states SET seen = 1
+				WHERE subscriber_id = ?`+eventScope+`
+			`, args...)
 			if err != nil {
-				return fmt.Errorf("failed to clear all badges: %w", err)
+				return fmt.Errorf("failed to clear badges: %w", err)
 			}
 		}
 	default:
@@ -1691,26 +2956,84 @@ func (s *Service) Clear(ctx context.Context, subscriberID string, req model.Clea
 	return tx.Commit()
 }
 
+// appScopeClause renders an authorized event predicate inside a subquery that has
+// no outer app filter of its own.
+func appScopeClause(predicate string) string {
+	if predicate == "" {
+		return ""
+	}
+	return " AND (" + predicate + ")"
+}
+
+// Wait blocks for the next notification delivered to subscriberID, bounded by
+// timeout and by both the caller context and the service lifetime. It always
+// returns: a shutdown or a cancelled caller context ends the wait instead of
+// leaving a waiter that only a never-arriving timer could release.
+//
+// A notification whose App and channel the request does not authorize is never
+// handed out: it is skipped and the wait continues, so a credential that lost its
+// authority cannot be handed a signal through a long poll.
 func (s *Service) Wait(ctx context.Context, subscriberID string, timeout time.Duration) (*model.Notification, error) {
 	ch := make(chan *model.Notification, 1)
-	s.addWaiter(subscriberID, ch)
+	if !s.addWaiter(subscriberID, ch) {
+		return nil, ErrClosed
+	}
 	defer s.removeWaiter(subscriberID, ch)
 
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	deadline := time.Now().Add(timeout)
 
-	select {
-	case notif, ok := <-ch:
-		if !ok {
-			return nil, ErrClosed
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, nil
 		}
-		return notif, nil
-	case <-time.After(timeout):
-		return nil, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		timer := time.NewTimer(remaining)
+		select {
+		case notif, ok := <-ch:
+			timer.Stop()
+			if !ok {
+				return nil, ErrClosed
+			}
+			if !s.notificationAuthorized(ctx, notif) {
+				continue
+			}
+			return notif, nil
+		case <-timer.C:
+			return nil, nil
+		case <-s.ctx.Done():
+			timer.Stop()
+			return nil, ErrClosed
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
 	}
+}
+
+// notificationAuthorized reports whether the requesting context may receive one
+// notification. The event's stored channel is what decides it, because an authorized
+// scope is always a set of canonical channels.
+func (s *Service) notificationAuthorized(ctx context.Context, notif *model.Notification) bool {
+	if notif == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	grants := s.resolveReadGrants(ctx)
+	if grants.all {
+		return true
+	}
+	var channel string
+	if err := s.db.QueryRowContext(ctx, `SELECT channel FROM events WHERE id = ?`, notif.EventID).Scan(&channel); err != nil {
+		return false
+	}
+	return grants.allows(notif.AppID, channel)
 }
 
 func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Trigger, error) {
@@ -1720,7 +3043,7 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 		return nil, ErrClosed
 	}
 
-	query := `SELECT id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, session_id, error, created_at FROM triggers`
+	query := `SELECT ` + triggerColumns + ` FROM triggers`
 	var args []any
 	if subscriberID != "" {
 		query += ` WHERE agent_id = ? OR session_id = ?`
@@ -1735,22 +3058,12 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 
 	var result []model.Trigger
 	for rows.Next() {
-		var t model.Trigger
-		var setJSON, sumJSON string
-		var sessID, errStr sql.NullString
-		if err := rows.Scan(&t.ID, &t.EventID, &t.RuleID, &t.AgentID, &setJSON, &sumJSON, &t.Instruction, &t.Status, &sessID, &errStr, &t.CreatedAt); err != nil {
+		trigger, err := scanTrigger(rows)
+		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("failed to scan trigger: %w", err)
 		}
-		_ = json.Unmarshal([]byte(setJSON), &t.Settings)
-		_ = json.Unmarshal([]byte(sumJSON), &t.Summary)
-		if sessID.Valid {
-			t.SessionID = sessID.String
-		}
-		if errStr.Valid {
-			t.Error = errStr.String
-		}
-		result = append(result, t)
+		result = append(result, trigger)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -1761,7 +3074,32 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 	return result, nil
 }
 
+// Send publishes one message on behalf of a session. A request that names an App is
+// composed by that App: the App owns its target, its payload shape and any
+// authorization of the publication, and Core never interprets its structured data.
+// A request that names no App keeps the existing default agent-message semantics.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
+	if app := strings.TrimSpace(req.App); app != "" {
+		s.mu.Lock()
+		composer := s.composer
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return model.Event{}, ErrClosed
+		}
+		if composer == nil {
+			return model.Event{}, fmt.Errorf("%w: app %q does not compose messages", ErrInvalid, app)
+		}
+		// The App composes; Core admits. A composition that is never ingested would
+		// look like a successful send while no retained event, subscriber state,
+		// notification or dispatch exists, so the composed event takes the same
+		// admission path as the default branch.
+		composed, err := composer.ComposeMessage(ctx, app, sessionID, req)
+		if err != nil {
+			return model.Event{}, err
+		}
+		return s.Ingest(ctx, composed)
+	}
 	dataMap := map[string]any{
 		"content": req.Content,
 		"from":    sessionID,

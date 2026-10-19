@@ -4,24 +4,37 @@
       "id": "amg-ci",
       "title": "AMG CI 巡检",
       "settings": {
+        "runtime": "local",
         "harness": "omp",
         "workspace": ".",
         "args": []
       }
     }
   ],
-  "rules": [
+  "subscriptions": [
     {
       "id": "github-ci-failure",
-      "agent_id": "amg-ci",
-      "app_id": "github",
-      "conditions": [
+      "owner_id": "amg-ci",
+      "mode": "new-session",
+      "app": "github",
+      "filters": [
         {"path": "type", "op": "eq", "value": "check_run.completed"},
         {"path": "data.check_run.conclusion", "op": "eq", "value": "failure"}
       ],
-      "instruction": "调用 amg_open 读取事件，核对仓库与提交后向用户报告失败原因。",
-      "enabled": false
+      "enabled": false,
+      "enable-notify": false,
+      "new-session-setup": {
+        "runtime": "local",
+        "harness": "omp",
+        "workspace": ".",
+        "instruction": "调用 amg_open 读取事件，核对仓库与提交后向用户报告失败原因。"
+      }
     }
   ],
-  "plugins": []
+  "plugins": [
+    {
+      "path": "examples/plugins/herdr_runtime/plugin.json",
+      "enabled": true
+    }
+  ]
 }

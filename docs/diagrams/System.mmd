@@ -5,47 +5,49 @@ config:
 ---
 flowchart TB
     platform["GitHub / Linear 等外部平台"]
-    temporary["临时或协作 Agent 会话"]
+    program["独立程序或协作 Agent<br/>任务、尝试与结果引用保持不透明"]
     transport["第三方 Webhook 转发<br/>可选且可替换"]
     subgraph amg["Project AMG：逻辑职责（不代表进程拓扑）"]
-        apps["来源与应用<br/>内置：Agent 消息 / 通用 Webhook<br/>三方插件：识别归属 / 解析字段 / 概要模板 / 合并与去重键"]
-        events["事件归一与渐进式披露<br/>模板摘要 / 概要截断 / 去重合并 / 字段过滤"]
-        broker["成熟 Broker（具体选型未定）<br/>事件存储 / 频道通配 / 历史回放 / 默认 30 天有限保留"]
-        state["AMG 会话状态（按会话独立维护）<br/>静默事件只计红点 / 可选摘要通知 / 已看与清除"]
-        tools["Agent 工具接口（单会话可直接接入）<br/>MCP / CLI / API"]
-        management["共享管理界面与视图查询 API<br/>订阅（统一 Pad） / 来源 / 接入引导"]
-        agent_settings["Agent 设定：执行参数<br/>harness / workspace / args"]
-        subscriptions["持久订阅规则<br/>应用与字段条件 / 处理指令 / 启停"]
-        triggers["事件触发记录<br/>事件与规则关联 / 启动状态 / 新 Session 标识"]
+        apps["App 插件与内置应用<br/>Agent 消息 / Webhook / Inbox<br/>Schema、资源、授权与消息组合"]
+        events["事件归一与渐进式披露<br/>概要截断 / 去重合并 / 过滤凭据元数据"]
+        broker["嵌入 NATS JetStream<br/>唯一原文 / 默认 30 天有限保留"]
+        state["SQLite：订阅、索引与独立 Session 状态<br/>seen 推导红点 / 通知展示独立"]
+        tools["统一工具接口<br/>CLI / HTTP / MCP / App 工具<br/>受保护资源经认证上下文授权"]
+        management["共享管理界面与查询 API<br/>只读 Pad / 来源（含 Runtime 目录）/ 接入引导"]
+        agent_settings["Agent 默认执行设定<br/>runtime / harness / workspace / args"]
+        subscriptions["统一 Subscription<br/>in-session / new-session<br/>过滤条件、启停与不可变启动快照"]
+        triggers["创建请求与结果记录<br/>原 request_id / Runtime 引用 / 可交互入口<br/>已创建、未知与 Harness 已启动分开"]
     end
-    plugin["Harness 适配器<br/>登记会话 / 注入通知 / 按 Agent 设定创建新 Session"]
-    agent["已有或新建 Session 中的 Agent<br/>读取事件详情，管理会话订阅，决定行动"]
-    owner["用户（Human）<br/>Mac App / 服务器浏览器"]
-    platform -->|账户连接| apps
+    runtime["独立可选 Runtime 插件（互不依赖）<br/>心跳 / 创建会话 / 查询原请求结果<br/>Herdr：local / host-c1 / box-c1<br/>Tern：tern-local / tern-host-c1 / tern-box-c1"]
+    extension["Harness 扩展<br/>权威会话登记 / 工具代理 / 实时通知监听"]
+    agent["已有或新建 Session 中的 Agent<br/>读取原文与报告，决定业务行动"]
+    owner["用户（Human）<br/>Mac App / 浏览器 / CLI / 配置文件"]
     platform --> transport
-    transport -->|Webhook：保留正文与关键请求头| apps
-    temporary -->|amg_send| tools
-    tools -->|发布消息| apps
-    apps -->|归属应用与模板| events
-    events -->|统一 Event| broker
-    broker -->|订阅匹配与回放| state
-    broker -->|匹配持久订阅规则| subscriptions
-    subscriptions -->|匹配事件与处理指令| triggers
-    agent_settings -->|harness / workspace / args| triggers
-    triggers -->|启动请求：Agent 设定与事件初始输入| plugin
-    plugin -->|创建结果：Session 标识或失败| triggers
-    plugin -->|按 Agent 设定创建新 Session| agent
-    triggers -->|关联触发事件与新 Session| state
-    state -->|开启通知：独立推送| plugin
-    plugin -->|按 Harness 能力注入通知| agent
-    state -->|开启通知：独立返回 amg_wait| tools
-    tools -->|红点计数 → 事件摘要 → 按需完整详情| agent
-    agent -->|amg_apps / amg_app / amg_open / amg_wait| tools
-    tools -->|变更订阅与会话状态| state
-    plugin -->|登记会话与传递标识| state
-    owner -->|浏览 Pad / 配置 Agent 设定与订阅规则| management
-    management -.->|只读查询会话状态与事件详情| state
-    management -->|维护 Agent 设定| agent_settings
-    management -->|配置 / 启停持久订阅规则| subscriptions
-    management -.->|查看事件触发与启动关联| triggers
-    management -->|安装插件 / 连接平台账户| apps
+    transport -->|Webhook 正文与允许的来源元数据| apps
+    program -->|标准发布或 amg_send| tools
+    tools -->|发布、发现、授权与消息组合| apps
+    apps -->|统一概要与归属| events
+    events -->|不可变 Event| broker
+    broker -->|索引与会话引用；恢复不补注入| state
+    broker -->|仅新事件匹配| subscriptions
+    subscriptions -->|new-session：匹配事件与冻结设定| triggers
+    subscriptions -->|in-session：当前会话接收| state
+    agent_settings -->|创建订阅时解析并冻结| subscriptions
+    triggers -->|显式 Runtime、事件标识、概要与指令| runtime
+    runtime -->|created / rejected / unknown 与交互入口| triggers
+    runtime -->|在选定执行环境创建真实会话| agent
+    agent -->|权威 Session 生命周期| extension
+    extension -->|登记回执与显式结束| state
+    state -->|仅有活动监听时返回新通知| tools
+    tools -->|amg_wait：实时概要与事件标识| agent
+    extension -->|空闲唤醒；忙时宿主串行 followUp| agent
+    tools -->|红点、概要、原文与显式游标历史| agent
+    agent -->|amg_app / amg_open / amg_clear| tools
+    tools -->|open 或清红点设 seen；清通知独立| state
+    tools -->|创建、发现与取消订阅| subscriptions
+    owner -->|浏览 Pad、资源与执行目标| management
+    management -.->|只读详情不标已读| state
+    management -->|维护 Agent 默认设定| agent_settings
+    owner -->|CLI / 配置文件维护订阅| subscriptions
+    management -->|插件启停；持管理凭据查看 token 或关闭资源| apps
+    management -.->|展示心跳、创建状态与真实入口| triggers

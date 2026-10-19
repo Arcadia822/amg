@@ -1,12 +1,25 @@
 package core
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"time"
+
+	"github.com/arcadia/amg/internal/model"
 )
 
-func initSchema(db *sql.DB) error {
-	schema := `
+// schemaTables is the current table shape. Every statement is IF NOT EXISTS, so
+// running it against an existing database is a no-op.
+//
+// subscriptions and subscription_revisions are the single store for both
+// subscription modes: a row is either an in-session subscription owned by a
+// session, or a new-session subscription owned by a stable Agent identity. The
+// revision table is the authoritative snapshot per effective time, so an event is
+// always matched against the configuration that was in effect when it arrived -
+// including the new-session launch setup resolved at creation.
+const schemaTables = `
 	CREATE TABLE IF NOT EXISTS subscribers (
 		id TEXT PRIMARY KEY,
 		kind TEXT NOT NULL,
@@ -16,43 +29,45 @@ func initSchema(db *sql.DB) error {
 		status TEXT NOT NULL,
 		connected INTEGER NOT NULL DEFAULT 1,
 		created_at TIMESTAMP NOT NULL,
+		owner_id TEXT,
+		launch_settings_json TEXT,
+		launch_bound INTEGER NOT NULL DEFAULT 0,
 		settings_json TEXT,
 		trigger_id TEXT
 	);
 
-	CREATE TABLE IF NOT EXISTS persistent_rules (
+	CREATE TABLE IF NOT EXISTS subscriptions (
 		id TEXT PRIMARY KEY,
-		agent_id TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
+		created_by_session_id TEXT,
 		app_id TEXT NOT NULL,
-		conditions_json TEXT NOT NULL,
-		instruction TEXT NOT NULL,
+		channel TEXT,
+		filters_json TEXT NOT NULL,
+		notify INTEGER NOT NULL DEFAULT 0,
+		behaviors_json TEXT,
 		enabled INTEGER NOT NULL DEFAULT 1,
 		created_at TIMESTAMP NOT NULL,
 		enabled_at TIMESTAMP NOT NULL,
-		revision INTEGER NOT NULL DEFAULT 1
+		revision INTEGER NOT NULL DEFAULT 1,
+		setup_json TEXT,
+		instruction TEXT NOT NULL DEFAULT ''
 	);
 
-	CREATE TABLE IF NOT EXISTS rule_revisions (
-		rule_id TEXT NOT NULL,
+	CREATE TABLE IF NOT EXISTS subscription_revisions (
+		subscription_id TEXT NOT NULL,
 		revision INTEGER NOT NULL,
-		agent_id TEXT NOT NULL,
-		app_id TEXT NOT NULL,
-		conditions_json TEXT NOT NULL,
-		instruction TEXT NOT NULL,
-		enabled INTEGER NOT NULL,
-		effective_at TIMESTAMP NOT NULL,
-		PRIMARY KEY (rule_id, revision)
-	);
-
-	CREATE TABLE IF NOT EXISTS subscriptions (
-		id TEXT PRIMARY KEY,
-		session_id TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
 		app_id TEXT NOT NULL,
 		channel TEXT,
-		conditions_json TEXT NOT NULL,
+		filters_json TEXT NOT NULL,
 		notify INTEGER NOT NULL DEFAULT 0,
 		behaviors_json TEXT,
-		created_at TIMESTAMP NOT NULL
+		instruction TEXT NOT NULL DEFAULT '',
+		enabled INTEGER NOT NULL,
+		setup_json TEXT,
+		effective_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (subscription_id, revision)
 	);
 
 	CREATE TABLE IF NOT EXISTS events (
@@ -74,7 +89,6 @@ func initSchema(db *sql.DB) error {
 		subscriber_id TEXT NOT NULL,
 		event_id TEXT NOT NULL,
 		seen INTEGER NOT NULL DEFAULT 0,
-		badge_cleared INTEGER NOT NULL DEFAULT 0,
 		notification_cleared INTEGER NOT NULL DEFAULT 0,
 		notification_replaced INTEGER NOT NULL DEFAULT 0,
 		notify INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +114,7 @@ func initSchema(db *sql.DB) error {
 		summary_json TEXT NOT NULL,
 		instruction TEXT NOT NULL,
 		status TEXT NOT NULL,
+		notify INTEGER NOT NULL DEFAULT 0,
 		session_id TEXT,
 		error TEXT,
 		created_at TIMESTAMP NOT NULL
@@ -123,7 +138,9 @@ func initSchema(db *sql.DB) error {
 		last_processed_seq INTEGER NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
+`
 
+const schemaIndexes = `
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(app_id, dedup_key) WHERE dedup_key != '';
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_event_rule ON triggers(event_id, rule_id);
 	CREATE INDEX IF NOT EXISTS idx_events_app_seq ON events(app_id, seq);
@@ -131,14 +148,580 @@ func initSchema(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_event_states_sub ON event_states(subscriber_id, event_id);
 	CREATE INDEX IF NOT EXISTS idx_notifications_sub ON notifications(subscriber_id);
 	CREATE INDEX IF NOT EXISTS idx_notifications_merge ON notifications(subscriber_id, app_id, merge_key) WHERE merge_key != '';
-	CREATE INDEX IF NOT EXISTS idx_subscriptions_sess ON subscriptions(session_id);
-	CREATE INDEX IF NOT EXISTS idx_rules_agent ON persistent_rules(agent_id);
-	CREATE INDEX IF NOT EXISTS idx_rule_revisions_lookup ON rule_revisions(app_id, effective_at);
+	CREATE INDEX IF NOT EXISTS idx_subscriptions_owner ON subscriptions(owner_id, mode);
+	CREATE INDEX IF NOT EXISTS idx_subscription_revisions_lookup ON subscription_revisions(app_id, effective_at);
 	CREATE INDEX IF NOT EXISTS idx_behavior_results_sub ON behavior_results(subscriber_id, event_id);
-	`
+`
 
-	if _, err := db.Exec(schema); err != nil {
-		return fmt.Errorf("execute schema error: %w", err)
+// initSchema prepares a database written by an earlier schema: tables, then the
+// legacy subscription storage, then the columns such a database may lack, then
+// indexes, then subscription revision history.
+//
+// It is a bounded one-shot startup migration, so it keeps its original signature
+// and does not require a context from the caller.
+func initSchema(db *sql.DB) error {
+	if _, err := db.Exec(schemaTables); err != nil {
+		return fmt.Errorf("execute schema tables error: %w", err)
+	}
+	if err := migrateLegacySubscriptionStorage(context.Background(), db); err != nil {
+		return err
+	}
+	for _, column := range []struct{ table, name, definition string }{
+		{"subscribers", "owner_id", "TEXT"},
+		{"subscribers", "launch_settings_json", "TEXT"},
+		{"subscribers", "launch_bound", "INTEGER NOT NULL DEFAULT 0"},
+		{"triggers", "notify", "INTEGER NOT NULL DEFAULT 0"},
+		{"triggers", "runtime", "TEXT"},
+		{"triggers", "runtime_request_id", "TEXT"},
+		{"triggers", "runtime_session_ref", "TEXT"},
+		{"triggers", "runtime_entry_json", "TEXT"},
+	} {
+		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
+			return err
+		}
+	}
+	if err := migrateEventStatesBadgeCleared(context.Background(), db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(schemaIndexes); err != nil {
+		return fmt.Errorf("execute schema indexes error: %w", err)
+	}
+	if err := reconcileSubscriptionRevisions(context.Background(), db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// tableColumns reports the column names of a table. A missing table yields an
+// empty set instead of an error, because every caller asks about a table that an
+// older database may never have created.
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read columns of %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, fmt.Errorf("failed to scan columns of %s: %w", table, err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to enumerate columns of %s: %w", table, err)
+	}
+	return columns, nil
+}
+
+// ensureColumn adds one column to a table written before that column existed.
+// The table and column names are compile-time constants, and the check is
+// idempotent, so repeated starts and partially-migrated databases are safe.
+func ensureColumn(db *sql.DB, table, column, definition string) error {
+	columns, err := tableColumns(db, table)
+	if err != nil {
+		return err
+	}
+	if columns[column] {
+		return nil
+	}
+	if _, err := db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition); err != nil {
+		return fmt.Errorf("failed to add %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+func migrateEventStatesBadgeCleared(ctx context.Context, db *sql.DB) error {
+	columns, err := tableColumns(db, "event_states")
+	if err != nil {
+		return err
+	}
+	if !columns["badge_cleared"] {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin badge_cleared migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// The four historical seen/badge combinations collapse with OR: a state that had
+	// cleared its badge was seen.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE event_states SET seen = 1 WHERE badge_cleared != 0
+	`); err != nil {
+		return fmt.Errorf("failed to migrate badge_cleared to seen: %w", err)
+	}
+	if err := dropEventStateBadgeColumn(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// dropEventStateBadgeColumn removes the obsolete badge column. A SQLite build that
+// supports ALTER TABLE DROP COLUMN takes that path; otherwise the table is rewritten
+// with the same rows, statement by statement so no multi-statement execution is
+// required.
+func dropEventStateBadgeColumn(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE event_states DROP COLUMN badge_cleared`); err == nil {
+		return nil
+	}
+	rewrite := []string{
+		`CREATE TABLE event_states_migrated (
+			subscriber_id TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			seen INTEGER NOT NULL DEFAULT 0,
+			notification_cleared INTEGER NOT NULL DEFAULT 0,
+			notification_replaced INTEGER NOT NULL DEFAULT 0,
+			notify INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (subscriber_id, event_id)
+		)`,
+		`INSERT INTO event_states_migrated (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
+		 SELECT subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify FROM event_states`,
+		`DROP TABLE event_states`,
+		`ALTER TABLE event_states_migrated RENAME TO event_states`,
+		`CREATE INDEX IF NOT EXISTS idx_event_states_sub ON event_states(subscriber_id, event_id)`,
+	}
+	for _, statement := range rewrite {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("failed to rewrite event_states without badge_cleared: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateLegacySubscriptionStorage rewrites a database written before the unified
+// subscription protocol. Such a database keeps in-session subscriptions in
+// subscriptions and persistent rules in persistent_rules/rule_revisions; the
+// unified store replaces both.
+//
+// The rewrite is one transaction, so a failure leaves the legacy tables exactly as
+// they were, and it only runs when the legacy shape is still present, so repeated
+// starts after a successful migration do nothing. Storage facts are preserved:
+// ids, owners, enabled state, creation and effective times, revision numbers and
+// the historical rows triggers already reference. The new-session launch setup did
+// not exist before, so each migrated revision freezes the owner's settings as they
+// are at migration time; a rule whose owner has no harness settings keeps an empty
+// snapshot, exactly as its live settings read did.
+//
+// Events, event states, notifications, triggers, behavior results and the stream
+// checkpoint are never touched here, so no historical event is indexed again and
+// no trigger or launch is re-created.
+func migrateLegacySubscriptionStorage(ctx context.Context, db *sql.DB) error {
+	columns, err := tableColumns(db, "subscriptions")
+	if err != nil {
+		return err
+	}
+	if len(columns) == 0 || !columns["session_id"] {
+		// Fresh database, or one already rewritten: the canonical CREATE TABLE in
+		// schemaTables is authoritative.
+		return nil
+	}
+
+	ruleColumns, err := tableColumns(db, "persistent_rules")
+	if err != nil {
+		return err
+	}
+	revisionColumns, err := tableColumns(db, "rule_revisions")
+	if err != nil {
+		return err
+	}
+	hasLegacyRules := len(ruleColumns) > 0
+	hasLegacyRevisions := len(revisionColumns) > 0
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin subscription storage migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	statements := []string{
+		`DROP TABLE IF EXISTS subscriptions_legacy`,
+		`DROP TABLE IF EXISTS persistent_rules_legacy`,
+		`DROP TABLE IF EXISTS rule_revisions_legacy`,
+		`DROP INDEX IF EXISTS idx_subscriptions_sess`,
+		`DROP INDEX IF EXISTS idx_rules_agent`,
+		`DROP INDEX IF EXISTS idx_rule_revisions_lookup`,
+		`ALTER TABLE subscriptions RENAME TO subscriptions_legacy`,
+		canonicalSubscriptionsTable,
+		canonicalSubscriptionRevisionsTable,
+	}
+	if hasLegacyRules {
+		statements = append(statements, `ALTER TABLE persistent_rules RENAME TO persistent_rules_legacy`)
+	}
+	if hasLegacyRevisions {
+		statements = append(statements, `ALTER TABLE rule_revisions RENAME TO rule_revisions_legacy`)
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("failed to migrate subscription storage: %w", err)
+		}
+	}
+
+	// A database written before rule revisions existed has persistent_rules without
+	// the revision column. The column is only top-up bookkeeping for the rewrite.
+	if hasLegacyRules && !ruleColumns["revision"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE persistent_rules_legacy ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return fmt.Errorf("failed to add persistent_rules_legacy.revision: %w", err)
+		}
+	}
+
+	// In-session subscriptions keep their owning session, creation time and the
+	// created_at boundary they already matched on.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
+		SELECT id, ?, session_id, session_id, app_id, channel, conditions_json, notify, COALESCE(behaviors_json, '[]'), 1, created_at, created_at, 1, NULL, ''
+		FROM subscriptions_legacy
+	`, model.SubscriptionModeInSession); err != nil {
+		return fmt.Errorf("failed to migrate in-session subscriptions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+		SELECT id, 1, session_id, app_id, channel, conditions_json, notify, COALESCE(behaviors_json, '[]'), '', 1, NULL, created_at
+		FROM subscriptions_legacy
+	`); err != nil {
+		return fmt.Errorf("failed to migrate in-session subscription revisions: %w", err)
+	}
+
+	owners, err := legacyOwnerSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	type legacyRule struct {
+		id          string
+		agentID     string
+		appID       string
+		conditions  string
+		instruction string
+		enabled     int
+		revision    int
+		createdAt   time.Time
+		enabledAt   time.Time
+	}
+	var rules []legacyRule
+	if hasLegacyRules {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, agent_id, app_id, conditions_json, instruction, enabled, created_at, enabled_at, revision
+			FROM persistent_rules_legacy
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to enumerate legacy persistent rules: %w", err)
+		}
+		for rows.Next() {
+			var rule legacyRule
+			if err := rows.Scan(&rule.id, &rule.agentID, &rule.appID, &rule.conditions, &rule.instruction, &rule.enabled, &rule.createdAt, &rule.enabledAt, &rule.revision); err != nil {
+				rows.Close()
+				return fmt.Errorf("failed to scan legacy persistent rule: %w", err)
+			}
+			if rule.revision <= 0 {
+				rule.revision = 1
+			}
+			rules = append(rules, rule)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to enumerate legacy persistent rules: %w", err)
+		}
+		rows.Close()
+	}
+
+	seeded := map[string]map[int]bool{}
+	if hasLegacyRevisions {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT rule_id, revision, agent_id, app_id, conditions_json, instruction, enabled, effective_at
+			FROM rule_revisions_legacy
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to enumerate legacy rule revisions: %w", err)
+		}
+		type legacyRevision struct {
+			ruleID      string
+			revision    int
+			agentID     string
+			appID       string
+			conditions  string
+			instruction string
+			enabled     int
+			effectiveAt time.Time
+		}
+		var revisions []legacyRevision
+		for rows.Next() {
+			var rev legacyRevision
+			if err := rows.Scan(&rev.ruleID, &rev.revision, &rev.agentID, &rev.appID, &rev.conditions, &rev.instruction, &rev.enabled, &rev.effectiveAt); err != nil {
+				rows.Close()
+				return fmt.Errorf("failed to scan legacy rule revision: %w", err)
+			}
+			revisions = append(revisions, rev)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to enumerate legacy rule revisions: %w", err)
+		}
+		rows.Close()
+
+		for _, rev := range revisions {
+			setup := encodeSetup(owners[rev.agentID], rev.instruction)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+				VALUES (?, ?, ?, ?, NULL, ?, 0, '[]', ?, ?, ?, ?)
+			`, rev.ruleID, rev.revision, rev.agentID, rev.appID, rev.conditions, rev.instruction, rev.enabled, setup, rev.effectiveAt); err != nil {
+				return fmt.Errorf("failed to migrate revision of rule %s: %w", rev.ruleID, err)
+			}
+			if seeded[rev.ruleID] == nil {
+				seeded[rev.ruleID] = map[int]bool{}
+			}
+			seeded[rev.ruleID][rev.revision] = true
+		}
+	}
+
+	for _, rule := range rules {
+		setup := encodeSetup(owners[rule.agentID], rule.instruction)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
+			VALUES (?, ?, ?, '', ?, NULL, ?, 0, '[]', ?, ?, ?, ?, ?, ?)
+		`, rule.id, model.SubscriptionModeNewSession, rule.agentID, rule.appID, rule.conditions, rule.enabled, rule.createdAt, rule.enabledAt, rule.revision, setup, rule.instruction); err != nil {
+			return fmt.Errorf("failed to migrate rule %s: %w", rule.id, err)
+		}
+
+		// A rule with no revision history - or none for its stored revision number -
+		// still gets exactly one revision, effective at its own enable boundary, so
+		// the future-only contract is preserved and no past event can match it.
+		if seeded[rule.id][rule.revision] {
+			continue
+		}
+		effectiveAt := rule.enabledAt
+		if effectiveAt.IsZero() {
+			effectiveAt = rule.createdAt
+		}
+		if effectiveAt.IsZero() {
+			effectiveAt = time.Now().UTC()
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+			VALUES (?, ?, ?, ?, NULL, ?, 0, '[]', ?, ?, ?, ?)
+		`, rule.id, rule.revision, rule.agentID, rule.appID, rule.conditions, rule.instruction, rule.enabled, setup, effectiveAt); err != nil {
+			return fmt.Errorf("failed to seed revision for rule %s: %w", rule.id, err)
+		}
+	}
+
+	dropStatements := []string{
+		`DROP TABLE IF EXISTS subscriptions_legacy`,
+		`DROP TABLE IF EXISTS persistent_rules_legacy`,
+		`DROP TABLE IF EXISTS rule_revisions_legacy`,
+	}
+	for _, statement := range dropStatements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("failed to drop legacy subscription storage: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit subscription storage migration: %w", err)
+	}
+	return nil
+}
+
+// legacyOwnerSettings reads the launch configuration a pre-protocol rule resolved
+// live from its owner subscriber row.
+type legacyOwner struct {
+	harness   string
+	workspace string
+	args      []string
+}
+
+func legacyOwnerSettings(ctx context.Context, tx *sql.Tx) (map[string]legacyOwner, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, harness, workspace, settings_json FROM subscribers`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read subscriber settings for migration: %w", err)
+	}
+	defer rows.Close()
+
+	owners := map[string]legacyOwner{}
+	for rows.Next() {
+		var id, harness, workspace string
+		var settingsJSON sql.NullString
+		if err := rows.Scan(&id, &harness, &workspace, &settingsJSON); err != nil {
+			return nil, fmt.Errorf("failed to scan subscriber settings for migration: %w", err)
+		}
+		owner := legacyOwner{harness: harness, workspace: workspace}
+		if settingsJSON.Valid && settingsJSON.String != "" {
+			var settings model.AgentSettings
+			if json.Unmarshal([]byte(settingsJSON.String), &settings) == nil {
+				if settings.Harness != "" {
+					owner.harness = settings.Harness
+				}
+				if settings.Workspace != "" {
+					owner.workspace = settings.Workspace
+				}
+				owner.args = settings.Args
+			}
+		}
+		owners[id] = owner
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read subscriber settings for migration: %w", err)
+	}
+	return owners, nil
+}
+
+func encodeSetup(owner legacyOwner, instruction string) string {
+	bytes, err := json.Marshal(model.NewSessionSetup{
+		Harness:     owner.harness,
+		Workspace:   owner.workspace,
+		Args:        owner.args,
+		Instruction: instruction,
+	})
+	if err != nil {
+		return ""
+	}
+	return string(bytes)
+}
+
+// canonicalSubscriptionsTable is re-executed after the legacy tables are renamed
+// away, so the rewritten database gets the current shape.
+const canonicalSubscriptionsTable = `
+	CREATE TABLE IF NOT EXISTS subscriptions (
+		id TEXT PRIMARY KEY,
+		mode TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
+		created_by_session_id TEXT,
+		app_id TEXT NOT NULL,
+		channel TEXT,
+		filters_json TEXT NOT NULL,
+		notify INTEGER NOT NULL DEFAULT 0,
+		behaviors_json TEXT,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at TIMESTAMP NOT NULL,
+		enabled_at TIMESTAMP NOT NULL,
+		revision INTEGER NOT NULL DEFAULT 1,
+		setup_json TEXT,
+		instruction TEXT NOT NULL DEFAULT ''
+	);
+`
+
+const canonicalSubscriptionRevisionsTable = `
+	CREATE TABLE IF NOT EXISTS subscription_revisions (
+		subscription_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		owner_id TEXT NOT NULL,
+		app_id TEXT NOT NULL,
+		channel TEXT,
+		filters_json TEXT NOT NULL,
+		notify INTEGER NOT NULL DEFAULT 0,
+		behaviors_json TEXT,
+		instruction TEXT NOT NULL DEFAULT '',
+		enabled INTEGER NOT NULL,
+		setup_json TEXT,
+		effective_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (subscription_id, revision)
+	);
+`
+
+// reconcileSubscriptionRevisions seeds one revision for every subscription that
+// has no revision history at all, using the subscription's own enable boundary as
+// the revision effective time.
+//
+// This is bookkeeping only: it never touches events, event states, triggers or the
+// stream checkpoint, so no historical event is replayed and no trigger is created.
+// The future-only contract is preserved, because a revision effective at the
+// subscription's enabled_at still cannot match an event received before it.
+func reconcileSubscriptionRevisions(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT s.id, s.owner_id, s.app_id, s.channel, s.filters_json, s.notify, s.behaviors_json, s.instruction, s.enabled, s.created_at, s.enabled_at, s.revision, s.setup_json
+		FROM subscriptions s
+		WHERE NOT EXISTS (SELECT 1 FROM subscription_revisions r WHERE r.subscription_id = s.id)
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to enumerate subscriptions needing revisions: %w", err)
+	}
+
+	type pending struct {
+		id          string
+		ownerID     string
+		appID       string
+		channel     string
+		filters     string
+		notify      int
+		behaviors   string
+		instruction string
+		enabled     int
+		revision    int
+		setup       string
+		effectiveAt time.Time
+	}
+
+	var seed []pending
+	for rows.Next() {
+		var p pending
+		var createdAt, enabledAt time.Time
+		var channel, setup, behaviors sql.NullString
+		if err := rows.Scan(&p.id, &p.ownerID, &p.appID, &channel, &p.filters, &p.notify, &behaviors, &p.instruction, &p.enabled, &createdAt, &enabledAt, &p.revision, &setup); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan subscription needing revision: %w", err)
+		}
+		p.channel = channel.String
+		p.behaviors = behaviors.String
+		if p.behaviors == "" {
+			p.behaviors = "[]"
+		}
+		if p.revision <= 0 {
+			p.revision = 1
+		}
+		if setup.Valid {
+			p.setup = setup.String
+		}
+
+		// The enable time is the historical boundary. A never-enabled subscription
+		// keeps a zero enable time, so fall back to creation time rather than year 1.
+		effectiveAt := enabledAt
+		if effectiveAt.IsZero() {
+			effectiveAt = createdAt
+		}
+		if effectiveAt.IsZero() {
+			effectiveAt = time.Now().UTC()
+		}
+		p.effectiveAt = effectiveAt
+
+		seed = append(seed, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("failed to enumerate subscriptions needing revisions: %w", err)
+	}
+	rows.Close()
+
+	if len(seed) == 0 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin subscription revision migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, p := range seed {
+		var channelArg, setupArg any
+		if p.channel != "" {
+			channelArg = p.channel
+		}
+		if p.setup != "" {
+			setupArg = p.setup
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, p.id, p.revision, p.ownerID, p.appID, channelArg, p.filters, p.notify, p.behaviors, p.instruction, p.enabled, setupArg, p.effectiveAt); err != nil {
+			return fmt.Errorf("failed to seed revision for subscription %s: %w", p.id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit subscription revision migration: %w", err)
 	}
 	return nil
 }

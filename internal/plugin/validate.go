@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/arcadia/amg/internal/model"
@@ -15,6 +16,8 @@ import (
 // types, nullable type arrays, enums, const, items/minItems and numeric bounds are
 // all enforced without re-implementing JSON Schema.
 func ValidateCompiledConditions(c *CompiledApp, conditions []model.Condition) error {
+	selected := selectedBranches(c, conditions)
+
 	for i, cond := range conditions {
 		if cond.Op != "eq" && cond.Op != "in" {
 			return fmt.Errorf("condition[%d]: invalid operator %q, only \"eq\" and \"in\" are supported", i, cond.Op)
@@ -30,8 +33,129 @@ func ValidateCompiledConditions(c *CompiledApp, conditions []model.Condition) er
 		if err := validateConditionValue(i, cond.Path, cond.Op, fv, cond.Value); err != nil {
 			return err
 		}
+
+		// A selected discriminated type narrows the condition: a field the
+		// selection scopes is validated against the union of the selected
+		// branches, a field declared outside the union stays governed by the
+		// catalog view above, and a field only an excluded branch declares is
+		// rejected.
+		branch, err := branchValidator(c, selected, cond.Path)
+		if err != nil {
+			return fmt.Errorf("condition[%d]: %w", i, err)
+		}
+		if branch == nil {
+			continue
+		}
+		if err := validateConditionValue(i, cond.Path, cond.Op, branch, cond.Value); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// selectedBranches returns the union branch keys named by type eq/in conditions.
+// It returns nil when the schema declares no discriminated union.
+func selectedBranches(c *CompiledApp, conditions []model.Condition) map[string]bool {
+	if c.BranchPath == "" || len(c.BranchFields) == 0 {
+		return nil
+	}
+	selected := map[string]bool{}
+	for _, cond := range conditions {
+		if cond.Path != c.BranchPath {
+			continue
+		}
+		switch cond.Op {
+		case "eq":
+			var s string
+			if json.Unmarshal(cond.Value, &s) == nil {
+				selected[s] = true
+			}
+		case "in":
+			var arr []string
+			if json.Unmarshal(cond.Value, &arr) == nil {
+				for _, s := range arr {
+					selected[s] = true
+				}
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	return selected
+}
+
+// branchValidator returns the validator the selected union branches impose on one
+// field path, or nil when the path is not scoped to a branch.
+//
+// A path declared outside the union (CommonFields) holds for every branch and is
+// governed by the root catalog view; it is only constrained further if EVERY
+// selected branch explicitly declares a branch-specific restriction for it.
+// If any selected branch does not declare the path, that branch permits any
+// value allowed by the common view, so no branch constraint applies.
+//
+// For a branch-local field, at least one selected branch must declare it; if none
+// does and an unselected branch declares it, the field is rejected.
+func branchValidator(c *CompiledApp, selected map[string]bool, path string) (*FieldValidator, error) {
+	if len(selected) == 0 || c.BranchPath == "" || path == c.BranchPath {
+		return nil, nil
+	}
+
+	if c.CommonFields[path] {
+		var union []*jsonschema.Schema
+		for _, t := range sortedKeys(selected) {
+			branch, ok := c.BranchFields[t]
+			if !ok {
+				return nil, fmt.Errorf("selected type %q has no discriminated branch schema", t)
+			}
+			fv, ok := branch[path]
+			if !ok {
+				return nil, nil
+			}
+			union = append(union, fv.All...)
+			union = append(union, fv.Any...)
+		}
+		if len(union) > 0 {
+			return &FieldValidator{Any: union}, nil
+		}
+		return nil, nil
+	}
+
+	var union []*jsonschema.Schema
+	available := false
+	for _, t := range sortedKeys(selected) {
+		branch, ok := c.BranchFields[t]
+		if !ok {
+			return nil, fmt.Errorf("selected type %q has no discriminated branch schema", t)
+		}
+		if fv, ok := branch[path]; ok {
+			available = true
+			union = append(union, fv.All...)
+			union = append(union, fv.Any...)
+		}
+	}
+	if available {
+		return &FieldValidator{Any: union}, nil
+	}
+
+	for t, branch := range c.BranchFields {
+		if selected[t] {
+			continue
+		}
+		if _, ok := branch[path]; ok {
+			return nil, fmt.Errorf("field %q is not available for selected type(s) %s", path, strings.Join(sortedKeys(selected), ", "))
+		}
+	}
+	return nil, nil
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func validateConditionValue(idx int, path, op string, fv *FieldValidator, raw json.RawMessage) error {
@@ -95,6 +219,11 @@ func ExpandTemplateCompiled(c *CompiledApp, tmplID string, params map[string]jso
 		}
 	}
 
+	// The template's own type conditions already select a branch, so a branch-
+	// scoped parameter must also be legal for that selection while a parameter
+	// declared outside the union keeps the catalog view.
+	selected := selectedBranches(c, tmpl.Conditions)
+
 	values := make(map[string]json.RawMessage, len(tmpl.Parameters))
 	for _, p := range tmpl.Parameters {
 		raw, ok := params[p.Path]
@@ -105,12 +234,21 @@ func ExpandTemplateCompiled(c *CompiledApp, tmplID string, params map[string]jso
 		if !ok {
 			return nil, fmt.Errorf("parameter %q is not a declared field of app %q", p.Path, c.App.ID)
 		}
+		branch, err := branchValidator(c, selected, p.Path)
+		if err != nil {
+			return nil, fmt.Errorf("template %q parameter %q: %w", tmplID, p.Path, err)
+		}
 		value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 		if err != nil {
 			return nil, fmt.Errorf("parameter %q is not valid JSON: %w", p.Path, err)
 		}
 		if err := fv.Validate(value); err != nil {
 			return nil, fmt.Errorf("parameter %q value %s violates schema: %w", p.Path, string(raw), err)
+		}
+		if branch != nil {
+			if err := branch.Validate(value); err != nil {
+				return nil, fmt.Errorf("parameter %q value %s violates the selected type schema: %w", p.Path, string(raw), err)
+			}
 		}
 		values[p.Path] = bytes.TrimSpace(raw)
 	}

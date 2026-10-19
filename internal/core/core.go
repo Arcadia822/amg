@@ -15,33 +15,33 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/arcadia/amg/internal/model"
-	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats-server/v2/server"
+	nats "github.com/nats-io/nats.go"
 )
 
+// Core-owned typed errors. Plugins must never import this package: a plugin
+// reports outcomes through the shared model/catalog contract, so no sentinel here
+// is part of the plugin ABI.
 var (
-	ErrNotFound            = errors.New("not found")
-	ErrAlreadyEnded        = errors.New("session already ended")
-	ErrInvalid             = errors.New("invalid argument")
-	ErrDuplicate           = errors.New("duplicate event")
-	ErrSessionNotFound     = errors.New("session not found")
-	ErrAgentNotFound       = errors.New("agent not found")
-	ErrClosed              = errors.New("core service closed")
-	ErrBehaviorUnreachable = errors.New("behavior target unreachable")
+	ErrNotFound     = errors.New("not found")
+	ErrAlreadyEnded = errors.New("session already ended")
+	ErrInvalid      = errors.New("invalid argument")
+	ErrDuplicate    = errors.New("duplicate event")
+	// ErrSessionNotFound reports an unknown session; ErrAgentNotFound an unknown Agent identity.
+	ErrSessionNotFound = errors.New("session not found")
+	ErrAgentNotFound   = errors.New("agent not found")
+	ErrClosed          = errors.New("core service closed")
+	ErrUnauthorized    = model.ErrUnauthorized
+	ErrForbidden       = model.ErrForbidden
+	ErrHistoryGap      = model.ErrHistoryGap
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).
 const (
-	BehaviorAccepted    = "accepted"
-	BehaviorSucceeded   = "succeeded"
-	BehaviorFailed      = "failed"
-	BehaviorUnavailable = "unavailable"
+	BehaviorAccepted  = "accepted"
+	BehaviorSucceeded = "succeeded"
+	BehaviorFailed    = "failed"
 )
-
-// BehaviorIDHarnessNotify is the reserved behavior id used to surface a failed
-// notification injection into a Harness instance. It is the only harness-level
-// outcome recorded, so no broader telemetry is introduced.
-const BehaviorIDHarnessNotify = "harness_notify"
 
 // BehaviorResult is the coordinator-owned shared type (internal/model). It
 // records the outcome of one enabled downstream behavior for one event and one
@@ -50,33 +50,53 @@ const BehaviorIDHarnessNotify = "harness_notify"
 type BehaviorResult = model.BehaviorResult
 
 type Options struct {
-	DataDir   string
-	Retention time.Duration
-	Catalog   model.Catalog
-	Launcher  model.Launcher
+	DataDir    string
+	Retention  time.Duration
+	Catalog    model.Catalog
+	GatewayURL string
+	// AppAuthorizer decides App-level access. It is optional: without it an App
+	// that its own catalog record declares protected is closed, and every other
+	// App stays public.
+	AppAuthorizer model.AppAuthorizer
+	// MessageComposer composes a message an App owns. A send that names an App
+	// without a composer is rejected rather than re-interpreted locally.
+	MessageComposer model.AppMessageComposer
+	Runtimes        model.RuntimeDirectory
 }
 
 type Service struct {
-	mu          sync.Mutex
+	// mu guards Service lifecycle fields (closed, cancel) and is taken briefly by
+	// every database-using method. It is never held across behavior execution.
+	mu sync.Mutex
+	// pipelineMu serializes the publish -> checkpoint -> index pipeline (Ingest
+	// and recovery) so the persistent checkpoint always advances in strict
+	// stream order and never jumps over an unindexed sequence.
 	pipelineMu sync.Mutex
-	opts        Options
-	db          *sql.DB
-	ns          *server.Server
-	nc          *nats.Conn
-	js          nats.JetStreamContext
-	catalog     model.Catalog
-	launcher    model.Launcher
-	retention   time.Duration
-	dataDir     string
-	closed      bool
-	waitersMu   sync.Mutex
-	waiters     map[string][]chan *model.Notification
+	opts       Options
+	db         *sql.DB
+	ns         *server.Server
+	nc         *nats.Conn
+	js         nats.JetStreamContext
+	catalog    model.Catalog
+	apps       model.AppAuthorizer
+	composer   model.AppMessageComposer
+	runtimes   model.RuntimeDirectory
+	retention  time.Duration
+	dataDir    string
+	closed     bool
+	waitersMu  sync.Mutex
+	waiters    map[string][]chan *model.Notification
+	// gatewayURL is what a creation request tells a Runtime to register its created
+	// session back to.
+	gatewayURL  string
 	stopCleanup chan struct{}
 	ctx         context.Context
 	cancel      context.CancelFunc
-	launchWG    sync.WaitGroup
+	deliveryWG  sync.WaitGroup
 }
 
+// generateID builds a prefixed identifier. It is the one place an identifier is
+// minted, so every stored row id is recognizable by prefix.
 func generateID(prefix string) string {
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {
@@ -134,16 +154,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if err := initSchema(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
-	}
-
-	_, err = db.Exec(`
-		UPDATE triggers
-		SET status = 'failed', error = '启动结果未知（服务重启中断）'
-		WHERE status = 'launching'
-	`)
-	if err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("failed to update interrupted triggers: %w", err)
 	}
 
 	storeDir := filepath.Join(dataDir, "jetstream")
@@ -217,9 +227,12 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		nc:          nc,
 		js:          js,
 		catalog:     opts.Catalog,
-		launcher:    opts.Launcher,
+		apps:        opts.AppAuthorizer,
+		composer:    opts.MessageComposer,
+		runtimes:    opts.Runtimes,
 		retention:   retention,
 		dataDir:     dataDir,
+		gatewayURL:  opts.GatewayURL,
 		waiters:     make(map[string][]chan *model.Notification),
 		stopCleanup: make(chan struct{}),
 		ctx:         svcCtx,
@@ -232,6 +245,12 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to recover unindexed jetstream messages: %w", err)
 	}
+
+	// A trigger left mid-dispatch by a restart is resolved against the original
+	// request id only. Its frozen runtime, harness, workspace and instruction stay
+	// exactly as recorded, no new creation request is issued, and an outcome the
+	// runtime cannot state remains explicitly unknown instead of being guessed.
+	svc.reconcileInterruptedLaunches(ctx)
 
 	go svc.cleanupLoop()
 
@@ -251,9 +270,13 @@ func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
 	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
 }
 
-// Close stops background work, waits for in-flight launches, then releases the
-// broker and database. In-flight launches observe cancellation and leave their
-// trigger rows untouched so the next start reconciles them explicitly.
+// Close stops accepting new work, drains the ingest pipeline, waits for in-flight
+// runtime deliveries, then releases the broker and database.
+//
+// Ordering matters: closed/cancel are set first so no new Ingest can start, then
+// the pipeline is drained (which is the last place a delivery can be registered),
+// and only then is deliveryWG awaited. Waiting on deliveryWG before the drain would
+// race with a concurrent Add and leave the database closing under a live writer.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -267,6 +290,14 @@ func (s *Service) Close() error {
 	close(s.stopCleanup)
 	s.mu.Unlock()
 
+	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
+	//    delivery can be registered.
+	s.pipelineMu.Lock()
+	s.pipelineMu.Unlock()
+
+	// 2. Wait for deliveries that were already registered.
+	s.deliveryWG.Wait()
+	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()
 	for subID, chs := range s.waiters {
 		for _, ch := range chs {
@@ -276,11 +307,6 @@ func (s *Service) Close() error {
 	}
 	s.waitersMu.Unlock()
 
-	s.launchWG.Wait()
-
-	// Drain any in-flight ingest/recovery pipeline before releasing the database.
-	s.pipelineMu.Lock()
-	s.pipelineMu.Unlock()
 	if s.nc != nil {
 		s.nc.Close()
 	}
@@ -311,10 +337,23 @@ func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) 
 	}
 }
 
-func (s *Service) addWaiter(subscriberID string, ch chan *model.Notification) {
+// addWaiter registers a waiter unless the service is already shutting down, in
+// which case it reports false so the caller fails fast instead of waiting on a
+// timeout that nothing would ever wake. A waiter registered just before Close is
+// released by Close itself; one registered just after is released by the service
+// context, which Wait also selects on.
+func (s *Service) addWaiter(subscriberID string, ch chan *model.Notification) bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return false
+	}
+
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
 	s.waiters[subscriberID] = append(s.waiters[subscriberID], ch)
+	return true
 }
 
 func (s *Service) removeWaiter(subscriberID string, ch chan *model.Notification) {

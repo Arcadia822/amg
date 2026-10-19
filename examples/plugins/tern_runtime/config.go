@@ -1,0 +1,313 @@
+package main
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// TargetConfig describes one Tern execution target: where the Tern CLI lives and
+// how this machine reaches it.
+type TargetConfig struct {
+	ID   string
+	Name string
+
+	// SSHHost is empty for the local target, and the existing SSH config alias
+	// for a remote one. Every remote native invocation travels through `ssh
+	// <alias>`, never through a gateway-side runner.
+	SSHHost string
+
+	// TernPath is the native Tern CLI on the target itself.
+	TernPath string
+
+	// OMPPath is the Harness the session launches on the target.
+	OMPPath string
+
+	// GatewayURLOverride is the address THIS target can reach the gateway at. It
+	// is what lets a target's own loopback (an SSH reverse mapping) be used
+	// explicitly instead of being guessed.
+	GatewayURLOverride string
+
+	// ExtraEnv is operator-private process environment handed to the launched
+	// Harness on this target (for example a host-local egress proxy). It is
+	// appended after the AMG contract variables, and it may never redefine them.
+	ExtraEnv [][2]string
+}
+
+// ProviderConfig is the plugin's whole private configuration.
+type ProviderConfig struct {
+	JournalPath string
+
+	// LocalTernPath is the Tern CLI of the machine the gateway runs this plugin
+	// on. Every interaction entry is a command a user runs HERE, so it is always
+	// this binary, never the target's.
+	LocalTernPath string
+
+	Targets map[string]TargetConfig
+}
+
+// Runtime ids. They are this plugin's own frozen identities: a Runtime id is a
+// durable snapshot key that survives plugin removal, so two Runtime providers
+// may never share one.
+const (
+	RuntimeIDLocal  = "tern-local"
+	RuntimeIDHostC1 = "tern-host-c1"
+	RuntimeIDBoxC1  = "tern-box-c1"
+)
+
+// RemoteDirectory is the provider-owned, session-scoped directory on a target,
+// relative to that target's home directory.
+const RemoteDirectory = ".amg/extensions/tern_runtime"
+
+var envKeyRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// LoadConfig reads this plugin's own configuration from the environment. It
+// fails instead of substituting a default for a value the operator set but that
+// cannot be used as given.
+func LoadConfig() (ProviderConfig, error) {
+	localTern, err := defaultLocalTern()
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+
+	journalPath := os.Getenv("AMG_TERN_JOURNAL")
+	if journalPath == "" {
+		// Private user config directory, never the plugin source tree.
+		base, cfgErr := os.UserConfigDir()
+		if cfgErr != nil || base == "" {
+			base = filepath.Join(os.Getenv("HOME"), ".config")
+		}
+		journalPath = filepath.Join(base, "amg", "tern_runtime", "tern.journal")
+	}
+
+	localEnv, err := parseTargetEnv("AMG_TERN_TARGET_ENV_LOCAL", os.Getenv("AMG_TERN_TARGET_ENV_LOCAL"))
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	hostC1Env, err := parseTargetEnv("AMG_TERN_TARGET_ENV_HOST_C1", os.Getenv("AMG_TERN_TARGET_ENV_HOST_C1"))
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	boxC1Env, err := parseTargetEnv("AMG_TERN_TARGET_ENV_BOX_C1", os.Getenv("AMG_TERN_TARGET_ENV_BOX_C1"))
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+
+	globalRemoteGateway := os.Getenv("AMG_REMOTE_GATEWAY_URL")
+
+	hostC1Gateway := os.Getenv("AMG_GATEWAY_URL_HOST_C1")
+	if hostC1Gateway == "" {
+		hostC1Gateway = globalRemoteGateway
+	}
+	boxC1Gateway := os.Getenv("AMG_GATEWAY_URL_BOX_C1")
+	if boxC1Gateway == "" {
+		boxC1Gateway = globalRemoteGateway
+	}
+
+	hostC1SSH := os.Getenv("AMG_TERN_SSH_HOST_C1")
+	if hostC1SSH == "" {
+		hostC1SSH = "host-c1"
+	}
+	boxC1SSH := os.Getenv("AMG_TERN_SSH_HOST_BOX_C1")
+	if boxC1SSH == "" {
+		boxC1SSH = "box-c1"
+	}
+
+	hostC1Tern := os.Getenv("AMG_TERN_BIN_HOST_C1")
+	if hostC1Tern == "" {
+		hostC1Tern = "/root/.local/bin/tern"
+	}
+	boxC1Tern := os.Getenv("AMG_TERN_BIN_BOX_C1")
+	if boxC1Tern == "" {
+		boxC1Tern = "/opt/homebrew/bin/tern"
+	}
+	hostC1OMP := os.Getenv("AMG_TERN_OMP_BIN_HOST_C1")
+	if hostC1OMP == "" {
+		hostC1OMP = "/usr/local/bin/omp"
+	}
+	boxC1OMP := os.Getenv("AMG_TERN_OMP_BIN_BOX_C1")
+	if boxC1OMP == "" {
+		boxC1OMP = "/opt/homebrew/bin/omp"
+	}
+
+	targets := map[string]TargetConfig{
+		RuntimeIDLocal: {
+			ID:       RuntimeIDLocal,
+			Name:     "Local Tern",
+			TernPath: localTern,
+			OMPPath:  defaultLocalOMP(),
+			ExtraEnv: localEnv,
+		},
+		RuntimeIDHostC1: {
+			ID:                 RuntimeIDHostC1,
+			Name:               "host-c1 Tern",
+			SSHHost:            hostC1SSH,
+			TernPath:           hostC1Tern,
+			OMPPath:            hostC1OMP,
+			GatewayURLOverride: hostC1Gateway,
+			ExtraEnv:           hostC1Env,
+		},
+		RuntimeIDBoxC1: {
+			ID:                 RuntimeIDBoxC1,
+			Name:               "box-c1 Tern",
+			SSHHost:            boxC1SSH,
+			TernPath:           boxC1Tern,
+			OMPPath:            boxC1OMP,
+			GatewayURLOverride: boxC1Gateway,
+			ExtraEnv:           boxC1Env,
+		},
+	}
+
+	return ProviderConfig{
+		JournalPath:   journalPath,
+		LocalTernPath: localTern,
+		Targets:       targets,
+	}, nil
+}
+
+// defaultLocalTern resolves the local Tern CLI. A macOS Tern.app install is used
+// when it is actually there; otherwise the operator's PATH decides.
+func defaultLocalTern() (string, error) {
+	if explicit := strings.TrimSpace(os.Getenv("AMG_TERN_BIN_LOCAL")); explicit != "" {
+		return explicit, nil
+	}
+	if path, err := exec.LookPath("tern"); err == nil {
+		return path, nil
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		candidate := filepath.Join(home, ".local", "bin", "tern")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	if _, err := os.Stat("/Applications/Tern.app/Contents/MacOS/tern"); err == nil {
+		return "/Applications/Tern.app/Contents/MacOS/tern", nil
+	}
+	return "", fmt.Errorf("the local Tern CLI was not found; set AMG_TERN_BIN_LOCAL")
+}
+
+// defaultLocalOMP resolves the Harness for the local target. Tern's own bundled
+// OMP wins when present, because that is the build Tern panes run; otherwise the
+// operator's PATH decides.
+func defaultLocalOMP() string {
+	if explicit := strings.TrimSpace(os.Getenv("AMG_TERN_OMP_BIN_LOCAL")); explicit != "" {
+		return explicit
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		bundled := filepath.Join(home, "Library", "Application Support", "Tern", "omp", "bin", "omp")
+		if _, err := os.Stat(bundled); err == nil {
+			return bundled
+		}
+	}
+	if path, err := exec.LookPath("omp"); err == nil {
+		return path
+	}
+	return "omp"
+}
+
+// parseTargetEnv reads one target's extra process environment. Each entry is
+// KEY=VALUE, entries are separated by newlines or semicolons.
+//
+// The AMG_ namespace belongs to the AMG contract this provider composes, so an
+// entry that would redefine it is refused instead of silently winning. Values
+// are never echoed: a malformed entry names its variable only, because an extra
+// environment commonly carries a credential.
+func parseTargetEnv(name, raw string) ([][2]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	var pairs [][2]string
+	for _, entry := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == ';'
+	}) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		if !ok || !envKeyRegex.MatchString(key) {
+			return nil, fmt.Errorf("%s contains an entry that is not KEY=VALUE", name)
+		}
+		if strings.HasPrefix(key, "AMG_") {
+			return nil, fmt.Errorf("%s may not set %s: the AMG_ namespace is composed by this provider, not by target configuration", name, key)
+		}
+		pairs = append(pairs, [2]string{key, value})
+	}
+	return pairs, nil
+}
+
+func (c *ProviderConfig) ResolveTarget(targetID string) (TargetConfig, error) {
+	if tc, ok := c.Targets[targetID]; ok {
+		return tc, nil
+	}
+	return TargetConfig{}, fmt.Errorf("unknown runtime target %q (valid: %s, %s, %s)",
+		targetID, RuntimeIDLocal, RuntimeIDHostC1, RuntimeIDBoxC1)
+}
+
+// ResolveGatewayURL determines the gateway URL the target can actually reach.
+// A local target uses the request's URL. A remote target requires an explicit
+// address that host can reach: its own loopback is not the gateway's, so a
+// loopback URL fails closed unless an operator configured the target's own
+// reachable address for it.
+func (c *ProviderConfig) ResolveGatewayURL(targetID, reqGatewayURL string) (string, error) {
+	tc, ok := c.Targets[targetID]
+	if !ok {
+		return "", fmt.Errorf("unknown runtime target %q", targetID)
+	}
+
+	if tc.SSHHost == "" {
+		return reqGatewayURL, nil
+	}
+
+	if tc.GatewayURLOverride != "" {
+		return tc.GatewayURLOverride, nil
+	}
+
+	parsed, err := url.Parse(reqGatewayURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid gateway URL %q: %w", reqGatewayURL, err)
+	}
+
+	switch parsed.Hostname() {
+	case "127.0.0.1", "localhost", "::1":
+		return "", fmt.Errorf("remote runtime %q cannot reach loopback gateway URL %q; configure AMG_GATEWAY_URL_%s or AMG_REMOTE_GATEWAY_URL with an address reachable from that host",
+			targetID, reqGatewayURL, strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(targetID, "tern-"), "-", "_")))
+	}
+
+	return reqGatewayURL, nil
+}
+
+var (
+	requestIDRegex       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
+	ternSessionNameRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+// TernSessionName derives the native Tern session name for one request.
+//
+// The name is the only native identifier this provider chooses: the ids Tern
+// assigns come back as JSON and are never predicted. A request id that cannot
+// form a safe name is refused rather than truncated, because a truncated name
+// could silently collide with another request's session.
+func TernSessionName(requestID string) (string, error) {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return "", fmt.Errorf("request_id is required")
+	}
+	if !requestIDRegex.MatchString(id) {
+		return "", fmt.Errorf("request_id %q cannot form a native Tern session name: it must be 1-48 characters of A-Z, a-z, 0-9, '.', '_' or '-' and start alphanumeric", id)
+	}
+	return "amg-" + id, nil
+}
+
+// ValidTernSessionName reports whether a name is one this provider may use as a
+// native session name and as its own deployment directory name.
+func ValidTernSessionName(name string) bool {
+	return ternSessionNameRegex.MatchString(name)
+}

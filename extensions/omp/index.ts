@@ -1,0 +1,637 @@
+/**
+ * AMG Extension for OMP (@oh-my-pi/pi-coding-agent)
+ *
+ * Connects OMP to AMG (Agent Multiplexer Gateway):
+ * 1. Registration: on `session_start` and on every `session_switch` (the event the
+ *    SDK emits for every actual identity switch — /new, fork, resume), capture the
+ *    current session UUID via ctx.sessionManager.getSessionId() and POST
+ *    /api/v1/sessions carrying the same immutable launch facts for every identity:
+ *    `owner_id` (stable Agent identity from AMG_AGENT_ID, or captured from the
+ *    gateway's authoritative response on initial session_start registration),
+ *    `launch_settings` (inherited harness/workspace, plus runtime from AMG_RUNTIME_ID
+ *    when the process runs under a registered Runtime) and `launch_bound: true`.
+ * 2. Termination: `session_shutdown` fires at process end only — never on a
+ *    switch. It POSTs /api/v1/sessions/{current-session}/end and stops polling. A
+ *    session switched away from is never ended: /new, fork and resume keep it
+ *    resumable, so switching away only disconnects its listener.
+ * 3. Tools: fetch the tool definitions from GET /api/v1/tool-schemas — the single
+ *    definition source — strip the bound harness/workspace (and runtime, when the
+ *    process runs under AMG_RUNTIME_ID) out of amg_subscribe's new-session-setup,
+ *    register them with Type.Unsafe, and proxy calls unchanged to
+ *    POST /api/v1/tools/{name} with header X-AMG-Session-ID. Unreachable, non-OK,
+ *    malformed or empty discovery fails initialization instead of falling back to a
+ *    local spec set. The surface stays dynamic: a tool the gateway adds (an Inbox
+ *    create tool, the Runtime directory) is registered without a local change.
+ * 4. Credential: every request — registration, session end, tool calls and the
+ *    background amg_wait poll — carries the standard `Authorization: Bearer` value
+ *    read from AMG_TOKEN_FILE. With no configured credential, the token returned by
+ *    an Inbox creation result is adopted privately in memory for later calls and the
+ *    background poll is woken to use it. The token never becomes a business tool
+ *    argument, never replaces a configured credential, and an unreadable configured
+ *    file fails the request closed instead of falling back to another identity.
+ * 5. Notify injection: the background long-poll on amg_wait is the session's only
+ *    notification path. Each injected message carries the event's own summary
+ *    (title/body) plus its Event ID, and is sent into the live session with
+ *    pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true }): an idle
+ *    session starts a turn, a busy session queues the message behind the running one.
+ *    sendMessage returns void, so host acceptance is not observable from the
+ *    extension: every event is recorded as attempted before the send, a synchronous
+ *    failure and the receipt-less unknown outcome are logged truthfully, and neither
+ *    is ever resent automatically.
+ *    It runs for every session, including one hosted by a Runtime adapter, and never
+ *    depends on the gateway injecting notifications over RPC. It never calls
+ *    amg_open/amg_clear, so it never marks events seen or clears badges, and silent
+ *    subscriptions stay silent (amg_wait only ever returns notify-enabled deliveries).
+ * 6. Identity switch: `session_before_switch` detaches the departing identity's
+ *    listener (generation bump plus poll abort) without ending its registration,
+ *    then restarts it at once for the same still-current identity so a switch a
+ *    handler cancels keeps its notification path. `session_switch` registers the
+ *    incoming identity and starts only its poller. Every in-flight registration
+ *    result, late amg_wait response and notification send is guarded by a
+ *    generation/identity check plus a live read of ctx.sessionManager (the one
+ *    live SessionManager instance the runner binds, so it reports the session
+ *    current at call time): one session's signal can never be injected into
+ *    another session's turn, and a notification dropped by a guard is never
+ *    replayed.
+ *
+ * Tool ABI: ExtensionAPI.registerTool takes ToolDefinition with a required `label` and
+ * `execute(toolCallId, params, signal, onUpdate, ctx)`. The second argument is the tool
+ * arguments object — never the tool call id.
+ */
+
+import { readFileSync } from "node:fs";
+import { Type } from "@sinclair/typebox";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+
+interface ToolSchemaItem {
+	name: string;
+	description: string;
+	inputSchema: Record<string, unknown>;
+}
+
+interface AmgNotificationSummary {
+	title?: string;
+	body?: string;
+}
+
+interface AmgNotification {
+	id?: string;
+	event_id: string;
+	app_id: string;
+	summary?: AmgNotificationSummary;
+}
+
+function isNotification(value: unknown): value is AmgNotification {
+	if (!value || typeof value !== "object" || !("event_id" in value)) {
+		return false;
+	}
+	const ev = value.event_id;
+	return typeof ev === "string" && ev.length > 0;
+}
+
+function notificationText(notif: AmgNotification): string {
+	const summaryParts: string[] = [];
+	if (notif.summary?.title) {
+		summaryParts.push(notif.summary.title);
+	}
+	if (notif.summary?.body) {
+		summaryParts.push(notif.summary.body);
+	}
+	const summaryText = summaryParts.join(" - ");
+	if (summaryText) {
+		return `[AMG] ${notif.app_id} notification: ${summaryText}. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
+	}
+	return `[AMG] ${notif.app_id} notification. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
+}
+
+function delay(ms: number): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	return promise;
+}
+
+// The transport credential for every AMG request. AMG_TOKEN_FILE holds the configured
+// bearer; when it is absent or empty, the token an Inbox creation result returned is
+// adopted privately for this process. The configured file is re-read per request so a
+// rotated token needs no restart, and the credential never travels as a tool argument.
+let adoptedCredential = "";
+let notifyPollerRestart: (() => void) | null = null;
+
+function configuredCredential(): string {
+	const path = process.env.AMG_TOKEN_FILE || "";
+	if (!path) {
+		return "";
+	}
+	try {
+		return readFileSync(path, "utf8").trim();
+	} catch (err) {
+		throw new Error(`[AMG] AMG_TOKEN_FILE "${path}" could not be read: ${String(err)}`);
+	}
+}
+
+// Every request — tool call, registration, session end, poll — carries the same
+// standard bearer: the configured AMG_TOKEN_FILE value when there is one, otherwise
+// the credential this process adopted from an Inbox creation result.
+function authHeader(): Record<string, string> {
+	if (process.env.AMG_TOKEN_FILE) {
+		const token = configuredCredential();
+		return token ? { Authorization: `Bearer ${token}` } : {};
+	}
+	return adoptedCredential ? { Authorization: `Bearer ${adoptedCredential}` } : {};
+}
+
+// The creation result carries the Inbox receiver token. The client adopts it for its
+// own requests when no credential is configured. A configured AMG_TOKEN_FILE always
+// wins, and an already-adopted credential is never silently replaced by a different
+// one: a second token stays the caller's to configure explicitly.
+function adoptCredentialFromResult(result: unknown): void {
+	if (process.env.AMG_TOKEN_FILE) {
+		return;
+	}
+	if (!result || typeof result !== "object" || !("token" in result)) {
+		return;
+	}
+	const raw = result.token;
+	if (typeof raw !== "string" || raw.trim() === "") {
+		return;
+	}
+	const token = raw.trim();
+	if (adoptedCredential === "") {
+		adoptedCredential = token;
+		notifyPollerRestart?.();
+		return;
+	}
+	if (adoptedCredential !== token) {
+		console.error("[AMG] a second Inbox credential was returned; this session keeps the credential it already adopted. Set AMG_TOKEN_FILE to select the bearer explicitly.");
+	}
+}
+
+// This session registers with launch_bound: true, so a new-session launch takes its
+// harness/workspace from the registration. The registered amg_subscribe schema drops
+// those fields so the model is never offered them; the gateway stays the enforcing
+// authority and rejects an override that still arrives.
+// runtime is conditional: an ordinary caller still selects the execution target, so
+// the field stays visible and the gateway requires it for every newly created
+// new-session subscription. A session whose process runs under AMG_RUNTIME_ID inherits
+// that runtime from its registration, so the field is dropped like harness/workspace.
+function stripSetupObject(setup: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...setup };
+	const props = out.properties;
+	const boundKeys = ["harness", "workspace"];
+	if (process.env.AMG_RUNTIME_ID) {
+		boundKeys.push("runtime");
+	}
+	if (typeof props === "object" && props !== null && !Array.isArray(props)) {
+		const kept: Record<string, unknown> = { ...(props as Record<string, unknown>) };
+		for (const key of boundKeys) {
+			delete kept[key];
+		}
+		out.properties = kept;
+	}
+	if (Array.isArray(out.required)) {
+		out.required = out.required.filter(entry => !boundKeys.includes(entry));
+	}
+	return out;
+}
+
+function stripBoundLaunchFields(node: unknown): unknown {
+	if (Array.isArray(node)) {
+		return node.map(stripBoundLaunchFields);
+	}
+	if (typeof node !== "object" || node === null) {
+		return node;
+	}
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+		if (key === "new-session-setup" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+			out[key] = stripSetupObject(value as Record<string, unknown>);
+			continue;
+		}
+		out[key] = stripBoundLaunchFields(value);
+	}
+	return out;
+}
+
+// AmgHttpError marks a gateway response the poller must not reconnect over: a
+// business or validation rejection is a real answer, not a transport failure.
+class AmgHttpError extends Error {
+	constructor(
+		readonly status: number,
+		readonly toolName: string,
+		body: string,
+	) {
+		super(`AMG tool ${toolName} failed (${status}): ${body}`);
+	}
+}
+
+async function callAmgTool(
+	gatewayUrl: string,
+	sessionId: string,
+	toolName: string,
+	params: Record<string, unknown>,
+	signal?: AbortSignal,
+): Promise<unknown> {
+	const res = await fetch(`${gatewayUrl}/api/v1/tools/${toolName}`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"X-AMG-Session-ID": sessionId,
+			...authHeader(),
+		},
+		body: JSON.stringify(params ?? {}),
+		signal,
+	});
+
+	if (!res.ok) {
+		const errText = await res.text().catch(() => "");
+		throw new AmgHttpError(res.status, toolName, errText);
+	}
+
+	const contentType = res.headers.get("content-type") || "";
+	if (contentType.includes("application/json")) {
+		return await res.json();
+	}
+	return await res.text();
+}
+
+export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
+	const rawGatewayUrl = process.env.AMG_URL;
+	if (!rawGatewayUrl) {
+		return;
+	}
+
+	const gatewayUrl = rawGatewayUrl.replace(/\/+$/, "");
+	const triggerId = process.env.AMG_TRIGGER_ID || "";
+	// Stable Agent identity for this process. Seeded from AMG_AGENT_ID when
+	// present, and captured from the gateway's authoritative registration
+	// response on initial session_start (where the trigger or launch context
+	// resolves the owner). Reused for every subsequent registration (/new, fork,
+	// resume) so identity switches keep the exact same owner across the process.
+	let resolvedOwnerId = process.env.AMG_AGENT_ID || "";
+
+	let activeSessionId = "";
+	let pollerStopped = false;
+	let pollerRunning = false;
+	let currentPollAbort: AbortController | null = null;
+	const shutdownAbort = new AbortController();
+	// Generation of the process's AMG identity. Bumped on session_before_switch,
+	// session_switch and session_shutdown; every async artifact (a registration
+	// result, a poll response, a notification send) records the generation it
+	// belongs to and is dropped once the process has moved to a newer one.
+	let sessionGeneration = 0;
+	// The generation the running poll loop serves, so a draining loop from a
+	// departed generation cannot clear its replacement's running flag.
+	let pollerGeneration = -1;
+	// The most recent lifecycle ExtensionContext. The runner binds every context to
+	// its one live SessionManager, so reading the session id through it at send
+	// time reports the session that is actually current — the authoritative guard
+	// before pi.sendMessage, which always targets the session current at send time.
+	let liveCtx: ExtensionContext | null = null;
+	// Attempt ledger shared by the poller and the agent's own amg_wait results, so a
+	// notification is never attempted twice and the poller never echoes a wait the
+	// agent already consumed. It records attempts, not host acceptance: the SDK's
+	// sendMessage returns void, so acceptance is not observable here.
+	const attemptedEventIDs = new Set<string>();
+
+	const restartPoller = (): void => {
+		if (pollerStopped || !activeSessionId) {
+			return;
+		}
+		if (currentPollAbort) {
+			currentPollAbort.abort("credential_adopted");
+		}
+		if (!pollerRunning) {
+			startPoller(activeSessionId, sessionGeneration);
+		}
+	};
+	notifyPollerRestart = restartPoller;
+
+	const injectNotification = (notif: AmgNotification, sessionId: string, gen: number): void => {
+		// Identity guard: pi.sendMessage targets the session current at send time, so
+		// a send is only attempted while the notification's generation is still
+		// current, its session is still the registered identity, and the live session
+		// manager still reports that session. Any mismatch — including the window
+		// between the host's internal session swap and the session_switch event —
+		// drops the event instead of injecting one session's signal into another
+		// session's conversation. A dropped event is never replayed.
+		if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+			return;
+		}
+		if (!liveCtx || liveCtx.sessionManager.getSessionId() !== sessionId) {
+			return;
+		}
+		// Best effort: the event is recorded as attempted up front. pi.sendMessage
+		// returns void, so there is no receipt — the host accepts, queues or drops the
+		// message asynchronously and none of that is observable here. A failed or
+		// unknown attempt is never resent automatically.
+		attemptedEventIDs.add(notif.event_id);
+		try {
+			pi.sendMessage(
+				{
+					customType: "amg-notification",
+					content: notificationText(notif),
+					display: true,
+					details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
+				},
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+			// The send returned without throwing, which is not acceptance: the SDK
+			// exposes no receipt, so the outcome stays unknown.
+			console.log(
+				`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`,
+			);
+		} catch (err) {
+			console.error(`[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
+		}
+	};
+
+	const startPoller = (sessionId: string, gen: number): void => {
+		if (pollerStopped || !sessionId || gen !== sessionGeneration) {
+			return;
+		}
+		if (pollerRunning && pollerGeneration === gen) {
+			return;
+		}
+		// A loop from a departed generation may still be draining its last poll;
+		// aborting its request makes it observe the generation change and exit
+		// without touching its replacement.
+		if (currentPollAbort) {
+			currentPollAbort.abort("session_switch");
+		}
+		pollerGeneration = gen;
+		pollerRunning = true;
+		void (async () => {
+			try {
+				while (!pollerStopped && gen === sessionGeneration && !shutdownAbort.signal.aborted) {
+					const pollAbort = new AbortController();
+					currentPollAbort = pollAbort;
+					try {
+						const result = await callAmgTool(
+							gatewayUrl,
+							sessionId,
+							"amg_wait",
+							{ timeout_ms: 30000 },
+							pollAbort.signal,
+						);
+						// A response from a switched-away identity is dropped here, never
+						// replayed into whichever session is live now.
+						if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+							return;
+						}
+						if (isNotification(result)) {
+							injectNotification(result, sessionId, gen);
+						}
+					} catch (err) {
+						if (pollerStopped || gen !== sessionGeneration || shutdownAbort.signal.aborted) {
+							return;
+						}
+						if (pollAbort.signal.aborted) {
+							continue;
+						}
+						// A 4xx is a real answer — a missing or non-authorizing credential, or
+						// an invalid session — and is never retried. A 5xx is the gateway or
+						// an intermediary failing, so it reconnects like a dropped transport
+						// instead of stopping the session's only notification path.
+						if (err instanceof AmgHttpError && err.status < 500) {
+							console.error(`[AMG] notify poll rejected (${err.status}), stopping: ${err.message}`);
+							return;
+						}
+						console.error(`[AMG] notify poll transport error, reconnecting: ${String(err)}`);
+						await delay(1000);
+					} finally {
+						if (currentPollAbort === pollAbort) {
+							currentPollAbort = null;
+						}
+					}
+				}
+			} finally {
+				// Only the newest generation's loop may clear the running flag; a
+				// draining predecessor must leave its replacement's state alone.
+				if (pollerGeneration === gen) {
+					pollerRunning = false;
+				}
+			}
+		})();
+	};
+
+	// Registration plus listener start for the identity that is current now. The
+	// launch facts are identical for every identity this process hosts; only the
+	// session UUID changes. The one-shot trigger association (AMG_TRIGGER_ID) is
+	// sent by the initial session's registration only: the gateway binds it to
+	// that first authoritative session, so a session_switch re-registration —
+	// including a resume of the initial session — must never resend it or replace
+	// the existing fact.
+	const registerAndListen = async (ctx: ExtensionContext, isInitial: boolean): Promise<void> => {
+		liveCtx = ctx;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const gen = sessionGeneration;
+		activeSessionId = sessionId;
+		const cwd = process.env.AMG_WORKSPACE || ctx.cwd || process.cwd();
+
+		try {
+			const res = await fetch(`${gatewayUrl}/api/v1/sessions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...authHeader() },
+				body: JSON.stringify({
+					id: sessionId,
+					kind: "session",
+					title: `OMP Session ${sessionId.slice(0, 8)}`,
+					harness: "omp",
+					workspace: cwd,
+					status: "active",
+					connected: true,
+					trigger_id: isInitial ? triggerId || undefined : undefined,
+					owner_id: resolvedOwnerId || undefined,
+					launch_settings: {
+						harness: "omp",
+						workspace: cwd,
+						...(process.env.AMG_RUNTIME_ID ? { runtime: process.env.AMG_RUNTIME_ID } : {}),
+					},
+					launch_bound: true,
+				}),
+			});
+			if (!res.ok) {
+				const body = await res.text().catch(() => "");
+				// In-flight registration guard: if the process switched identity while this
+				// request was outstanding, the result belongs to a departed generation and
+				// must not start its listener or overwrite the newer identity's state; the
+				// session that is live now registers through its own lifecycle event.
+				if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
+					return;
+				}
+				console.error(`[AMG] Failed to register session: ${res.status} ${body}`);
+			} else {
+				const payload: unknown = await res.json().catch(() => null);
+				if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
+					return;
+				}
+				// Implementation contract: the gateway returns the resolved subscriber
+				// record, including its authoritative owner_id (derived from the trigger
+				// binding when present, caller-supplied owner, or harness+workspace).
+				// Capture it on successful registration so subsequent identity switches
+				// (/new, fork, resume) retain the same stable owner across the lifetime
+				// of this process without diverging to a re-derived fallback.
+				if (payload && typeof payload === "object" && "owner_id" in payload) {
+					const rawOwner = payload.owner_id;
+					if (typeof rawOwner === "string" && rawOwner.trim() !== "") {
+						resolvedOwnerId = rawOwner.trim();
+					}
+				}
+			}
+		} catch (err) {
+			if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
+				return;
+			}
+			console.error(`[AMG] Error during session registration: ${String(err)}`);
+		}
+
+		// The poller is this session's notification path, including when a Runtime owns
+		// the session: no gateway-side injection carries AMG notifications into the
+		// conversation, so this poll is the one and only path and is never switched off.
+		startPoller(sessionId, gen);
+	};
+
+	// 1. Session Start Hook — first registration of the process's initial identity.
+	// This is the only registration that carries the one-shot trigger association.
+	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+		await registerAndListen(ctx, true);
+	});
+
+	// Identity switch, phase 1: detach the departing identity's listener before the
+	// host swaps its session file. The generation bump makes every in-flight poll
+	// response and registration result of the departing identity drop instead of
+	// being replayed into the incoming one, and the poll abort stops the request
+	// early. The departing session is never ended here: /new, fork and resume all
+	// keep it resumable, so switching away only disconnects it. The listener
+	// restarts at once for the same, still-current identity so a switch some
+	// handler cancels leaves the notification path alive; if the switch proceeds,
+	// the send-time identity guard and the session_switch handler supersede it.
+	pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
+		sessionGeneration++;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const gen = sessionGeneration;
+		if (currentPollAbort) {
+			currentPollAbort.abort("session_before_switch");
+		}
+		startPoller(sessionId, gen);
+	});
+
+	// Identity switch, phase 2: the host completed the swap (reason "new", "fork"
+	// or "resume" — session_start is never re-fired for an identity switch).
+	// Rebind: register the now-current session under the same immutable launch
+	// facts (runtime, harness, workspace, owner) and start only its listener; any
+	// loop still serving a departed generation exits on this bump. Old signals are
+	// not replayed: the shared attempt ledger keeps every event this process
+	// already consumed, and the trigger association is never resent.
+	pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
+		sessionGeneration++;
+		await registerAndListen(ctx, false);
+	});
+
+	// 2. Session Shutdown Hook — process end only, never fired by a switch. Ends
+	// exactly the session that is current now; a session switched away from keeps
+	// its registration and can legitimately be resumed later.
+	pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
+		liveCtx = ctx;
+		pollerStopped = true;
+		sessionGeneration++;
+		shutdownAbort.abort();
+		if (currentPollAbort) {
+			currentPollAbort.abort();
+		}
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (!sessionId) {
+			return;
+		}
+		try {
+			await fetch(`${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...authHeader() },
+				body: JSON.stringify({}),
+			});
+		} catch (err) {
+			console.error(`[AMG] Error reporting session end: ${String(err)}`);
+		}
+	});
+
+	// 3. Dynamic Tool Schemas Registration
+	// GET /api/v1/tool-schemas is the single source of tool definitions: the registered
+	// surface is exactly what the gateway declares, with no local spec table behind it.
+	// Unreachable, non-OK, malformed or empty discovery fails initialization instead of
+	// offering the session a tool surface the gateway never defined.
+	const schemaUrl = `${gatewayUrl}/api/v1/tool-schemas`;
+	let toolSpecs: ToolSchemaItem[];
+	try {
+		const schemaRes = await fetch(schemaUrl, { signal: AbortSignal.timeout(1500) });
+		if (!schemaRes.ok) {
+			throw new Error(`HTTP ${schemaRes.status}`);
+		}
+		const fetched: unknown = await schemaRes.json();
+		if (!Array.isArray(fetched) || fetched.length === 0) {
+			throw new Error("the endpoint returned no tool definitions");
+		}
+		toolSpecs = (fetched as ToolSchemaItem[]).map(spec => spec.name === "amg_subscribe"
+			? { ...spec, inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<string, unknown> }
+			: spec);
+	} catch (err) {
+		throw new Error(
+			`[AMG] tool schema discovery failed (${schemaUrl}): ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+
+	for (const spec of toolSpecs) {
+		pi.registerTool({
+			name: spec.name,
+			label: spec.name,
+			description: spec.description,
+			parameters: Type.Unsafe(spec.inputSchema),
+			// Tool ABI: (toolCallId, params, signal, onUpdate, ctx). `params` is the
+			// second argument; the first is the call id and must never be sent upstream.
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				// Schema validation already ran; the SDK hands the validated argument
+				// object here as the second parameter, and it is forwarded to the gateway
+				// unchanged: a new-session snapshot resolves harness/workspace from this
+				// session's registration, so an override is rejected there, not scrubbed.
+				// Identity: capture the invoking session's id once from the live context
+				// and use it for the whole call. The gateway request therefore always
+				// carries the identity of the session that invoked the tool, consistently
+				// across the await — a switch mid-call cannot retarget it at another
+				// session, and no mutable id is re-read after the fact.
+				const sessionId = ctx.sessionManager.getSessionId();
+				try {
+					const result = await callAmgTool(
+						gatewayUrl,
+						sessionId,
+						spec.name,
+						params as Record<string, unknown>,
+					);
+					// Record ids the agent consumed through its own wait, so the poller
+					// does not attempt to inject the same notification again.
+					if (spec.name === "amg_wait" && isNotification(result)) {
+						attemptedEventIDs.add(result.event_id);
+					}
+					// The Inbox creation result carries the receiver token; adopt it
+					// privately for this process's own requests.
+					if (spec.name === "amg_inbox_create") {
+						adoptCredentialFromResult(result);
+					}
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: typeof result === "string" ? result : JSON.stringify(result, null, 2),
+							},
+						],
+						details: { tool: spec.name, ok: true },
+					};
+				} catch (err) {
+					return {
+						content: [{ type: "text" as const, text: String(err) }],
+						details: { tool: spec.name, ok: false },
+						isError: true,
+					};
+				}
+			},
+		});
+	}
+}

@@ -19,8 +19,18 @@ amg-gateway ── plugin.Registry (Catalog)
                         └── slack_forwarder （无 App，仅下游行为）
 ```
 
-六大能力：`AppProvider` / `EventSource` / `RuleCatalog` / `SummaryFormatter` / `DownstreamAction` / `HarnessAdapter`。一个插件可组合多项，也可不提供 App。
+六大基础能力：`AppProvider` / `EventSource` / `RuleCatalog` / `SummaryFormatter` / `DownstreamAction` / `HarnessAdapter`，外加 **`RuntimeProvider`**（执行目标承载）。一个插件可组合多项，也可不提供 App。
 
+### Runtime 注册与会话托管（2026-10-15 已批准实施，通用协议）
+
+插件能力支持 Runtime 声明与注册，供 `new-session-setup.runtime` 指定执行目标。插件通过 manifest（`runtimes[]`）或 RPC 注册可发现的 Runtime 标识及其支持的 Harness 和执行环境约束，也可以不提供 App。Runtime 提供方是独立可选插件，Core 不依赖任一具体 Runtime；现有两个实现是 `examples/plugins/herdr_runtime/` 与 `examples/plugins/tern_runtime/`，二者各自声明自己的 Runtime ID，互不依赖也不改变产品默认配置。Runtime ID 是冻结启动快照的持久身份：跨全部已安装插件保留，停用或卸载都不释放，`internal/plugin` 的注册表因此在安装时拒绝两个插件声明同一 ID，新提供方必须使用自己的命名空间，旧快照不会被改派。设备侧卸载仅使对应目标不可用，不等于卸载或删除插件。
+
+Runtime 插件负责与 AMG 建立连接、报告心跳、接收新会话创建请求并回报真实结果：
+1. **在线与心跳**：持续后台探测 `runtime.status`，仅成功报告在线推进最后心跳；心跳仅代表通道存活，绝不充当创建成功回执。
+2. **会话创建**：网关经 `runtime.create_session` 下发请求（携带稳定 `request_id`、trigger 标识、解析后的启动快照与必要配置）。Runtime 必须返回真实 `session_ref`、所属 Runtime 以及可用的展示与交互入口 `entry`（`kind: "url"` 或 `kind: "command"`），网关据此记录 `created`；Runtime 明确拒绝记 `rejected`，无法确认结果记 `unknown`。`entry` 只须对本机用户真实可用，不要求直连会话所在主机：远端会话可以是本机客户端的命令（例如本机 Tern 窗口切换到该会话），而只读核对与清理由提供方按自己的引用连接目标主机。Harness 按 trigger 登记后才记 `started`。
+3. **排查与未知状态**：若写后断连或通信不确定，记录 `unknown`，重连通过只读 `runtime.request_status` 查询原请求结果，绝不自动重试创建。
+
+网关自身绝不直接启动或运行 Harness，AMG 不承担 runner 职责；本机与远端执行均由已注册的 Runtime 插件承载。
 ---
 
 ## 2. App Schema：唯一权威（强制）
@@ -81,6 +91,19 @@ amg-gateway ── plugin.Registry (Catalog)
 
 ### 3.1 事件级分支约束
 `Registry.ValidateEvent(appID, event)` 用根 schema 校验完整信封，使「选定 `type` 后的分支约束」真正生效；`Registry.Validate(appID, conditions)` 用字段子 schema 校验规则条件。二者共享同一份编译结果。
+
+### 3.2 选定 type 的分支校验
+当 schema 用 `oneOf`/`anyOf` 并按判别字段（`CompiledApp.BranchPath`，通常为 `type`）的 `const`/单值 `enum` 分派时：
+
+1. 条件里出现 `type eq "X"` 或 `type in [...]` → 视为**已选定分支集合**。
+2. 非判别字段的条件必须在该选中分支集合中**可用**，否则拒绝（例如 `alpha` 分支下使用 `betaField` 被拒）。
+3. 值按**选中分支的并集语义**校验：满足任一选中分支的字段 schema 即通过（字段只在部分选中分支存在时，取这些分支的并集）。
+4. 后接同一字段但**各分支枚举不同**时，按选中分支的枚举校验（`alpha` 只接受 `mode=x`，`beta` 只接受 `mode=y`）。
+5. 未选中的分支字段在未指定 `type` 时按并集接受；未知 `type` 由编译后的 `type` 枚举拒绝。
+6. **边界**：union 分支缺少 `type` 判别式 → 编译期明确拒绝（无法作用域划分）。
+
+### 3.3 目录顺序稳定
+`Apps()`、每个 App 的 `Fields`（按路径）、`EventTypes`、`Plugins()`（按 id）与插件内 `Apps`/`Behaviors` 均按稳定顺序返回，避免地图随机序造成 UI 每秒重渲染。事件本身的交付顺序不受影响。
 
 ---
 
@@ -155,7 +178,14 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
       }
     }
   ],
-  "behaviors": []
+  "behaviors": [],
+  "runtimes": [
+    {
+      "id": "tern-local",
+      "name": "Local Tern",
+      "harnesses": ["omp"]
+    }
+  ]
 }
 ```
 
@@ -167,7 +197,7 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `env` | 否 | 追加到子进程环境（与继承环境合并） |
 | `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` |
 | `behaviors` | 否 | 下游行为标识符列表 |
-
+| `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
 App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。
 
 ---
@@ -179,21 +209,82 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 | 方法 | 参数 | 返回 | 时机 |
 | :--- | :--- | :--- | :--- |
 | `initialize` | `{protocol_version, plugin_id}` | `{protocol_version, plugin_id}` | 启动握手 |
-| `apps` | `null` | `[]model.App`（含 `schema`） | 启动时一次性获取并缓存 |
+| `apps` | `null` | `[]model.App`（含 `schema` 与公开 `resources`） | 启动时一次性获取并缓存 |
 | `recognize` | `{headers, body}` | `{recognized, event?}` | 通用 Webhook 识别 |
 | `normalize` | `{app_id, event}` | `{event}` | 概要/去重/合并键加工 |
 | `dispatch` | `BehaviorEvent` | `{success, ...}` | 下游行为（真实副作用） |
+| `runtime.status` | `{runtime_id}` | `{online, state, detail}` | 运行时健康与心跳探测（后台持续调用，成功报告才推进 `last_heartbeat_at`） |
+| `runtime.create_session` | `RuntimeCreateRequest` | `RuntimeCreateResult` | 创建并托管新会话，返回真实 session_ref 与 entry |
+| `runtime.request_status` | `{request_id, runtime_id}` | `RuntimeCreateResult` | 查询未知结果创建请求的真实执行状态 |
 | `shutdown` | `null` | `{ok:true}` | 优雅退出 |
 
+请求按 JSON-RPC `id` 匹配响应，完成顺序可以不同于接收顺序。提供方须在长时间创建期间保持心跳与原请求状态查询可响应；创建结果不确定时保留原请求，不能用探测超时推断创建失败。Herdr 参考实现的只读探测边界与创建上下文见其 [部署说明](../../examples/plugins/herdr_runtime/README.md)，Tern 参考实现的配置、前提与操作见其 [部署说明](../../examples/plugins/tern_runtime/README.md)。
+
+---
+
+## 7.1 App 通用扩展接口与鉴权（唯一权威来自 `internal/model`）
+
+文档不新建第二套数据或接口权威。依据 `internal/model` 落地声明：
+
+```go
+// model.AccessContext 定义标准请求鉴权上下文
+type AccessContext struct {
+    SessionID  string
+    Token      string
+    Management bool
+}
+
+// model.AppAuthorizer 提供可选的受保护 App 通用授权扩展
+type AppAuthorizer interface {
+    AuthorizeApp(ctx context.Context, req AppAccessRequest) (AppAccessScope, error)
+}
+
+// model.AppToolCatalog 允许 App 导出自定义工具定义并统一调用分派
+type AppToolCatalog interface {
+    AppTools() []AppToolDefinition
+    CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+}
+
+// model.AppResourceManager 提供受保护资源的管理接口（需 Management 凭据）
+type AppResourceManager interface {
+    ManageResource(ctx context.Context, app, resourceID, action string) (any, error)
+}
+
+// model.AppMessageComposer 允许 App 自定义规范化事件与目标 Channel
+type AppMessageComposer interface {
+    ComposeMessage(ctx context.Context, app, sender string, req SendRequest) (Event, error)
+}
+
+// model.RuntimeDirectory 声明网关与插件间运行时的核心查询与创建方法
+type RuntimeDirectory interface {
+    Runtime(id string) (RuntimeSpec, bool)
+    Runtimes() []RuntimeSpec
+    CreateRuntimeSession(ctx context.Context, req RuntimeCreateRequest) (RuntimeCreateResult, error)
+    RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (RuntimeCreateResult, error)
+}
+```
+
+- 统一错误哨兵：`model.ErrUnauthorized`、`model.ErrForbidden`、`model.ErrHistoryGap`。
+- 资源与交付：`model.AppResource` 与 `model.ResourceDelivery` 用于表达公开资源及投递说明；`App.Resources` 随目录公开暴露（发现不含私有凭据）。
+- 授权范围：`App.Protected` 要求有效授权；`App.RetainedHistory` 表达保留历史能力，不能代替读权限。请求与范围字段以 [model.AppAccessRequest / AppAccessScope](../../internal/model/model.go) 为准；受限范围没有 channel 时不授予读取权限。
+- 状态取值：`RuntimeStatusCreated = "created"`、`RuntimeStatusRejected = "rejected"`、`RuntimeStatusUnknown = "unknown"`。
+- 交付错误：`model.RuntimeDeliveryError{Dispatched: bool, Err: error}` 明确区分发送前离线（`Dispatched=false`）与发送后不确定（`Dispatched=true`）。
 ---
 
 ## 8. 下游行为：真实副作用与触发点
 
 1. **真实网络行为**：如 Webhook 转发必须真实发起 HTTP 请求；`httptest.Server` 可捕获作为证据。
 2. **缺配置必须报错**：缺少端点（如 `SLACK_WEBHOOK_URL`）返回明确错误，**绝不假报成功**；网络错误、4xx/5xx 如实返回。
-3. **执行界限**：单次 `dispatch` 5 秒超时，仅作为执行边界。
+3. **执行界限**：单次 `dispatch` 5 秒超时，仅作为执行边界。界限到期时**停止该插件的坏流**（关闭管道并回收子进程），不等价于静默丢弃——错误如实返回，插件保持已安装并在状态里可见错误，直到重新启用或重装。
 4. **故障隔离**：单行为失败不阻断其他行为，不影响原事件落存、红点与已看状态。
-5. **触发点**：`subscription_match` 或 `notification`；静默订阅（`notify=false`）在 `subscription_match` 依然派发。
+5. **触发点**：`subscription_match` 或 `notification`；`behaviors` 只在 `in-session` 订阅上可用（`new-session` 订阅携带 `behaviors` 会被网关拒绝），静默订阅（`enable-notify: false`）在 `subscription_match` 依然派发。
+
+### 8.1 单进程 RPC 与生命周期语义
+1. **每插件串行**：对同一插件的 RPC 一次只进行一轮请求/响应（进程内串行化），因此并发事件不会互相抢占响应。
+2. **按 id 配对**：响应必须与等待中的请求 id 一致，不一致直接报错，绝不把别人的结果当成自己的。
+3. **超时不遗留读取者**：超时路径先停掉坏流再返回，不会留下后台读取者去吞掉下一次响应；插件不可用会显式暴露，而不是错配。
+4. **启动竞态可见**：启动握手中若发生并发停用/卸载，启动以失败返回，绝不报告“已启动”而留下死管道。
+5. **生命周期不持目录锁**：安装、启用、停用、卸载、关闭在子进程操作期间不持有目录锁；一个缓慢或卡住的插件不会阻塞 `Apps()`/`Validate()`/`Normalize()`（目录查询与事件归一化）。启动握手期间 `Info()` 也不会被阻塞。
 
 ---
 
@@ -206,10 +297,14 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 | `Uninstall` | 终止并移除插件；保留 App schema 缓存（禁用态），历史事件仍可在 Pad 解析 |
 
 未知 App 与已禁用 App 的 `Normalize` / `Validate` 一律拒绝；历史查询只读不受影响。
+配置加载入口 `Registry.ApplyConfigured(ctx, path, enabled *bool)` 让重复的 `serve --config` 对已安装插件幂等收敛：同一插件 id 且同一 manifest 文件时保持身份与安装状态、不重复派生子进程，恢复的 host 按当前 manifest/env 文件读取变更；不同 manifest 文件声明同一 id 仍显式报错，`Install` 的显式重复拒绝不受影响。
 
 ---
 
 ## 10. 参考实现
+- `examples/plugins/herdr_runtime/`：Runtime 提供方参考实现，manifest `runtimes[]` 声明 `local` / `host-c1` / `box-c1` 及各自支持的 Harness，并实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`；提供方自身的部署与配置说明见该目录的 README。
+
+- `examples/plugins/tern_runtime/`：第二个 Runtime 提供方，按同一 stdio JSON-RPC 协议实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`，manifest 使用独立 ID `tern-local` / `tern-host-c1` / `tern-box-c1` 映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，故不复用 Herdr 的 ID。其创建回执把 `session_ref` 写作 `tern://<runtime id>/session/amg-<request_id>/block/<native block id>`（权威取值是上面的 Runtime ID 本身），`entry` 对本机与远端同形：本机 Tern 的 `ctl session switch <会话名>`，使一个形状既能打开本机会话也能打开远端会话。提供方自身的部署与配置说明见该目录的 README。该实现正按已批准通用协议实施，真实验收证据待主协调器在完成的 E2E 运行后补齐。
 
 - `examples/plugins/sentry_app/`：提供 App 与 2020-12 schema，含 nullable 字段与枚举，无平行 `fields`。
 - `examples/plugins/slack_forwarder/`：无 App（`apps: []`）、`behaviors: ["slack_forward"]`，真实 HTTP POST，缺端点显式报错。

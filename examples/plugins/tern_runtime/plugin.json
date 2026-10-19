@@ -1,0 +1,28 @@
+{
+  "id": "tern_runtime",
+  "name": "Tern Runtime Provider",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "."],
+  "runtimes": [
+    {
+      "id": "tern-local",
+      "name": "Local Tern",
+      "harnesses": ["omp"],
+      "description": "Local Tern runtime target"
+    },
+    {
+      "id": "tern-host-c1",
+      "name": "host-c1 Tern",
+      "harnesses": ["omp"],
+      "description": "Remote Tern runtime on host-c1"
+    },
+    {
+      "id": "tern-box-c1",
+      "name": "box-c1 Tern",
+      "harnesses": ["omp"],
+      "description": "Remote Tern runtime on box-c1"
+    }
+  ]
+}

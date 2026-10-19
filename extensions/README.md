@@ -1,0 +1,118 @@
+# AMG Harness Extensions
+
+In-process extensions that connect a live agent session to the AMG gateway. One directory per
+harness; both implement the same contract.
+
+| Directory | Harness | Runtime imports |
+| :--- | :--- | :--- |
+| `omp/` | `@oh-my-pi/pi-coding-agent` | OMP extension SDK |
+| `pi/` | `@earendil-works/pi-coding-agent` | none (self-contained interfaces) |
+
+## Environment variables
+
+Canonical vocabulary; no compatibility alias exists.
+
+| Variable | Required | Meaning |
+| :--- | :--- | :--- |
+| `AMG_URL` | yes | Gateway base URL. Absent → the extension registers nothing and stays inert. |
+| `AMG_TOKEN_FILE` | no | File holding the receiver credential sent as `Authorization: Bearer` on every request. Re-read per request, so a rotated file needs no restart. Absent → the extension sends the credential it adopted in-process, or no credential at all. Set but empty → no bearer. Set but unreadable → the request fails closed rather than silently switching identity. |
+| `AMG_TRIGGER_ID` | no | Trigger that launched this session; binds the registration back to it. |
+| `AMG_EVENT_ID` | no | Event id carried into the initial input. |
+| `AMG_AGENT_ID` | no | Agent-level subscriber this session was launched for; sent as the registration's stable `owner_id`. |
+| `AMG_RUNTIME_ID` | no | Runtime target this session executes under; when set, recorded in `launch_settings` and inherited for `new-session` subscriptions. |
+| `AMG_WORKSPACE` | no | Configured Runtime workspace identity, recorded unchanged in registration and inherited launch settings. The Runtime expands `~` and relative paths; absent → use the session's current working directory. |
+
+## Credential
+
+One bearer per request, on the standard `Authorization` header; a token is never a business tool
+argument, query parameter or body field. Two sources, in this order:
+
+1. `AMG_TOKEN_FILE`, when it is set. It always wins: the file is re-read per request, an empty file
+   sends no bearer, and an unreadable file fails the request closed — the process never silently
+   switches to another identity because its configured credential could not be read.
+2. When `AMG_TOKEN_FILE` is unset, the token the gateway returned with this session's own
+   `amg_inbox_create` result, adopted privately in memory for the rest of the process. Adoption also
+   wakes the notification poll, so it resumes with the new bearer without ending the session.
+
+A second creation result carrying a *different* token never silently replaces an adopted one: the
+extension keeps the credential it adopted first, logs the difference, and leaves the choice to an
+explicit `AMG_TOKEN_FILE`. A receiver token authorizes one Inbox, so a session that must receive
+another Inbox configures that credential explicitly.
+
+The gateway answers `401` (`inbox authorization required` / `management authorization required`)
+when no credential arrives and `403` (`inbox authorization failed`) when the credential does not
+authorize the named scope. `amg_wait` reads the caller's own notifications and needs no token;
+`amg_subscribe` for `app=inbox` and every Inbox read (`amg_app`, `amg_open`) do.
+
+## Registration and end
+
+- On `session_start`: read the authoritative session id from the session manager, then
+  `POST /api/v1/sessions` with `trigger_id`, `owner_id` (from `AMG_AGENT_ID` when the launching agent
+  is known), `launch_settings` (`{harness, workspace}`, plus `runtime` inherited from `AMG_RUNTIME_ID`
+  when the process runs under a registered Runtime) and
+  `launch_bound: true`. The id is never fabricated locally and never guessed from files on disk; a
+  launch with no registration callback fails explicitly. The response carries the resolved
+  `owner_id`; when none is supplied the gateway derives a stable one from harness plus the configured
+  workspace. This registration is also what links a Runtime-created session to its trigger, so the
+  trigger reaches `started` only here — a Runtime's receipt or heartbeat is not a start.
+- On `session_shutdown`: stop the poller and `POST /api/v1/sessions/{id}/end`. A dropped connection
+  is not an end.
+
+## Tools
+
+Tool schemas are fetched from `GET /api/v1/tool-schemas` at load time and registered with
+`Type.Unsafe`, so the gateway is the only source of truth and the extension keeps no local copy. An
+unreachable, non-OK, malformed or empty response fails extension initialization rather than
+registering a substitute spec set. The surface stays dynamic: a tool the gateway adds — the Inbox
+creation tool, the Runtime directory (`amg_runtimes`), a `new-session-setup.runtime` field — is
+registered here with no local change.
+
+`amg_subscribe` creates a unified subscription: `mode` defaults to `in-session` (ends with the
+calling session) while `new-session` launches fresh sessions from the snapshot taken at creation,
+which includes the required `runtime` execution target. `amg_subscriptions` lists the ones the caller
+may manage and `amg_unsubscribe` cancels one without terminating sessions already started. Because
+this extension registers as bound, the harness/workspace of a new-session snapshot come from the
+registration: the schema it registers for `amg_subscribe` drops those two fields so the model is
+never offered them, and a value supplied anyway reaches the gateway unchanged, which rejects the
+override. `runtime` deliberately stays visible for an ordinary caller — the caller must select the
+execution target. A session whose process runs under `AMG_RUNTIME_ID` instead inherits that runtime
+from its registration, so the field is dropped from the schema exactly like harness/workspace. The
+binding is enforced server-side rather than by hiding fields.
+
+Tool calls proxy to `POST /api/v1/tools/{name}` with header `X-AMG-Session-ID` and the bearer above.
+The harness tool ABI is `execute(toolCallId, params, signal, onUpdate, ctx)` — the **second**
+argument carries the arguments object; the first is the call id and is never forwarded upstream.
+
+## Notification path
+
+The extension's background long-poll (`amg_wait`, 30 s) is the session's only notification path. It
+is always on, including for a session hosted by a Runtime adapter: nothing injects AMG notifications
+over RPC, so there is no mode that switches the poll off. It is a live signal, not a replay: a
+reconnect or an ordinary list/detail query never re-steers an already-delivered event, and only
+`amg_wait` results that actually arrived are injected.
+
+- It sends the event's own summary (title/body) plus its Event ID into the live session
+  via `pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true })`: an idle session starts a
+  turn, while a session in the middle of a turn queues the message behind the running one instead of
+  interrupting it. An empty wait (a timeout returning no event) never starts a turn.
+- It never calls `amg_open`/`amg_clear`, so it never marks an event seen and never clears a badge,
+  and silent subscriptions stay silent.
+- Deduplication uses one shared `event_id` attempt ledger covering both poller sends and the agent's
+  own `amg_wait` results, so a notification is never sent twice and the poller never echoes a wait
+  the agent already consumed.
+- The SDK's `sendMessage` returns void, so there is no receipt and host acceptance is not observable
+  from the extension. An event is recorded as attempted when the send is made; a synchronous send
+  failure and the receipt-less unknown outcome are each logged truthfully as a one-line event-ID
+  diagnostic (never token or message content), and neither is ever resent automatically: there is
+  no reliable retry queue, cursor, ack or lease behind this path.
+
+## Failure handling
+
+- Only transport failures reconnect the long poll (1 s backoff). A **4xx** is a real answer — a missing
+  or non-authorizing credential, an unreadable `AMG_TOKEN_FILE`, or an invalid session — and stops the
+  poller instead of retrying a business rejection. A **5xx** (a gateway or intermediary/proxy failure)
+  is a transport failure like a dropped connection: the poller reconnects and resumes the same
+  `amg_wait` listener, with no resend of already-delivered steer and no replay of anything missed
+  while it was cut off. Adopting an Inbox creation credential wakes the poller — restarting the
+  in-flight request with the new bearer — without ending the session.
+- An `AbortController` is aborted on `session_shutdown`, so the in-flight poll exits immediately.

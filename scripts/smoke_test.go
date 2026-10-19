@@ -1,0 +1,230 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// nativeTransportTestBudget is the budget this fixture grants one native
+// transport command, and it is a hang guard rather than a performance bound:
+// the fake ssh/cat chain below runs in milliseconds whenever it runs at all, so
+// a tighter bound here would measure cold process startup on a loaded machine
+// instead of the transport behaviour under test. The smoke run itself reads this
+// same command with its own budget - nativeTranscript and readNativeFile callers
+// pass 20s - so this fixture is held to that caller budget and no tighter.
+const nativeTransportTestBudget = 20 * time.Second
+
+func TestNativeTransportCustomRemoteCLIBasenameNoLocalLeak(t *testing.T) {
+	tempDir := t.TempDir()
+	binDir := filepath.Join(tempDir, "bin")
+	customBin := filepath.Join(tempDir, "remote tools", "tern 'prod'")
+	for _, dir := range []string{binDir, filepath.Dir(customBin)} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remoteTranscript := "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"GENUINE_REMOTE_TRANSCRIPT\"}]}}\n"
+	localTrapFile := filepath.Join(tempDir, "local 'trap' transcript.jsonl")
+	remoteFile := filepath.Join(tempDir, "remote.jsonl")
+	files := map[string]string{
+		localTrapFile: "TRAP_LOCAL_FILE_NEVER_READ",
+		remoteFile:    remoteTranscript,
+		customBin: `#!/bin/sh
+test "$#" -eq 4 && test "$1" = kill && test "$2" = session && test "$3" = amg-test1 && test "$4" = --json || exit 4
+printf '%s\n' '{"killed":"amg-test1"}'
+`,
+		filepath.Join(binDir, "ssh"): `#!/bin/sh
+while test "$#" -gt 0; do
+    case "$1" in
+        -o) shift 2 ;;
+        --) shift ;;
+        host-c1-special) shift; exec /bin/sh -c "$*" ;;
+        *) exit 5 ;;
+    esac
+done
+exit 6
+`,
+		filepath.Join(binDir, "cat"): `#!/bin/sh
+test "$#" -eq 1 && test "$1" = "$AMG_TEST_LOCAL_TRAP" || exit 7
+exec /bin/cat "$AMG_TEST_REMOTE_FILE"
+`,
+	}
+	for path, content := range files {
+		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("AMG_TEST_LOCAL_TRAP", localTrapFile)
+	t.Setenv("AMG_TEST_REMOTE_FILE", remoteFile)
+	lookup := func(key string) (string, bool) {
+		switch key {
+		case "AMG_TERN_BIN_HOST_C1":
+			return customBin, true
+		case "AMG_TERN_SSH_HOST_C1":
+			return "host-c1-special", true
+		default:
+			return "", false
+		}
+	}
+	trigger := wireTrigger{
+		RuntimeSessionRef: "tern://tern-host-c1/session/amg-test1/block/274877906947",
+		Entry:             json.RawMessage(`{"kind":"command","command":["/Applications/Tern.app/Contents/MacOS/tern","ctl","session","switch","amg-test1"]}`),
+	}
+	_, _, _, _, transport, err := nativeSessionRefs(trigger, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := transport.ReadFile(localTrapFile, nativeTransportTestBudget)
+	if err != nil {
+		t.Fatalf("read remote transcript: %v", err)
+	}
+	if string(data) != remoteTranscript {
+		t.Fatalf("wrong transcript source: got %q, want remote content %q", data, remoteTranscript)
+	}
+	killCmd, err := transport.Command("kill", "session", "amg-test1", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runNativeCapture(killCmd, nativeTransportTestBudget)
+	if err != nil || out != "{\"killed\":\"amg-test1\"}\n" {
+		t.Fatalf("remote binary or arguments were not executed correctly: output=%q err=%v", out, err)
+	}
+}
+
+func TestNativeTransportUnknownRefused(t *testing.T) {
+	// Unknown or unconfigured transport must fail closed, never fall back to local read.
+	unknown := nativeTransport{
+		Kind:   "bogus-transport",
+		Target: "unknown-target",
+	}
+
+	_, err := unknown.ReadFile("/some/path", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "unknown native transport") {
+		t.Fatalf("expected unknown transport refusal error, got: %v", err)
+	}
+
+	_, err = unknown.Command("inspect")
+	if err == nil || !strings.Contains(err.Error(), "unknown native transport") {
+		t.Fatalf("expected unknown transport command refusal error, got: %v", err)
+	}
+
+	// Unknown remote host mapping must fail
+	_, err = nativeTernRemoteHost("tern-unknown-nonexistent", nil)
+	if err == nil || !strings.Contains(err.Error(), "no native host mapping is declared") {
+		t.Fatalf("expected undeclared target error, got: %v", err)
+	}
+}
+
+func TestNativeTernManifestEnvPrecedence(t *testing.T) {
+	// Ambient environment has baseline values
+	t.Setenv("AMG_TERN_BIN_HOST_C1", "/ambient/tern-bin")
+	t.Setenv("AMG_TERN_SSH_HOST_C1", "ambient-host")
+
+	// Case 1: Manifest explicitly defines a key -> manifest wins over ambient
+	eWithManifest := &env{
+		runtime: runtimeTarget{
+			manifestEnv: map[string]string{
+				"AMG_TERN_BIN_HOST_C1": "/manifest/tern-bin",
+				"AMG_TERN_SSH_HOST_C1": "manifest-host",
+			},
+		},
+	}
+	reach, err := nativeTernRemoteHost("tern-host-c1", eWithManifest.providerEnv)
+	if err != nil {
+		t.Fatalf("nativeTernRemoteHost failed: %v", err)
+	}
+	if reach.CLI != "/manifest/tern-bin" {
+		t.Errorf("expected manifest CLI /manifest/tern-bin, got %q", reach.CLI)
+	}
+	if reach.SSH != "manifest-host" {
+		t.Errorf("expected manifest SSH host manifest-host, got %q", reach.SSH)
+	}
+
+	// Case 2: Manifest has key unset -> falls back to ambient environment
+	eUnsetManifest := &env{
+		runtime: runtimeTarget{
+			manifestEnv: map[string]string{},
+		},
+	}
+	reach2, err := nativeTernRemoteHost("tern-host-c1", eUnsetManifest.providerEnv)
+	if err != nil {
+		t.Fatalf("nativeTernRemoteHost failed: %v", err)
+	}
+	if reach2.CLI != "/ambient/tern-bin" {
+		t.Errorf("expected ambient CLI /ambient/tern-bin, got %q", reach2.CLI)
+	}
+	if reach2.SSH != "ambient-host" {
+		t.Errorf("expected ambient SSH host ambient-host, got %q", reach2.SSH)
+	}
+
+	// Case 3: Manifest explicitly defines key as empty string -> overrides ambient with empty,
+	// so the target falls back to its baseline default rather than ambient!
+	eEmptyManifest := &env{
+		runtime: runtimeTarget{
+			manifestEnv: map[string]string{
+				"AMG_TERN_BIN_HOST_C1": "",
+			},
+		},
+	}
+	reach3, err := nativeTernRemoteHost("tern-host-c1", eEmptyManifest.providerEnv)
+	if err != nil {
+		t.Fatalf("nativeTernRemoteHost failed: %v", err)
+	}
+	if reach3.CLI != "/root/.local/bin/tern" {
+		t.Errorf("expected explicit empty in manifest to override ambient and yield default /root/.local/bin/tern, got %q", reach3.CLI)
+	}
+}
+
+func TestNativeTransportLocalFileRead(t *testing.T) {
+	// Local transport legitimately reads local files
+	tempDir := t.TempDir()
+	path := filepath.Join(tempDir, "local-transcript.jsonl")
+	expected := "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n"
+	if err := os.WriteFile(path, []byte(expected), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	localTransport := nativeTransport{
+		Kind:   nativeTransportLocal,
+		Target: "tern-local",
+		Binary: "/Applications/Tern.app/Contents/MacOS/tern",
+	}
+
+	data, err := localTransport.ReadFile(path, time.Second)
+	if err != nil {
+		t.Fatalf("local ReadFile failed: %v", err)
+	}
+	if string(data) != expected {
+		t.Fatalf("expected %q, got %q", expected, string(data))
+	}
+}
+
+func TestNativeTransportHerdrRemoteAndLocal(t *testing.T) {
+	// Local Herdr entry produces nativeTransportLocal
+	localEntry := []string{"herdr", "--session", "amg", "agent", "attach", "ag1"}
+	_, _, agent, localTrans, ok := nativeHerdrCommands(localEntry, "herdr://local/amg/agent/ag1")
+	if !ok || agent != "ag1" {
+		t.Fatalf("expected local herdr command ok, got ok=%v agent=%s", ok, agent)
+	}
+	if localTrans.Kind != nativeTransportLocal {
+		t.Errorf("expected local transport for local herdr, got %s", localTrans.Kind)
+	}
+
+	// Remote Herdr entry with ssh produces nativeTransportSSH
+	remoteEntry := []string{"ssh", "-t", "--", "host-c1", "herdr", "--session", "amg", "agent", "attach", "ag2"}
+	_, _, agent2, remoteTrans, ok2 := nativeHerdrCommands(remoteEntry, "herdr://host-c1/amg/agent/ag2")
+	if !ok2 || agent2 != "ag2" {
+		t.Fatalf("expected remote herdr command ok, got ok=%v agent=%s", ok2, agent2)
+	}
+	if remoteTrans.Kind != nativeTransportSSH {
+		t.Errorf("expected ssh transport for remote herdr, got %s", remoteTrans.Kind)
+	}
+	if !strings.Contains(strings.Join(remoteTrans.SSHPrefix, " "), "host-c1") {
+		t.Errorf("expected ssh prefix to contain host-c1, got %v", remoteTrans.SSHPrefix)
+	}
+}

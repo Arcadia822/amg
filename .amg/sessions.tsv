@@ -1,8 +1,8 @@
 name	pane	workspace	branch	worktree	responsibility	state
-coordinator	wR:p1	wR	main	/Users/arcadia/Documents/amg	契约、集成、验收与用户沟通	active
-amg-design-go	wY:p1	wY	design/go	/Users/arcadia/Documents/amg/.worktrees/design-go	Go 核心 Broker/SQLite/状态与恢复	working
-amg-design-rust	wV:p1	wV	design/rust	/Users/arcadia/Documents/amg/.worktrees/design-rust	Go 插件与每 App Schema/enum 解析	working
-amg-harness	wX:p1	wX	research/harness	/Users/arcadia/Documents/amg/.worktrees/harness	八 Harness 与 OMP 真实适配	working
-amg-ui-review	wW:p1	wW	design/ui-review	/Users/arcadia/Documents/amg/.worktrees/ui-review	已批准三页真实 UI，无人工规则配置	working
-amg-mac	wZ:p1	wZ	feat/mac	/Users/arcadia/Documents/amg/.worktrees/mac	原生 Mac 宿主与生命周期	working
-amg-verification	w0:p1	w0	feat/verification	/Users/arcadia/Documents/amg/.worktrees/verification	真实 CLI/MCP/OMP/插件 smoke 程序	working
+coordinator	wR:p1	wR	main	/Users/arcadia/Documents/amg	契约、集成、验收与用户沟通	completed
+amg-design-go	wY:p1	wY	design/go	/Users/arcadia/Documents/amg/.worktrees/design-go	Go 核心 Broker/SQLite/状态与恢复	completed
+amg-design-rust	wV:p1	wV	design/rust	/Users/arcadia/Documents/amg/.worktrees/design-rust	Go 插件与每 App Schema/enum 解析	completed
+amg-harness	wX:p1	wX	research/harness	/Users/arcadia/Documents/amg/.worktrees/harness	八 Harness 与 OMP 真实适配	completed
+amg-ui-review	wW:p1	wW	design/ui-review	/Users/arcadia/Documents/amg/.worktrees/ui-review	已批准三页真实 UI，无人工规则配置	completed
+amg-mac	wZ:p1	wZ	feat/mac	/Users/arcadia/Documents/amg/.worktrees/mac	原生 Mac 宿主与生命周期	completed
+amg-verification	w0:p1	w0	feat/verification	/Users/arcadia/Documents/amg/.worktrees/verification	真实 CLI/MCP/OMP/插件 smoke 程序	completed

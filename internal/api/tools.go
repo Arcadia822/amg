@@ -1,107 +1,796 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Tools struct {
-	Core *core.Service
+	Core    *core.Service
 	Catalog model.Catalog
 }
 
+// ToolSpec is one agent tool definition: the argument properties, the required
+// arguments, and the catalog-derived schema fragments that make an app-specific
+// filter enum visible to a model. Branches are alternative input schemas that
+// discriminate the same tool per app; Conditions are fragments combined into one
+// input schema.
 type ToolSpec struct {
-	Name string
+	Name        string
 	Description string
-	Properties map[string]any
-	Required []string
+	Properties  map[string]any
+	Required    []string
+	Branches    []map[string]any
+	Conditions  []map[string]any
 }
 
-func ToolSpecs() []ToolSpec {
-	str := func(description string) any { return map[string]any{"type":"string", "description":description} }
-	integer := func(description string) any { return map[string]any{"type":"integer", "description":description} }
+// ToolSpecs is the single tool-definition source. Filter enums come from the live
+// catalog, so a host never maintains a second copy of the subscribe properties.
+func ToolSpecs(catalog model.Catalog) []ToolSpec {
+	str := func(description string) any { return map[string]any{"type": "string", "description": description} }
+	integer := func(description string) any { return map[string]any{"type": "integer", "description": description} }
+	filters := func() any { return map[string]any{"type": "array", "items": genericFilter()} }
+	stringsArray := func(description string) any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": description}
+	}
+	newSessionSetup := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"runtime":     str("新会话 Runtime 执行目标标识；已绑定会话可省略，独立调用方必须指定已注册 Runtime"),
+			"harness":     str("新会话 Harness 标识；已绑定会话可省略"),
+			"workspace":   str("新会话工作区路径；已绑定会话可省略"),
+			"instruction": map[string]any{"type": "string", "minLength": 1, "description": "新会话初始指令，必填非空"},
+		},
+		"required":             []string{"instruction"},
+		"additionalProperties": false,
+	}
+
 	return []ToolSpec{
-		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil},
-		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{"app_id":str("应用标识"), "cursor":str("上一页 next_cursor"), "limit":integer("每页条数，1至100")}, []string{"app_id"}},
-		{"amg_open", "按需读取事件原始详情并标为当前会话已看。fields 为点分字段路径，offset/limit 对 JSON 文本按 Unicode 字符分页。", map[string]any{"event_id":str("事件标识"), "fields":map[string]any{"type":"array","items":map[string]any{"type":"string"}}, "offset":integer("从0开始的字符偏移"), "limit":integer("最多返回字符，1至20000")}, []string{"event_id"}},
-		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil},
-		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target":map[string]any{"type":"string","enum":[]string{"notifications","badges"}}, "app_id":str("可选应用范围"), "event_id":str("可选单条事件范围")}, []string{"target"}},
-		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms":integer("等待毫秒，1至300000，默认30000")}, nil},
-		{"amg_subscribe", "创建当前会话订阅，默认静默红点。过滤条件只支持严格eq/in。", map[string]any{"app_id":str("应用标识"), "channel":str("Agent消息频道，可用NATS层级通配"), "conditions":map[string]any{"type":"array","items":map[string]any{"type":"object","properties":map[string]any{"path":str("声明字段路径"),"op":map[string]any{"type":"string","enum":[]string{"eq","in"}},"value":map[string]any{}},"required":[]string{"path","op","value"},"additionalProperties":false}}, "notify":map[string]any{"type":"boolean"}, "behaviors":map[string]any{"type":"array","items":map[string]any{"type":"string"}}}, []string{"app_id"}},
-		{"amg_unsubscribe", "取消当前会话的一条订阅，不影响持久规则。", map[string]any{"subscription_id":str("订阅标识")}, []string{"subscription_id"}},
-		{"amg_send", "显式发送Agent消息，target直达或channel频道二选一。", map[string]any{"target":str("目标会话ID"),"channel":str("频道地址"),"content":str("消息正文"),"mentions":map[string]any{"type":"array","items":map[string]any{"type":"string"}},"dedup_key":str("可选发布去重键")}, []string{"content"}},
-		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id":str("可选应用标识")}, nil},
-		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id":str("应用标识"),"conditions":map[string]any{"type":"array","items":map[string]any{"type":"object"}},"template_id":str("目录中的模板标识"),"parameters":map[string]any{"type":"object","additionalProperties":true}}, []string{"app_id"}},
+		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
+		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
+		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
+			"app_id": str("应用标识"),
+			"cursor": str("上一页 next_cursor"),
+			"limit":  integer("每页条数，1至100"),
+			"scope":  map[string]any{"type": "string", "enum": []string{"received", "retained"}, "description": "读取作用域：received（默认，当前会话已交付事件）或 retained（按授权补取保留事件）"},
+		}, []string{"app_id"}, nil, nil},
+		{"amg_open", "按需读取事件原始详情并标为当前会话已看。fields 为点分字段路径，offset/limit 对 JSON 文本按 Unicode 字符分页。", map[string]any{"event_id": str("事件标识"), "fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "offset": integer("从0开始的字符偏移"), "limit": integer("最多返回字符，1至20000")}, []string{"event_id"}, nil, nil},
+		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
+		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
+		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
+		{"amg_subscribe", "创建当前会话订阅。mode 默认 in-session（随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话；filters 只支持严格 eq/in 且全条件 AND；enable-notify 只控制通知。", map[string]any{
+			"app":               str("应用稳定标识"),
+			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，默认 in-session"},
+			"filters":           filters(),
+			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，默认 false"},
+			"new-session-setup": newSessionSetup,
+			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
+			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
+		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions()},
+		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
+		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
+		{"amg_send", "显式发送Agent消息，target直达或channel频道二选一。", map[string]any{
+			"app":       str("可选目标应用标识，默认 agent_message"),
+			"target":    str("目标会话ID"),
+			"channel":   str("频道地址"),
+			"content":   str("消息正文"),
+			"data":      map[string]any{"type": "object", "description": "可选结构化业务数据", "additionalProperties": true},
+			"mentions":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"dedup_key": str("可选发布去重键"),
+		}, []string{"content"}, nil, nil},
+		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
+		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
 }
 
-func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any,error) {
-	if sessionID == "" { return nil, errors.New("AMG Session ID is required") }
-	subscribers,err:=t.Core.Subscribers(ctx);if err!=nil{return nil,err};known:=false;for _,subscriber:=range subscribers{if subscriber.ID==sessionID&&subscriber.Kind=="session"{known=true;break}};if !known{return nil,errors.New("unknown AMG Session ID")}
+// subscribeConditions states the mode-dependent requirements: a new-session
+// subscription needs its setup (with an instruction) and has no channel or
+// behaviors, while an in-session one never carries a setup.
+func subscribeConditions() []map[string]any {
+	return []map[string]any{
+		{
+			"if": map[string]any{
+				"required":   []string{"mode"},
+				"properties": map[string]any{"mode": map[string]any{"enum": []string{model.SubscriptionModeNewSession}}},
+			},
+			"then": map[string]any{
+				"required": []string{"new-session-setup"},
+				"not":      map[string]any{"required": []string{"channel"}},
+				"properties": map[string]any{
+					"new-session-setup": map[string]any{"required": []string{"instruction"}},
+					// new-session rejects any behaviors key, empty included, so the
+					// published schema forbids the property instead of the value: a
+					// schema-valid request can never carry behaviors at all.
+					"behaviors": false,
+				},
+			},
+			"else": map[string]any{
+				"not": map[string]any{"required": []string{"new-session-setup"}},
+			},
+		},
+	}
+}
+
+// subscribeBranches builds one discriminator branch per catalog app: the branch
+// pins the app id and the filter paths (with each path's declared values) that this
+// app actually accepts, so the model sees the real enum instead of a hand-copied
+// property table. Runtime catalog validation stays authoritative.
+func subscribeBranches(catalog model.Catalog) []map[string]any {
+	if catalog == nil {
+		return nil
+	}
+	apps := append([]model.App(nil), catalog.Apps()...)
+	sort.Slice(apps, func(i, j int) bool { return apps[i].ID < apps[j].ID })
+
+	branches := make([]map[string]any, 0, len(apps))
+	for _, app := range apps {
+		// A disabled or uninstalled app cannot accept a subscription, so its
+		// discriminator must not linger in the published schema as a stale branch.
+		if app.ID == "" || !app.Enabled {
+			continue
+		}
+		properties := map[string]any{"app": map[string]any{"type": "string", "enum": []string{app.ID}}}
+		if len(app.Fields) > 0 {
+			properties["filters"] = filterSchema(app)
+		}
+		branches = append(branches, map[string]any{"required": []string{"app"}, "properties": properties})
+	}
+	return branches
+}
+
+// filterSchema describes one app's filters as two alternatives per declared field
+// (one for eq, one for in), coupling op and value so eq takes a scalar (or the
+// field's declared type) and in takes an array of field values. Both the accepted
+// paths and each path's declared values stay visible to the model.
+func filterSchema(app model.App) map[string]any {
+	alternatives := make([]map[string]any, 0, len(app.Fields)*2)
+	for _, field := range app.Fields {
+		if field.Path == "" {
+			continue
+		}
+		for _, op := range []string{"eq", "in"} {
+			alternatives = append(alternatives, map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":  map[string]any{"type": "string", "enum": []string{field.Path}},
+					"op":    map[string]any{"type": "string", "enum": []string{op}},
+					"value": valueSchema(field, op),
+				},
+				"required":             []string{"path", "op", "value"},
+				"additionalProperties": false,
+			})
+		}
+	}
+	if len(alternatives) == 0 {
+		return map[string]any{"type": "array", "items": genericFilter()}
+	}
+	return map[string]any{"type": "array", "items": map[string]any{"oneOf": alternatives}}
+}
+
+// valueSchema describes the accepted value of one filter field for the given
+// operator: a declared enum or type (scalar for normal fields, preserving array
+// for actual array-typed fields) for eq, and an array of field values for in.
+func valueSchema(field model.Field, op string) map[string]any {
+	base := map[string]any{}
+	switch {
+	case len(field.Enum) > 0:
+		base["enum"] = field.Enum
+	case len(field.Types) == 1:
+		base["type"] = field.Types[0]
+	case len(field.Types) > 1:
+		base["type"] = field.Types
+	case field.Type != "":
+		base["type"] = field.Type
+	}
+	if op == "in" {
+		inSchema := map[string]any{"type": "array"}
+		if len(base) > 0 {
+			inSchema["items"] = base
+		}
+		return inSchema
+	}
+	return base
+}
+
+// genericFilter is the app-independent filter item used when the catalog declares no
+// fields for an app.
+func genericFilter() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":  map[string]any{"type": "string"},
+			"op":    map[string]any{"type": "string", "enum": []string{"eq", "in"}},
+			"value": map[string]any{},
+		},
+		"required":             []string{"path", "op", "value"},
+		"additionalProperties": false,
+	}
+}
+
+// Schema renders the JSON schema of one tool, including its app discriminator
+// branches and mode conditions.
+func (spec ToolSpec) Schema() map[string]any {
+	properties := spec.Properties
+	if properties == nil {
+		properties = map[string]any{}
+	}
+	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
+	if len(spec.Required) > 0 {
+		schema["required"] = spec.Required
+	}
+	if len(spec.Branches) > 0 {
+		schema["oneOf"] = spec.Branches
+	}
+	if len(spec.Conditions) > 0 {
+		schema["allOf"] = spec.Conditions
+	}
+	return schema
+}
+
+// Definitions renders the tool definitions served by GET /api/v1/tool-schemas and
+// registered by every MCP endpoint, so all hosts derive one schema.
+func Definitions(catalog model.Catalog) []map[string]any {
+	specs := ToolSpecs(catalog)
+	definitions := make([]map[string]any, 0, len(specs))
+	seen := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		seen[spec.Name] = true
+		definitions = append(definitions, map[string]any{
+			"name":        spec.Name,
+			"description": spec.Description,
+			"inputSchema": spec.Schema(),
+		})
+	}
+	if appCatalog, ok := catalog.(model.AppToolCatalog); ok && appCatalog != nil {
+		for _, appTool := range appCatalog.AppTools() {
+			name := strings.TrimSpace(appTool.Name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			definitions = append(definitions, map[string]any{
+				"name":        name,
+				"description": appTool.Description,
+				"inputSchema": appTool.InputSchema,
+			})
+		}
+	}
+	return definitions
+}
+
+func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any, error) {
+	// One call authorizes as exactly one session. The caller names it explicitly, or
+	// the transport already derived it from the request; a credential that arrives
+	// with the request (the receiver token, or the verified management key) is kept
+	// as presented and never replaced by the session identity.
+	accessCtx := model.AccessContextFrom(ctx)
+	if sessionID == "" {
+		sessionID = accessCtx.SessionID
+	}
+	if sessionID == "" {
+		return nil, errors.New("AMG Session ID is required")
+	}
+	accessCtx.SessionID = sessionID
+	ctx = model.WithAccessContext(ctx, accessCtx)
+	subscriber, err := t.Core.Subscriber(ctx, sessionID)
+	if err != nil || subscriber.Kind != "session" {
+		return nil, errors.New("unknown AMG Session ID")
+	}
 	var spec *ToolSpec
-	for _, s := range ToolSpecs() { if s.Name == name { spec=&s; break } }
-	if spec == nil { return nil, fmt.Errorf("unknown tool %q",name) }
-	var fields map[string]json.RawMessage
-	if len(args)==0 { args=json.RawMessage(`{}`) }
-	if err:=json.Unmarshal(args,&fields); err!=nil || fields==nil { return nil, errors.New("arguments must be a JSON object") }
-	for k:=range fields { if _,ok:=spec.Properties[k]; !ok { return nil,fmt.Errorf("unknown argument %q",k) } }
-	for _,k:=range spec.Required { if _,ok:=fields[k]; !ok { return nil,fmt.Errorf("missing argument %q",k) } }
-	switch name {
-	case "amg_apps": return t.Core.Apps(ctx,sessionID)
-	case "amg_app":
-		var p struct { AppID string `json:"app_id"`; Cursor string `json:"cursor"`; Limit int `json:"limit"` }
-		if err:=json.Unmarshal(args,&p); err!=nil { return nil,err }; if p.Limit==0 { p.Limit=30 }; if p.Limit<1||p.Limit>100 {return nil,errors.New("limit must be between 1 and 100")}
-		return t.Core.Events(ctx,sessionID,p.AppID,p.Cursor,p.Limit)
-	case "amg_open":
-		var p struct { EventID string `json:"event_id"`; Fields []string `json:"fields"`; Offset int `json:"offset"`; Limit int `json:"limit"` }
-		if err:=json.Unmarshal(args,&p); err!=nil {return nil,err}; if p.Limit==0 {p.Limit=4000}; if p.Offset<0||p.Limit<1||p.Limit>20000 {return nil,errors.New("invalid detail page")}
-		for _,path:=range p.Fields {if path==""||strings.HasPrefix(path,".")||strings.HasSuffix(path,".")||strings.Contains(path,"..") {return nil,fmt.Errorf("invalid field path %q",path)}}
-		detail,err:=t.Core.Detail(ctx,sessionID,p.EventID,false); if err!=nil {return nil,err}
-		b,err:=json.Marshal(detail.Event); if err!=nil {return nil,err}
-		if len(p.Fields)>0 {
-			var object any; if err=json.Unmarshal(b,&object);err!=nil{return nil,err}; selected:=make(map[string]any,len(p.Fields))
-			for _,path:=range p.Fields {v,ok:=lookup(object,path); if !ok{return nil,fmt.Errorf("field %q does not exist",path)};selected[path]=v};b,err=json.Marshal(selected);if err!=nil{return nil,err}
+	specs := ToolSpecs(nil)
+	for i := range specs {
+		if specs[i].Name == name {
+			spec = &specs[i]
+			break
 		}
-		runes:=[]rune(string(b));if p.Offset>len(runes){return nil,errors.New("offset exceeds detail length")};end:=min(len(runes),p.Offset+p.Limit)
-		detail,err=t.Core.Detail(ctx,sessionID,p.EventID,true);if err!=nil{return nil,err}
-		result:=map[string]any{"event_id":p.EventID,"state":detail.State,"content":string(runes[p.Offset:end]),"offset":p.Offset,"total_chars":len(runes),"has_more":end<len(runes)}
-		if end<len(runes){result["next_offset"]=end};return result,nil
-	case "amg_notifications": return t.Core.Notifications(ctx,sessionID)
-	case "amg_clear":
-		var p model.ClearRequest;if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};if p.Target!="notifications"&&p.Target!="badges"{return nil,errors.New("target must be notifications or badges")};if err:=t.Core.Clear(ctx,sessionID,p);err!=nil{return nil,err};return map[string]any{"ok":true},nil
-	case "amg_wait":
-		var p struct{TimeoutMS int `json:"timeout_ms"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};if p.TimeoutMS==0{p.TimeoutMS=30000};if p.TimeoutMS<1||p.TimeoutMS>300000{return nil,errors.New("timeout_ms must be between 1 and 300000")};return t.Core.Wait(ctx,sessionID,time.Duration(p.TimeoutMS)*time.Millisecond)
-	case "amg_subscribe":
-		var p model.Subscription;if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};p.SessionID=sessionID;return t.Core.Subscribe(ctx,sessionID,p)
-	case "amg_unsubscribe":
-		var p struct{ID string `json:"subscription_id"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};if err:=t.Core.Unsubscribe(ctx,sessionID,p.ID);err!=nil{return nil,err};return map[string]any{"ok":true},nil
-	case "amg_send":
-		var p model.SendRequest;if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};return t.Core.Send(ctx,sessionID,p)
-	case "amg_catalog":
-		var p struct{AppID string `json:"app_id"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err};apps:=t.Catalog.Apps();if p.AppID==""{return apps,nil};for _,app:=range apps{if app.ID==p.AppID{return app,nil}};return nil,errors.New("unknown app")
-	case "amg_validate":
-		var p struct{AppID string `json:"app_id"`;Conditions []model.Condition `json:"conditions"`;TemplateID string `json:"template_id"`;Parameters map[string]json.RawMessage `json:"parameters"`};if err:=json.Unmarshal(args,&p);err!=nil{return nil,err}
-		if p.TemplateID!="" {
-			if _,ok:=fields["conditions"];ok{return nil,errors.New("conditions and template_id are mutually exclusive")}
-			expander,ok:=t.Catalog.(interface{ExpandTemplate(string,string,map[string]json.RawMessage)([]model.Condition,error)});if !ok{return nil,errors.New("catalog does not support parameterized templates")}
-			conditions,err:=expander.ExpandTemplate(p.AppID,p.TemplateID,p.Parameters);if err!=nil{return nil,err};return map[string]any{"valid":true,"conditions":conditions},nil
-		}
-		if _,ok:=fields["parameters"];ok{return nil,errors.New("parameters requires template_id")};if _,ok:=fields["conditions"];!ok{return nil,errors.New("conditions or template_id is required")};if err:=t.Catalog.Validate(p.AppID,p.Conditions);err!=nil{return nil,err};return map[string]any{"valid":true,"conditions":p.Conditions},nil
 	}
-	return nil,errors.New("unhandled tool")
+	if spec == nil {
+		if appCatalog, ok := t.Catalog.(model.AppToolCatalog); ok && appCatalog != nil {
+			var appTool *model.AppToolDefinition
+			for _, at := range appCatalog.AppTools() {
+				if at.Name == name {
+					appTool = &at
+					break
+				}
+			}
+			if appTool != nil {
+				if err := validateAppToolArguments(appTool.InputSchema, args); err != nil {
+					return nil, err
+				}
+				return appCatalog.CallAppTool(ctx, name, args)
+			}
+		}
+		return nil, fmt.Errorf("unknown tool %q", name)
+	}
+	var fields map[string]json.RawMessage
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	if err := json.Unmarshal(args, &fields); err != nil || fields == nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	for k := range fields {
+		if _, ok := spec.Properties[k]; !ok {
+			return nil, fmt.Errorf("unknown argument %q", k)
+		}
+	}
+	for _, k := range spec.Required {
+		if _, ok := fields[k]; !ok {
+			return nil, fmt.Errorf("missing argument %q", k)
+		}
+	}
+	switch name {
+	case "amg_apps":
+		return t.Core.Apps(ctx, sessionID)
+	case "amg_runtimes":
+		return t.Core.Runtimes(), nil
+	case "amg_app":
+		var p struct {
+			AppID  string `json:"app_id"`
+			Cursor string `json:"cursor"`
+			Limit  int    `json:"limit"`
+			Scope  string `json:"scope"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if p.Limit == 0 {
+			p.Limit = 30
+		}
+		if p.Limit < 1 || p.Limit > 100 {
+			return nil, errors.New("limit must be between 1 and 100")
+		}
+		switch p.Scope {
+		case "", "received":
+			return t.Core.Events(ctx, sessionID, p.AppID, p.Cursor, p.Limit)
+		case "retained":
+			return t.Core.EventsRetained(ctx, sessionID, p.AppID, p.Cursor, p.Limit)
+		default:
+			return nil, fmt.Errorf("scope must be \"received\" or \"retained\", got %q", p.Scope)
+		}
+	case "amg_open":
+		var p struct {
+			EventID string   `json:"event_id"`
+			Fields  []string `json:"fields"`
+			Offset  int      `json:"offset"`
+			Limit   int      `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if p.Limit == 0 {
+			p.Limit = 4000
+		}
+		if p.Offset < 0 || p.Limit < 1 || p.Limit > 20000 {
+			return nil, errors.New("invalid detail page")
+		}
+		for _, path := range p.Fields {
+			if path == "" || strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..") {
+				return nil, fmt.Errorf("invalid field path %q", path)
+			}
+		}
+		detail, err := t.Core.Detail(ctx, sessionID, p.EventID, false)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(detail.Event)
+		if err != nil {
+			return nil, err
+		}
+		if len(p.Fields) > 0 {
+			// UseNumber keeps opaque business identifiers that arrive as numbers in
+			// their exact lexical form: decoding to float64 would round anything
+			// past 2^53 and re-marshal a wrong value.
+			decoder := json.NewDecoder(bytes.NewReader(b))
+			decoder.UseNumber()
+			var object any
+			if err = decoder.Decode(&object); err != nil {
+				return nil, err
+			}
+			selected := make(map[string]any, len(p.Fields))
+			for _, path := range p.Fields {
+				v, ok := lookup(object, path)
+				if !ok {
+					return nil, fmt.Errorf("field %q does not exist", path)
+				}
+				selected[path] = v
+			}
+			b, err = json.Marshal(selected)
+			if err != nil {
+				return nil, err
+			}
+		}
+		runes := []rune(string(b))
+		if p.Offset > len(runes) {
+			return nil, errors.New("offset exceeds detail length")
+		}
+		end := min(len(runes), p.Offset+p.Limit)
+		detail, err = t.Core.Detail(ctx, sessionID, p.EventID, true)
+		if err != nil {
+			return nil, err
+		}
+		result := map[string]any{"event_id": p.EventID, "state": detail.State, "behavior_results": detail.BehaviorResults, "content": string(runes[p.Offset:end]), "offset": p.Offset, "total_chars": len(runes), "has_more": end < len(runes)}
+		if end < len(runes) {
+			result["next_offset"] = end
+		}
+		return result, nil
+	case "amg_notifications":
+		return t.Core.Notifications(ctx, sessionID)
+	case "amg_clear":
+		var p model.ClearRequest
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if p.Target != "notifications" && p.Target != "badges" {
+			return nil, errors.New("target must be notifications or badges")
+		}
+		if err := t.Core.Clear(ctx, sessionID, p); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	case "amg_wait":
+		var p struct {
+			TimeoutMS int `json:"timeout_ms"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if p.TimeoutMS == 0 {
+			p.TimeoutMS = 30000
+		}
+		if p.TimeoutMS < 1 || p.TimeoutMS > 300000 {
+			return nil, errors.New("timeout_ms must be between 1 and 300000")
+		}
+		return t.Core.Wait(ctx, sessionID, time.Duration(p.TimeoutMS)*time.Millisecond)
+	case "amg_subscribe":
+		var p model.Subscription
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, fmt.Errorf("invalid amg_subscribe arguments: %w", err)
+		}
+		if err := validateSubscribeArguments(fields, &p); err != nil {
+			return nil, err
+		}
+		// A tool call always writes on behalf of the calling session, and always
+		// creates an enabled subscription: enabling and disabling is a configuration
+		// operation outside the agent tool surface.
+		p.CreatedBySessionID = sessionID
+		p.OwnerID = ""
+		p.Enabled = true
+		p.CreatedAt = time.Time{}
+		return t.Core.CreateSubscription(ctx, p)
+	case "amg_subscriptions":
+		return t.Core.SubscriptionsForSubscriber(ctx, sessionID)
+	case "amg_unsubscribe":
+		var p struct {
+			SubscriptionID string `json:"subscription_id"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.SubscriptionID) == "" {
+			return nil, errors.New("subscription_id is required")
+		}
+		if err := t.Core.Unsubscribe(ctx, sessionID, p.SubscriptionID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	case "amg_send":
+		var p model.SendRequest
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		event, err := t.Core.Send(ctx, sessionID, p)
+		if err != nil {
+			return nil, err
+		}
+		return publishAdmission(t.Catalog, ctx, event), nil
+	case "amg_catalog":
+		var p struct {
+			AppID string `json:"app_id"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		apps := t.Catalog.Apps()
+		if p.AppID == "" {
+			return apps, nil
+		}
+		for _, app := range apps {
+			if app.ID == p.AppID {
+				return app, nil
+			}
+		}
+		return nil, errors.New("unknown app")
+	case "amg_validate":
+		var p struct {
+			AppID      string                     `json:"app_id"`
+			Conditions []model.Condition          `json:"conditions"`
+			TemplateID string                     `json:"template_id"`
+			Parameters map[string]json.RawMessage `json:"parameters"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		if p.TemplateID != "" {
+			if _, ok := fields["conditions"]; ok {
+				return nil, errors.New("conditions and template_id are mutually exclusive")
+			}
+			expander, ok := t.Catalog.(interface {
+				ExpandTemplate(string, string, map[string]json.RawMessage) ([]model.Condition, error)
+			})
+			if !ok {
+				return nil, errors.New("catalog does not support parameterized templates")
+			}
+			conditions, err := expander.ExpandTemplate(p.AppID, p.TemplateID, p.Parameters)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"valid": true, "conditions": conditions}, nil
+		}
+		if _, ok := fields["parameters"]; ok {
+			return nil, errors.New("parameters requires template_id")
+		}
+		if _, ok := fields["conditions"]; !ok {
+			return nil, errors.New("conditions or template_id is required")
+		}
+		if err := t.Catalog.Validate(p.AppID, p.Conditions); err != nil {
+			return nil, err
+		}
+		return map[string]any{"valid": true, "conditions": p.Conditions}, nil
+	}
+	return nil, errors.New("unhandled tool")
 }
 
-func lookup(value any,path string)(any,bool){
-	for _,part:=range strings.Split(path,"."){
-		switch v:=value.(type){case map[string]any:var ok bool;value,ok=v[part];if !ok{return nil,false};case []any:i,err:=strconv.Atoi(part);if err!=nil||i<0||i>=len(v){return nil,false};value=v[i];default:return nil,false}
+// validateAppToolArguments holds one app-provided tool to the schema the app declared:
+// the same argument-shape check the built-in tools get, derived from the definition
+// the app publishes instead of a hand-written property table.
+func validateAppToolArguments(schema map[string]any, args json.RawMessage) error {
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
 	}
-	return value,true
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil || fields == nil {
+		return errors.New("arguments must be a JSON object")
+	}
+	if schema == nil {
+		return nil
+	}
+	if props, ok := schema["properties"].(map[string]any); ok {
+		for k := range fields {
+			if _, ok := props[k]; !ok {
+				return fmt.Errorf("unknown argument %q", k)
+			}
+		}
+	}
+	if reqs, ok := schema["required"].([]string); ok {
+		for _, k := range reqs {
+			if _, ok := fields[k]; !ok {
+				return fmt.Errorf("missing argument %q", k)
+			}
+		}
+	} else if reqsAny, ok := schema["required"].([]any); ok {
+		for _, r := range reqsAny {
+			if k, ok := r.(string); ok {
+				if _, ok := fields[k]; !ok {
+					return fmt.Errorf("missing argument %q", k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateSubscribeArguments rejects the mode/field combinations the schema declares
+// impossible, and the one launch field a model may never supply: args are inherited
+// from existing configuration, so an unknown or misplaced key is an error instead of
+// a silently ignored field.
+func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subscription) error {
+	mode, err := normalizeSubscribeMode(p.Mode)
+	if err != nil {
+		return err
+	}
+	p.Mode = mode
+
+	_, hasSetup := fields["new-session-setup"]
+	if hasSetup && p.NewSessionSetup == nil {
+		return errors.New("new-session-setup must be a JSON object")
+	}
+	if hasSetup {
+		var setupFields map[string]json.RawMessage
+		if err := json.Unmarshal(fields["new-session-setup"], &setupFields); err != nil {
+			return fmt.Errorf("new-session-setup must be a JSON object: %w", err)
+		}
+		for key := range setupFields {
+			switch key {
+			case "runtime", "harness", "workspace", "instruction":
+			default:
+				return fmt.Errorf("unknown argument \"new-session-setup.%s\": launch args come from the Agent settings", key)
+			}
+		}
+	}
+
+	if mode == model.SubscriptionModeNewSession {
+		if _, ok := fields["channel"]; ok {
+			return errors.New("channel is only valid for in-session subscriptions")
+		}
+		if _, ok := fields["behaviors"]; ok {
+			return errors.New("behaviors are only valid for in-session subscriptions")
+		}
+		if !hasSetup {
+			return errors.New("mode=new-session requires new-session-setup with a non-empty instruction")
+		}
+		return nil
+	}
+	if hasSetup {
+		return errors.New("new-session-setup is only valid with mode=new-session")
+	}
+	return nil
+}
+
+func normalizeSubscribeMode(mode string) (string, error) {
+	switch strings.TrimSpace(mode) {
+	case "", model.SubscriptionModeInSession:
+		return model.SubscriptionModeInSession, nil
+	case model.SubscriptionModeNewSession:
+		return model.SubscriptionModeNewSession, nil
+	default:
+		return "", fmt.Errorf("mode must be %q or %q, got %q", model.SubscriptionModeInSession, model.SubscriptionModeNewSession, mode)
+	}
+}
+
+func lookup(value any, path string) (any, bool) {
+	for _, part := range strings.Split(path, ".") {
+		switch v := value.(type) {
+		case map[string]any:
+			var ok bool
+			value, ok = v[part]
+			if !ok {
+				return nil, false
+			}
+		case []any:
+			i, err := strconv.Atoi(part)
+			if err != nil || i < 0 || i >= len(v) {
+				return nil, false
+			}
+			value = v[i]
+		default:
+			return nil, false
+		}
+	}
+	return value, true
+}
+
+// NewMCP builds the stdio/HTTP MCP server from the same definitions the Gateway
+// serves, so its tool list can never drift from GET /api/v1/tool-schemas.
+func NewMCP(call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error), catalog model.Catalog) (*mcp.Server, error) {
+	publisher, err := NewMCPPublisher(call, catalog)
+	if err != nil {
+		return nil, err
+	}
+	return publisher.Server(), nil
+}
+
+// NewMCPPublisher builds the MCP server every endpoint serves together with the
+// publisher that republishes its tool list. A Gateway keeps one publisher for the
+// life of the process, so a plugin installed, enabled or uninstalled after startup is
+// offered to clients as the live catalog instead of the startup definitions.
+func NewMCPPublisher(call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error), catalog model.Catalog) (*ToolPublisher, error) {
+	publisher := &ToolPublisher{server: mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, nil), call: call}
+	if err := publisher.Publish(Definitions(catalog)); err != nil {
+		return nil, err
+	}
+	return publisher, nil
+}
+
+// NewMCPFromDefinitions registers exactly the definitions a Gateway serves.
+func NewMCPFromDefinitions(definitions []map[string]any, call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error)) (*mcp.Server, error) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, nil)
+	publisher := &ToolPublisher{server: server, call: call}
+	if err := publisher.Publish(definitions); err != nil {
+		return nil, err
+	}
+	return server, nil
+}
+
+// ToolPublisher owns the tool list one running MCP server offers. Publishing replaces
+// the definitions through the SDK's own add/remove APIs, so every connected client is
+// told the tool list changed while the server instance and the header-derived session
+// metadata stay untouched. The subscribe properties are never copied: each publish
+// re-derives them from the catalog.
+type ToolPublisher struct {
+	server *mcp.Server
+	call   func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error)
+	mu     sync.Mutex
+	names  []string
+}
+
+// Server returns the MCP server this publisher serves and republishes.
+func (p *ToolPublisher) Server() *mcp.Server { return p.server }
+
+// Publish replaces the served tools with definitions. Every definition is validated
+// before the list is touched, so invalid definitions fail explicitly and leave the
+// previously published tools in place: a catalog change never yields a partial list.
+// Tools the new list no longer declares are removed through the SDK.
+func (p *ToolPublisher) Publish(definitions []map[string]any) error {
+	tools := make([]*mcp.Tool, 0, len(definitions))
+	for _, definition := range definitions {
+		tool, err := serveDefinition(definition)
+		if err != nil {
+			return err
+		}
+		tools = append(tools, tool)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	declared := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		if declared[tool.Name] {
+			return fmt.Errorf("duplicate tool %q", tool.Name)
+		}
+		declared[tool.Name] = true
+	}
+	stale := make([]string, 0, len(p.names))
+	for _, name := range p.names {
+		if !declared[name] {
+			stale = append(stale, name)
+		}
+	}
+	if len(stale) > 0 {
+		p.server.RemoveTools(stale...)
+	}
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		p.server.AddTool(tool, toolHandler(tool.Name, p.call))
+		names = append(names, tool.Name)
+	}
+	p.names = names
+	return nil
+}
+
+// serveDefinition decodes one served definition into the SDK tool it registers. A
+// definition without a name or without an object input schema is refused instead of
+// being registered half-formed.
+func serveDefinition(definition map[string]any) (*mcp.Tool, error) {
+	name, _ := definition["name"].(string)
+	if name == "" {
+		return nil, errors.New("tool definition is missing a name")
+	}
+	description, _ := definition["description"].(string)
+	schema, ok := definition["inputSchema"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("tool %q is missing an input schema", name)
+	}
+	if schema["type"] != "object" {
+		return nil, fmt.Errorf("tool %q must declare an object input schema", name)
+	}
+	return &mcp.Tool{Name: name, Description: description, InputSchema: schema}, nil
+}
+
+// toolHandler adapts one tool name to the shared caller, so a republished tool keeps
+// exactly the request metadata and error shape of the initially registered one.
+func toolHandler(name string, call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error)) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		value, err := call(ctx, req, name, req.Params.Arguments)
+		if err != nil {
+			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
+		}
+		b, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
+	}
 }
