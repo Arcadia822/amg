@@ -99,7 +99,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | **Codex** | `codex-cli` v0.162.1 已装（`~/.local/bin/codex`；`codex login status` = Logged in using ChatGPT） | `codex queue --thread <THREAD> --message <TEXT>`（本机 help 实测；**未实发**，注入未验证） | **托管启动已实证**：`new-session` 订阅匹配事件 → `Manager.Launch` → `codex exec -C <ws> --json --skip-git-repo-check <prompt>`；TUI 无 TTY 且无机器可读 id，不作托管路径；审批与沙箱保持 CLI 默认，不放宽 mutating 权限 | **实测**：`codex exec --json` 首帧 `{"type":"thread.started","thread_id":"..."}`；其余帧（`turn.started`/`item.completed`/`turn.completed`）不带 id，`item.id` 不可当会话 id → `codexStreamFrame`/`codexAuthoritativeID` 按帧类型取值；`session_id`/`transcript_path` 仅对应 SessionStart hook 载荷。取得 id 后由 `RegisterSessionHTTP` 建 Subscriber 行，再释放启动屏障 | `codex mcp add`；`~/.codex/config.toml`；插件 `codex plugin add` | **托管启动与退出已真实 pass**（隔离临时 data+workspace、动态端口）：trigger `trg_31cb671a5808e905097cb08a`，会话 `01a134b9-9a23-79e3-8765-2c3ebf7ea77b`，`REGISTERED_SUBSCRIBER` → 模型仅输出 `ok` → `PROCESS_EXIT <nil>` → `Reported HTTP end to gateway: status 200`，订阅者 `status=ended`，workspace 新增 0 条，evidence 无任何 FAILED。**未验证**：Codex 模型内 tool call（需 MCP 动态进程配置，本轮不加新能力）、`queue` 注入 |
 | **pi** | `@earendil-works/pi-coding-agent` v0.84.1 已装 | Extension `context`；RPC `prompt`/`steer`/`follow_up` | `pi -e <ext> --mode rpc`（**无 `--cwd` 参数**，工作区由进程 cwd 决定）；扩展 `session_start` 权威注册 | Extension `session_start`/`session_shutdown`；`get_state.sessionFile` 权威路径 | CLI 原生；`~/.pi/agent/`；扩展 `-e`/`pi install` | **真实 pass**：隔离临时工作区 + 临时数据目录、独立端口网关下，扩展加载并注册权威会话 `01a134a8-6e27-7bdc-925b-49f0e9ad894c`（`trigger_id=trg-pi-smoke`，workspace 为临时目录），Agent 经扩展代理真实调用 `amg_apps` 并取回网关 JSON，`session_shutdown` 上报后状态为 `ended`。**未验证**：manager 托管 RPC 注入。实测发现并已修：pi 无 `--cwd`，管理器改为依赖 `cmd.Dir` |
 | **dsh** | 历史本机安装 `@deepseek-ai/dsh` v0.1.1-rc.2，需显式可执行路径 | 未验证直接注入（headless 无 mid-turn queue） | Harness 自身提供 `dsh --profile headless "<task>"` 与 `dsh web` | 会话落盘 `~/.dsh/sessions/`；需权威 ID 及 AMG 注册 | pnpm patch layers + `dsh plugin add` | 旧 Core 的可执行路径搜索已移除。当前无已注册并完成验证的 DSH Runtime；接入前提为 Runtime 适配与 dsh 侧 AMG 登记插件。 |
-| **Claude Code** | CLI 未安装（PATH 无 `claude`）；本地有历史 `~/.claude/` | Hook 拦截（`PreToolUse`/`UserPromptSubmit`） | 需安装后 `claude -p` / 终端启动 | `~/.claude/settings.json` hooks；stdin JSON | `~/.claude.json` 的 `mcpServers`；`~/.claude/plugins/` | **本机不可达**：前提 `npm i -g @anthropic-ai/claude-code` 并 `claude login` |
+| **Claude Code** | v2.1.304 已装（`claude auth status` 确认 `loggedIn: true`） | Hook 拦截（`PreToolUse`/`UserPromptSubmit`）；stdio MCP 主动查询 | `claude --mcp-config <cfg> --resume <id>` / `claude --mcp-config <cfg> --session-id <uuid>`；`amg connect` 生成独立配置 | `claude --session-id <uuid>`；退出由终端/进程结束触发；会话落盘 `~/.claude/projects/` | `claude --mcp-config` 独立配置；`claude mcp add`；`--allowedTools` 声明许可 | **接入通路已核对（setup-prepared）**：2026-10-24 实测 CLI 及其 `--help`、`claude mcp add --help`、`claude auth status` 均在线；`amg connect --harness claude-code` 实现独立配置输出与已有/新会话核验，stdio 桥接保真 RawMessage。**未验证项**：真实 Claude 宿主端到端模型工具调用待统一集成验证，不提前宣称已验收。 |
 | **Cursor** | CLI/应用未安装（PATH 无 `cursor`，无 `/Applications/Cursor.app`）；有 `~/.cursor/` | Hook（`beforeSubmitPrompt`/`preToolUse`/`afterAgentResponse`） | **官方提供 Cursor Agent CLI**（`cursor.com/docs/cli`、`cursor.com/cli`：Shell Mode、Headless/CI、ACP） | `~/.cursor/hooks.json`（`beforeSubmitPrompt`/`stop`/`beforeShellExecution`/`beforeMCPExecution`） | `~/.cursor/mcp.json` 的 `mcpServers`；`~/.cursor/extensions/` | **本机不可达**：官方有 Agent CLI，但本机未装。前提：安装 Cursor CLI 并登录；或作为会话内 MCP 客户端 |
 | **Hermes** | 包装脚本断链（`~/.local/bin/hermes-agent` 依赖的 `~/.hermes/hermes-agent/venv` 缺失）；有 `~/.hermes/skills/` | ACP（`hermes acp`，理论） | 脚本执行失败（`No such file or directory`） | 依赖 ACP 生命周期（未验证） | Python venv；`~/.hermes/skills/` | **不可运行**：前提为恢复 Hermes Python venv |
 | **OpenClaw** | 未安装（PATH 无 `openclaw`；仅三方 Skill/Mock 文件） | 本机无运行时 | 无法启动（无 binary/daemon） | 未验证（仅见 `AGENTS.md` 约定） | 未验证 | **完全不可达**：前提为安装 OpenClaw 运行时 |
@@ -122,7 +122,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_subscribe` | `app`*、`mode`（`in-session` 默认 / `new-session`）、`filters[]`(eq/in)、`enable-notify`、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知 |
 | `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
-| `amg_send` | `content`*、`app`、`target`/`channel`、`mentions[]`、`dedup_key` | 直达或频道消息；指定 `app` 时由该 App 构造并校验资源投递事件 |
+| `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
 | `amg_catalog` | `app_id` | 发现事件类型、字段、模板及 App 公开资源（`resources`，如已公开的 Inbox 实例，不含 token） |
 | `amg_inbox_create` | `name`* | 申请创建命名 Inbox 实例；直接返回公开资源元数据与用于接收订阅的密码学随机 Bearer token |
 | `amg_validate` | `app_id`*、`conditions[]` 或 `template_id`+`parameters`（二选一） | 校验 eq/in 或展开模板，不创建订阅；返回 `{valid, conditions}` |
@@ -155,7 +155,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `AMG_RUNTIME_ID` | 环境变量 | 当前会话所在的已注册 Runtime；扩展在 launch_settings 中保留绑定，new-session 订阅不可由模型换目标。扩展是唯一通知监听路径，忙时交给宿主 followUp 队列 |
 | `X-AMG-Session-ID` | 请求头 | `POST /api/v1/tools/{name}` 必填；`/mcp` 工具调用若有则读取。MCP session token 与 AMG session id 分离，不得互相顶替 |
 
-未知或缺失的 session id 一律拒绝（HTTP 400，`AMG Session ID is required` / `unknown AMG Session ID`），不保留宽松的 pending 会话状态，也不隐式创建会话。
+未知或缺失的 session id 一律拒绝（HTTP 400，`AMG Session ID is required` / `unknown AMG Session ID`），不保留宽松的 pending 会话状态，也不隐式创建会话。Streamable HTTP `/mcp` 端点配置 15 分钟闲置超时（`SessionTimeout: 15m`，覆盖单次 long poll 300s 上限），仅用于失联客户端的传输层连接与内存绑定回收。传输层断连或超时绝不结束 Core 中的 Agent/会话生命周期，Agent 随时可通过新传输连接重连继续工作。
 
 扩展在 `session_start` 注册时提交 `launch_bound: true` 与 `launch_settings`（`runtime` / `harness` / `workspace` / `args`）；网关据此解析稳定 `owner_id` 并回读，恢复同一会话不得替换绑定。`new-session` 订阅由稳定身份持有，创建者结束后仍可由同一身份的后续会话发现与取消。受保护 App 的凭据走认证上下文；新会话接管 Inbox 必须由外部提供 token 并重新创建 in-session 订阅。
 
@@ -172,7 +172,8 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | Codex（托管） | `new-session` 订阅匹配事件 → `Manager.Launch`（无人工注册） | 会话 `01a134b9-9a23-79e3-8765-2c3ebf7ea77b`（trigger `trg_31cb671a5808e905097cb08a`）：`REGISTERED_SUBSCRIBER` 在首轮前完成 → 模型仅输出 `ok` → `PROCESS_EXIT <nil>` → `Reported HTTP end to gateway: status 200` → 订阅者 `status=ended`；workspace 新增 0 条；evidence 无 FAILED |
 | Codex（标识+操作者 CLI） | `codex exec --json` 取 `thread_id`；用该 id 注册后由**操作者 CLI** 调用 `amg_apps`/`amg_open` | `amg_apps` 返回真实 github 应用声明、`amg_open` → `state.seen=true`。这是传输路径证据，**不是 Codex 模型内的 tool call** |
 | dsh | 不执行 | 无 dsh 侧 AMG 上报插件，双向注册不可闭环；仅记录为不可达 |
-| Claude Code / Cursor / Hermes / OpenClaw | 不执行 | 本机缺运行时；**不安装、不扩大范围**，仅记录前提 |
+| Claude Code | 部分执行（setup-prepared） | 2026-10-24 实测 CLI 在线且已登录；`amg connect` 生成配置、会话核验与 stdio 桥接通过单体测试；端到端模型调用保留待集成验证 |
+| Cursor / Hermes / OpenClaw | 不执行 | 本机缺运行时；**不安装、不扩大范围**，仅记录前提 |
 
 以上为旧 Core 执行路径下的历史观察，保留用于解释 Harness 原生能力；2026-10-16 当轮（Herdr 适配）的 registered Runtime、Inbox 与三机旅程以独立历史证据留存（提供方为 Herdr，89 pass），其通过结论不自动继承给独立可选的 Tern 提供方。
 
@@ -198,7 +199,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 - **Codex**：历史 Core 托管启动与退出有证据；当前需 Runtime 适配与模型内工具调用证据，queue 注入仍未验证。
 - **dsh**：需 dsh 侧上报插件。
 - **Cursor**：需安装官方 Cursor Agent CLI 并登录（或作为会话内 MCP 客户端）。
-- **Claude Code**：需 `npm i -g @anthropic-ai/claude-code` 并 `claude login`。
+- **Claude Code**：2026-10-24 使用实际 v2.1.304，先由宿主创建会话，再用 `amg connect --harness claude-code` 生成独立配置并恢复同一会话。宿主、AMG 登记与 MCP 参数的 Session ID 三方一致；真实调用 `amg_apps`、五参 `amg_send`、`amg_app`、`amg_open` 完成往返，系统 from 与业务 data.from 独立保存。采用最小 MCP 工具许可，未绕过权限。通用 stdio MCP 仍只支持主动查询，不能据此次成功推导及时唤醒或 Runtime 托管能力。本地证据为 `workspace/tmp/amg-design-20261024/evidence/claude-connect/summary.json`，不作为其他环境的运行保证。
 - **Hermes**：需恢复 Python venv。
 - **OpenClaw**：需安装运行时与守护环境。
 

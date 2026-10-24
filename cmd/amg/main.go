@@ -33,11 +33,14 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH]\n  mcp --session ID [--url URL] [--token-file PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
 		return serve(args[1:])
+	}
+	if args[0] == "connect" {
+		return runConnect(args[1:])
 	}
 	if args[0] == "management" {
 		// The documented form is `amg management key [--data-dir PATH]`: the
@@ -69,11 +72,17 @@ func run(args []string) error {
 	}
 	session := os.Getenv("AMG_SESSION_ID")
 	tokenFile := os.Getenv("AMG_TOKEN_FILE")
+	harness := os.Getenv("AMG_HARNESS")
+	workspace := os.Getenv("AMG_WORKSPACE")
+	operationID := os.Getenv("AMG_OPERATION_ID")
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	f.StringVar(&url, "url", url, "Gateway URL")
 	f.StringVar(&session, "session", session, "Harness Session ID")
 	f.StringVar(&tokenFile, "token-file", tokenFile, "Path to private bearer token file")
+	f.StringVar(&harness, "harness", harness, "Harness name (e.g. claude-code)")
+	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
+	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -107,7 +116,7 @@ func run(args []string) error {
 		token = strings.TrimSpace(string(b))
 	}
 	client := &http.Client{Timeout: 6 * time.Minute}
-	call := func(method, path string, body []byte) ([]byte, error) {
+	call := func(method, path string, body []byte, extra ...map[string]string) ([]byte, error) {
 		req, err := http.NewRequest(method, strings.TrimRight(url, "/")+path, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -118,6 +127,13 @@ func run(args []string) error {
 		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		for _, m := range extra {
+			for k, v := range m {
+				if v != "" {
+					req.Header.Set(k, v)
+				}
+			}
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -140,13 +156,85 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return errors.New("tool requires NAME")
 		}
-		result, err = call("POST", "/api/v1/tools/"+pos[0], []byte(*raw))
+		var extraHeaders map[string]string
+		if operationID != "" {
+			extraHeaders = map[string]string{
+				"Idempotency-Key": operationID,
+			}
+		}
+		result, err = call("POST", "/api/v1/tools/"+pos[0], []byte(*raw), extraHeaders)
 	case "mcp":
 		if len(pos) != 0 {
 			return errors.New("mcp accepts only flags")
 		}
+		if operationID != "" {
+			return errors.New("mcp does not accept --operation-id: long-running bridge cannot have fixed operation identity; operation identity must be provided per tool call via _meta[\"amg/operation-id\"]")
+		}
 		if session == "" {
 			return errors.New("mcp requires --session or AMG_SESSION_ID")
+		}
+		subscribersBytes, err := call("GET", "/api/v1/subscribers", nil)
+		if err != nil {
+			return fmt.Errorf("failed to verify session with gateway: %w", err)
+		}
+		var subscribers []model.Subscriber
+		if err := json.Unmarshal(subscribersBytes, &subscribers); err != nil {
+			return fmt.Errorf("failed to decode subscribers from gateway: %w", err)
+		}
+		var found *model.Subscriber
+		for i := range subscribers {
+			if subscribers[i].ID == session {
+				found = &subscribers[i]
+				break
+			}
+		}
+		if found != nil {
+			if found.Kind != "session" {
+				return fmt.Errorf("subscriber %q is a %s, cannot be used as an MCP session", session, found.Kind)
+			}
+			if found.Status == "ended" {
+				return fmt.Errorf("session %q has ended and cannot be reused", session)
+			}
+			if harness != "" && found.Harness != "" && !strings.EqualFold(found.Harness, harness) {
+				return fmt.Errorf("session %q is registered with harness %q (requested %q)", session, found.Harness, harness)
+			}
+			if workspace != "" && found.Workspace != "" && !workspacesMatch(found.Workspace, workspace) {
+				return fmt.Errorf("session %q is registered with workspace %q (requested %q)", session, found.Workspace, workspace)
+			}
+		} else {
+			if strings.TrimSpace(harness) == "" {
+				return fmt.Errorf("session %q is not registered on gateway; supply --harness or register session first", session)
+			}
+			ws := strings.TrimSpace(workspace)
+			if ws == "" {
+				var err error
+				ws, err = os.Getwd()
+				if err != nil {
+					return fmt.Errorf("failed to determine working directory for session registration: %w", err)
+				}
+			}
+			absWs, err := filepath.Abs(ws)
+			if err != nil {
+				absWs = ws
+			}
+			reg := model.Subscriber{
+				ID:        session,
+				Kind:      "session",
+				Title:     fmt.Sprintf("%s session", harness),
+				Harness:   harness,
+				Workspace: absWs,
+				LaunchSettings: &model.AgentSettings{
+					Harness:   harness,
+					Workspace: absWs,
+				},
+			}
+			regBody, err := json.Marshal(reg)
+			if err != nil {
+				return fmt.Errorf("failed to encode session registration: %w", err)
+			}
+			if _, err := call("POST", "/api/v1/sessions", regBody); err != nil {
+				return fmt.Errorf("failed to register session on gateway: %w", err)
+			}
 		}
 		schemas, err := call("GET", "/api/v1/tool-schemas", nil)
 		if err != nil {
@@ -157,13 +245,34 @@ func run(args []string) error {
 			return fmt.Errorf("invalid tool schemas from the gateway: %w", err)
 		}
 		server, err := api.NewMCPFromDefinitions(definitions, func(ctx context.Context, req *mcp.CallToolRequest, name string, args json.RawMessage) (any, error) {
-			b, e := call("POST", "/api/v1/tools/"+name, args)
+			var opID string
+			if req != nil && req.Extra != nil && req.Extra.Header != nil {
+				opID = strings.TrimSpace(req.Extra.Header.Get("Idempotency-Key"))
+			}
+			if req != nil && req.Params.Meta != nil {
+				if val, exists := req.Params.Meta["amg/operation-id"]; exists {
+					metaOpID, ok := val.(string)
+					if !ok || strings.TrimSpace(metaOpID) == "" {
+						return nil, fmt.Errorf("invalid _meta[\"amg/operation-id\"]: must be non-empty string, got %T", val)
+					}
+					metaOpID = strings.TrimSpace(metaOpID)
+					if opID != "" && opID != metaOpID {
+						return nil, fmt.Errorf("operation-id conflict: header Idempotency-Key %q != meta %q", opID, metaOpID)
+					}
+					opID = metaOpID
+				}
+			}
+			var extraHeaders map[string]string
+			if opID != "" {
+				extraHeaders = map[string]string{
+					"Idempotency-Key": opID,
+				}
+			}
+			b, e := call("POST", "/api/v1/tools/"+name, args, extraHeaders)
 			if e != nil {
 				return nil, e
 			}
-			var value any
-			e = json.Unmarshal(b, &value)
-			return value, e
+			return json.RawMessage(b), nil
 		})
 		if err != nil {
 			return err
