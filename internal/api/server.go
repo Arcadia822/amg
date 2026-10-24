@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
@@ -64,9 +65,10 @@ func (s *Server) accessContext(r *http.Request) model.AccessContext {
 		management = true
 	}
 	return model.AccessContext{
-		SessionID:  r.Header.Get("X-AMG-Session-ID"),
-		Token:      token,
-		Management: management,
+		SessionID:   r.Header.Get("X-AMG-Session-ID"),
+		Token:       token,
+		Management:  management,
+		OperationID: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	}
 }
 
@@ -193,6 +195,7 @@ func (s *Server) routes() error {
 			reply(w, nil, err)
 			return
 		}
+		p.Source.Verified = false
 		admitted, err := s.Core.Ingest(r.Context(), p)
 		if err != nil {
 			reply(w, nil, err)
@@ -409,9 +412,81 @@ func (s *Server) routes() error {
 	// surface, so both transports reach the same tools by the same caller contract.
 	// A transport that carries no request headers at all keeps the authorization the
 	// middleware derived from the connection instead of discarding it.
+	var mcpSessionMu sync.Mutex
+	mcpSessions := make(map[*mcp.ServerSession]string)
+
 	call := func(ctx context.Context, req *mcp.CallToolRequest, name string, args json.RawMessage) (any, error) {
+		var headerOpID string
+		var sessID string
 		if req.Extra != nil && len(req.Extra.Header) > 0 {
 			ctx = model.WithAccessContext(ctx, s.accessContext(&http.Request{Header: req.Extra.Header}))
+			headerOpID = strings.TrimSpace(req.Extra.Header.Get("Idempotency-Key"))
+			sessID = strings.TrimSpace(req.Extra.Header.Get("X-AMG-Session-ID"))
+		}
+		if req.Session != nil {
+			mcpSessionMu.Lock()
+			bound, isBound := mcpSessions[req.Session]
+			mcpSessionMu.Unlock()
+			if isBound {
+				if sessID != "" && bound != sessID {
+					return nil, errors.New("cannot change X-AMG-Session-ID on an existing MCP connection")
+				}
+				sessID = bound
+				accessCtx := model.AccessContextFrom(ctx)
+				accessCtx.SessionID = bound
+				ctx = model.WithAccessContext(ctx, accessCtx)
+			} else if sessID != "" {
+				// Verify the presented session is a registered, active session kind before binding.
+				// Verified without holding mcpSessionMu so store calls do not block peer sessions.
+				sub, err := s.Core.Subscriber(ctx, sessID)
+				if err != nil || sub.Kind != "session" || sub.Status != "active" {
+					return nil, errors.New("unknown AMG Session ID")
+				}
+				mcpSessionMu.Lock()
+				if existingBound, ok := mcpSessions[req.Session]; ok {
+					if existingBound != sessID {
+						mcpSessionMu.Unlock()
+						return nil, errors.New("cannot change X-AMG-Session-ID on an existing MCP connection")
+					}
+				} else {
+					mcpSessions[req.Session] = sessID
+					sess := req.Session
+					go func() {
+						sess.Wait()
+						mcpSessionMu.Lock()
+						delete(mcpSessions, sess)
+						mcpSessionMu.Unlock()
+					}()
+				}
+				mcpSessionMu.Unlock()
+				accessCtx := model.AccessContextFrom(ctx)
+				accessCtx.SessionID = sessID
+				ctx = model.WithAccessContext(ctx, accessCtx)
+			}
+		}
+		var metaOpID string
+		if req.Params != nil && req.Params.Meta != nil {
+			if raw, exists := req.Params.Meta["amg/operation-id"]; exists {
+				v, ok := raw.(string)
+				if !ok {
+					return nil, errors.New("invalid amg/operation-id in meta: must be a non-empty string")
+				}
+				trimmed := strings.TrimSpace(v)
+				if trimmed == "" {
+					return nil, errors.New("invalid amg/operation-id in meta: cannot be empty")
+				}
+				metaOpID = trimmed
+			}
+		}
+		if metaOpID != "" && headerOpID != "" && metaOpID != headerOpID {
+			return nil, errors.New("conflicting operation ID: meta amg/operation-id and Idempotency-Key header mismatch")
+		}
+		opID := metaOpID
+		if opID == "" {
+			opID = headerOpID
+		}
+		if opID != "" {
+			ctx = model.WithOperationID(ctx, opID)
 		}
 		return s.Tools.Call(ctx, model.AccessContextFrom(ctx).SessionID, name, args)
 	}
@@ -420,6 +495,18 @@ func (s *Server) routes() error {
 		return fmt.Errorf("failed to build MCP tool list: %w", err)
 	}
 	s.publisher = publisher
-	s.mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return publisher.Server() }, &mcp.StreamableHTTPOptions{JSONResponse: true}))
+	// Streamable HTTP MCP endpoint. SessionTimeout provides conservative idle
+	// transport session reclamation (15 minutes, well beyond the 300s long-poll
+	// expectation of amg_wait). When idle, the MCP transport session is closed,
+	// allowing sess.Wait() to unblock and clean up mcpSessions.
+	// This only recycles the transport connection; it does not terminate the Agent
+	// or subscriber session in Core, and an Agent may reconnect at any time.
+	s.mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return publisher.Server() },
+		&mcp.StreamableHTTPOptions{
+			JSONResponse:   true,
+			SessionTimeout: 15 * time.Minute,
+		},
+	))
 	return nil
 }

@@ -823,55 +823,94 @@ func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action s
 	}
 }
 
+// ResolveTargetApp resolves a target address to its destination app ("inbox" or "agent_message").
+func (r *Registry) ResolveTargetApp(target string) string {
+	t := strings.TrimSpace(target)
+	if strings.HasPrefix(t, "channel:") {
+		return "agent_message"
+	}
+	if strings.HasPrefix(t, InboxChannelPrefix) {
+		return InboxAppID
+	}
+	if r.inbox != nil {
+		if _, ok := r.inbox.ResourceByID(t); ok {
+			return InboxAppID
+		}
+		if _, ok := r.inbox.ResourceByChannel(t); ok {
+			return InboxAppID
+		}
+	}
+	if strings.HasPrefix(t, "inb_") {
+		return InboxAppID
+	}
+	r.mu.RLock()
+	for _, c := range r.compiled {
+		for _, res := range c.App.Resources {
+			if res.ID == t || res.Channel == t {
+				appID := c.App.ID
+				r.mu.RUnlock()
+				return appID
+			}
+		}
+	}
+	r.mu.RUnlock()
+	return "agent_message"
+}
+
 // ComposeMessage constructs an Event for an app target from a SendRequest.
 func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req model.SendRequest) (model.Event, error) {
+	if app == "" {
+		app = r.ResolveTargetApp(req.Target)
+	}
 	switch app {
 	case InboxAppID:
 		if r.inbox == nil {
 			return model.Event{}, fmt.Errorf("inbox app is unavailable")
 		}
 		return ComposeInboxMessage(r.inbox, sender, req)
-	case "agent_message", "":
+	case "agent_message":
 		return r.composeAgentMessage(sender, req)
 	default:
 		return model.Event{}, fmt.Errorf("app %q does not support message composition", app)
 	}
 }
 
-// composeAgentMessage builds the default agent-message event. A request that names
-// agent_message explicitly is the same request as one that names no App at all, so
-// both publish the sender in data.from, the direct target in data.target and the
-// default channel: naming the builtin App can therefore never change who a direct
-// message reaches, nor which channel merges it. The App owns its payload shape, so
-// the builtin App composes it from the message fields rather than passing a
-// caller-supplied payload through.
+// composeAgentMessage builds the default agent-message event.
 func (r *Registry) composeAgentMessage(sender string, req model.SendRequest) (model.Event, error) {
-	dataMap := map[string]any{
-		"content": req.Content,
-		"from":    sender,
+	msgContent, err := ParseMessageContent(req.Title, req.Content, req.Data)
+	if err != nil {
+		return model.Event{}, err
 	}
-	if req.Target != "" {
-		dataMap["target"] = req.Target
+
+	target := strings.TrimSpace(req.Target)
+	channel := "direct"
+	eventType := "direct"
+	envelopeTarget := target
+
+	if strings.HasPrefix(target, "channel:") {
+		channel = strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
+		if channel == "" {
+			return model.Event{}, fmt.Errorf("channel name cannot be empty")
+		}
+		eventType = "channel"
+		envelopeTarget = ""
 	}
-	if len(req.Mentions) > 0 {
-		dataMap["mentions"] = req.Mentions
+
+	env := AgentMessageEnvelope{
+		Format:  "amg.message.v1",
+		From:    sender,
+		Target:  envelopeTarget,
+		Message: msgContent,
 	}
-	data, err := json.Marshal(dataMap)
+	data, err := json.Marshal(env)
 	if err != nil {
 		return model.Event{}, fmt.Errorf("failed to marshal agent message data: %w", err)
 	}
 
-	channel := req.Channel
-	if channel == "" && req.Target != "" {
-		channel = "direct"
-	}
-
 	ev := model.Event{
 		AppID:      "agent_message",
-		Type:       "message",
+		Type:       eventType,
 		Channel:    channel,
-		DedupKey:   req.DedupKey,
-		Summary:    model.Summary{Title: "Agent Message", Body: req.Content},
 		Data:       data,
 		OccurredAt: time.Now().UTC(),
 		ReceivedAt: time.Now().UTC(),

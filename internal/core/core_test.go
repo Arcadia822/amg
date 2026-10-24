@@ -3396,3 +3396,111 @@ func TestTriggerNotificationInitializedOncePerAssociation(t *testing.T) {
 		t.Fatalf("a reconnect must not mark the cleared trigger event replaced, got %+v", detail.State)
 	}
 }
+
+func TestMigrateSubscriptionMessagePaths(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-core-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	svc, err := New(ctx, Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to start svc: %v", err)
+	}
+	defer svc.Close()
+
+	now := time.Now().UTC()
+	// Seed an agent_message subscription with legacy data.content filter
+	legacyFilters := `[{"path":"data.content","op":"eq","value":"urgent"}]`
+	if _, err := svc.db.ExecContext(ctx, `
+		INSERT INTO subscriptions (id, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, created_at, enabled_at, revision, setup_json, mode)
+		VALUES ('sub_legacy_msg', 'agent_test', 'agent_message', '', ?, 0, '[]', '', 1, ?, ?, 1, NULL, ?)
+	`, legacyFilters, now, now, model.SubscriptionModeNewSession); err != nil {
+		t.Fatalf("failed to seed subscription: %v", err)
+	}
+	if _, err := svc.db.ExecContext(ctx, `
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+		VALUES ('sub_legacy_msg', 1, 'agent_test', 'agent_message', NULL, ?, 0, '[]', '', 1, NULL, ?)
+	`, legacyFilters, now); err != nil {
+		t.Fatalf("failed to seed revision: %v", err)
+	}
+
+	// Seed a github subscription with data.content filter (should NOT be migrated)
+	githubFilters := `[{"path":"data.content","op":"eq","value":"something"}]`
+	if _, err := svc.db.ExecContext(ctx, `
+		INSERT INTO subscriptions (id, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, created_at, enabled_at, revision, setup_json, mode)
+		VALUES ('sub_github', 'agent_test', 'github', '', ?, 0, '[]', '', 1, ?, ?, 1, NULL, ?)
+	`, githubFilters, now, now, model.SubscriptionModeNewSession); err != nil {
+		t.Fatalf("failed to seed github subscription: %v", err)
+	}
+	if _, err := svc.db.ExecContext(ctx, `
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+		VALUES ('sub_github', 1, 'agent_test', 'github', NULL, ?, 0, '[]', '', 1, NULL, ?)
+	`, githubFilters, now); err != nil {
+		t.Fatalf("failed to seed github revision: %v", err)
+	}
+
+	// Run migration
+	if err := migrateSubscriptionMessagePaths(ctx, svc.db); err != nil {
+		t.Fatalf("migrateSubscriptionMessagePaths failed: %v", err)
+	}
+
+	// Check agent_message subscription updated
+	var updatedFilters string
+	var updatedRev int
+	if err := svc.db.QueryRowContext(ctx, `SELECT filters_json, revision FROM subscriptions WHERE id = 'sub_legacy_msg'`).Scan(&updatedFilters, &updatedRev); err != nil {
+		t.Fatalf("failed to query updated subscription: %v", err)
+	}
+	if updatedRev != 2 {
+		t.Fatalf("expected subscription revision 2, got %d", updatedRev)
+	}
+	if !strings.Contains(updatedFilters, "data.message.content") {
+		t.Fatalf("expected filters to contain data.message.content, got %s", updatedFilters)
+	}
+
+	// Check historical revision 1 preserved and new revision 2 added
+	var revCount int
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM subscription_revisions WHERE subscription_id = 'sub_legacy_msg'`).Scan(&revCount); err != nil {
+		t.Fatalf("failed to count revisions: %v", err)
+	}
+	if revCount != 2 {
+		t.Fatalf("expected 2 revisions in subscription_revisions, got %d", revCount)
+	}
+	var rev1Filters, rev2Filters string
+	if err := svc.db.QueryRowContext(ctx, `SELECT filters_json FROM subscription_revisions WHERE subscription_id = 'sub_legacy_msg' AND revision = 1`).Scan(&rev1Filters); err != nil {
+		t.Fatalf("failed to query rev 1: %v", err)
+	}
+	if !strings.Contains(rev1Filters, "data.content") {
+		t.Fatalf("expected rev 1 to preserve historical data.content, got %s", rev1Filters)
+	}
+	if err := svc.db.QueryRowContext(ctx, `SELECT filters_json FROM subscription_revisions WHERE subscription_id = 'sub_legacy_msg' AND revision = 2`).Scan(&rev2Filters); err != nil {
+		t.Fatalf("failed to query rev 2: %v", err)
+	}
+	if !strings.Contains(rev2Filters, "data.message.content") {
+		t.Fatalf("expected rev 2 to have data.message.content, got %s", rev2Filters)
+	}
+
+	// Check github subscription unchanged
+	var ghFilters string
+	var ghRev int
+	if err := svc.db.QueryRowContext(ctx, `SELECT filters_json, revision FROM subscriptions WHERE id = 'sub_github'`).Scan(&ghFilters, &ghRev); err != nil {
+		t.Fatalf("failed to query github subscription: %v", err)
+	}
+	if ghRev != 1 || !strings.Contains(ghFilters, "data.content") {
+		t.Fatalf("github subscription should not have been modified: rev %d, filters %s", ghRev, ghFilters)
+	}
+
+	// Idempotency: running migration again does nothing
+	if err := migrateSubscriptionMessagePaths(ctx, svc.db); err != nil {
+		t.Fatalf("second migration run failed: %v", err)
+	}
+	var revCountAfter int
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM subscription_revisions WHERE subscription_id = 'sub_legacy_msg'`).Scan(&revCountAfter); err != nil {
+		t.Fatalf("failed to count revisions after second run: %v", err)
+	}
+	if revCountAfter != 2 {
+		t.Fatalf("expected revision count to remain 2 after idempotency run, got %d", revCountAfter)
+	}
+}

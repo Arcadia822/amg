@@ -176,7 +176,15 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 		body, err := json.Marshal(map[string]any{
 			"app_id":    "inbox",
 			"dedup_key": creation.Inbox.ID + ":shared-message",
-			"data":      map[string]any{"inbox_id": creation.Inbox.ID, "content": content},
+			"data": map[string]any{
+				"format":   "amg.message.v1",
+				"inbox_id": creation.Inbox.ID,
+				"message": map[string]any{
+					"title":   "",
+					"content": content,
+					"data":    map[string]any{},
+				},
+			},
 		})
 		if err != nil {
 			t.Fatalf("failed to encode the publication: %v", err)
@@ -291,7 +299,15 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 			"app_id":    "inbox",
 			"type":      "inbox.message",
 			"dedup_key": inboxB.ID + ":cross-message",
-			"data":      map[string]any{"inbox_id": inboxB.ID, "content": content},
+			"data": map[string]any{
+				"format":   "amg.message.v1",
+				"inbox_id": inboxB.ID,
+				"message": map[string]any{
+					"title":   "",
+					"content": content,
+					"data":    map[string]any{},
+				},
+			},
 		})
 		if err != nil {
 			t.Fatalf("failed to encode the publication: %v", err)

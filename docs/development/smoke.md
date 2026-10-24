@@ -1,6 +1,8 @@
 # AMG 黑盒 smoke 验证
 
-状态：**当轮（2026-10-16，Herdr 临时适配）真实验收完成**。当轮最终 `make check` 构建、vet 与全模块测试通过，完整 smoke 报告为 **89 pass / 0 fail / 0 skip**，`make mac` 打包与签名通过；已覆盖统一订阅协议、Inbox、Runtime 与真实 OMP。独立的本机、`host-c1`、`box-c1` 交互旅程及 Web/Mac 走查见本文末当轮证据。2026-10-13 的 56 项结果保留为历史记录。**当前脚本按显式选择的 Runtime 提供方运行**：`make smoke` 已指向 Tern 提供方（`examples/plugins/tern_runtime`），后文给出完整等价命令；Tern 提供方自身处于实施中、尚未验收，本文所有通过结论均只对应 Herdr 当轮运行。
+2026-10-24 本轮在隔离实例执行完整 Tern 本机烟测，取得 **95 pass / 0 fail / 0 skip**，包括 Runtime 创建真实 OMP 会话、`amg_open` 与五入参 `amg_send` 回复、Inbox 权限、CLI 与两种 MCP。最终 API 审查修正后另跑消息与 MCP 场景，取得 **13 pass / 0 fail / 0 skip**；`make check` 通过。证据保存在本机 `workspace/tmp/amg-design-20261024/evidence/full-runtime-smoke/` 与 `post-review-smoke/`，不构成其他机器运行保证。
+
+OMP 实际二进制和 pi 实际 SDK 的弱提示验证分别通过五项检查，使用本地可观测 provider 边界证明后台检查不产生模型请求、提示只进入正常轮次且不写持久历史。Claude Code 采用现有认证与最小工具许可完成真实模型 MCP 往返。远端 `host-c1`、`box-c1` 与 Herdr 的实际扩展加载未在本轮重验，15 分钟 MCP 闲置回收仅核对 SDK 与配置，未等待到期触发。下方 2026-10-16 的 Herdr 与远端结果保留为历史证据。
 
 ## 入口与路径
 
@@ -63,7 +65,7 @@ go run ./scripts/smoke.go \
 
 `new-session` 订阅触发真实 OMP 时，初始输入只包含模板概要、Event ID 与订阅 instruction。smoke 使用如下 instruction（见 `ompInstruction`）：
 
-> 受控验证：不要修改任何文件，不要运行任何命令，不要写入用户工作区，只做下面两步。第一步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；第二步调用 amg_send 工具，content 为 amg-omp-ack，target 为 `<session A>`；随后直接结束本轮并停止。
+> 受控验证：不要修改任何文件，不要运行任何命令，不要写入用户工作区，只做下面两步。第一步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；第二步调用 amg_send 工具，format 为 amg.message.v1，content 为 amg-omp-ack，target 为 `<session A>`；随后直接结束本轮并停止。
 
 OMP 进程以 `--cwd <临时 omp-workspace>` 启动（`amg serve` 传入的 workspace 为临时目录），因此不触达用户工作区。`trigger.runtime_real_session_launch` 只有在触发产生 `started`、权威 session UUID 在 `/api/v1/subscribers` 可见、且完整 evidence 日志（整文件读取，不做 tail 截断）中能找到 `INITIAL_PROMPT_ELEMENTS`、Event ID 与 instruction 三要素时才通过，其中首轮输入由 `trigger.runtime_initial_prompt_evidence` 独立核对；`trigger.runtime_amg_open_receipt` 只有在被启动会话对该事件 `state.seen=true`（即扩展内 `amg_open` 真实成功）时才通过——**仅 `started` 不算通过**。`trigger.runtime_agent_reply`（amg-omp-ack 直达消息）仍为可选旁证：脚本在受控结束前等 30s 窗口观察它，不影响必需证据。会话随后由 `POST /api/v1/sessions/{id}/end` 受控结束。
 
@@ -73,11 +75,11 @@ OMP 进程以 `--cwd <临时 omp-workspace>` 启动（`amg serve` 传入的 work
 
 CLI：`cli.session_register_end`、`cli.agent_set`、`cli.subscription_put_delete`、`cli.tool_call_matches_other_transports`。
 
-会话与隔离（M1）：`session.register_independent_sessions`、`session.reregister_conflicts_rejected`、`subscription.notify_versus_silent`、`isolation.badges_independent`、`isolation.notifications_independent`、`notification.replacement_retains_events`、`detail.readonly_versus_amg_open`、`open.projection_and_character_paging`、`clear.targets_separated`、`message.direct_cross_session`、`message.channel_cross_session`、`lifecycle.reconnect_retains_history`、`lifecycle.end_invalidates_subscriptions`、`dedup.repeat_delivery_stable`、`retention.exclusive_window`、`retention.read_does_not_extend`、`retention.redelivery_does_not_retime`。
+会话与隔离（M1）：`session.register_independent_sessions`、`session.reregister_conflicts_rejected`、`subscription.notify_versus_silent`、`isolation.badges_independent`、`isolation.notifications_independent`、`notification.replacement_retains_events`、`detail.readonly_versus_amg_open`、`open.projection_and_character_paging`、`clear.targets_separated`、`message.direct_cross_session`、`message.channel_cross_session`、`message.schema_strict_refusal`、`message.business_kv_and_large_int_lossless`、`message.operation_id_dedup_and_repeat`、`message.target_inbox_resolution`、`lifecycle.reconnect_retains_history`、`lifecycle.end_invalidates_subscriptions`、`dedup.repeat_delivery_stable`、`retention.exclusive_window`、`retention.read_does_not_extend`、`retention.redelivery_does_not_retime`。
 
 `open.projection_and_character_paging` 按 `has_more`/`next_offset` 遍历全部页（投影含非 ASCII 正文），要求逐页拼接与完整投影逐 rune 相等，并校验页数、末页 `has_more=false` 与非法 `offset`/未知字段被拒。
 
-入站、Schema 与目录（M1/M4）：`webhook.github_original_body_headers`、`webhook.linear_original_body_headers`、`webhook.unverified_fallback`、`webhook.reject_non_json`、`catalog.declared_apps_and_schemas`、`schema.accept_valid_enum`、`schema.subscribe_rejects_invalid_condition`、`schema.subscribe_input_contract`、`schema.catalog_refresh_on_install`、`catalog.template_expand_exact_match`、`catalog.template_missing_param_rejected`、`catalog.validate_template_conditions_exclusive`、`filter.template_exact_matching`、`filter.number_precision_strict`。
+入站、Schema 与目录（M1/M4）：`webhook.github_original_body_headers`、`webhook.linear_original_body_headers`、`webhook.unverified_fallback`、`webhook.reject_non_json`、`catalog.declared_apps_and_schemas`、`schema.accept_valid_enum`、`schema.subscribe_rejects_invalid_condition`、`schema.subscribe_input_contract`、`schema.send_input_contract`、`schema.catalog_refresh_on_install`、`catalog.template_expand_exact_match`、`catalog.template_missing_param_rejected`、`catalog.validate_template_conditions_exclusive`、`filter.template_exact_matching`、`filter.number_precision_strict`。
 
 模板检查不硬编码任何模板 id、参数路径或取值：先 `amg_catalog` 读取声明，按声明参数的类型/路径后缀构造参数值（`full_name`→`arcadia/amg`、`team.key`→`TACO` 等），再校验展开结果与声明逐条一致、无 `{{...}}` 残留、参数值确已代入。`filter.template_exact_matching` 自行挑选能区分「同仓库/异仓库」两个 payload 的声明模板；若目录中不存在这样的模板，记为失败并附目录声明，不伪造 fallback 模板。
 
@@ -106,6 +108,11 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 - 无 App 下游插件：真实 HTTP 转发被本地 httptest 端点捕获并包含事件概要；转发失败（500）不影响入站、红点、通知，且该失败在只读详情的 `behavior_results` 中可见；停用后不再派发；卸载后主机移除、历史事件仍可读，并可重新安装（升级路径）。
 - 缺失 Runtime：创建新订阅时拒绝未注册目标；已注册但不可用的目标在匹配时记录可见失败并保留事件，缺 Runtime 的旧快照也不回退网关 runner。
 - 审计：`X-AMG-Session-ID` 缺失的工具调用被拒绝；同一事件不重复触发同一规则。
+- 消息五入参与 Target 解析：`amg_send` 仅公开 `format`（固定 `"amg.message.v1"`）、`target`、`title`（可选）、`content`、`data`（可选）。模型调用严禁自填 `app`、`channel`、`dedup_key`、`mentions`、`from`，违者严格拒绝（报 400 / error）；系统 `from` 自动从已注册 Session 派生且不可篡改。`target` 支持 `inbox.<id>` 或裸资源 ID（解析为 Inbox）、`channel:<name>`（解析为频道广播）、Session ID（直达会话）。
+- 操作身份与去重：重试幂等由传输层元信息提供（HTTP 请求头 `Idempotency-Key`、CLI `--operation-id`、MCP `_meta["amg/operation-id"]`），内部按 session ID + operation ID 作用域确定性去重；同内容不同 operation ID 正常产生独立事件，同 operation ID 稳定返回原事件且不重复增加未读；不向模型暴露第六参数。
+- 业务数据与大整数保真：`data` 允许包含与系统键同名的业务键（`from`、`target`、`inbox_id`、`mentions` 等），保存在 `event.data.message.data` 下且不覆盖系统层元信息；`>2^53` 的 JSON 大整数无损保留，不经 float64 四舍五入。
+- Raw Inbox 公开发布改版：外部 `POST /api/v1/events` 写入 Inbox 事件必须遵循 `format: "amg.message.v1"`，载荷位于 `data.message{title, content, data}`；严禁外部发布者自填顶层系统 `from`（显式 400 拒绝）；旧版扁平写入格式显式 400 拒绝并说明协议要求；无读权限发布者仅返回准入回执，不泄露详情。
+- 局部冒烟支持：通过 `--scenario` 参数（如 `--scenario message`、`--scenario transport`、`--scenario inbox` 或 `--scenario message,inbox,transport`）进行局部测试。执行机制自动按依赖图补齐真实直接前置（选 `transport` 包含 CLI 订阅检查并自动运行 `runtime.registered_target` 探测 Runtime 目标，且联动 `catalog.schema`；catalog refresh 会在未安装 sentry 时自动进行 `plugins.install` 完成动态 schema 刷新走查；选 `message` 建立会话/订阅但不强拉 Runtime/OMP；选 `inbox` 自包含运行且不依赖外部会话或 Runtime），不使用 fake pass，默认未指定时执行全量范围，未知 scenario 显式拒绝报错，不可达前置依然真实报告 fail / unconfirmed。
 
 ## 证据
 

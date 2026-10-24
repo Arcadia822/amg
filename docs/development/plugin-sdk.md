@@ -229,11 +229,11 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 ```go
 // model.AccessContext 定义标准请求鉴权上下文
 type AccessContext struct {
-    SessionID  string
-    Token      string
-    Management bool
+    SessionID   string
+    Token       string
+    Management  bool
+    OperationID string
 }
-
 // model.AppAuthorizer 提供可选的受保护 App 通用授权扩展
 type AppAuthorizer interface {
     AuthorizeApp(ctx context.Context, req AppAccessRequest) (AppAccessScope, error)
@@ -253,6 +253,11 @@ type AppResourceManager interface {
 // model.AppMessageComposer 允许 App 自定义规范化事件与目标 Channel
 type AppMessageComposer interface {
     ComposeMessage(ctx context.Context, app, sender string, req SendRequest) (Event, error)
+}
+
+// model.AppTargetResolver 允许根据 target 地址解析归属 App
+type AppTargetResolver interface {
+    ResolveTargetApp(target string) string
 }
 
 // model.RuntimeDirectory 声明网关与插件间运行时的核心查询与创建方法

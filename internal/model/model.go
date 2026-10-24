@@ -15,9 +15,10 @@ var (
 )
 
 type AccessContext struct {
-	SessionID  string `json:"session_id,omitempty"`
-	Token      string `json:"token,omitempty"`
-	Management bool   `json:"management,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Token       string `json:"token,omitempty"`
+	Management  bool   `json:"management,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 type accessContextKey struct{}
@@ -29,6 +30,11 @@ func WithAccessContext(ctx context.Context, scope AccessContext) context.Context
 func AccessContextFrom(ctx context.Context) AccessContext {
 	scope, _ := ctx.Value(accessContextKey{}).(AccessContext)
 	return scope
+}
+func WithOperationID(ctx context.Context, opID string) context.Context {
+	scope := AccessContextFrom(ctx)
+	scope.OperationID = opID
+	return WithAccessContext(ctx, scope)
 }
 
 type AppAccessRequest struct {
@@ -70,6 +76,11 @@ type AppResourceManager interface {
 
 type AppMessageComposer interface {
 	ComposeMessage(ctx context.Context, app, sender string, req SendRequest) (Event, error)
+}
+
+// AppTargetResolver resolves a SendRequest target address to an App ID.
+type AppTargetResolver interface {
+	ResolveTargetApp(target string) string
 }
 
 type RuntimeDeliveryError struct {
@@ -359,13 +370,11 @@ type ClearRequest struct {
 }
 
 type SendRequest struct {
-	App      string          `json:"app,omitempty"`
-	Target   string          `json:"target,omitempty"`
-	Channel  string          `json:"channel,omitempty"`
-	Content  string          `json:"content"`
-	Data     json.RawMessage `json:"data,omitempty"`
-	Mentions []string        `json:"mentions,omitempty"`
-	DedupKey string          `json:"dedup_key,omitempty"`
+	Format  string          `json:"format"`
+	Target  string          `json:"target"`
+	Title   string          `json:"title,omitempty"`
+	Content string          `json:"content"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type Field struct {

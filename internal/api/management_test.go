@@ -372,7 +372,15 @@ func TestManagementBearerIsNotAnInboxReadCredential(t *testing.T) {
 		"app_id":    "inbox",
 		"type":      "inbox.message",
 		"dedup_key": creation.Inbox.ID + ":mgmt-event",
-		"data":      map[string]any{"inbox_id": creation.Inbox.ID, "content": "receiver payload"},
+		"data": map[string]any{
+			"format":   "amg.message.v1",
+			"inbox_id": creation.Inbox.ID,
+			"message": map[string]any{
+				"title":   "",
+				"content": "receiver payload",
+				"data":    map[string]any{},
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("failed to encode the publication: %v", err)

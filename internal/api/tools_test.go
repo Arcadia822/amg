@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/plugin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -416,9 +420,24 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 			rejects: []string{`{}`},
 		},
 		{
-			tool:    "amg_send",
-			accepts: []string{`{"content":"hello"}`, `{"content":"hello","channel":"amg.chat","mentions":["sess_1"]}`, `{"content":"hello","app":"inbox","data":{"message":"hi"}}`},
-			rejects: []string{`{}`, `{"content":"hello","target":7}`, `{"content":"hello","unknown":1}`},
+			tool: "amg_send",
+			accepts: []string{
+				`{"format":"amg.message.v1","target":"sess_target","content":"hello"}`,
+				`{"format":"amg.message.v1","target":"channel:amg.chat","title":"Greeting","content":"hello","data":{"action":"ping"}}`,
+				`{"format":"amg.message.v1","target":"inbox.inb_1","content":"hello","data":{}}`,
+				`{"format":"amg.message.v1","target":"sess_target","title":null,"content":"hello"}`,
+			},
+			rejects: []string{
+				`{}`,
+				`{"content":"hello"}`,
+				`{"format":"amg.message.v1","content":"hello"}`,
+				`{"target":"sess_target","content":"hello"}`,
+				`{"format":"amg.message.v1","target":"sess_target"}`,
+				`{"format":"amg.message.v1","target":7,"content":"hello"}`,
+				`{"format":"amg.message.v1","target":"sess_target","content":"hello","unknown":1}`,
+				`{"format":"amg.message.v1","target":"sess_target","content":null}`,
+				`{"format":"amg.message.v1","target":"sess_target","title":123,"content":"hello"}`,
+			},
 		},
 		{
 			tool:    "amg_catalog",
@@ -846,5 +865,610 @@ func TestAMGOpenFieldProjectionPreservesExactNumbers(t *testing.T) {
 		if !strings.Contains(full, exact) {
 			t.Fatalf("the unprojected detail must carry the event verbatim, missing %s in %s", exact, full)
 		}
+	}
+}
+
+func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "amg-send-test-*")
+	if err != nil {
+		t.Fatalf("mkdir temp: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(tmpDir) })
+
+	ctx := context.Background()
+	reg, err := plugin.New(ctx, plugin.Options{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	t.Cleanup(func() { reg.Close() })
+
+	svc, err := core.New(ctx, core.Options{DataDir: tmpDir, Catalog: reg, MessageComposer: reg})
+	if err != nil {
+		t.Fatalf("new core: %v", err)
+	}
+	t.Cleanup(func() { svc.Close() })
+
+	session, err := svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/ws",
+	})
+	if err != nil {
+		t.Fatalf("register session: %v", err)
+	}
+	_, err = svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_receiver", Title: "Receiver", Harness: "omp", Workspace: "/tmp/ws",
+	})
+	if err != nil {
+		t.Fatalf("register receiver session: %v", err)
+	}
+
+	tools := &Tools{Core: svc, Catalog: reg}
+
+	// 1. Strict rejection of deprecated parameters: app, channel, dedup_key, mentions, from
+	for _, rejected := range []struct {
+		name string
+		body string
+	}{
+		{"reject app", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","app":"inbox"}`},
+		{"reject channel", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","channel":"ops"}`},
+		{"reject dedup_key", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","dedup_key":"k1"}`},
+		{"reject mentions", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","mentions":["sess_2"]}`},
+		{"reject from", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","from":"spoofed"}`},
+		{"reject wrong format", `{"format":"unknown","target":"sess_receiver","content":"hi"}`},
+		{"reject missing target", `{"format":"amg.message.v1","content":"hi"}`},
+		{"reject null data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":null}`},
+		{"reject array data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":[1,2]}`},
+		{"reject scalar data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":"string"}`},
+		{"reject empty channel", `{"format":"amg.message.v1","target":"channel:","content":"hi"}`},
+		{"reject whitespace channel", `{"format":"amg.message.v1","target":"channel:   ","content":"hi"}`},
+		{"reject unknown target session", `{"format":"amg.message.v1","target":"sess_nonexistent","content":"hi"}`},
+		{"reject null content", `{"format":"amg.message.v1","target":"sess_receiver","content":null}`},
+		{"reject non-string title", `{"format":"amg.message.v1","target":"sess_receiver","title":123,"content":"hi"}`},
+	} {
+		_, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(rejected.body))
+		if err == nil {
+			t.Fatalf("%s: expected rejection, but call succeeded", rejected.name)
+		}
+	}
+
+	// 2. Successful send with 5 params and arbitrary data (including large integer > 2^53 and nested values)
+	largeID := "9007199254740993"
+	payload := `{"format":"amg.message.v1","target":"sess_receiver","title":"Review Architecture","content":"Please review","data":{"order_id":` + largeID + `,"from":"biz_label","target":"biz_target","nested":{"flag":true,"value":null}}}`
+	res, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(payload))
+	if err != nil {
+		t.Fatalf("expected amg_send to succeed: %v", err)
+	}
+	ev, ok := res.(model.Event)
+	if !ok {
+		t.Fatalf("expected model.Event returned, got %#v", res)
+	}
+	// Explicit null title is accepted (defaults to empty string title -> summary defaults to Agent Message)
+	nullTitlePayload := `{"format":"amg.message.v1","target":"sess_receiver","title":null,"content":"Null title test"}`
+	resNullTitle, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(nullTitlePayload))
+	if err != nil {
+		t.Fatalf("expected amg_send with title:null to succeed: %v", err)
+	}
+	if resNullTitle.(model.Event).Summary.Title != "Agent Message" {
+		t.Errorf("expected default title 'Agent Message', got %q", resNullTitle.(model.Event).Summary.Title)
+	}
+	if ev.AppID != "agent_message" || ev.Type != "direct" || ev.Channel != "direct" {
+		t.Errorf("unexpected event headers: %+v", ev)
+	}
+	if ev.Summary.Title != "Review Architecture" || ev.Summary.Body != "Please review" {
+		t.Errorf("unexpected summary: %+v", ev.Summary)
+	}
+	var env plugin.AgentMessageEnvelope
+	if err := json.Unmarshal(ev.Data, &env); err != nil {
+		t.Fatalf("unmarshal AgentMessageEnvelope: %v", err)
+	}
+	if env.Format != "amg.message.v1" {
+		t.Errorf("expected format amg.message.v1, got %s", env.Format)
+	}
+	if env.From != session.ID {
+		t.Errorf("expected immutable from %q, got %q", session.ID, env.From)
+	}
+	if env.Target != "sess_receiver" {
+		t.Errorf("expected target %q, got %q", "sess_receiver", env.Target)
+	}
+	if !strings.Contains(string(env.Message.Data), largeID) {
+		t.Errorf("expected large integer %s preserved in message data: %s", largeID, string(env.Message.Data))
+	}
+
+	// 2b. Huge number (exceeding float64) in data must route cleanly without dropping targetSession (F3 regression)
+	hugeNumPayload := `{"format":"amg.message.v1","target":"sess_receiver","content":"Huge num test","data":{"huge":1e400}}`
+	resHuge, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(hugeNumPayload))
+	if err != nil {
+		t.Fatalf("expected amg_send with huge number in data to succeed: %v", err)
+	}
+	evHuge := resHuge.(model.Event)
+	// Verify receiver has unread count 1 (routing succeeded)
+	apps, err := svc.Apps(ctx, "sess_receiver")
+	if err != nil {
+		t.Fatalf("apps badges: %v", err)
+	}
+	foundUnread := false
+	for _, b := range apps {
+		if b.App.ID == "agent_message" && b.UnreadCount > 0 {
+			foundUnread = true
+			break
+		}
+	}
+	if !foundUnread {
+		t.Errorf("expected sess_receiver to have unread agent_message, routing failed for event: %+v", evHuge)
+	}
+
+	// 3. Channel target routing: target = "channel:ops"
+	channelPayload := `{"format":"amg.message.v1","target":"channel:ops","content":"Ops update"}`
+	chanRes, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(channelPayload))
+	if err != nil {
+		t.Fatalf("channel send failed: %v", err)
+	}
+	chanEv := chanRes.(model.Event)
+	if chanEv.Channel != "ops" || chanEv.Type != "channel" {
+		t.Errorf("expected channel ops, got %+v", chanEv)
+	}
+
+	// 4. OperationID Deduplication
+	opCtx := model.WithOperationID(ctx, "req-123")
+	dupMsg := `{"format":"amg.message.v1","target":"sess_receiver","content":"Deduplicated"}`
+	ev1, err := tools.Call(opCtx, session.ID, "amg_send", json.RawMessage(dupMsg))
+	if err != nil {
+		t.Fatalf("first send with opID: %v", err)
+	}
+	ev2, err := tools.Call(opCtx, session.ID, "amg_send", json.RawMessage(dupMsg))
+	if err != nil {
+		t.Fatalf("second send with opID: %v", err)
+	}
+	if ev1.(model.Event).ID != ev2.(model.Event).ID {
+		t.Errorf("expected deduplication to return identical event ID, got %s vs %s", ev1.(model.Event).ID, ev2.(model.Event).ID)
+	}
+
+	// Non-deduplicated (without operation ID): two sends create distinct events
+	noOp1, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(dupMsg))
+	if err != nil {
+		t.Fatalf("noOp1 send: %v", err)
+	}
+	noOp2, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(dupMsg))
+	if err != nil {
+		t.Fatalf("noOp2 send: %v", err)
+	}
+	if noOp1.(model.Event).ID == noOp2.(model.Event).ID {
+		t.Errorf("expected non-opID sends to produce distinct events, got same ID %s", noOp1.(model.Event).ID)
+	}
+}
+
+func TestMCPInstructionsConfigured(t *testing.T) {
+	catalog := catalogFixture()
+	call := func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error) { return nil, nil }
+	server, err := NewMCP(call, catalog)
+	if err != nil {
+		t.Fatalf("NewMCP: %v", err)
+	}
+	if server == nil {
+		t.Fatal("expected server not nil")
+	}
+	if DefaultMCPInstructions == "" || !strings.Contains(DefaultMCPInstructions, "amg_open") {
+		t.Errorf("expected DefaultMCPInstructions to mention amg_open, got %s", DefaultMCPInstructions)
+	}
+}
+
+func newRegistry(t *testing.T) *plugin.Registry {
+	t.Helper()
+	reg, err := plugin.New(context.Background(), plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	return reg
+}
+
+func TestRawAgentMessageExternalSpoofedFromRejected(t *testing.T) {
+	reg := newRegistry(t)
+	// External publication (Verified = false) with a spoofed "from" in data must be rejected
+	rawEv := model.Event{
+		AppID:   "agent_message",
+		Type:    "direct",
+		Channel: "direct",
+		Data:    json.RawMessage(`{"format":"amg.message.v1","from":"spoofed_agent","message":{"content":"hello","data":{}}}`),
+		Source: model.Source{
+			Platform: "external",
+			Verified: false,
+		},
+	}
+	_, err := reg.Normalize("agent_message", rawEv)
+	if err == nil {
+		t.Fatal("expected external publication with spoofed from to be rejected")
+	}
+	if !strings.Contains(err.Error(), "system from cannot be provided") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestRawInboxExternalNullArrayDataRejected(t *testing.T) {
+	reg := newRegistry(t)
+	inst, _, err := reg.Inbox().CreateInbox("Test Inbox", "sess_creator")
+	if err != nil {
+		t.Fatalf("CreateInbox: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"explicit null data", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"c","data":null}}`},
+		{"array data", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"c","data":[1,2]}}`},
+		{"scalar data", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"c","data":"hello"}}`},
+	} {
+		rawEv := model.Event{
+			AppID:   "inbox",
+			Type:    "inbox.message",
+			Channel: inst.Channel,
+			Data:    json.RawMessage(tc.data),
+			Source: model.Source{
+				Platform: "external",
+				Verified: false,
+			},
+		}
+		_, err := reg.Normalize("inbox", rawEv)
+		if err == nil {
+			t.Fatalf("%s: expected rejection for invalid message.data", tc.name)
+		}
+	}
+}
+
+func TestRawMessageContentNullRejectedEmptyAllowed(t *testing.T) {
+	reg := newRegistry(t)
+
+	// A. agent_message
+	// 1. null content must be rejected
+	nullContentAgent := model.Event{
+		AppID:   "agent_message",
+		Type:    "direct",
+		Channel: "direct",
+		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"content":null,"data":{}}}`),
+		Source:  model.Source{Platform: "agent", Verified: true},
+	}
+	if _, err := reg.Normalize("agent_message", nullContentAgent); err == nil || !strings.Contains(err.Error(), "content must be a string") {
+		t.Fatalf("expected agent_message with content:null to be rejected with string error, got: %v", err)
+	}
+
+	// 2. empty string content must be legal and accepted
+	emptyContentAgent := model.Event{
+		AppID:   "agent_message",
+		Type:    "direct",
+		Channel: "direct",
+		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"content":"","data":{}}}`),
+		Source:  model.Source{Platform: "agent", Verified: true},
+	}
+	normAgent, err := reg.Normalize("agent_message", emptyContentAgent)
+	if err != nil {
+		t.Fatalf("expected agent_message with content:\"\" to be accepted, got error: %v", err)
+	}
+	if normAgent.Summary.Body != "" {
+		t.Errorf("expected empty body summary, got: %q", normAgent.Summary.Body)
+	}
+
+	// 3. explicit null title must be accepted (defaults to Agent Message)
+	nullTitleAgent := model.Event{
+		AppID:   "agent_message",
+		Type:    "direct",
+		Channel: "direct",
+		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"title":null,"content":"valid content","data":{}}}`),
+		Source:  model.Source{Platform: "agent", Verified: true},
+	}
+	normTitleAgent, err := reg.Normalize("agent_message", nullTitleAgent)
+	if err != nil {
+		t.Fatalf("expected agent_message with title:null to be accepted, got error: %v", err)
+	}
+	if normTitleAgent.Summary.Title != "Agent Message" {
+		t.Errorf("expected title to default to 'Agent Message', got %q", normTitleAgent.Summary.Title)
+	}
+
+	// 4. non-string non-null title must be rejected
+	invalidTitleAgent := model.Event{
+		AppID:   "agent_message",
+		Type:    "direct",
+		Channel: "direct",
+		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"title":123,"content":"valid content","data":{}}}`),
+		Source:  model.Source{Platform: "agent", Verified: true},
+	}
+	if _, err := reg.Normalize("agent_message", invalidTitleAgent); err == nil || !strings.Contains(err.Error(), "title must be a string") {
+		t.Fatalf("expected agent_message with title:123 to be rejected, got: %v", err)
+	}
+
+	// B. inbox
+	inst, _, err := reg.Inbox().CreateInbox("Testing Inbox", "sess_creator")
+	if err != nil {
+		t.Fatalf("CreateInbox: %v", err)
+	}
+
+	// 1. null content must be rejected
+	nullContentInbox := model.Event{
+		AppID:   "inbox",
+		Type:    "inbox.message",
+		Channel: inst.Channel,
+		Data:    json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":null,"data":{}}}`),
+		Source:  model.Source{Platform: "external", Verified: false},
+	}
+	if _, err := reg.Normalize("inbox", nullContentInbox); err == nil || !strings.Contains(err.Error(), "content must be a string") {
+		t.Fatalf("expected inbox with content:null to be rejected with string error, got: %v", err)
+	}
+
+	// 2. empty string content must be legal and accepted
+	emptyContentInbox := model.Event{
+		AppID:   "inbox",
+		Type:    "inbox.message",
+		Channel: inst.Channel,
+		Data:    json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"","data":{}}}`),
+		Source:  model.Source{Platform: "external", Verified: false},
+	}
+	normInbox, err := reg.Normalize("inbox", emptyContentInbox)
+	if err != nil {
+		t.Fatalf("expected inbox with content:\"\" to be accepted, got error: %v", err)
+	}
+	if normInbox.Summary.Body != "" {
+		t.Errorf("expected empty body summary, got: %q", normInbox.Summary.Body)
+	}
+
+	// 3. explicit null title must be accepted (defaults to instance name)
+	nullTitleInbox := model.Event{
+		AppID:   "inbox",
+		Type:    "inbox.message",
+		Channel: inst.Channel,
+		Data:    json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"title":null,"content":"inbox content","data":{}}}`),
+		Source:  model.Source{Platform: "external", Verified: false},
+	}
+	normTitleInbox, err := reg.Normalize("inbox", nullTitleInbox)
+	if err != nil {
+		t.Fatalf("expected inbox with title:null to be accepted, got error: %v", err)
+	}
+	if normTitleInbox.Summary.Title != inst.Name {
+		t.Errorf("expected title to default to %q, got %q", inst.Name, normTitleInbox.Summary.Title)
+	}
+
+	// 4. non-string non-null title must be rejected
+	invalidTitleInbox := model.Event{
+		AppID:   "inbox",
+		Type:    "inbox.message",
+		Channel: inst.Channel,
+		Data:    json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"title":123,"content":"inbox content","data":{}}}`),
+		Source:  model.Source{Platform: "external", Verified: false},
+	}
+	if _, err := reg.Normalize("inbox", invalidTitleInbox); err == nil || !strings.Contains(err.Error(), "title must be a string") {
+		t.Fatalf("expected inbox with title:123 to be rejected, got: %v", err)
+	}
+
+	// 5. case-variant alias keys in agent_message and inbox must be rejected (F1/F2 regression)
+	for _, testCase := range []struct {
+		name  string
+		appID string
+		data  string
+	}{
+		{"agent_message case-variant Message", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","data":{}},"Message":null}`},
+		{"agent_message case-variant From", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","data":{}},"From":"spoofed"}`},
+		{"agent_message case-variant Format", "agent_message", `{"Format":"amg.message.v1","message":{"content":"ok","data":{}}}`},
+		{"agent_message case-variant Content", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","Content":"other","data":{}}}`},
+		{"inbox case-variant Message nil panic trigger", "inbox", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}},"Message":null}`},
+		{"inbox case-variant From", "inbox", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}},"From":"spoofed"}`},
+		{"inbox case-variant Inbox_id", "inbox", `{"format":"amg.message.v1","Inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}}}`},
+	} {
+		ev := model.Event{
+			AppID:   testCase.appID,
+			Channel: "direct",
+			Data:    json.RawMessage(testCase.data),
+			Source:  model.Source{Platform: "external", Verified: false},
+		}
+		if testCase.appID == "inbox" {
+			ev.Channel = inst.Channel
+		}
+		if _, err := reg.Normalize(testCase.appID, ev); err == nil {
+			t.Fatalf("%s: expected rejection of case-variant alias key, but Normalize succeeded", testCase.name)
+		}
+	}
+}
+
+func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	reg, err := plugin.New(ctx, plugin.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create plugin registry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	svc, err := core.New(ctx, core.Options{
+		DataDir:         dataDir,
+		Catalog:         reg,
+		AppAuthorizer:   reg,
+		MessageComposer: reg,
+		Runtimes:        reg,
+	})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	validSess, err := svc.RegisterSession(ctx, model.Subscriber{
+		ID:        "sess_mcp_valid",
+		Kind:      "session",
+		Title:     "Valid Session",
+		Harness:   "omp",
+		Workspace: "/tmp/ws",
+	})
+	if err != nil {
+		t.Fatalf("failed to register valid session: %v", err)
+	}
+
+	server, err := New(svc, reg)
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	client := ts.Client()
+
+	sendMCP := func(body string, mcpSessionID, xamgSessionID string) (*http.Response, map[string]any, error) {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if mcpSessionID != "" {
+			req.Header.Set("Mcp-Session-Id", mcpSessionID)
+		}
+		if xamgSessionID != "" {
+			req.Header.Set("X-AMG-Session-ID", xamgSessionID)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		var res map[string]any
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return resp, nil, err
+		}
+		if len(b) > 0 {
+			if err := json.Unmarshal(b, &res); err != nil {
+				return resp, nil, fmt.Errorf("invalid json response (%s): %w", string(b), err)
+			}
+		}
+		return resp, res, nil
+	}
+
+	// 1. Initialize MCP transport session
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}`
+	resp, initRes, err := sendMCP(initReq, "", "")
+	if err != nil {
+		t.Fatalf("initialize failed: %v", err)
+	}
+	mcpSessionID := resp.Header.Get("Mcp-Session-Id")
+	if mcpSessionID == "" {
+		t.Fatalf("expected Mcp-Session-Id header in initialize response")
+	}
+	if initRes["error"] != nil {
+		t.Fatalf("initialize returned error: %v", initRes["error"])
+	}
+
+	// 2. Initialized notification
+	_, _, err = sendMCP(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, mcpSessionID, "")
+	if err != nil {
+		t.Fatalf("notifications/initialized failed: %v", err)
+	}
+
+	// 3. First tool call with UNKNOWN X-AMG-Session-ID: must fail with unknown session and NOT poison/bind mcpSessions
+	toolCallUnknown := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"amg_apps","arguments":{}}}`
+	_, resUnknown, err := sendMCP(toolCallUnknown, mcpSessionID, "sess_unknown_ghost")
+	if err != nil {
+		t.Fatalf("call with unknown session failed transport: %v", err)
+	}
+	var failedWithUnknown bool
+	if errObj, ok := resUnknown["error"].(map[string]any); ok {
+		msg, _ := errObj["message"].(string)
+		if strings.Contains(msg, "unknown AMG Session ID") {
+			failedWithUnknown = true
+		}
+	} else if resObj, ok := resUnknown["result"].(map[string]any); ok {
+		if isErr, _ := resObj["isError"].(bool); isErr {
+			failedWithUnknown = true
+		}
+	}
+	if !failedWithUnknown {
+		t.Fatalf("expected call with unknown session to fail with unknown AMG Session ID, got: %v", resUnknown)
+	}
+
+	// 4. Same MCP session, now sending VALID X-AMG-Session-ID: must succeed and bind
+	toolCallValid := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"amg_apps","arguments":{}}}`
+	_, resValid, err := sendMCP(toolCallValid, mcpSessionID, validSess.ID)
+	if err != nil {
+		t.Fatalf("call with valid session failed transport: %v", err)
+	}
+	if resValid["error"] != nil {
+		t.Fatalf("expected success with valid session, got error: %v", resValid["error"])
+	}
+	resObj, ok := resValid["result"].(map[string]any)
+	if !ok || resObj["isError"] == true {
+		t.Fatalf("expected successful tool call, got: %v", resValid)
+	}
+
+	// 5. Same MCP session, now attempting to CHANGE X-AMG-Session-ID: must be rejected
+	toolCallChange := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"amg_apps","arguments":{}}}`
+	_, resChange, err := sendMCP(toolCallChange, mcpSessionID, "sess_different_id")
+	if err != nil {
+		t.Fatalf("call with changed session failed transport: %v", err)
+	}
+	var changeRejected bool
+	if errObj, ok := resChange["error"].(map[string]any); ok {
+		msg, _ := errObj["message"].(string)
+		if strings.Contains(msg, "cannot change X-AMG-Session-ID on an existing MCP connection") {
+			changeRejected = true
+		}
+	} else if resObj, ok := resChange["result"].(map[string]any); ok {
+		if content, ok := resObj["content"].([]any); ok && len(content) > 0 {
+			if txtMap, ok := content[0].(map[string]any); ok {
+				if strings.Contains(fmt.Sprint(txtMap["text"]), "cannot change X-AMG-Session-ID on an existing MCP connection") {
+					changeRejected = true
+				}
+			}
+		}
+	}
+	if !changeRejected {
+		t.Fatalf("expected changing session ID on existing connection to be rejected, got: %v", resChange)
+	}
+
+	// 6. Same MCP session, omitting X-AMG-Session-ID header: must succeed using bound identity
+	toolCallNoHeader := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"amg_apps","arguments":{}}}`
+	_, resNoHeader, err := sendMCP(toolCallNoHeader, mcpSessionID, "")
+	if err != nil {
+		t.Fatalf("call without session header failed transport: %v", err)
+	}
+	if resNoHeader["error"] != nil {
+		t.Fatalf("expected success with bound identity, got error: %v", resNoHeader["error"])
+	}
+	resNoHeaderObj, ok := resNoHeader["result"].(map[string]any)
+	if !ok || resNoHeaderObj["isError"] == true {
+		t.Fatalf("expected successful tool call using bound identity, got: %v", resNoHeader)
+	}
+
+	// 7. Tool call with valid session where tool arguments fail: session identity must still be bound
+	initReq2 := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test-client-2","version":"1.0"}}}`
+	resp2, _, err := sendMCP(initReq2, "", "")
+	if err != nil {
+		t.Fatalf("initialize 2 failed: %v", err)
+	}
+	mcpSessionID2 := resp2.Header.Get("Mcp-Session-Id")
+	_, _, _ = sendMCP(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, mcpSessionID2, "")
+
+	// Call amg_send with invalid arguments (missing required parameters)
+	toolCallBadArgs := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"amg_send","arguments":{"format":"amg.message.v1"}}}`
+	_, resBadArgs, err := sendMCP(toolCallBadArgs, mcpSessionID2, validSess.ID)
+	if err != nil {
+		t.Fatalf("call with bad args failed transport: %v", err)
+	}
+	var argFailed bool
+	if resBadArgs["error"] != nil {
+		argFailed = true
+	} else if resObj, ok := resBadArgs["result"].(map[string]any); ok && resObj["isError"] == true {
+		argFailed = true
+	}
+	if !argFailed {
+		t.Fatalf("expected tool argument failure, got: %v", resBadArgs)
+	}
+
+	// Because identity was valid, session identity is bound. Next call without header must succeed!
+	toolCallFollowUp := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"amg_apps","arguments":{}}}`
+	_, resFollowUp, err := sendMCP(toolCallFollowUp, mcpSessionID2, "")
+	if err != nil {
+		t.Fatalf("follow up call failed transport: %v", err)
+	}
+	if resFollowUp["error"] != nil {
+		t.Fatalf("expected follow up call to succeed using bound identity, got: %v", resFollowUp)
+	}
+	resFollowUpObj, ok := resFollowUp["result"].(map[string]any)
+	if !ok || resFollowUpObj["isError"] == true {
+		t.Fatalf("expected successful follow up tool call, got: %v", resFollowUp)
 	}
 }

@@ -198,18 +198,19 @@ func pluginInfoByID(reg *Registry, id string) (model.PluginInfo, bool) {
 
 // TestComposeAgentMessageMatchesDefaultSend pins that a request naming the builtin
 // agent_message App is composed exactly like the same request that names no App at
-// all: the payload keeps data.from, data.target and mentions, and the channel is the
+// all: the payload keeps envelope format, from, target and message content, and the channel is the
 // default one, so a direct delivery still resolves its recipient and a channel
 // message still merges on the same channel. The App owns its payload shape, so a
-// caller-supplied payload never replaces the message fields.
+// caller-supplied business payload stays inside message.data.
 func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
 	reg := newRegistry(t)
 	ctx := context.Background()
 	req := model.SendRequest{
-		Target:   "sess_target",
-		Content:  "hello",
-		Mentions: []string{"sess_third"},
-		Data:     json.RawMessage(`{"opaque":true}`),
+		Format:  "amg.message.v1",
+		Target:  "sess_target",
+		Title:   "Direct Greeting",
+		Content: "hello",
+		Data:    json.RawMessage(`{"opaque":true}`),
 	}
 
 	explicit, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", req)
@@ -224,32 +225,33 @@ func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
 	if string(explicit.Data) != string(omitted.Data) {
 		t.Errorf("explicit app payload %s differs from the default payload %s", explicit.Data, omitted.Data)
 	}
-	var data map[string]any
-	if err := json.Unmarshal(explicit.Data, &data); err != nil {
+	var env AgentMessageEnvelope
+	if err := json.Unmarshal(explicit.Data, &env); err != nil {
 		t.Fatalf("unmarshal composed data: %v", err)
 	}
-	if data["from"] != "sess_sender" {
-		t.Errorf("expected data.from to name the sender, got %v", data["from"])
+	if env.Format != "amg.message.v1" {
+		t.Errorf("expected format amg.message.v1, got %v", env.Format)
 	}
-	if data["target"] != "sess_target" {
-		t.Errorf("expected data.target to reach the direct recipient, got %v", data["target"])
+	if env.From != "sess_sender" {
+		t.Errorf("expected data.from to name the sender, got %v", env.From)
 	}
-	if data["content"] != "hello" {
-		t.Errorf("expected data.content to carry the message, got %v", data["content"])
+	if env.Target != "sess_target" {
+		t.Errorf("expected data.target to reach the direct recipient, got %v", env.Target)
 	}
-	if mentions, ok := data["mentions"].([]any); !ok || len(mentions) != 1 || mentions[0] != "sess_third" {
-		t.Errorf("expected data.mentions to keep the mentions, got %v", data["mentions"])
+	if env.Message.Content != "hello" {
+		t.Errorf("expected data.content to carry the message, got %v", env.Message.Content)
 	}
-	if _, ok := data["opaque"]; ok {
-		t.Error("the builtin App composes its own payload instead of passing a caller payload through")
+	var msgData map[string]any
+	if err := json.Unmarshal(env.Message.Data, &msgData); err != nil || msgData["opaque"] != true {
+		t.Errorf("expected message data to preserve caller opaque data, got %v", msgData)
 	}
 
 	for _, ev := range []model.Event{explicit, omitted} {
 		if ev.AppID != "agent_message" {
 			t.Errorf("expected app agent_message, got %q", ev.AppID)
 		}
-		if ev.Type != "message" {
-			t.Errorf("expected the default message type, got %q", ev.Type)
+		if ev.Type != "direct" {
+			t.Errorf("expected direct message type, got %q", ev.Type)
 		}
 		if ev.Channel != "direct" {
 			t.Errorf("expected a targeted message on the default direct channel, got %q", ev.Channel)
@@ -264,7 +266,8 @@ func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
 
 	// A channel message keeps the named channel and carries no direct target.
 	broadcast, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", model.SendRequest{
-		Channel: "ops",
+		Format:  "amg.message.v1",
+		Target:  "channel:ops",
 		Content: "broadcast",
 	})
 	if err != nil {
@@ -273,15 +276,15 @@ func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
 	if broadcast.Channel != "ops" {
 		t.Errorf("expected the named channel, got %q", broadcast.Channel)
 	}
-	var broadcastData map[string]any
-	if err := json.Unmarshal(broadcast.Data, &broadcastData); err != nil {
+	var broadcastEnv AgentMessageEnvelope
+	if err := json.Unmarshal(broadcast.Data, &broadcastEnv); err != nil {
 		t.Fatalf("unmarshal channel data: %v", err)
 	}
-	if _, ok := broadcastData["target"]; ok {
+	if broadcastEnv.Target != "" {
 		t.Error("a channel message must not carry a direct target")
 	}
 	// The managed app keeps refusing unknown targets.
-	if _, err := reg.ComposeMessage(ctx, "no_such_app", "sess_sender", model.SendRequest{Content: "x"}); err == nil {
+	if _, err := reg.ComposeMessage(ctx, "no_such_app", "sess_sender", model.SendRequest{Format: "amg.message.v1", Target: "target", Content: "x"}); err == nil {
 		t.Error("expected an unknown app to be refused")
 	}
 }

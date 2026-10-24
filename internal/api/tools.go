@@ -81,15 +81,13 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions()},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "显式发送Agent消息，target直达或channel频道二选一。", map[string]any{
-			"app":       str("可选目标应用标识，默认 agent_message"),
-			"target":    str("目标会话ID"),
-			"channel":   str("频道地址"),
-			"content":   str("消息正文"),
-			"data":      map[string]any{"type": "object", "description": "可选结构化业务数据", "additionalProperties": true},
-			"mentions":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"dedup_key": str("可选发布去重键"),
-		}, []string{"content"}, nil, nil},
+		{"amg_send", "发送消息，通过 target 指定接收目标（inbox.<id>、channel:<name> 或会话ID）。", map[string]any{
+			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
+			"target":  str("目标地址：inbox.<id> 或裸资源ID（直达Inbox）、channel:<name>（频道广播）、或注册 session ID（直达会话）"),
+			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名生成概要"},
+			"content": str("消息正文"),
+			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，省略时规范化为空对象", "additionalProperties": true},
+		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
@@ -487,10 +485,50 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		}
 		return map[string]any{"ok": true}, nil
 	case "amg_send":
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(args, &rawMap); err != nil {
+			return nil, err
+		}
+		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from"}
+		for _, param := range rejectedParams {
+			if _, exists := rawMap[param]; exists {
+				return nil, fmt.Errorf("parameter %q is deprecated and not supported: amg_send accepts only format, target, title, content, and data; from is derived from session binding", param)
+			}
+		}
+
 		var p model.SendRequest
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
+		if p.Format != "amg.message.v1" {
+			return nil, fmt.Errorf("unsupported format %q: must be amg.message.v1", p.Format)
+		}
+		if strings.TrimSpace(p.Target) == "" {
+			return nil, errors.New("target is required")
+		}
+		if rawContent, ok := rawMap["content"]; !ok || bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
+			return nil, errors.New("content is required")
+		}
+		if rawTitle, ok := rawMap["title"]; ok && !bytes.Equal(bytes.TrimSpace(rawTitle), []byte("null")) {
+			var titleStr string
+			if err := json.Unmarshal(rawTitle, &titleStr); err != nil {
+				return nil, errors.New("title must be a string")
+			}
+		}
+		if rawData, ok := rawMap["data"]; ok {
+			trimmed := strings.TrimSpace(string(rawData))
+			if trimmed == "null" || (!strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}")) {
+				return nil, errors.New("data must be a JSON object")
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(rawData, &obj); err != nil || obj == nil {
+				return nil, errors.New("data must be a JSON object")
+			}
+			p.Data = json.RawMessage(trimmed)
+		} else {
+			p.Data = json.RawMessage("{}")
+		}
+
 		event, err := t.Core.Send(ctx, sessionID, p)
 		if err != nil {
 			return nil, err
@@ -686,8 +724,20 @@ func NewMCP(call func(context.Context, *mcp.CallToolRequest, string, json.RawMes
 // publisher that republishes its tool list. A Gateway keeps one publisher for the
 // life of the process, so a plugin installed, enabled or uninstalled after startup is
 // offered to clients as the live catalog instead of the startup definitions.
+// DefaultMCPInstructions is the unified instructions string provided in mcp.ServerOptions.
+const DefaultMCPInstructions = "AMG (Agent Message Gateway) provides cross-agent and inbox messaging.\n" +
+	"Default message reception: agents receive direct messages via their registered session ID, or broadcast messages on subscribed channels.\n" +
+	"Viewing messages: use amg_open to view full event details and mark them as seen for the current session; use amg_notifications to check unread notification summaries.\n" +
+	"Read semantics: amg_open marks events as seen; amg_clear clears badges or notifications without deleting events.\n" +
+	"Timely notifications: use amg_subscribe with enable-notify=true and amg_wait to receive real-time notifications."
+
+// NewMCPPublisher builds the MCP server every endpoint serves together with the
+// publisher that republishes its tool list. A Gateway keeps one publisher for the
+// life of the process, so a plugin installed, enabled or uninstalled after startup is
+// offered to clients as the live catalog instead of the startup definitions.
 func NewMCPPublisher(call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error), catalog model.Catalog) (*ToolPublisher, error) {
-	publisher := &ToolPublisher{server: mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, nil), call: call}
+	opts := &mcp.ServerOptions{Instructions: DefaultMCPInstructions}
+	publisher := &ToolPublisher{server: mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, opts), call: call}
 	if err := publisher.Publish(Definitions(catalog)); err != nil {
 		return nil, err
 	}
@@ -696,7 +746,8 @@ func NewMCPPublisher(call func(context.Context, *mcp.CallToolRequest, string, js
 
 // NewMCPFromDefinitions registers exactly the definitions a Gateway serves.
 func NewMCPFromDefinitions(definitions []map[string]any, call func(context.Context, *mcp.CallToolRequest, string, json.RawMessage) (any, error)) (*mcp.Server, error) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, nil)
+	opts := &mcp.ServerOptions{Instructions: DefaultMCPInstructions}
+	server := mcp.NewServer(&mcp.Implementation{Name: "amg", Version: "0.1.0"}, opts)
 	publisher := &ToolPublisher{server: server, call: call}
 	if err := publisher.Publish(definitions); err != nil {
 		return nil, err

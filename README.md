@@ -11,6 +11,15 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 订阅页左侧统一列出订阅者，覆盖豆包工作、WorkBuddy、dsh、Hermes、OpenClaw 与 OMP 的办公、开发与 OPC 演示：同事补充周报、客户报价反馈、社媒提及、付款到账、会话间交接，以及无运行会话时由 `new-session` 订阅按创建时快照触发新 Session。默认展示 WorkBuddy 的客户跟进桌面，应用为企业微信、Twitter、WhatsApp、Stripe 和 Agent 消息；这些品牌、连接、消息和会话启动均为示例，专用接入能力仍需验证。
 
+### 2026-10-24 消息与接入改动
+
+- `amg_send` 仅接受 `format`、`target`、`title`、`content`、`data`。发送身份由当前注册会话取得，业务 KV 保存于消息内容中，不覆盖系统字段。重试操作标识通过传输元信息传递。
+- `amg connect` 核对登记、探测查询并生成独立 MCP 配置。配置准备完成与宿主实际加载、授权、消息往返分别报告。接入步骤见 [Agent 接入](docs/development/agent-connect.md)。
+- OMP 与 pi 扩展在正常模型请求中附带有节流的未读提示，后台检查不单独唤醒模型。打开或清红点保持已读语义，不增加业务 ACK。及时提醒仍需开启订阅通知。
+
+上述改动的当前验收结果另行记录，不沿用下方历史通过次数。
+
+
 ## 实现与验收状态（2026-10-16）
 
 **已定稿的选型**：Go 1.27 单模块 `github.com/arcadia/amg`；**进程内嵌 NATS JetStream**（`nats-server/v2`，`DontListen` + in-process 连接）作为事件正文的唯一权威存储，默认有限保留；**SQLite 只存索引、订阅与其修订、事件状态与流检查点**，不复制事件正文；传输用 Go 标准库 `net/http`（`/api/v1`、`/webhook`、`/mcp` Streamable HTTP、SSE `/api/v1/stream` 与静态页面）；桌面为 **cgo AppKit/WebKit 原生壳**（`cmd/amg-mac`），不使用 Wails/Tauri。

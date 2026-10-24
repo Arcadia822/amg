@@ -1500,7 +1500,7 @@ func TestAppSendAdmitsTheComposedEvent(t *testing.T) {
 	}
 
 	event, err := svc.Send(ctx, sess.ID, model.SendRequest{
-		App: "inbox", Target: "res1", Content: "hello", Data: json.RawMessage(`{"k":"v"}`),
+		Format: "amg.message.v1", Target: "inbox.res1", Content: "hello", Data: json.RawMessage(`{"k":"v"}`),
 	})
 	if err != nil {
 		t.Fatalf("app send must succeed: %v", err)
@@ -1518,19 +1518,53 @@ func TestAppSendAdmitsTheComposedEvent(t *testing.T) {
 	if len(page.Events) != 1 || page.Events[0].ID != event.ID {
 		t.Fatalf("the admitted event must appear in delivered events, got %+v", page.Events)
 	}
-	if request := composer.composed(); len(request) != 1 || request[0].Target != "res1" {
+	if request := composer.composed(); len(request) != 1 || request[0].Target != "inbox.res1" {
 		t.Fatalf("the composer must receive the unchanged request, got %+v", request)
 	}
 
 	// A composition failure is the App's answer and is never admitted.
 	failing := newTestService(t, Options{MessageComposer: &composerStub{err: errors.New("target closed")}})
-	if _, err := failing.Send(context.Background(), "sess_any", model.SendRequest{App: "inbox", Content: "x"}); err == nil {
+	if _, err := failing.RegisterSession(context.Background(), model.Subscriber{ID: "sess_any", Title: "Any"}); err != nil {
+		t.Fatalf("failed to register sess_any: %v", err)
+	}
+	if _, err := failing.Send(context.Background(), "sess_any", model.SendRequest{Format: "amg.message.v1", Target: "inbox.res1", Content: "x"}); err == nil {
 		t.Fatalf("a composer failure must reach the caller")
 	}
 	// An App with no composer is refused rather than silently re-interpreted.
 	uncomposed := newTestService(t, Options{})
-	if _, err := uncomposed.Send(context.Background(), "sess_any", model.SendRequest{App: "inbox", Content: "x"}); !errors.Is(err, ErrInvalid) {
+	if _, err := uncomposed.RegisterSession(context.Background(), model.Subscriber{ID: "sess_any", Title: "Any"}); err != nil {
+		t.Fatalf("failed to register sess_any: %v", err)
+	}
+	if _, err := uncomposed.Send(context.Background(), "sess_any", model.SendRequest{Format: "amg.message.v1", Target: "inbox.res1", Content: "x"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("an App without a composer must be refused, got %v", err)
+	}
+
+	// Sender verification: unknown sender or ended session is refused.
+	if _, err := svc.Send(ctx, "sess_unknown", model.SendRequest{Format: "amg.message.v1", Target: "inbox.res1", Content: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unregistered sender must be refused, got %v", err)
+	}
+	if err := svc.EndSession(ctx, sess.ID); err != nil {
+		t.Fatalf("failed to end session: %v", err)
+	}
+	if _, err := svc.Send(ctx, sess.ID, model.SendRequest{Format: "amg.message.v1", Target: "inbox.res1", Content: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ended session must be refused from sending, got %v", err)
+	}
+
+	// Re-register an active session for target checks.
+	activeSess, err := svc.RegisterSession(context.Background(), model.Subscriber{ID: "sess_sender2", Title: "Sender 2"})
+	if err != nil {
+		t.Fatalf("failed to register sender2: %v", err)
+	}
+	// Target verification: empty channel name is refused.
+	if _, err := svc.Send(ctx, activeSess.ID, model.SendRequest{Format: "amg.message.v1", Target: "channel:", Content: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty channel target must be refused, got %v", err)
+	}
+	if _, err := svc.Send(ctx, activeSess.ID, model.SendRequest{Format: "amg.message.v1", Target: "channel:   ", Content: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("whitespace channel target must be refused, got %v", err)
+	}
+	// Direct target to unknown session must be refused.
+	if _, err := svc.Send(ctx, activeSess.ID, model.SendRequest{Format: "amg.message.v1", Target: "sess_nonexistent", Content: "x"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown target session must be refused, got %v", err)
 	}
 }
 

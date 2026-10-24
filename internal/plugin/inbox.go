@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -54,12 +55,26 @@ var inboxSchema = json.RawMessage(`{
     "data": {
       "type": "object",
       "properties": {
+        "format": { "type": "string", "enum": ["amg.message.v1"] },
         "inbox_id": {
           "type": "string",
           "description": "Stable Inbox identifier"
+        },
+        "from": {
+          "type": ["string", "null"],
+          "description": "Sender session or agent ID"
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "title": { "type": ["string", "null"], "description": "Message title" },
+            "content": { "type": "string", "description": "Message text content" },
+            "data": { "type": "object", "description": "Structured business payload" }
+          },
+          "required": ["content", "data"]
         }
       },
-      "required": ["inbox_id"]
+      "required": ["format", "inbox_id", "message"]
     }
   },
   "required": ["type", "channel", "data"]
@@ -77,7 +92,7 @@ func BuildInboxApp() (*CompiledApp, error) {
 		RetainedHistory: true,
 		Schema:          inboxSchema,
 		TitleTemplate:   "Inbox",
-		BodyTemplate:    "{{data.content}}",
+		BodyTemplate:    "{{data.message.content}}",
 	})
 }
 
@@ -333,9 +348,13 @@ func inboxDelivery(inboxID string) model.ResourceDelivery {
 		"type":      InboxEventType,
 		"dedup_key": "<sender-stable id: a retry reuses it>",
 		"data": map[string]any{
+			"format":   "amg.message.v1",
 			"inbox_id": inboxID,
-			"content":  "<message payload or text>",
-			"from":     "<optional sender label>",
+			"message": map[string]any{
+				"title":   "<optional title>",
+				"content": "<message payload or text>",
+				"data":    map[string]any{},
+			},
 		},
 	})
 	if err != nil {
@@ -373,21 +392,108 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 	if store == nil {
 		return ev, fmt.Errorf("inbox app is unavailable")
 	}
-	var probe struct {
-		InboxID  string          `json:"inbox_id"`
-		DedupKey string          `json:"dedup_key"`
-		Content  json.RawMessage `json:"content"`
-	}
+	var rawObj map[string]json.RawMessage
 	if len(ev.Data) > 0 {
-		if err := json.Unmarshal(ev.Data, &probe); err != nil {
+		if err := json.Unmarshal(ev.Data, &rawObj); err != nil || rawObj == nil {
 			return ev, fmt.Errorf("inbox data must be a JSON object: %w", err)
 		}
+	} else {
+		return ev, fmt.Errorf("inbox data must be a JSON object")
 	}
-	// The stored payload is preserved byte for byte, so the identifier it carries is
-	// the one every later filter is matched against: a padded value would authorize
-	// the canonical channel and then never match a canonical event. It is refused
-	// here instead of being silently rewritten into the business data.
-	inboxID := probe.InboxID
+
+	var rawFmt string
+	rawFmtBytes, ok := rawObj["format"]
+	if !ok || json.Unmarshal(rawFmtBytes, &rawFmt) != nil || rawFmt != "amg.message.v1" {
+		return ev, fmt.Errorf("inbox data must follow amg.message.v1 protocol: data.format=\"amg.message.v1\", data.inbox_id, and data.message {title, content, data}")
+	}
+	// External publication cannot provide system 'from' (case-insensitive check)
+	if !ev.Source.Verified {
+		for k := range rawObj {
+			if strings.EqualFold(k, "from") {
+				return ev, fmt.Errorf("system from cannot be provided in external inbox publication: must be omitted")
+			}
+		}
+	}
+
+	// Reject case-variant alias keys that would bypass raw validation via Go's case-insensitive unmarshaling
+	for k := range rawObj {
+		switch {
+		case strings.EqualFold(k, "format") && k != "format":
+			return ev, fmt.Errorf("unknown field %q in inbox data: must be lowercase \"format\"", k)
+		case strings.EqualFold(k, "inbox_id") && k != "inbox_id":
+			return ev, fmt.Errorf("unknown field %q in inbox data: must be lowercase \"inbox_id\"", k)
+		case strings.EqualFold(k, "message") && k != "message":
+			return ev, fmt.Errorf("unknown field %q in inbox data: must be lowercase \"message\"", k)
+		case strings.EqualFold(k, "dedup_key") && k != "dedup_key":
+			return ev, fmt.Errorf("unknown field %q in inbox data: must be lowercase \"dedup_key\"", k)
+		case strings.EqualFold(k, "from") && k != "from":
+			return ev, fmt.Errorf("unknown field %q in inbox data: must be lowercase \"from\"", k)
+		}
+	}
+
+	var rawMsg map[string]json.RawMessage
+	rawMsgBytes, ok := rawObj["message"]
+	if !ok || len(rawMsgBytes) == 0 {
+		return ev, fmt.Errorf("inbox data must include message object")
+	}
+	if err := json.Unmarshal(rawMsgBytes, &rawMsg); err != nil || rawMsg == nil {
+		return ev, fmt.Errorf("inbox data.message must be a JSON object")
+	}
+
+	for k := range rawMsg {
+		switch {
+		case strings.EqualFold(k, "content") && k != "content":
+			return ev, fmt.Errorf("unknown field %q in inbox data.message: must be lowercase \"content\"", k)
+		case strings.EqualFold(k, "title") && k != "title":
+			return ev, fmt.Errorf("unknown field %q in inbox data.message: must be lowercase \"title\"", k)
+		case strings.EqualFold(k, "data") && k != "data":
+			return ev, fmt.Errorf("unknown field %q in inbox data.message: must be lowercase \"data\"", k)
+		}
+	}
+	rawContent, ok := rawMsg["content"]
+	if !ok {
+		return ev, fmt.Errorf("inbox data.message.content is required")
+	}
+	if bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
+		return ev, fmt.Errorf("inbox data.message.content must be a string")
+	}
+	var contentStr string
+	if err := json.Unmarshal(rawContent, &contentStr); err != nil {
+		return ev, fmt.Errorf("inbox data.message.content must be a string: %w", err)
+	}
+
+	if rawTitle, ok := rawMsg["title"]; ok && !bytes.Equal(bytes.TrimSpace(rawTitle), []byte("null")) {
+		var titleStr string
+		if err := json.Unmarshal(rawTitle, &titleStr); err != nil {
+			return ev, fmt.Errorf("inbox data.message.title must be a string: %w", err)
+		}
+	}
+
+	rawData, ok := rawMsg["data"]
+	if !ok || strings.TrimSpace(string(rawData)) == "" {
+		return ev, fmt.Errorf("inbox data.message.data is required")
+	}
+	if _, err := ParseMessageContent("", "", rawData); err != nil {
+		return ev, fmt.Errorf("inbox data.message.data must be a JSON object: %w", err)
+	}
+
+	var env struct {
+		Format   string          `json:"format"`
+		InboxID  string          `json:"inbox_id"`
+		From     string          `json:"from"`
+		Message  *MessageContent `json:"message"`
+		DedupKey string          `json:"dedup_key"`
+	}
+	if err := json.Unmarshal(ev.Data, &env); err != nil {
+		return ev, fmt.Errorf("inbox data must be a JSON object: %w", err)
+	}
+	if env.Message == nil {
+		return ev, fmt.Errorf("inbox data must include non-null message object")
+	}
+	if env.Message.Content == "" && contentStr != "" {
+		env.Message.Content = contentStr
+	}
+	inboxID := env.InboxID
 	if inboxID == "" {
 		return ev, fmt.Errorf("inbox data.inbox_id is required")
 	}
@@ -422,32 +528,20 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 		if !strings.HasPrefix(ev.DedupKey, prefix) {
 			ev.DedupKey = prefix + ev.DedupKey
 		}
-	} else if key := strings.TrimSpace(probe.DedupKey); key != "" {
+	} else if key := strings.TrimSpace(env.DedupKey); key != "" {
 		ev.DedupKey = prefix + strings.TrimPrefix(key, prefix)
 	}
 
-	// The summary body is display text only; it never replaces the stored payload.
-	// Decoding it from raw JSON keeps large integers and nested values intact
-	// instead of re-encoding them through float64.
-	var summaryBody string
-	if len(probe.Content) > 0 {
-		var text string
-		if err := json.Unmarshal(probe.Content, &text); err == nil {
-			summaryBody = text
-		} else {
-			summaryBody = string(probe.Content)
-		}
-	}
-	if summaryBody == "" {
-		summaryBody = ev.Summary.Body
-	}
-
 	ev.AppID = InboxAppID
+	title := env.Message.Title
+	if title == "" {
+		title = instance.Name
+	}
 	if ev.Summary.Title == "" {
-		ev.Summary.Title = TruncateRunes(instance.Name, MaxTitleRunes)
+		ev.Summary.Title = TruncateRunes(title, MaxTitleRunes)
 	}
 	if ev.Summary.Body == "" {
-		ev.Summary.Body = TruncateRunes(summaryBody, MaxBodyRunes)
+		ev.Summary.Body = TruncateRunes(contentStr, MaxBodyRunes)
 	}
 	if ev.Source.Platform == "" {
 		ev.Source.Platform = InboxAppID
@@ -489,14 +583,11 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 		return model.Event{}, fmt.Errorf("inbox app is unavailable")
 	}
 	target := strings.TrimSpace(req.Target)
-	if target == "" {
-		target = strings.TrimSpace(req.Channel)
-	}
 	if strings.HasPrefix(target, InboxChannelPrefix) {
 		target = strings.TrimPrefix(target, InboxChannelPrefix)
 	}
 	if target == "" {
-		return model.Event{}, fmt.Errorf("inbox target or channel is required")
+		return model.Event{}, fmt.Errorf("inbox target is required")
 	}
 
 	instance, ok := store.ResourceByID(target)
@@ -507,46 +598,27 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 		return model.Event{}, fmt.Errorf("inbox %q is closed", target)
 	}
 
-	var data json.RawMessage
-	if len(req.Data) > 0 {
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(req.Data, &obj); err != nil || obj == nil {
-			return model.Event{}, fmt.Errorf("inbox data must be a JSON object")
-		}
-		// Only envelope-owned fields are rewritten; every business value keeps its
-		// exact original bytes, so an identifier beyond float64 precision survives.
-		obj["inbox_id"] = jsonQuote(instance.ID)
-		if _, ok := obj["content"]; !ok && req.Content != "" {
-			obj["content"] = jsonQuote(req.Content)
-		}
-		if _, ok := obj["from"]; !ok && sender != "" {
-			obj["from"] = jsonQuote(sender)
-		}
-		raw, err := json.Marshal(obj)
-		if err != nil {
-			return model.Event{}, fmt.Errorf("compose inbox data: %w", err)
-		}
-		data = raw
-	} else {
-		payload := map[string]any{
-			"inbox_id": instance.ID,
-			"content":  req.Content,
-		}
-		if sender != "" {
-			payload["from"] = sender
-		}
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return model.Event{}, fmt.Errorf("compose inbox data: %w", err)
-		}
-		data = raw
+	msgContent, err := ParseMessageContent(req.Title, req.Content, req.Data)
+	if err != nil {
+		return model.Event{}, err
+	}
+
+	env := InboxMessageEnvelope{
+		Format:  "amg.message.v1",
+		InboxID: instance.ID,
+		From:    sender,
+		Message: msgContent,
+	}
+
+	data, err := json.Marshal(env)
+	if err != nil {
+		return model.Event{}, fmt.Errorf("compose inbox data: %w", err)
 	}
 
 	ev := model.Event{
 		AppID:      InboxAppID,
 		Type:       InboxEventType,
 		Channel:    instance.Channel,
-		DedupKey:   req.DedupKey,
 		Data:       data,
 		OccurredAt: time.Now().UTC(),
 		ReceivedAt: time.Now().UTC(),

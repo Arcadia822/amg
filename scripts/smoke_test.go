@@ -228,3 +228,72 @@ func TestNativeTransportHerdrRemoteAndLocal(t *testing.T) {
 		t.Errorf("expected ssh prefix to contain host-c1, got %v", remoteTrans.SSHPrefix)
 	}
 }
+
+func TestOpenEnvelopeFormat(t *testing.T) {
+	raw := `{"format":"amg.message.v1","inbox_id":"inb_1","from":"","message":{"title":"","content":"hello open","data":{"message_id":"1","from":"sender1"}}}`
+	envelopeJSON := `{"data":` + raw + `}`
+	data, err := openEnvelope(envelopeJSON)
+	if err != nil {
+		t.Fatalf("openEnvelope failed: %v", err)
+	}
+	if data["format"] != "amg.message.v1" {
+		t.Errorf("expected format amg.message.v1, got %v", data["format"])
+	}
+	msg, ok := data["message"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected message in data, got %v", data)
+	}
+	if msg["content"] != "hello open" {
+		t.Errorf("expected content hello open, got %v", msg["content"])
+	}
+}
+
+func TestScenarioMatches(t *testing.T) {
+	cases := []struct {
+		list string
+		name string
+		want bool
+	}{
+		{"message,inbox", "message.transport", true},
+		{"message.transport", "message.transport", true},
+		{"message", "message.direct_cross_session", true},
+		{"inbox", "inbox.protected_app", true},
+		{"message", "session.lifecycle", false},
+		{"message", "session.register", true},
+		{"message", "subscription.setup", true},
+		{"transport", "catalog.schema", true},
+		{"transport", "session.register", true},
+		{"transport", "cli.transport", true},
+		{"transport", "mcp.transport", true},
+		{"transport", "message.transport", true},
+		{"transport", "runtime.registered_target", true},
+		{"inbox", "inbox.protected_app", true},
+		{"inbox", "runtime.registered_target", false},
+		{"inbox", "session.register", false},
+		{"message", "runtime.registered_target", false},
+		{"message", "catalog.schema", false},
+		{"catalog.refresh", "catalog.refresh", true},
+		{"catalog.refresh", "plugin.external", true},
+		{"", "anything", false},
+		{"  dedup  ,  inbox  ", "dedup.stability", true},
+	}
+	for _, c := range cases {
+		got := scenarioMatches(c.list, c.name)
+		if got != c.want {
+			t.Errorf("scenarioMatches(%q, %q) = %v; want %v", c.list, c.name, got, c.want)
+		}
+	}
+}
+
+func TestParseConfigScenario(t *testing.T) {
+	cfg, err := parseConfig([]string{"--scenario", "message.transport,inbox"})
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.scenario != "message.transport,inbox" {
+		t.Errorf("expected scenario message.transport,inbox, got %q", cfg.scenario)
+	}
+	if _, err := parseConfig([]string{"--scenario", "unknown_scenario"}); err == nil {
+		t.Errorf("expected error for unknown scenario, got nil")
+	}
+}

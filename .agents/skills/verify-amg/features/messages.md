@@ -5,8 +5,8 @@ Agents send a direct message to a session or publish to a channel. Recipients in
 ## Sub-features
 
 - `direct` delivers to the specified session and records sender/content.
-- `channel` delivers to subscribed receivers, including hierarchical channel patterns.
-- `dedup` uses sender-scoped `dedup_key` within the instance to keep repeated publish delivery stable and idempotent.
+- `channel` delivers to subscribed receivers, including hierarchical channel patterns, addressed via target `channel:<name>`.
+- `dedup` uses transport operation identity (`Idempotency-Key` HTTP header, MCP `_meta["amg/operation-id"]`, CLI `--operation-id`) scoped to session ID to keep repeated publish delivery stable and idempotent without exposing dedup keys as tool parameters.
 - `isolation` avoids creating unread state for nonrecipients.
 - `named-inbox` is a builtin App with named instances, stable addresses and discovery independent of a receiving session.
 - `program-sender` accepts an external program's delivery after its worker and model session have exited.
@@ -16,7 +16,7 @@ Agents send a direct message to a session or publish to a channel. Recipients in
 
 ## How to get to it (user POV)
 
-Use `amg_send` in the CLI, MCP or Harness extension. Use `amg_subscribe` with the unified `app`/`channel`/`enable-notify` parameters for channel reception. People select the recipient in 订阅 and open Agent 消息. The UI has no message composer.
+Use `amg_send` (`format` "amg.message.v1", `target`, optional `title`, `content`, optional `data`) in the CLI, MCP or Harness extension. `target` routes to direct session, channel (`channel:<name>`), or inbox (`inbox.<id>` / bare resource ID). Use `amg_subscribe` with the unified `app`/`channel`/`enable-notify` parameters for channel reception. People select the recipient in 订阅 and open Agent 消息. The UI has no message composer.
 
 ## Driving it with verify.py and browser
 
@@ -30,7 +30,7 @@ Preconditions:
 - Run `$H check --run skill-proof --expect-seen no`. Require exact content, receiver unread 1 and sender unread 0. Read before-open.json for the recorded sender and target.
 - Click `[data-sess="verify-receiver"]` then `[data-open-app="agent_message"]`. Capture the summary row and open its detail using the ID in fixture.json.
 - For channels, follow subscriptions.md. Add a second subscribed session through `session register`, publish one channel event and query both recipients. Clear/open only one recipient and require the other's state unchanged.
-- For repeated publish, use the same target/content/dedup_key as seed and require the returned ID equals fixture.event_id and the unread state does not increase.
+- For repeated publish, use the same target and content with the same transport operation identity (`Idempotency-Key` or `--operation-id`) and require the returned ID equals fixture.event_id and the unread state does not increase.
 - For alternate transports and cross-session direct/channel assertions, run the existing full smoke and inspect `message.direct_cross_session`, `message.channel_cross_session` and `dedup.repeat_delivery_stable`.
 
 For the required Inbox journey, discover the live App creation tool and the generic discovery, send, history and subscription interfaces before sending. The existing direct/channel recipe is a baseline and does not prove these capabilities. Do not introduce separate Inbox subscriber kinds, binding tables or a dedicated takeover tool as acceptance prerequisites.
@@ -39,7 +39,7 @@ For the required Inbox journey, discover the live App creation tool and the gene
 - Subscribe through `amg_subscribe`, supplying the token through the client's standard request-authentication channel. Require the public tool schema and actual model-visible arguments to contain no token parameter. A creator also needs valid request credentials; creator identity alone is not sufficient.
 - From a noncreator session, attempt subscription with no token, an invalid token and another Inbox's token. Require denial without creating a receiving subscription or granting access to stored content. Discovery, owner identity, matching harness and matching workspace must not disclose or replace the token. Ordinary tools must not retrieve or reissue it. Human key display belongs to the protected management surface (`GET /api/v1/apps/{app}/resources/{id}/credential` authorized by `<data-dir>/management.key` 0600 file).
 - Check history, `amg_open`, notifications and direct HTTP subscription routes against the same Inbox authorization boundary. A transport header alone is not proof if another public entry point bypasses the check. Record authentication failures and public state without storing Authorization values.
-- Use an owned worker workspace on each remote development host (`host-c1` and `box-c1`). Have the worker write a report containing a unique, known result and exit. From a separate external program, publish the task reference, attempt reference and real report reference via standard `POST /api/v1/events` (with `app_id: "inbox"`, `type: "inbox.message"`, `data: ...`, `dedup_key: ...`) without an active sender model session. Preserve the program command, exit and returned message ID.
+- Use an owned worker workspace on each remote development host (`host-c1` and `box-c1`). Have the worker write a report containing a unique, known result and exit. From a separate external program, publish the task reference, attempt reference and real report reference via standard `POST /api/v1/events` (with `app_id: "inbox"`, `type: "inbox.message"`, `dedup_key: ...`, and `data: {"format": "amg.message.v1", "inbox_id": ..., "message": {"title": ..., "content": ..., "data": {...}}}`) without an active sender model session and without top-level `from`. Preserve the program command, exit and returned message ID.
 - Before idle delivery, record the coordinator's authoritative ID and idle state. After delivery, inspect that same session's transcript for its event read, report read and action on the report's actual result. Record all inputs to prove no person added a continuation prompt.
 - Deliver multiple identified messages while the coordinator is busy. Record that accepted follow-up inputs remain in the host queue and execute serially in the same context after the current turn ends. Assert no overlapping coordinator turns or unexpected new coordinator.
 - Disconnect the receiving transport without ending the session, publish messages and reconnect. Confirm that missed notifications are never auto-injected. Manually query currently retained original events via authenticated cursor query (`amg_app` with `scope=retained`), advancing through pages using `next_cursor`. Assert that reconnect and manual history queries do not spontaneously trigger model turns.
@@ -49,4 +49,4 @@ For the required Inbox journey, discover the live App creation tool and the gene
 
 ## Gotchas
 
-Supply either target or channel, not both. Identity is the registered session's self-description in the current trust model. Do not claim a real model sent the message when the CLI helper sent it. A successful HTTP send must also have receiver evidence; the returned event alone does not prove reception. Direct delivery is silent by default in the current implementation.
+Target routes all messages: `target` is either a session ID, `channel:<name>`, or `inbox.<id>` / bare resource ID. Model parameters `app`, `channel`, `dedup_key`, `mentions`, and `from` are strictly rejected. Identity is the registered session's self-description bound by AMG. Do not claim a real model sent the message when the CLI helper sent it. A successful HTTP send must also have receiver evidence; the returned event alone does not prove reception. Direct delivery is silent by default in the current implementation.

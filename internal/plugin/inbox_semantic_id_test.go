@@ -26,7 +26,7 @@ func TestInboxRejectsNonCanonicalInboxID(t *testing.T) {
 	padded := model.Event{
 		AppID: InboxAppID,
 		Type:  InboxEventType,
-		Data:  json.RawMessage(`{"inbox_id":" ` + instance.ID + ` ","content":"hi"}`),
+		Data:  json.RawMessage(`{"format":"amg.message.v1","inbox_id":" ` + instance.ID + ` ","message":{"content":"hi","data":{}}}`),
 	}
 	if _, err := reg.Normalize(InboxAppID, padded); err == nil {
 		t.Error("expected a padded data.inbox_id to be refused")
@@ -35,7 +35,7 @@ func TestInboxRejectsNonCanonicalInboxID(t *testing.T) {
 	canonical := model.Event{
 		AppID: InboxAppID,
 		Type:  InboxEventType,
-		Data:  json.RawMessage(`{"inbox_id":"` + instance.ID + `","content":"hi","order_id":" 7 "}`),
+		Data:  json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + instance.ID + `","message":{"content":"hi","data":{}},"order_id":" 7 "}`),
 	}
 	normalized, err := reg.Normalize(InboxAppID, canonical)
 	if err != nil {

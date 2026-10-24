@@ -111,10 +111,13 @@ def cli(run, state, args, token_path=None):
     return json.loads(result.stdout)
 
 
-def tool(run, state, session, name, body, bearer=None, token_path=None):
+def tool(run, state, session, name, body, bearer=None, token_path=None, operation_id=None):
     if bearer and not token_path:
         token_path = token_file(run, f'{name}.token', bearer)
-    return cli(run, state, ['tool', name, '--session', session, '--json', json.dumps(body)], token_path=token_path)
+    args = ['tool', name, '--session', session, '--json', json.dumps(body)]
+    if operation_id:
+        args += ['--operation-id', operation_id]
+    return cli(run, state, args, token_path=token_path)
 
 
 def cleanup(run, state):
@@ -197,14 +200,18 @@ def seed(run, state):
     fixture_path = run / 'fixture.json'
     if fixture_path.exists():
         raise RuntimeError('Fixture already exists; use a fresh run instead of seeding twice')
-    fixture = {'sender': 'verify-sender', 'receiver': 'verify-receiver', 'content': 'verify-amg message 渐进披露'}
+    fixture = {'sender': 'verify-sender', 'receiver': 'verify-receiver', 'content': 'verify-amg message 渐进披露', 'operation_id': 'verify-seed-op'}
     for key, title in [('sender', 'Verify sender'), ('receiver', 'Verify receiver')]:
         cli(run, state, ['session', 'register', '--json', json.dumps({
             'id': fixture[key],
             'title': title,
             'launch_settings': {'harness': 'verification-cli', 'workspace': state['scratch']},
         })])
-    event = tool(run, state, fixture['sender'], 'amg_send', {'target': fixture['receiver'], 'content': fixture['content'], 'dedup_key': 'verify-amg-message'})
+    event = tool(run, state, fixture['sender'], 'amg_send', {
+        'format': 'amg.message.v1',
+        'target': fixture['receiver'],
+        'content': fixture['content'],
+    }, operation_id=fixture['operation_id'])
     fixture['event_id'] = event['id']
     save(fixture_path, fixture)
     return inspect(run, state, False)
@@ -320,13 +327,19 @@ def program_send(run, state, inbox_id, message_id, content, sender_from='program
     body = {
         'app_id': 'inbox',
         'type': 'inbox.message',
-        'data': {
-            'inbox_id': inbox_id,
-            'message_id': message_id,
-            'content': content,
-            'from': sender_from,
-        },
         'dedup_key': f'{inbox_id}:{message_id}',
+        'data': {
+            'format': 'amg.message.v1',
+            'inbox_id': inbox_id,
+            'message': {
+                'title': '',
+                'content': content,
+                'data': {
+                    'message_id': message_id,
+                    'from': sender_from,
+                },
+            },
+        },
     }
     res = http(run, state, 'POST', '/api/v1/events', body=body)
     save(run / 'program-send.json', {'request': body, 'response': res})
@@ -446,7 +459,12 @@ def inspect(run, state, expected_seen):
     sender_unread = sum(entry['unread_count'] for entry in sender_badges)
     if detail['state']['seen'] is not expected_seen or unread != (0 if expected_seen else 1):
         raise RuntimeError(f'Unexpected receiver state: seen={detail["state"]["seen"]}, unread={unread}')
-    if sender_unread != 0 or detail['event']['data']['content'] != fixture['content']:
+    persisted_content = (
+        detail.get('event', {}).get('data', {}).get('message', {}).get('content')
+        or detail.get('event', {}).get('data', {}).get('content')
+        or detail.get('event', {}).get('summary', {}).get('body')
+    )
+    if sender_unread != 0 or persisted_content != fixture['content']:
         raise RuntimeError('Message content or receiver isolation does not match fixture')
     if expected_seen and any(n['event_id'] == fixture['event_id'] for n in (notifications or [])):
         raise RuntimeError('Opened event remains in notifications')

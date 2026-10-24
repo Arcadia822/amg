@@ -189,6 +189,9 @@ func initSchema(db *sql.DB) error {
 	if err := reconcileSubscriptionRevisions(context.Background(), db); err != nil {
 		return err
 	}
+	if err := migrateSubscriptionMessagePaths(context.Background(), db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -722,6 +725,116 @@ func reconcileSubscriptionRevisions(ctx context.Context, db *sql.DB) error {
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit subscription revision migration: %w", err)
+	}
+	return nil
+}
+
+// migrateSubscriptionMessagePaths migrates active subscriptions for message apps
+// (agent_message and inbox) from the legacy data.content / data.title filter paths
+// to the canonical data.message.content / data.message.title paths.
+//
+// Historical revisions in subscription_revisions are preserved verbatim so past
+// events evaluated during recovery continue to match against their original rules.
+// A new revision is appended for each migrated subscription with effective_at set to
+// now, matching only future events.
+func migrateSubscriptionMessagePaths(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT s.id, s.owner_id, s.app_id, s.channel, s.filters_json, s.notify, s.behaviors_json, s.instruction, s.enabled, s.revision, s.setup_json
+		FROM subscriptions s
+		WHERE s.app_id IN ('agent_message', 'inbox')
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to query subscriptions for message path migration: %w", err)
+	}
+
+	type subMigration struct {
+		id          string
+		ownerID     string
+		appID       string
+		channel     sql.NullString
+		notify      int
+		behaviors   sql.NullString
+		instruction string
+		enabled     int
+		revision    int
+		setupJSON   sql.NullString
+		newFilters  string
+	}
+
+	var migrations []subMigration
+	for rows.Next() {
+		var m subMigration
+		var rawFilters string
+		if err := rows.Scan(&m.id, &m.ownerID, &m.appID, &m.channel, &rawFilters, &m.notify, &m.behaviors, &m.instruction, &m.enabled, &m.revision, &m.setupJSON); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan subscription for message path migration: %w", err)
+		}
+		var conds []model.Condition
+		if err := json.Unmarshal([]byte(rawFilters), &conds); err != nil {
+			continue
+		}
+		changed := false
+		for i := range conds {
+			if conds[i].Path == "data.content" {
+				conds[i].Path = "data.message.content"
+				changed = true
+			} else if conds[i].Path == "data.title" {
+				conds[i].Path = "data.message.title"
+				changed = true
+			}
+		}
+		if changed {
+			newBytes, err := json.Marshal(conds)
+			if err != nil {
+				rows.Close()
+				return fmt.Errorf("failed to marshal migrated conditions: %w", err)
+			}
+			m.newFilters = string(newBytes)
+			migrations = append(migrations, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("failed during subscription migration iteration: %w", err)
+	}
+	rows.Close()
+
+	if len(migrations) == 0 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin tx for subscription message path migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	for _, m := range migrations {
+		newRev := m.revision + 1
+		if _, err := tx.ExecContext(ctx, `UPDATE subscriptions SET revision = ?, filters_json = ? WHERE id = ?`, newRev, m.newFilters, m.id); err != nil {
+			return fmt.Errorf("failed to update subscription %s: %w", m.id, err)
+		}
+		var channelArg, setupArg any
+		if m.channel.Valid {
+			channelArg = m.channel.String
+		}
+		if m.setupJSON.Valid {
+			setupArg = m.setupJSON.String
+		}
+		behaviors := m.behaviors.String
+		if behaviors == "" {
+			behaviors = "[]"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, m.id, newRev, m.ownerID, m.appID, channelArg, m.newFilters, m.notify, behaviors, m.instruction, m.enabled, setupArg, now); err != nil {
+			return fmt.Errorf("failed to insert migrated revision for %s: %w", m.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit subscription message path migration: %w", err)
 	}
 	return nil
 }

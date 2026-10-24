@@ -99,6 +99,7 @@ type config struct {
 	keep        bool
 	ompTimeout  time.Duration
 	runtime     runtimeOptions
+	scenario    string
 	// endRuntimeSessions asks the run to end the sessions the Runtime created.
 	// It is off by default: the Runtime owns those sessions, so the run keeps
 	// them alive and records their native entry for the operator to attach to.
@@ -116,10 +117,11 @@ type runtimeOptions struct {
 }
 
 type runner struct {
-	started time.Time
-	mu      sync.Mutex
-	checks  []check
-	blocked string
+	started  time.Time
+	mu       sync.Mutex
+	checks   []check
+	blocked  string
+	scenario string
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -163,10 +165,111 @@ func (r *runner) unconfirmed(name, reason string) {
 
 // group reports whether the named check group can run at all.
 func (r *runner) group(name string) bool {
+	if r.scenario != "" && !scenarioMatches(r.scenario, name) {
+		return false
+	}
 	if r.blocked == "" {
 		return true
 	}
 	r.unconfirmed(name, "blocked: "+r.blocked)
+	return false
+}
+
+var knownScenarioGroups = []string{
+	"env.inventory",
+	"runtime.registered_target",
+	"cli.transport",
+	"session.register",
+	"catalog.schema",
+	"catalog.refresh",
+	"subscription.setup",
+	"webhook.ingest",
+	"session.isolation",
+	"detail.readonly",
+	"filter.strictness",
+	"notification.replacement",
+	"clear.targets",
+	"message.transport",
+	"session.lifecycle",
+	"dedup.stability",
+	"stream.sse",
+	"mcp.transport",
+	"plugin.external",
+	"inbox.protected_app",
+	"subscription.unified",
+	"trigger.failure",
+	"trigger.rules",
+	"subscription.tool",
+	"config.subscriptions",
+	"retention.window",
+}
+
+func validateScenario(scenarioList string) error {
+	if strings.TrimSpace(scenarioList) == "" {
+		return nil
+	}
+	for _, raw := range strings.Split(scenarioList, ",") {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		matched := false
+		for _, g := range knownScenarioGroups {
+			if s == g || strings.HasPrefix(g, s) || strings.Contains(g, s) || (s == "transport" && strings.Contains(g, "transport")) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("unknown scenario %q (must match at least one known smoke scenario group)", s)
+		}
+	}
+	return nil
+}
+
+func scenarioDependenciesFor(s string) []string {
+	if s == "message" || s == "message.transport" || strings.HasPrefix(s, "message") {
+		return []string{"session.register", "subscription.setup"}
+	}
+	if s == "inbox" || s == "inbox.protected_app" || strings.HasPrefix(s, "inbox") {
+		return nil
+	}
+	if s == "transport" {
+		return []string{"session.register", "catalog.schema", "runtime.registered_target"}
+	}
+	if s == "cli" || s == "cli.transport" {
+		return []string{"session.register", "runtime.registered_target"}
+	}
+	if s == "mcp" || s == "mcp.transport" {
+		return []string{"session.register"}
+	}
+	if s == "catalog" || s == "catalog.schema" || s == "schema" {
+		return []string{"session.register"}
+	}
+	if s == "catalog.refresh" || s == "refresh" {
+		return []string{"session.register", "plugin.external"}
+	}
+	if strings.Contains(s, "transport") {
+		return []string{"session.register", "catalog.schema", "runtime.registered_target"}
+	}
+	return nil
+}
+
+func scenarioMatches(scenarioList, name string) bool {
+	for _, raw := range strings.Split(scenarioList, ",") {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if s == name || strings.HasPrefix(name, s) || strings.Contains(name, s) {
+			return true
+		}
+		for _, dep := range scenarioDependenciesFor(s) {
+			if dep == name || strings.HasPrefix(name, dep) || strings.Contains(name, dep) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -227,11 +330,16 @@ func parseConfig(args []string) (config, error) {
 		"directory the selected Runtime writes harness evidence logs into, read in addition to <data-dir>/sessions")
 	fs.BoolVar(&cfg.endRuntimeSessions, "end-runtime-sessions", false,
 		"end the Runtime-created sessions - gateway and, when its entry names one, the Runtime's own native session - at the end of the launch checks (default: keep them for native interaction proof)")
+	fs.StringVar(&cfg.scenario, "scenario", "",
+		"comma-separated list of smoke scenario groups to run (default: run all groups without omission)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
 	if fs.NArg() != 0 {
 		return cfg, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if err := validateScenario(cfg.scenario); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
@@ -242,7 +350,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "smoke:", err)
 		os.Exit(2)
 	}
-	r := &runner{started: time.Now()}
+	r := &runner{started: time.Now(), scenario: cfg.scenario}
 	rep, runErr := r.run(cfg)
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -1290,10 +1398,55 @@ func (e *env) subscribe(session string, args map[string]any) (wireSubscription, 
 	return sub, nil
 }
 
+// toolWithHeaders calls a tool with custom request headers (such as Idempotency-Key).
+func (e *env) toolWithHeaders(session, name string, args any, extraHeaders map[string]string) (int, json.RawMessage, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	headers := map[string]string{}
+	if session != "" {
+		headers["X-AMG-Session-ID"] = session
+	}
+	for k, v := range extraHeaders {
+		headers[k] = v
+	}
+	status, body, err := e.postJSON("/api/v1/tools/"+name, args, headers)
+	if err != nil {
+		return 0, nil, err
+	}
+	if status >= 300 {
+		return status, nil, fmt.Errorf("HTTP %d: %s", status, errorText(body))
+	}
+	return status, body, nil
+}
+
+// toolWithOp calls a tool with an Idempotency-Key header representing the transport operation identity.
+func (e *env) toolWithOp(session, name string, args any, opID string) (json.RawMessage, error) {
+	headers := map[string]string{}
+	if opID != "" {
+		headers["Idempotency-Key"] = opID
+	}
+	_, raw, err := e.toolWithHeaders(session, name, args, headers)
+	return raw, err
+}
+
 // sendMessage publishes a direct or channel message through the real tool and
 // returns the created event.
 func (e *env) sendMessage(session string, args map[string]any) (wireEvent, error) {
 	raw, err := e.tool(session, "amg_send", args)
+	if err != nil {
+		return wireEvent{}, err
+	}
+	var event wireEvent
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return wireEvent{}, fmt.Errorf("decode sent message: %w (%s)", err, string(raw))
+	}
+	return event, nil
+}
+
+// sendMessageWithOp publishes a message with an Idempotency-Key transport header.
+func (e *env) sendMessageWithOp(session string, args map[string]any, opID string) (wireEvent, error) {
+	raw, err := e.toolWithOp(session, "amg_send", args, opID)
 	if err != nil {
 		return wireEvent{}, err
 	}
@@ -1906,6 +2059,9 @@ func isLocalRuntimeID(id string) bool {
 // and every dependent check reports itself as not confirmed.
 func (r *runner) checkRuntimeTarget(e *env) {
 	const name = "runtime.registered_target"
+	if !r.group(name) {
+		return
+	}
 	candidates := []string{}
 	if dir := strings.TrimSpace(e.runtime.pluginDir); dir != "" {
 		candidates = append(candidates, dir)
@@ -2177,17 +2333,27 @@ func (e *env) postEvent(envelope map[string]any) (wireEvent, int, []byte, error)
 }
 
 // inboxEnvelope builds the independent-sender body for one Inbox message, in the
-// shape the instance's public delivery recipe declares.
+// shape the instance's public delivery recipe declares under amg.message.v1.
 func inboxEnvelope(inboxID, messageID, content, from string) map[string]any {
-	data := map[string]any{"inbox_id": inboxID, "message_id": messageID, "content": content}
+	msgData := map[string]any{
+		"message_id": messageID,
+	}
 	if from != "" {
-		data["from"] = from
+		msgData["from"] = from
 	}
 	return map[string]any{
 		"app_id":    "inbox",
 		"type":      "inbox.message",
-		"data":      data,
 		"dedup_key": inboxID + ":" + messageID,
+		"data": map[string]any{
+			"format":   "amg.message.v1",
+			"inbox_id": inboxID,
+			"message": map[string]any{
+				"title":   "",
+				"content": content,
+				"data":    msgData,
+			},
+		},
 	}
 }
 
@@ -2251,10 +2417,14 @@ func openEnvelope(content string) (map[string]any, error) {
 	var envelope struct {
 		Data map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal([]byte(content), &envelope); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(content), &envelope); err == nil && envelope.Data != nil {
+		return envelope.Data, nil
 	}
-	return envelope.Data, nil
+	var direct map[string]any
+	if err := json.Unmarshal([]byte(content), &direct); err == nil {
+		return direct, nil
+	}
+	return nil, errors.New("open content is not valid JSON data")
 }
 
 // awaitInboxEvent polls the receiving session's credentialed Inbox page until it
@@ -2563,6 +2733,36 @@ func (r *runner) checkInbox(e *env) {
 		"badge_error":     errText(badgeErr),
 		"body":            tail(string(publishRaw), 400),
 	}
+	// External unauthenticated publishers must not supply a system 'from'
+	spoofedFrom := map[string]any{
+		"app_id":    "inbox",
+		"type":      "inbox.message",
+		"dedup_key": ctx.primary.Inbox.ID + ":spoofed-1",
+		"data": map[string]any{
+			"format":   "amg.message.v1",
+			"inbox_id": ctx.primary.Inbox.ID,
+			"from":     "spoofed-sender",
+			"message": map[string]any{
+				"content": "spoofed from text",
+			},
+		},
+	}
+	_, spoofedStatus, _, spoofedErr := e.postEvent(spoofedFrom)
+	// Legacy flat format without amg.message.v1 message object must be rejected
+	legacyFlat := map[string]any{
+		"app_id":    "inbox",
+		"type":      "inbox.message",
+		"dedup_key": ctx.primary.Inbox.ID + ":legacy-1",
+		"data": map[string]any{
+			"inbox_id": ctx.primary.Inbox.ID,
+			"content":  "legacy content",
+		},
+	}
+	_, legacyStatus, _, legacyErr := e.postEvent(legacyFlat)
+	publishEvidence["spoofed_from_status"] = spoofedStatus
+	publishEvidence["legacy_flat_status"] = legacyStatus
+	publishEvidence["spoofed_err"] = errText(spoofedErr)
+	publishEvidence["legacy_err"] = errText(legacyErr)
 	switch {
 	case publishErr != nil:
 		r.fail(publishCheck, "the independent publish failed: "+publishErr.Error(), publishEvidence)
@@ -2575,6 +2775,10 @@ func (r *runner) checkInbox(e *env) {
 		r.fail(publishCheck, fmt.Sprintf("the event channel %q is not the instance channel %q", event.Channel, ctx.primary.Inbox.Channel), publishEvidence)
 	case event.DedupKey != ctx.primary.Inbox.ID+":"+firstMessage:
 		r.fail(publishCheck, fmt.Sprintf("the dedup key %q is not scoped to inbox+message_id", event.DedupKey), publishEvidence)
+	case spoofedStatus < 400:
+		r.fail(publishCheck, fmt.Sprintf("external inbox publish with spoofed system from must be rejected (HTTP 400), got %d", spoofedStatus), publishEvidence)
+	case legacyStatus < 400:
+		r.fail(publishCheck, fmt.Sprintf("legacy flat inbox publish must be rejected (HTTP 400), got %d", legacyStatus), publishEvidence)
 	case !delivered:
 		r.fail(publishCheck, "the subscribed receiver never received the independently published message: "+deliveryDetail, publishEvidence)
 	case deliveredRow.Summary.Body != firstContent:
@@ -2582,7 +2786,7 @@ func (r *runner) checkInbox(e *env) {
 	case unread != 1:
 		r.fail(publishCheck, fmt.Sprintf("the subscribed receiver must hold exactly one unread event, got %d", unread), publishEvidence)
 	default:
-		r.pass(publishCheck, fmt.Sprintf("an external sender published %s through the generic event route without a session or a receiving token and received the admission receipt, and the subscribed receiver read the message back once with its own credential", event.ID), publishEvidence)
+		r.pass(publishCheck, fmt.Sprintf("an external sender published %s through the generic event route under amg.message.v1 without a session or a receiving token, spoofed from and legacy flat writes were rejected, and the subscribed receiver read the message back once with its own credential", event.ID), publishEvidence)
 	}
 
 	// ---- retained history through the canonical cursor query ---------------
@@ -2729,8 +2933,19 @@ func (r *runner) checkInbox(e *env) {
 		openDecodeErr = json.Unmarshal(openRaw, &open)
 	}
 	envelopeData, envelopeErr := openEnvelope(open.Content)
-	openBody, _ := envelopeData["content"].(string)
-	openFrom, _ := envelopeData["from"].(string)
+	var openBody, openFrom string
+	if msg, ok := envelopeData["message"].(map[string]any); ok {
+		openBody, _ = msg["content"].(string)
+		if innerData, ok := msg["data"].(map[string]any); ok {
+			openFrom, _ = innerData["from"].(string)
+		}
+		if openFrom == "" {
+			openFrom, _ = envelopeData["from"].(string)
+		}
+	} else {
+		openBody, _ = envelopeData["content"].(string)
+		openFrom, _ = envelopeData["from"].(string)
+	}
 	openNoKeyStatus, openNoKeyBody, openNoKeyErr := e.toolAuthorized(ctx.reader, "amg_open", map[string]any{"event_id": event.ID}, "")
 	openForeignStatus, _, openForeignErr := e.toolAuthorized(ctx.reader, "amg_open", map[string]any{"event_id": event.ID}, ctx.other.Token)
 	openEvidence := map[string]any{
@@ -2876,7 +3091,12 @@ func (r *runner) checkInbox(e *env) {
 		originalDecodeErr = json.Unmarshal(originalRaw, &originalOpen)
 	}
 	originalData, originalEnvelopeErr := openEnvelope(originalOpen.Content)
-	originalBody, _ := originalData["content"].(string)
+	var originalBody string
+	if msg, ok := originalData["message"].(map[string]any); ok {
+		originalBody, _ = msg["content"].(string)
+	} else {
+		originalBody, _ = originalData["content"].(string)
+	}
 	dedupEvidence := map[string]any{
 		"redelivered_id": againEvent.ID,
 		"other_inbox_id": otherEvent.ID,
@@ -2977,6 +3197,9 @@ func (r *runner) checkInbox(e *env) {
 // ---------------------------------------------------------------------------
 
 func (r *runner) run(cfg config) (report, error) {
+	if err := validateScenario(cfg.scenario); err != nil {
+		return r.buildReport(cfg, nil), err
+	}
 	repo, err := filepath.Abs(cfg.repo)
 	if err != nil {
 		return report{}, err
@@ -3174,6 +3397,9 @@ func (r *runner) run(cfg config) (report, error) {
 // on. It never hides a missing prerequisite: the dependent check fails and
 // names it.
 func (r *runner) checkEnvironment(e *env) {
+	if !r.group("env.inventory") {
+		return
+	}
 	evidence := map[string]any{}
 	ompPath, ompErr := exec.LookPath("omp")
 	goPath, goErr := exec.LookPath("go")
@@ -3635,6 +3861,79 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	default:
 		r.pass("schema.subscribe_input_contract",
 			fmt.Sprintf("the subscribe schema declares %s with a catalog-derived enum value and no legacy parameters", strings.Join(declared, ", ")), schemaEvidence)
+	}
+	// amg_send input schema contract
+	sendEntry, sendText, sendErr := e.toolSchema("amg_send")
+	sendEvidence := map[string]any{"schema_error": errText(sendErr), "schema": sendText}
+	sendProps := map[string]any{}
+	sendRequired := []string{}
+	sendKey := ""
+	if sendErr == nil {
+		for _, key := range []string{"inputSchema", "input_schema", "schema"} {
+			s, ok := sendEntry[key].(map[string]any)
+			if !ok {
+				continue
+			}
+			props, ok := s["properties"].(map[string]any)
+			if !ok {
+				continue
+			}
+			sendProps = props
+			sendKey = key
+			if req, ok := s["required"].([]any); ok {
+				for _, item := range req {
+					if name, ok := item.(string); ok {
+						sendRequired = append(sendRequired, name)
+					}
+				}
+			}
+			break
+		}
+	}
+	sendDeclared := []string{}
+	sendUndeclared := []string{}
+	for _, name := range []string{"format", "target", "title", "content", "data"} {
+		if _, ok := sendProps[name]; ok {
+			sendDeclared = append(sendDeclared, name)
+		} else {
+			sendUndeclared = append(sendUndeclared, name)
+		}
+	}
+	sendLegacy := []string{}
+	for _, name := range []string{"app", "channel", "dedup_key", "mentions", "from"} {
+		if _, ok := sendProps[name]; ok {
+			sendLegacy = append(sendLegacy, name)
+		}
+	}
+	hasFormatReq, hasTargetReq, hasContentReq := false, false, false
+	for _, name := range sendRequired {
+		switch name {
+		case "format":
+			hasFormatReq = true
+		case "target":
+			hasTargetReq = true
+		case "content":
+			hasContentReq = true
+		}
+	}
+	sendEvidence["schema_container"] = sendKey
+	sendEvidence["declared"] = sendDeclared
+	sendEvidence["undeclared"] = sendUndeclared
+	sendEvidence["legacy"] = sendLegacy
+	sendEvidence["required"] = sendRequired
+	switch {
+	case sendErr != nil:
+		r.fail("schema.send_input_contract", "amg_send is not declared by /api/v1/tool-schemas: "+sendErr.Error(), sendEvidence)
+	case sendKey == "":
+		r.fail("schema.send_input_contract", "the send tool entry declares no input object with properties", sendEvidence)
+	case len(sendUndeclared) > 0:
+		r.fail("schema.send_input_contract", fmt.Sprintf("the send schema does not declare %s", strings.Join(sendUndeclared, ", ")), sendEvidence)
+	case len(sendLegacy) > 0:
+		r.fail("schema.send_input_contract", fmt.Sprintf("the send schema still declares removed parameters: %s", strings.Join(sendLegacy, ", ")), sendEvidence)
+	case !hasFormatReq || !hasTargetReq || !hasContentReq:
+		r.fail("schema.send_input_contract", fmt.Sprintf("format, target, and content must be required in amg_send (required: %v)", sendRequired), sendEvidence)
+	default:
+		r.pass("schema.send_input_contract", "amg_send schema declares exactly the five parameters (format, target, title, content, data) with no legacy parameters", sendEvidence)
 	}
 
 	if f.sessA == "" {
@@ -4636,9 +4935,22 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	if f.sessA == "" || f.sessB == "" {
 		r.unconfirmed("message.direct_cross_session", "sessions are missing")
 		r.unconfirmed("message.channel_cross_session", "sessions are missing")
+		r.unconfirmed("message.schema_strict_refusal", "sessions are missing")
+		r.unconfirmed("message.business_kv_and_large_int_lossless", "sessions are missing")
+		r.unconfirmed("message.operation_id_dedup_and_repeat", "sessions are missing")
+		r.unconfirmed("message.target_inbox_resolution", "sessions are missing")
 		return
 	}
-	raw, err := e.tool(f.sessA, "amg_send", map[string]any{"target": f.sessB, "content": "direct-ping", "dedup_key": "smoke-direct-1"})
+
+	// 1. message.direct_cross_session: standard direct message with 5 parameters
+	directReq := map[string]any{
+		"format":  "amg.message.v1",
+		"target":  f.sessB,
+		"title":   "Direct ping",
+		"content": "direct-ping",
+		"data":    map[string]any{"note": "hello"},
+	}
+	raw, err := e.tool(f.sessA, "amg_send", directReq)
 	if err != nil {
 		r.fail("message.direct_cross_session", "amg_send direct failed: "+err.Error(), nil)
 		return
@@ -4648,6 +4960,18 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.direct_cross_session", "decode sent message: "+err.Error(), nil)
 		return
 	}
+	var directData struct {
+		Format  string `json:"format"`
+		From    string `json:"from"`
+		Target  string `json:"target"`
+		Message struct {
+			Title   string          `json:"title"`
+			Content string          `json:"content"`
+			Data    json.RawMessage `json:"data"`
+		} `json:"message"`
+	}
+	dataErr := json.Unmarshal(direct.Data, &directData)
+
 	bPage, err := e.uiEvents(f.sessB, "agent_message", 50)
 	if err != nil {
 		r.fail("message.direct_cross_session", "read session B messages: "+err.Error(), nil)
@@ -4666,18 +4990,39 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		"channel":             direct.Channel,
 		"delivered_to_b":      delivered,
 		"delivered_to_sender": leaked,
+		"format":              directData.Format,
+		"from":                directData.From,
+		"target":              directData.Target,
+		"content":             directData.Message.Content,
+		"title":               directData.Message.Title,
 	}
-	if delivered && !leaked {
-		r.pass("message.direct_cross_session", "a direct agent message reached only the target session", evidence)
-	} else {
+	switch {
+	case !delivered || leaked:
 		r.fail("message.direct_cross_session", fmt.Sprintf("delivered=%v leaked_to_sender=%v", delivered, leaked), evidence)
+	case dataErr != nil:
+		r.fail("message.direct_cross_session", "decode event.data envelope: "+dataErr.Error(), evidence)
+	case directData.Format != "amg.message.v1":
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.format must be amg.message.v1, got %q", directData.Format), evidence)
+	case directData.From != f.sessA:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.from must be authenticated sender %q, got %q", f.sessA, directData.From), evidence)
+	case directData.Target != f.sessB:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.target must be %q, got %q", f.sessB, directData.Target), evidence)
+	case directData.Message.Content != "direct-ping":
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.message.content mismatch: got %q", directData.Message.Content), evidence)
+	default:
+		r.pass("message.direct_cross_session", "a direct agent message with 5 parameters reached only the target session with immutable system from and target", evidence)
 	}
 
+	// 2. message.channel_cross_session: channel broadcast via target "channel:<name>"
 	if _, err := e.subscribe(f.sessA, channelArgs("agent_message", "smoke.>", false)); err != nil {
 		r.fail("message.channel_cross_session", "channel subscription failed: "+err.Error(), nil)
 		return
 	}
-	channelSend, err := e.tool(f.sessB, "amg_send", map[string]any{"channel": "smoke.team", "content": "channel-ping", "dedup_key": "smoke-channel-1"})
+	channelSend, err := e.tool(f.sessB, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "channel:smoke.team",
+		"content": "channel-ping",
+	})
 	if err != nil {
 		r.fail("message.channel_cross_session", "channel send failed: "+err.Error(), nil)
 		return
@@ -4687,40 +5032,242 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.channel_cross_session", "decode channel message: "+err.Error(), nil)
 		return
 	}
-	mentionSend, err := e.tool(f.sessB, "amg_send", map[string]any{
-		"channel":   "other.team",
-		"content":   "mention-only-ping @smoke-sess-a",
-		"mentions":  []string{f.sessA},
-		"dedup_key": "smoke-channel-2",
+
+	otherSend, err := e.tool(f.sessB, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "channel:other.team",
+		"content": "other-channel-ping",
 	})
 	if err != nil {
-		r.fail("message.channel_cross_session", "mention-only send failed: "+err.Error(), nil)
+		r.fail("message.channel_cross_session", "other channel send failed: "+err.Error(), nil)
 		return
 	}
-	var mentionEvent wireEvent
-	if err := json.Unmarshal(mentionSend, &mentionEvent); err != nil {
-		r.fail("message.channel_cross_session", "decode mention message: "+err.Error(), nil)
+	var otherEvent wireEvent
+	if err := json.Unmarshal(otherSend, &otherEvent); err != nil {
+		r.fail("message.channel_cross_session", "decode other channel message: "+err.Error(), nil)
 		return
 	}
+
 	aPage, err = e.uiEvents(f.sessA, "agent_message", 50)
 	if err != nil {
 		r.fail("message.channel_cross_session", "re-read session A messages: "+err.Error(), nil)
 		return
 	}
 	channelDelivered := hasEvent(aPage, channelEvent.ID)
-	mentionDelivered := hasEvent(aPage, mentionEvent.ID)
+	otherDelivered := hasEvent(aPage, otherEvent.ID)
 	evidence = map[string]any{
 		"channel_event":     channelEvent.ID,
 		"channel_delivered": channelDelivered,
-		"mention_event":     mentionEvent.ID,
-		"mention_delivered": mentionDelivered,
+		"other_event":       otherEvent.ID,
+		"other_delivered":   otherDelivered,
 		"subscription":      "smoke.>",
 	}
-	if channelDelivered && !mentionDelivered {
+	if channelDelivered && !otherDelivered {
 		r.pass("message.channel_cross_session",
-			"a channel subscription received smoke.team and neither a body mention nor another channel matched", evidence)
+			"a channel subscription received smoke.team and another channel was not delivered", evidence)
 	} else {
-		r.fail("message.channel_cross_session", fmt.Sprintf("channel=%v mention=%v", channelDelivered, mentionDelivered), evidence)
+		r.fail("message.channel_cross_session", fmt.Sprintf("channel=%v other=%v", channelDelivered, otherDelivered), evidence)
+	}
+
+	// 3. message.schema_strict_refusal: legacy parameters and invalid data are strictly refused
+	refusalEvidence := map[string]any{}
+	refusalProbes := []struct {
+		tag  string
+		args map[string]any
+	}{
+		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
+		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "app": "agent_message"}},
+		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "channel": "smoke.team"}},
+		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "dedup_key": "some-key"}},
+		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "from": f.sessA}},
+		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": 123}},
+		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": "not-an-object"}},
+		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": []any{1, 2}}},
+		{"missing_format", map[string]any{"target": f.sessB, "content": "ping"}},
+		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": f.sessB, "content": "ping"}},
+		{"missing_target", map[string]any{"format": "amg.message.v1", "content": "ping"}},
+		{"missing_content", map[string]any{"format": "amg.message.v1", "target": f.sessB}},
+	}
+	unrefused := []string{}
+	for _, p := range refusalProbes {
+		_, err := e.tool(f.sessA, "amg_send", p.args)
+		if err == nil {
+			unrefused = append(unrefused, p.tag)
+			refusalEvidence[p.tag] = "unexpectedly succeeded"
+		} else {
+			refusalEvidence[p.tag] = "refused: " + err.Error()
+		}
+	}
+	if len(unrefused) > 0 {
+		r.fail("message.schema_strict_refusal", fmt.Sprintf("amg_send failed to refuse invalid/legacy parameters: %s", strings.Join(unrefused, ", ")), refusalEvidence)
+	} else {
+		r.pass("message.schema_strict_refusal", "amg_send strictly refused all legacy parameters (app, channel, dedup_key, mentions, from), invalid data shapes, and invalid/missing format", refusalEvidence)
+	}
+
+	// 4. message.business_kv_and_large_int_lossless: business same-name keys and big int (>2^53) lossless
+	const bigIntVal = 9007199254740993 // 2^53 + 1
+	bizReq := map[string]any{
+		"format":  "amg.message.v1",
+		"target":  f.sessB,
+		"title":   "Lossless KV",
+		"content": "lossless-content",
+		"data": map[string]any{
+			"from":     "biz-from-custom",
+			"target":   "biz-target-custom",
+			"inbox_id": "biz-inbox-custom",
+			"mentions": []string{"biz-mention-custom"},
+			"big_int":  bigIntVal,
+			"nested":   map[string]any{"ready": true, "score": 99.5},
+		},
+	}
+	bizSendRaw, err := e.tool(f.sessA, "amg_send", bizReq)
+	if err != nil {
+		r.fail("message.business_kv_and_large_int_lossless", "amg_send with business KV and big int failed: "+err.Error(), nil)
+		return
+	}
+	var bizEvent wireEvent
+	if err := json.Unmarshal(bizSendRaw, &bizEvent); err != nil {
+		r.fail("message.business_kv_and_large_int_lossless", "decode sent message: "+err.Error(), nil)
+		return
+	}
+	openRaw, openErr := e.tool(f.sessB, "amg_open", map[string]any{"event_id": bizEvent.ID})
+	var openRes wireOpen
+	openDecodeErr := error(nil)
+	if openErr == nil {
+		openDecodeErr = json.Unmarshal(openRaw, &openRes)
+	}
+	var rawDataMap map[string]any
+	_ = json.Unmarshal(bizEvent.Data, &rawDataMap)
+	msgMap, _ := rawDataMap["message"].(map[string]any)
+	msgDataMap, _ := msgMap["data"].(map[string]any)
+
+	sysFrom, _ := rawDataMap["from"].(string)
+	sysTarget, _ := rawDataMap["target"].(string)
+	bizFrom, _ := msgDataMap["from"].(string)
+	bizTarget, _ := msgDataMap["target"].(string)
+	bizInboxID, _ := msgDataMap["inbox_id"].(string)
+	hasBigIntString := strings.Contains(string(bizEvent.Data), "9007199254740993")
+	losslessEvidence := map[string]any{
+		"event_id":           bizEvent.ID,
+		"system_from":        sysFrom,
+		"system_target":      sysTarget,
+		"biz_from":           bizFrom,
+		"biz_target":         bizTarget,
+		"biz_inbox_id":       bizInboxID,
+		"raw_data":           string(bizEvent.Data),
+		"has_big_int_string": hasBigIntString,
+		"open_error":         errText(openErr) + errText(openDecodeErr),
+	}
+	switch {
+	case sysFrom != f.sessA:
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system from was overwritten by business data (got %q, want %q)", sysFrom, f.sessA), losslessEvidence)
+	case sysTarget != f.sessB:
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system target was overwritten by business data (got %q, want %q)", sysTarget, f.sessB), losslessEvidence)
+	case bizFrom != "biz-from-custom":
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business from was lost or mangled: got %q", bizFrom), losslessEvidence)
+	case bizTarget != "biz-target-custom":
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business target was lost or mangled: got %q", bizTarget), losslessEvidence)
+	case bizInboxID != "biz-inbox-custom":
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business inbox_id was lost or mangled: got %q", bizInboxID), losslessEvidence)
+	case !hasBigIntString:
+		r.fail("message.business_kv_and_large_int_lossless", "large integer (>2^53) was truncated or lost precision in JSON payload", losslessEvidence)
+	default:
+		r.pass("message.business_kv_and_large_int_lossless", "business same-name KV fields are preserved under message.data without overwriting system fields, and >2^53 integers remain lossless", losslessEvidence)
+	}
+
+	// 5. message.operation_id_dedup_and_repeat: same content with diff op ID creates distinct events; same op ID deduplicates
+	opContent := "op-dedup-probe-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	opReq := map[string]any{
+		"format":  "amg.message.v1",
+		"target":  f.sessB,
+		"content": opContent,
+	}
+	evOp1, errOp1 := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-1")
+	evOp2, errOp2 := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-2")
+	evOp1Dup, errOp1Dup := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-1")
+
+	// Also test CLI tool with --operation-id
+	cliOut1, cliErr1 := e.cli("tool", "amg_send", "--session", f.sessA, "--operation-id", "smoke-cli-op-1", "--url", e.gw.url,
+		"--json", string(mustJSON(opReq)))
+	cliOut2, cliErr2 := e.cli("tool", "amg_send", "--session", f.sessA, "--operation-id", "smoke-cli-op-1", "--url", e.gw.url,
+		"--json", string(mustJSON(opReq)))
+	var cliEv1, cliEv2 wireEvent
+	if cliErr1 == nil {
+		_ = json.Unmarshal(cliOut1, &cliEv1)
+	}
+	if cliErr2 == nil {
+		_ = json.Unmarshal(cliOut2, &cliEv2)
+	}
+
+	opEvidence := map[string]any{
+		"op1_id":      evOp1.ID,
+		"op2_id":      evOp2.ID,
+		"op1_dup_id":  evOp1Dup.ID,
+		"cli1_id":     cliEv1.ID,
+		"cli2_id":     cliEv2.ID,
+		"err_op1":     errText(errOp1),
+		"err_op2":     errText(errOp2),
+		"err_op1_dup": errText(errOp1Dup),
+		"cli_err1":    errText(cliErr1),
+		"cli_err2":    errText(cliErr2),
+	}
+	switch {
+	case errOp1 != nil || errOp2 != nil || errOp1Dup != nil:
+		r.fail("message.operation_id_dedup_and_repeat", "operation ID HTTP probes failed: "+errText(errOp1)+errText(errOp2)+errText(errOp1Dup), opEvidence)
+	case evOp1.ID == evOp2.ID:
+		r.fail("message.operation_id_dedup_and_repeat", fmt.Sprintf("same content with different operation IDs incorrectly deduplicated into same event %q", evOp1.ID), opEvidence)
+	case evOp1Dup.ID != evOp1.ID:
+		r.fail("message.operation_id_dedup_and_repeat", fmt.Sprintf("same operation ID produced a new event %q instead of original %q", evOp1Dup.ID, evOp1.ID), opEvidence)
+	case cliErr1 != nil || cliErr2 != nil:
+		r.fail("message.operation_id_dedup_and_repeat", "CLI --operation-id tool call failed: "+errText(cliErr1)+errText(cliErr2), opEvidence)
+	case cliEv1.ID != cliEv2.ID || cliEv1.ID == "":
+		r.fail("message.operation_id_dedup_and_repeat", fmt.Sprintf("CLI --operation-id repeated call did not return same event: cli1=%q cli2=%q", cliEv1.ID, cliEv2.ID), opEvidence)
+	default:
+		r.pass("message.operation_id_dedup_and_repeat", "identical content with different operation IDs creates distinct events; identical operation ID deduplicates stably via Idempotency-Key and CLI --operation-id", opEvidence)
+	}
+
+	// 6. message.target_inbox_resolution: target resolves inbox.<id> or bare resource ID
+	inboxCreateRaw, inboxCreateErr := e.toolAuthorizedValue(f.sessA, "amg_inbox_create", map[string]any{"name": "Smoke Message Inbox Target"}, "")
+	if inboxCreateErr != nil {
+		r.fail("message.target_inbox_resolution", "amg_inbox_create failed: "+inboxCreateErr.Error(), nil)
+		return
+	}
+	var targetInbox wireInboxCreate
+	if err := json.Unmarshal(inboxCreateRaw, &targetInbox); err != nil {
+		r.fail("message.target_inbox_resolution", "decode amg_inbox_create: "+err.Error(), nil)
+		return
+	}
+	// Send to "inbox." + ID
+	inboxSendRaw, inboxSendErr := e.tool(f.sessA, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "inbox." + targetInbox.Inbox.ID,
+		"content": "inbox-target-msg-prefixed",
+	})
+	// Send to bare ID
+	bareSendRaw, bareSendErr := e.tool(f.sessA, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  targetInbox.Inbox.ID,
+		"content": "inbox-target-msg-bare",
+	})
+	var inboxEv, bareEv wireEvent
+	_ = json.Unmarshal(inboxSendRaw, &inboxEv)
+	_ = json.Unmarshal(bareSendRaw, &bareEv)
+	targetResolutionEvidence := map[string]any{
+		"inbox_id":          targetInbox.Inbox.ID,
+		"prefixed_send_err": errText(inboxSendErr),
+		"bare_send_err":     errText(bareSendErr),
+		"prefixed_app_id":   inboxEv.AppID,
+		"bare_app_id":       bareEv.AppID,
+		"prefixed_event_id": inboxEv.ID,
+		"bare_event_id":     bareEv.ID,
+	}
+	switch {
+	case inboxSendErr != nil || bareSendErr != nil:
+		r.fail("message.target_inbox_resolution", "target resolution probe failed: "+errText(inboxSendErr)+errText(bareSendErr), targetResolutionEvidence)
+	case inboxEv.AppID != "inbox" || bareEv.AppID != "inbox":
+		r.fail("message.target_inbox_resolution", fmt.Sprintf("target did not resolve to inbox app (prefixed=%q bare=%q)", inboxEv.AppID, bareEv.AppID), targetResolutionEvidence)
+	default:
+		r.pass("message.target_inbox_resolution", "amg_send target successfully resolved both inbox.<id> and bare resource ID to the inbox application", targetResolutionEvidence)
 	}
 }
 
@@ -5532,7 +6079,7 @@ func (e *env) pluginInstall(path string) error {
 // uninstall plus install go through the public routes. The plugin is left installed, as
 // the preceding lifecycle checks left it.
 func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
-	if !r.group("catalog.schema") {
+	if !r.group("catalog.schema") && !r.group("catalog.refresh") {
 		return
 	}
 	const name = "schema.catalog_refresh_on_install"
@@ -5546,8 +6093,11 @@ func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
 		return
 	}
 	if _, err := e.pluginByID("sentry"); err != nil {
-		r.unconfirmed(name, "the sentry example plugin is not installed, so its removal cannot be observed")
-		return
+		if err := e.pluginInstall(e.sentryDir); err != nil {
+			r.failPrereq(name, "installing sentry plugin for catalog refresh failed: "+err.Error(),
+				"the example plugin must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
+			return
+		}
 	}
 
 	// Read 1 observes the app of a real earlier install; read 2 observes it after this
@@ -5752,7 +6302,7 @@ func ompInstruction(targetSession, gate string) string {
 	return fmt.Sprintf("受控验证：不要修改任何文件、不要写入用户工作区，只做下面三步。"+
 		"第一步先在 Bash 里运行这条有界等待命令，等验证方创建释放文件 %s 之后再继续（最多等 %d 秒，文件出现即继续；如果这条命令无法运行就直接进入第二步）：%s；"+
 		"第二步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；"+
-		"第三步调用 amg_send 工具，content 为 amg-omp-ack，target 为 %s；随后直接结束本轮并停止。",
+		"第三步调用 amg_send 工具，format 为 amg.message.v1，content 为 amg-omp-ack，target 为 %s；随后直接结束本轮并停止。",
 		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetSession)
 }
 
@@ -6181,7 +6731,7 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 		r.fail(name, fmt.Sprintf("the record did not keep app=%q channel=%q", sub.App, sub.Channel), evidence)
 		return
 	}
-	event, err := e.sendMessage(ctx.sessOther, map[string]any{"channel": "uni.def.team", "content": "unified default probe", "dedup_key": "smoke-uni-default"})
+	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified default probe"})
 	if err != nil {
 		r.fail(name, "publish the channel probe: "+err.Error(), evidence)
 		return
@@ -6459,7 +7009,7 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 	event, _, _, ingestErr := e.postWebhook(
 		linearPayload("remove", "Issue", "lin-uuid-uni", "TACO-UNI", "Unified cancellation probe", "TACO", "started"),
 		linearHeaders("smoke-lin-uni-cancel"))
-	channel, channelErr := e.sendMessage(ctx.sessOther, map[string]any{"channel": "uni.def.team", "content": "unified cancellation probe", "dedup_key": "smoke-uni-cancelled"})
+	channel, channelErr := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified cancellation probe"})
 	time.Sleep(2 * time.Second)
 	triggers, triggersErr := e.uiTriggers(ctx.ownerAgent)
 	_, launched := triggerFor(triggers, event.ID, ctx.newSessionID)
@@ -6713,6 +7263,9 @@ func (r *runner) checkUnifiedWireShape(e *env, ctx *unifiedContext) {
 // its session fails visibly on the matching event, keeps the triggering event
 // readable and produces no gateway-local runner fallback.
 func (r *runner) checkTriggerFailure(e *env, f *fixture) {
+	if !r.group("trigger.failure") {
+		return
+	}
 	// ---- creation-time rejection -------------------------------------------
 	const creationName = "subscription.unregistered_runtime_rejected_at_creation"
 	const owner = "smoke-agent-unavailable"
@@ -7184,7 +7737,7 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 				return false, "read acknowledgement messages: " + err.Error()
 			}
 			for _, row := range messages.Events {
-				if row.Type == "message" && strings.Contains(row.Summary.Body, "amg-omp-ack") {
+				if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-omp-ack") {
 					return true, "acknowledged by " + row.ID
 				}
 			}
@@ -7296,7 +7849,7 @@ func toolNewSessionInstruction(targetSession, gate string) string {
 	return fmt.Sprintf("受控 tool 新会话验证：不要修改任何文件、不要写入用户工作区，只做下面三步。"+
 		"第一步先在 Bash 里运行这条有界等待命令，等验证方创建释放文件 %s 之后再继续（最多等 %d 秒，文件出现即继续；如果这条命令无法运行就直接进入第二步）：%s；"+
 		"第二步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；"+
-		"第三步调用 amg_send 工具，content 为 amg-tool-ack，target 为 %s；随后直接结束本轮并停止。",
+		"第三步调用 amg_send 工具，format 为 amg.message.v1，content 为 amg-tool-ack，target 为 %s；随后直接结束本轮并停止。",
 		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetSession)
 }
 
@@ -7498,7 +8051,7 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 			return false, "read acknowledgement messages: " + err.Error()
 		}
 		for _, row := range messages.Events {
-			if row.Type == "message" && strings.Contains(row.Summary.Body, "amg-tool-ack") {
+			if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-tool-ack") {
 				return true, "acknowledged by " + row.ID
 			}
 		}
@@ -7687,6 +8240,9 @@ func ternSessionForBlock(raw []byte, pane string) (string, error) {
 // loads through the unified subscriptions key with its agent owner and the
 // recorded new-session setup snapshot.
 func (r *runner) checkConfigSubscriptions(e *env, f *fixture) {
+	if !r.group("config.subscriptions") {
+		return
+	}
 	const name = "config.subscriptions_loaded"
 	configPath := filepath.Join(e.repo, "examples", "amg.json")
 	if _, err := os.Stat(configPath); err != nil {

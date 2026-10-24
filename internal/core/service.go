@@ -450,10 +450,13 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 
 	var targetSession string
 	if event.AppID == "agent_message" && len(event.Data) > 0 {
-		var d map[string]any
+		var d map[string]json.RawMessage
 		if err := json.Unmarshal(event.Data, &d); err == nil {
-			if t, ok := d["target"].(string); ok {
-				targetSession = t
+			if rawTarget, ok := d["target"]; ok {
+				var t string
+				if err := json.Unmarshal(rawTarget, &t); err == nil {
+					targetSession = t
+				}
 			}
 		}
 	}
@@ -2213,6 +2216,9 @@ func scanSubscriber(row subscriberRowScanner) (model.Subscriber, error) {
 }
 
 func (s *Service) subscriberLocked(ctx context.Context, id string) (model.Subscriber, error) {
+	if s.db == nil {
+		return model.Subscriber{}, fmt.Errorf("%w: subscriber %s database unavailable", ErrNotFound, id)
+	}
 	sub, err := scanSubscriber(s.db.QueryRowContext(ctx, `SELECT `+subscriberColumns+` FROM subscribers WHERE id = ?`, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -3074,64 +3080,116 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 	return result, nil
 }
 
-// Send publishes one message on behalf of a session. A request that names an App is
-// composed by that App: the App owns its target, its payload shape and any
-// authorization of the publication, and Core never interprets its structured data.
-// A request that names no App keeps the existing default agent-message semantics.
+// Send publishes one message on behalf of a session. The target determines the
+// destination App (inbox or agent_message): the App owns its target, its payload
+// shape and message composition, and Core admits and ingests the composed event.
+// Deduplication is scoped to session + operation ID when an operation ID is present.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
-	if app := strings.TrimSpace(req.App); app != "" {
-		s.mu.Lock()
-		composer := s.composer
-		closed := s.closed
-		s.mu.Unlock()
-		if closed {
-			return model.Event{}, ErrClosed
-		}
-		if composer == nil {
-			return model.Event{}, fmt.Errorf("%w: app %q does not compose messages", ErrInvalid, app)
-		}
-		// The App composes; Core admits. A composition that is never ingested would
-		// look like a successful send while no retained event, subscriber state,
-		// notification or dispatch exists, so the composed event takes the same
-		// admission path as the default branch.
-		composed, err := composer.ComposeMessage(ctx, app, sessionID, req)
-		if err != nil {
-			return model.Event{}, err
-		}
-		return s.Ingest(ctx, composed)
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return model.Event{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
 	}
-	dataMap := map[string]any{
-		"content": req.Content,
-		"from":    sessionID,
-	}
-	if req.Target != "" {
-		dataMap["target"] = req.Target
-	}
-	if len(req.Mentions) > 0 {
-		dataMap["mentions"] = req.Mentions
-	}
-
-	dataBytes, err := json.Marshal(dataMap)
+	sub, err := s.Subscriber(ctx, sessionID)
 	if err != nil {
-		return model.Event{}, fmt.Errorf("failed to marshal send request data: %w", err)
+		return model.Event{}, fmt.Errorf("%w: session %q: %v", ErrInvalid, sessionID, err)
+	}
+	if sub.Kind != "session" {
+		return model.Event{}, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, sub.Kind)
+	}
+	if sub.Status == "ended" {
+		return model.Event{}, fmt.Errorf("%w: session %q has ended", ErrInvalid, sessionID)
+	}
+	if req.Format == "" {
+		req.Format = "amg.message.v1"
+	} else if req.Format != "amg.message.v1" {
+		return model.Event{}, fmt.Errorf("%w: unsupported format %q, must be amg.message.v1", ErrInvalid, req.Format)
 	}
 
-	channel := req.Channel
-	if channel == "" && req.Target != "" {
-		channel = "direct"
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
+	}
+	if strings.HasPrefix(target, "channel:") {
+		channelName := strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
+		if channelName == "" {
+			return model.Event{}, fmt.Errorf("%w: channel name cannot be empty", ErrInvalid)
+		}
 	}
 
-	evt := model.Event{
-		ID:         generateID("evt"),
-		AppID:      "agent_message",
-		Type:       "message",
-		Channel:    channel,
-		DedupKey:   req.DedupKey,
-		Summary:    model.Summary{Title: "Agent Message", Body: req.Content},
-		Data:       json.RawMessage(dataBytes),
-		Source:     model.Source{Platform: "agent", Verified: true},
-		OccurredAt: time.Now().UTC(),
+	app := ""
+	if resolver, ok := s.composer.(model.AppTargetResolver); ok && resolver != nil {
+		app = resolver.ResolveTargetApp(target)
+	} else if resolver, ok := s.catalog.(model.AppTargetResolver); ok && resolver != nil {
+		app = resolver.ResolveTargetApp(target)
+	} else if s.catalog != nil {
+		for _, a := range s.catalog.Apps() {
+			for _, res := range a.Resources {
+				if res.ID == target || res.Channel == target {
+					app = a.ID
+					break
+				}
+			}
+			if app != "" {
+				break
+			}
+		}
+		if app == "" {
+			if strings.HasPrefix(target, "channel:") {
+				app = "agent_message"
+			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
+				app = "inbox"
+			} else {
+				app = "agent_message"
+			}
+		}
+	} else {
+		if strings.HasPrefix(target, "channel:") {
+			app = "agent_message"
+		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
+			app = "inbox"
+		} else {
+			app = "agent_message"
+		}
 	}
 
-	return s.Ingest(ctx, evt)
+	if app == "agent_message" && !strings.HasPrefix(target, "channel:") {
+		targetSub, err := s.Subscriber(ctx, target)
+		if err != nil {
+			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, target, err)
+		}
+		if targetSub.Kind != "session" {
+			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
+		}
+		if targetSub.Status == "ended" {
+			return model.Event{}, fmt.Errorf("%w: target session %q has ended", ErrInvalid, target)
+		}
+	}
+
+	s.mu.Lock()
+	composer := s.composer
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return model.Event{}, ErrClosed
+	}
+	if composer == nil {
+		return model.Event{}, fmt.Errorf("%w: app %q does not compose messages", ErrInvalid, app)
+	}
+
+	composed, err := composer.ComposeMessage(ctx, app, sessionID, req)
+	if err != nil {
+		return model.Event{}, err
+	}
+
+	accessCtx := model.AccessContextFrom(ctx)
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
+		tuple, _ := json.Marshal([]string{sessionID, opID})
+		hash := sha256.Sum256(tuple)
+		dedupKey := fmt.Sprintf("op_%x", hash)
+		if composed.DedupKey == "" {
+			composed.DedupKey = dedupKey
+		}
+	}
+
+	return s.Ingest(ctx, composed)
 }

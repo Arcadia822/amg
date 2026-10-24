@@ -75,7 +75,7 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 Webhook 入口收到的请求先交给已安装插件识别：识别成功的归入对应三方应用，识别失败的留在内置 Webhook 应用。来源状态为未验证。事件已有的 owner、触发者与 installation 按原值提取，缺失保持未知，不等于授权账户，不自动选择操作凭据。
 
-Agent 消息应用里，结构化 `mentions` 用于提醒，正文中的 @ 不参与匹配。消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配。
+Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
 
 Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session、Bearer token 与经独立凭据验证的管理身份；token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 

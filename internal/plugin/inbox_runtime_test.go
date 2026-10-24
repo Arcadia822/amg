@@ -397,7 +397,8 @@ func TestInboxNormalizeAndOpaquePayload(t *testing.T) {
 	}
 
 	// Complex structured payload with custom business fields
-	opaqueJSON := `{"inbox_id":"` + inst.ID + `","action":"deploy","params":{"service":"auth","version":"2.4.1"},"nested":[1,2,3]}`
+	// Complex structured payload with custom business fields in amg.message.v1 format
+	opaqueJSON := `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"title":"Deploy","content":"Deploying service","data":{"action":"deploy","params":{"service":"auth","version":"2.4.1"},"nested":[1,2,3]}}}`
 	event := model.Event{
 		AppID:    InboxAppID,
 		Type:     InboxEventType,
@@ -459,7 +460,7 @@ func TestNormalizeInboxEventStripsSourceCredentials(t *testing.T) {
 	event := model.Event{
 		AppID: InboxAppID,
 		Type:  InboxEventType,
-		Data:  json.RawMessage(`{"inbox_id":"` + inst.ID + `","content":"hi"}`),
+		Data:  json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"hi","data":{}}}`),
 		Source: model.Source{
 			Platform: "publisher",
 			Headers: map[string]string{
@@ -597,10 +598,10 @@ func TestComposeInboxMessage(t *testing.T) {
 	}
 
 	req := model.SendRequest{
-		App:      InboxAppID,
-		Target:   inst.ID,
-		Content:  "Task completed successfully",
-		DedupKey: "task-42",
+		Format:  "amg.message.v1",
+		Target:  inst.ID,
+		Title:   "Task Done",
+		Content: "Task completed successfully",
 	}
 
 	ev, err := ComposeInboxMessage(store, "agent_smith", req)
@@ -614,20 +615,25 @@ func TestComposeInboxMessage(t *testing.T) {
 	if ev.Channel != inst.Channel {
 		t.Errorf("expected Channel %q, got %q", inst.Channel, ev.Channel)
 	}
-	if ev.DedupKey != inst.ID+":task-42" {
-		t.Errorf("expected DedupKey %q, got %q", inst.ID+":task-42", ev.DedupKey)
-	}
 
-	var data map[string]any
-	_ = json.Unmarshal(ev.Data, &data)
-	if data["inbox_id"] != inst.ID {
-		t.Errorf("expected data.inbox_id %q, got %v", inst.ID, data["inbox_id"])
+	var env InboxMessageEnvelope
+	if err := json.Unmarshal(ev.Data, &env); err != nil {
+		t.Fatalf("unmarshal InboxMessageEnvelope: %v", err)
 	}
-	if data["content"] != "Task completed successfully" {
-		t.Errorf("expected data.content matching request, got %v", data["content"])
+	if env.Format != "amg.message.v1" {
+		t.Errorf("expected format amg.message.v1, got %v", env.Format)
 	}
-	if data["from"] != "agent_smith" {
-		t.Errorf("expected data.from sender, got %v", data["from"])
+	if env.InboxID != inst.ID {
+		t.Errorf("expected inbox_id %q, got %v", inst.ID, env.InboxID)
+	}
+	if env.From != "agent_smith" {
+		t.Errorf("expected from %q, got %v", "agent_smith", env.From)
+	}
+	if env.Message.Content != "Task completed successfully" {
+		t.Errorf("expected content %q, got %v", "Task completed successfully", env.Message.Content)
+	}
+	if env.Message.Title != "Task Done" {
+		t.Errorf("expected title %q, got %v", "Task Done", env.Message.Title)
 	}
 }
 
@@ -649,9 +655,10 @@ func TestComposeInboxMessagePreservesBusinessPayload(t *testing.T) {
 	data := json.RawMessage(`{"order_id":` + businessID + `,"trace":{"seq":` + businessID + `}}`)
 
 	ev, err := ComposeInboxMessage(store, "sender", model.SendRequest{
-		App:    InboxAppID,
-		Target: inst.ID,
-		Data:   data,
+		Format:  "amg.message.v1",
+		Target:  inst.ID,
+		Content: "Preserve Business Payload",
+		Data:    data,
 	})
 	if err != nil {
 		t.Fatalf("ComposeInboxMessage: %v", err)
@@ -664,15 +671,19 @@ func TestComposeInboxMessagePreservesBusinessPayload(t *testing.T) {
 		t.Errorf("business identifier lost precision: %s", string(ev.Data))
 	}
 
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(ev.Data, &raw); err != nil {
-		t.Fatalf("composed data is not an object: %v", err)
+	var env InboxMessageEnvelope
+	if err := json.Unmarshal(ev.Data, &env); err != nil {
+		t.Fatalf("composed data is not valid envelope: %v", err)
 	}
-	if string(raw["inbox_id"]) != `"`+inst.ID+`"` {
-		t.Errorf("expected injected inbox_id %q, got %s", inst.ID, string(raw["inbox_id"]))
+	if env.InboxID != inst.ID {
+		t.Errorf("expected injected inbox_id %q, got %s", inst.ID, env.InboxID)
 	}
-	if string(raw["order_id"]) != businessID {
-		t.Errorf("expected order_id %s, got %s", businessID, string(raw["order_id"]))
+	var msgData map[string]json.RawMessage
+	if err := json.Unmarshal(env.Message.Data, &msgData); err != nil {
+		t.Fatalf("message data is not object: %v", err)
+	}
+	if string(msgData["order_id"]) != businessID {
+		t.Errorf("expected order_id %s, got %s", businessID, string(msgData["order_id"]))
 	}
 }
 

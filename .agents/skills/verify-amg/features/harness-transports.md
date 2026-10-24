@@ -9,7 +9,7 @@ A new-session subscription must create a real session in its registered Runtime,
 - `snapshot` freezes runtime/harness/workspace/instruction at creation; later defaults or plugin changes must not rewrite the execution target.
 - `receipt` requires the created session's actual amg_open and report read plus proof that the user can view and interact with the same session in its Runtime. The initial-input proof reads the session's own surfaces: the native transcript captured through the entry the Runtime returned (its `agent read` equivalent), plus any evidence log the provider itself wrote. No synthetic marker is required, and a run with neither real surface fails.
 - `launch-failure` records Runtime or Harness creation failure while retaining the event, without a gateway-local runner fallback.
-- `transport` exposes equivalent CLI, HTTP, stdio MCP and Streamable HTTP tools.
+- `transport` exposes equivalent CLI, HTTP, stdio MCP and Streamable HTTP tools; operation identity is carried via `Idempotency-Key` HTTP header, MCP `_meta["amg/operation-id"]`, and CLI `--operation-id`.
 - `onboarding` explains integration in 接入引导.
 - `native-lifecycle` covers Mac window hide/reopen, reload and gateway shutdown.
 - `runtime-registration` makes plugin-provided execution targets discoverable and keeps their heartbeat separate from session state.

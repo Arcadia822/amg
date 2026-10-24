@@ -38,7 +38,7 @@ Runtime 由插件声明，Core 仅通过 `model.RuntimeDirectory` 查询状态�
 
 ## 传输
 
-HTTP 基础 `/api/v1`，管理端 subscribers/agents/subscriptions/apps/plugins；只读 subscriber/{id}/apps/events/notifications/triggers 与 subscriber/{id}/rules（返回 `{subscriptions:[...]}`）。`POST /webhook`；`POST /api/v1/events`；Harness `POST /api/v1/sessions` 与 `POST /api/v1/sessions/{id}/end`。Agent `POST /api/v1/tools/{name}`，JSON 参数，`X-AMG-Session-ID` 必须标明会话；Agent 工具只能创建/发现/取消订阅（含 `new-session`，需稳定身份），不能写 Agent 级持久设定。SSE `/api/v1/stream` 为只读实时失效通知，客户端刷新真实数据。stdio MCP 与 Remote Streamable HTTP `/mcp` 共用同一工具 handler；MCP session token 与 Harness Session ID 分开，显式 AMG ID 推荐，不把 HTTP 请求当新工作会话。
+HTTP 基础 `/api/v1`，管理端 subscribers/agents/subscriptions/apps/plugins；只读 subscriber/{id}/apps/events/notifications/triggers 与 subscriber/{id}/rules（返回 `{subscriptions:[...]}`）。`POST /webhook`；`POST /api/v1/events`；Harness `POST /api/v1/sessions` 与 `POST /api/v1/sessions/{id}/end`。Agent `POST /api/v1/tools/{name}`，JSON 参数，`X-AMG-Session-ID` 必须标明会话；Agent 工具只能创建/发现/取消订阅（含 `new-session`，需稳定身份），不能写 Agent 级持久设定。SSE `/api/v1/stream` 为只读实时失效通知，客户端刷新真实数据。stdio MCP 与 Remote Streamable HTTP `/mcp` 共用同一工具 handler；MCP session token 与 Harness Session ID 分开，显式 AMG ID 推荐，不把 HTTP 请求当新工作会话。`/mcp` 传输层配置 15 分钟闲置超时回收失联会话，仅回收传输层连接与内存绑定，不影响 Core 会话生命周期，Agent 可随时重连。
 
 CLI `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <name> --session <id> --token-file <path> --json <object>`、`amg mcp --url --session --token-file`、`amg session register/end`、`amg agent set`、`amg subscription put/delete`、`amg plugin install/enable/disable/uninstall`。通用工具及 App 工具统一经 `/api/v1/tool-schemas` 暴露，包括 amg_runtimes 与 App 提供的 amg_inbox_create。凭据走标准认证上下文，不能塞入业务工具参数、事件或诊断。默认静默；amg_open 或 clear target=badges 标已读，清通知独立；无监听时错过的通知不补发。
 
@@ -92,7 +92,7 @@ CLI `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <
 - 新增内置 App `inbox`；实例文件放在插件 DataDir，由该 App 原子写入并限制为 0600。记录稳定 ID、展示名、创建事实、状态及可供人查看的 token；不向 Core 添加 Inbox 表或生命周期分支。
 - `amg_inbox_create` 仅接收展示名 `name`，直接返回 `{inbox: AppResource, token: string}`；公开资源包含实例 ID、名称、稳定投递信息与状态。名称允许重复，由稳定 ID 区分；创建不自动订阅、不需要管理审批或 token 交换。token 使用密码学随机数生成，不以 owner、Session、harness 或 workspace 派生。
 - `amg_catalog` 的 App 对象增加公开 `resources` 元数据：实例 ID、名称、状态、投递目标。发现不依赖已订阅或预先知道 ID；公开资源及普通订阅查询均不含 token。工具定义增加 App 提供的工具集合，HTTP、CLI、MCP 和 OMP 复用统一的定义与调用分派，禁止插件覆盖已有工具名。
-- `amg_send` 增加通用 App 目标能力：指定 `app`、`target` 和内容，由 App 构造并校验事件；现有 Agent 消息发送语义保留。Inbox 只提供创建专用工具，不增加专用接收或发送工具。独立程序通过现有事件发布接口投递，无需登记一个活跃的发送模型会话。
+- `amg_send` 增加通用 App 目标能力：指定 `app`、`target` 和内容，由 App 构造并校验事件；现有 Agent 消息发送语义保留。Inbox 只提供创建专用工具，不增加专用接收或发送工具。独立程序通过现有事件发布接口投递，无需登记一个活跃的发送模型会话。（注：FAC-12 已将 `amg_send` 正式收敛为 `format`, `target`, `title`, `content`, `data` 五参数，supersedes 历史入参 `app`/`channel`/`dedup_key`/`mentions`；`target` 直接解析为 `inbox.<id>`、`channel:<name>` 或会话 ID，无需客户端显式传 `app`）。
 - Inbox 的稳定投递目标解析为 App 与实例对应的 channel；App 校验 channel 与 `data.inbox_id` 一致。沿用当前 App 声明的事件类型 `inbox.message`，消息内容可包含结构化业务载荷；业务完成状态由发送方明确表达，读取或清除 AMG 红点不能代替业务完成。
 - 重试使用原有 `dedup_key`，在 Inbox 实例范围内去重；现有未接线实现的重复 `message_id` 机制收敛到此字段。相同键返回原事件，不删除旧事件、不为同一次发布生成多条消息。发送地址和已保存消息均不依赖接收 Session。
 - 管理界面可关闭实例。关闭后拒绝新投递和新订阅，已保存消息仍可由合法 token 按保留期读取；关闭不清空历史。本轮不提供永久删除实例的接口。实例的名称、地址、关闭状态与权限均由 Inbox App 维护。

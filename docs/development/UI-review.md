@@ -324,7 +324,7 @@ AMG 界面采用温暖、克制的工程生产力风格（Warm Utility Canvas）
    - 方式 A：Harness 实例加载 OMP 扩展（`AMG_URL=http://127.0.0.1:17890 omp --extension /ABS/amg/extensions/omp/index.ts`），支持自动登记与会话内消息注入。
    - 方式 B：单个会话 MCP 接入（标准 JSON 配置），Agent 主动调用工具。
    - 订阅说明：通过 `amg_subscribe`（`mode: in-session`）创建，随会话结束失效，默认静默红点，`enable-notify: true` 开启通知。
-4. **无插件时等待通知与跨会话通讯**：无 Monitor 能力的 Harness 可通过 `amg tool amg_wait --session <ID> --json '{"timeout_ms":300000}'` 阻塞等待（`timeout_ms` 取值 1–300000，默认 30000），通过 `amg tool amg_send --session <ID> --json '{"target":"<目标会话ID>","content":"…"}'` 进行会话间消息互通。
+4. **无插件时等待通知与跨会话通讯**：无 Monitor 能力的 Harness 可通过 `amg tool amg_wait --session <ID> --json '{"timeout_ms":300000}'` 阻塞等待（`timeout_ms` 取值 1–300000，默认 30000），通过 `amg tool amg_send --session <ID> --json '{"format":"amg.message.v1","target":"<目标会话ID>","content":"…"}'` 进行会话间消息互通。
 5. **底层 Agent 工具字典**：收录标准工具（`amg_apps`, `amg_runtimes`, `amg_app`, `amg_open`, `amg_notifications`, `amg_clear`, `amg_wait`, `amg_subscribe`, `amg_subscriptions`, `amg_unsubscribe`, `amg_send`）的功能与参数契约，并标注规则发现用 `amg_catalog` / `amg_validate`。
 
 ---
@@ -522,7 +522,7 @@ Agent 设定是 AMG 创建 `new-session` 订阅时的默认执行参数来源（
      - 发现：`amg tool amg_catalog --session SESSION --json '{"app_id":"github"}'`
      - 校验：`amg tool amg_validate --session ID --json '{"app_id":"github","conditions":[{"path":"data.check_run.conclusion","op":"eq","value":"failure"}]}'`
      - 订阅：`amg tool amg_subscribe --session 4f2a --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"Arcadia822/amg"}],"enable-notify":true}'`
-     - 等待与发送：`amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'`（上限 `300000`）、唤醒后 `amg tool amg_notifications --session 4f2a --json '{}'`、`amg tool amg_send --session 4f2a --json '{"target":"session_b","content":"..."}'`
+     - 等待与发送：`amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'`（上限 `300000`）、唤醒后 `amg tool amg_notifications --session 4f2a --json '{}'`、`amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session_b","content":"..."}'`
    - 订阅通过 `examples/amg.json`（`subscriptions[]`）或 `amg subscription put <ID> --json <object>` 维护。
 6. **来源字段空态语义**：`App.Schema` 为权威来源；若某应用未声明可过滤字段，界面显示“该应用未声明可过滤字段，无可用于 eq/in 的过滤条件”，**不得**以 `data.*` 假装可匹配。
 7. **插件路径与安装**：`POST /api/v1/plugins`（body `{ path }`）与 `amg plugin install <PATH>` 等价，`path` 为插件清单路径（绝对路径或相对配置文件目录）；也可写入 `examples/amg.json` 的 `plugins` 数组随 `amg serve --config` 装载。界面占位不写具体不存在的示例路径。

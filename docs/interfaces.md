@@ -78,7 +78,7 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 | `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（默认 `in-session`，或 `new-session`）、`filters`、`enable-notify`；`new-session-setup` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
-| `amg_send` | 发送消息 | 默认发 Agent 直达或频道消息；指定 `app`、`target` 和内容时由 App 构造事件 | 写入事件，由普通订阅决定接收 |
+| `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为直达会话、频道广播或 Inbox 资源 | 写入事件，由普通订阅决定接收 |
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
@@ -113,7 +113,7 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 | 类型 | 应用 | 说明 |
 | --- | --- | --- |
-| 内置 | Agent 消息 | 直达消息发给指定会话；频道无需创建，订阅即可收到，发送方是会话自述的身份 |
+| 内置 | Agent 消息 | 直达消息发给指定会话；频道无需创建，订阅即可收到，发送方由网关根据连接绑定的已注册会话自动填充且不可篡改 |
 | 内置 | Webhook | 通用入口收到的、没有被任何插件识别的请求 |
 | 内置 | Inbox | App 维护命名资源、稳定地址、关闭状态与 token；接收仍为普通 `in-session` 订阅 |
 | 三方 | GitHub、Linear 等插件 | 定义解析规则、可订阅字段、通知模板与合并键 |
@@ -133,7 +133,7 @@ Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者�
 - Inbox 的注册、生命周期和实例权限由 Inbox 应用维护。地址和已保存消息独立于接收 Session。协调者开新 Session 后，携带从外部取得的同一 Inbox token，通过 `amg_subscribe` 重新接收，无需重新创建 Inbox 或修改发送地址。
 - 新会话重新订阅不恢复旧会话的执行上下文，不迁移其他订阅，不清空历史、不自动标记已读或业务处理完成。保存期内遗漏的消息仍须能按游标补取；历史查询与详情读取同样不得绕过 Inbox 权限。
 
-创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token}`；名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session` 与 `data.inbox_id` 的 eq 条件，App 验证 token 后写入规范化 channel；调用方不能伪造内部授权范围。发送沿用 `amg_send` 的 App 目标或独立程序 `POST /api/v1/events`，重试用实例范围内的原有 `dedup_key`。
+创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token}`；名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session` 与 `data.inbox_id` 的 eq 条件，App 验证 token 后写入规范化 channel；调用方不能伪造内部授权范围。发送沿用 `amg_send`（`target` 直接指定 `inbox.<id>` 或裸资源 ID）或独立程序 `POST /api/v1/events`（使用 `amg.message.v1` 严格新协议），重试用实例范围内的原有 `dedup_key` 或内部操作 ID。
 
 HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。管理者凭私有目录内 0600 的 `management.key`，通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；Session、同源或收件 token 不能替代管理凭据。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
 
