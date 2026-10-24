@@ -169,7 +169,7 @@ func TestLocalCreatePersistsObservedNativeFactsAndReportsTheRealArgv(t *testing.
 
 	// This run's own files are private where they must be.
 	runDir := filepath.Join(home, RemoteDirectory, sessionName)
-	for _, name := range []string{"index.ts", "amg-session.yaml", "initial-input.md", "launch.sh"} {
+	for _, name := range []string{"omp/index.ts", "shared/hints.ts", "amg-session.yaml", "initial-input.md", "launch.sh"} {
 		if _, err := os.Stat(filepath.Join(runDir, name)); err != nil {
 			t.Errorf("expected the deployed %s: %v", name, err)
 		}
@@ -218,7 +218,7 @@ func TestLocalCreatePersistsObservedNativeFactsAndReportsTheRealArgv(t *testing.
 		"export AMG_HARNESS=omp",
 		"export AMG_WORKSPACE=" + req.Workspace,
 		"export HTTPS_PROXY=http://proxy.example:3128",
-		"exec /fake/omp -e " + filepath.Join(runDir, "index.ts"),
+		"exec /fake/omp -e " + filepath.Join(runDir, "omp", "index.ts"),
 		"--config " + filepath.Join(runDir, "amg-session.yaml"),
 		"@" + filepath.Join(runDir, "initial-input.md"),
 	} {
@@ -956,7 +956,7 @@ func TestLaunchScriptExportsThisRunsEnvironmentAndExecsTheHarness(t *testing.T) 
 		[][2]string{{"AMG_URL", "http://gw"}, {"NO_PROXY", "localhost,127.0.0.1"}},
 		"/fake/omp",
 		[]string{"--model", "fast"},
-		"/run/index.ts",
+		"/run/omp/index.ts",
 		"/run/amg-session.yaml",
 		"/run/initial-input.md",
 	))
@@ -968,7 +968,7 @@ func TestLaunchScriptExportsThisRunsEnvironmentAndExecsTheHarness(t *testing.T) 
 		"export AMG_URL=http://gw\n",
 		// A comma is not safe unquoted, so it must be carried as data.
 		"export NO_PROXY='localhost,127.0.0.1'\n",
-		"exec /fake/omp -e /run/index.ts --model fast --config /run/amg-session.yaml @/run/initial-input.md\n",
+		"exec /fake/omp -e /run/omp/index.ts --model fast --config /run/amg-session.yaml @/run/initial-input.md\n",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("launch script is missing %q:\n%s", want, script)
@@ -1105,4 +1105,214 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestLoadExtensionContentFailsClosed(t *testing.T) {
+	// An explicit path that cannot be read must fail instead of silently falling
+	// back to anything else.
+	t.Setenv("AMG_OMP_EXTENSION_PATH", filepath.Join(t.TempDir(), "missing-extension.ts"))
+	if _, err := loadExtensionContent(); err == nil {
+		t.Errorf("an unreadable AMG_OMP_EXTENSION_PATH must fail, not fall back")
+	}
+
+	// An explicit path whose shared hints dependency is missing must fail explicitly
+	// without falling back to the repository shipped shared hints.
+	missingSharedDir := t.TempDir()
+	ompOnlyDir := filepath.Join(missingSharedDir, "extensions", "omp")
+	if err := os.MkdirAll(ompOnlyDir, 0755); err != nil {
+		t.Fatalf("failed to create ompOnlyDir: %v", err)
+	}
+	explicitMissingShared := filepath.Join(ompOnlyDir, "index.ts")
+	if err := os.WriteFile(explicitMissingShared, []byte("export default async function () {}\n"), 0644); err != nil {
+		t.Fatalf("failed to write explicit extension: %v", err)
+	}
+	t.Setenv("AMG_OMP_EXTENSION_PATH", explicitMissingShared)
+	if _, err := loadExtensionContent(); err == nil {
+		t.Errorf("an explicit AMG_OMP_EXTENSION_PATH missing shared hints must fail, not fall back to repository version")
+	}
+
+	// An explicit path with an empty shared hints file must also fail.
+	sharedOnlyDir := filepath.Join(missingSharedDir, "extensions", "shared")
+	if err := os.MkdirAll(sharedOnlyDir, 0755); err != nil {
+		t.Fatalf("failed to create sharedOnlyDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedOnlyDir, "hints.ts"), []byte(""), 0644); err != nil {
+		t.Fatalf("failed to write empty hints: %v", err)
+	}
+	if _, err := loadExtensionContent(); err == nil {
+		t.Errorf("an explicit AMG_OMP_EXTENSION_PATH with empty shared hints must fail")
+	}
+	// Default shipped resolution succeeds when repository extension and shared dependency exist.
+	t.Setenv("AMG_OMP_EXTENSION_PATH", "")
+	shipped, err := loadExtensionContent()
+	if err != nil {
+		t.Fatalf("shipped extension bundle must be readable: %v", err)
+	}
+	if len(shipped.IndexContent) == 0 || len(shipped.SharedContent) == 0 {
+		t.Fatalf("shipped extension bundle must contain non-empty index and shared content")
+	}
+
+	// A configured path with relative shared dependency is used verbatim.
+	tempDir := t.TempDir()
+	ompDir := filepath.Join(tempDir, "extensions", "omp")
+	sharedDir := filepath.Join(tempDir, "extensions", "shared")
+	if err := os.MkdirAll(ompDir, 0755); err != nil {
+		t.Fatalf("failed to create ompDir: %v", err)
+	}
+	if err := os.MkdirAll(sharedDir, 0755); err != nil {
+		t.Fatalf("failed to create sharedDir: %v", err)
+	}
+	explicit := filepath.Join(ompDir, "index.ts")
+	sharedExplicit := filepath.Join(sharedDir, "hints.ts")
+	const body = "export default async function () {}\n"
+	const sharedBody = "export const TEST_HINT = 1;\n"
+	if err := os.WriteFile(explicit, []byte(body), 0644); err != nil {
+		t.Fatalf("failed to write fixture extension: %v", err)
+	}
+	if err := os.WriteFile(sharedExplicit, []byte(sharedBody), 0644); err != nil {
+		t.Fatalf("failed to write fixture shared hints: %v", err)
+	}
+	t.Setenv("AMG_OMP_EXTENSION_PATH", explicit)
+	data, err := loadExtensionContent()
+	if err != nil {
+		t.Fatalf("explicit extension should be read: %v", err)
+	}
+	if string(data.IndexContent) != body {
+		t.Errorf("explicit index content was not used verbatim: got %q, want %q", string(data.IndexContent), body)
+	}
+	if string(data.SharedContent) != sharedBody {
+		t.Errorf("explicit shared content was not used verbatim: got %q, want %q", string(data.SharedContent), sharedBody)
+	}
+}
+
+func TestDeployExtensionPlacesFilesAtRelativePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	client := NewTernClient()
+	target := TargetConfig{ID: RuntimeIDLocal}
+	const sessionName = "test-session-deploy"
+	const indexData = "export default function() {}\n"
+	const sharedData = "export interface Badge {}\n"
+
+	indexPath, err := client.DeployExtension(context.Background(), target, sessionName, []byte(indexData), []byte(sharedData))
+	if err != nil {
+		t.Fatalf("DeployExtension failed: %v", err)
+	}
+
+	expectedIndex := filepath.Join(home, ".amg/extensions/tern_runtime", sessionName, "omp", "index.ts")
+	if indexPath != expectedIndex {
+		t.Errorf("expected index path %q, got %q", expectedIndex, indexPath)
+	}
+
+	readIndex, err := os.ReadFile(expectedIndex)
+	if err != nil {
+		t.Fatalf("failed to read deployed index: %v", err)
+	}
+	if string(readIndex) != indexData {
+		t.Errorf("deployed index content mismatch: got %q, want %q", string(readIndex), indexData)
+	}
+
+	expectedShared := filepath.Join(home, ".amg/extensions/tern_runtime", sessionName, "shared", "hints.ts")
+	readShared, err := os.ReadFile(expectedShared)
+	if err != nil {
+		t.Fatalf("failed to read deployed shared hints: %v", err)
+	}
+	if string(readShared) != sharedData {
+		t.Errorf("deployed shared content mismatch: got %q, want %q", string(readShared), sharedData)
+	}
+}
+
+func TestDeployExtensionSessionIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	client := NewTernClient()
+	target := TargetConfig{ID: RuntimeIDLocal}
+	const sessionOne = "test-session-1"
+	const sessionTwo = "test-session-2"
+
+	const indexDataOne = "export default function sessionOne() {}\n"
+	const sharedDataOne = "export const VERSION = 'session-1';\n"
+	const indexDataTwo = "export default function sessionTwo() {}\n"
+	const sharedDataTwo = "export const VERSION = 'session-2';\n"
+
+	indexOne, err := client.DeployExtension(context.Background(), target, sessionOne, []byte(indexDataOne), []byte(sharedDataOne))
+	if err != nil {
+		t.Fatalf("DeployExtension sessionOne failed: %v", err)
+	}
+
+	indexTwo, err := client.DeployExtension(context.Background(), target, sessionTwo, []byte(indexDataTwo), []byte(sharedDataTwo))
+	if err != nil {
+		t.Fatalf("DeployExtension sessionTwo failed: %v", err)
+	}
+
+	if indexOne == indexTwo {
+		t.Fatalf("expected different extension paths for distinct sessions, got %q", indexOne)
+	}
+
+	expectedSharedOne := filepath.Join(home, ".amg/extensions/tern_runtime", sessionOne, "shared", "hints.ts")
+	expectedSharedTwo := filepath.Join(home, ".amg/extensions/tern_runtime", sessionTwo, "shared", "hints.ts")
+
+	readSharedOne, err := os.ReadFile(expectedSharedOne)
+	if err != nil {
+		t.Fatalf("failed to read sessionOne shared hints: %v", err)
+	}
+	if string(readSharedOne) != sharedDataOne {
+		t.Errorf("sessionOne shared hints mismatch: got %q, want %q", string(readSharedOne), sharedDataOne)
+	}
+
+	readSharedTwo, err := os.ReadFile(expectedSharedTwo)
+	if err != nil {
+		t.Fatalf("failed to read sessionTwo shared hints: %v", err)
+	}
+	if string(readSharedTwo) != sharedDataTwo {
+		t.Errorf("sessionTwo shared hints mismatch: got %q, want %q", string(readSharedTwo), sharedDataTwo)
+	}
+
+	legacyShared := filepath.Join(home, ".amg/extensions/tern_runtime", "shared", "hints.ts")
+	if _, err := os.Stat(legacyShared); err == nil {
+		t.Errorf("legacy shared path %q must not exist; dependencies must be per-session", legacyShared)
+	}
+}
+
+func TestDeployOwnedFileDisallowsEscape(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	client := NewTernClient()
+	target := TargetConfig{ID: RuntimeIDLocal}
+	const sessionName = "test-session-escape"
+
+	for _, bad := range []string{
+		"../shared/hints.ts",
+		"../../escape.txt",
+		"/etc/passwd",
+		"omp/../../escape.txt",
+		"..",
+		".",
+	} {
+		_, err := client.deployOwnedFile(context.Background(), target, sessionName, bad, 0o644, []byte("danger"))
+		if err == nil {
+			t.Errorf("deployOwnedFile should reject escaping path %q, but succeeded", bad)
+		}
+	}
+}
+
+func TestDeployExtensionRejectsEmptyContent(t *testing.T) {
+	client := NewTernClient()
+	target := TargetConfig{ID: RuntimeIDLocal}
+
+	if _, err := client.DeployExtension(context.Background(), target, "s1", nil, []byte("hints")); err == nil {
+		t.Errorf("expected error when extensionContent is nil")
+	}
+	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte(""), []byte("hints")); err == nil {
+		t.Errorf("expected error when extensionContent is empty string")
+	}
+	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte("index"), nil); err == nil {
+		t.Errorf("expected error when sharedContent is nil")
+	}
+	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte("index"), []byte("")); err == nil {
+		t.Errorf("expected error when sharedContent is empty string")
+	}
 }

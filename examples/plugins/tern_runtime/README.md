@@ -214,10 +214,10 @@ Creation, per target (exactly one argv; remote targets run the same command line
   `@<initial-input.md>`, this run's instruction. The file argument is last and carries no
   separator of its own: the Harness reads its file arguments itself, and a `--` in that tail
   would push it through as literal message text.
-- Four files live in this run's owned directory on the target,
-  `<home>/.amg/extensions/tern_runtime/<session name>/`: `index.ts` (the deployed extension),
-  `amg-session.yaml` (the overlay), `initial-input.md` (`0600`, the instruction) and
-  `launch.sh` (`0600`, this run's environment and launch command).
+- Files live in this run's owned directory on the target,
+  `<home>/.amg/extensions/tern_runtime/<session name>/`: `omp/index.ts` (the deployed extension),
+  `shared/hints.ts` (the shared hints dependency), `amg-session.yaml` (the overlay),
+  `initial-input.md` (`0600`, the instruction) and `launch.sh` (`0600`, this run's environment and launch command).
 
 Read-only verification (no target argument: `inspect` takes none, and its tree is filtered
 by the native ids it reports):

@@ -80,9 +80,11 @@ from its registration, so the field is dropped from the schema exactly like harn
 binding is enforced server-side rather than by hiding fields.
 
 Tool calls proxy to `POST /api/v1/tools/{name}` with header `X-AMG-Session-ID` and the bearer above.
-The harness tool ABI is `execute(toolCallId, params, signal, onUpdate, ctx)` — the **second**
-argument carries the arguments object; the first is the call id and is never forwarded upstream.
-
+The harness tool ABI is `execute(toolCallId, params, signal, onUpdate, ctx)`: `toolCallId` is forwarded
+upstream as the `Idempotency-Key` HTTP header for stable retry deduplication within the invoking session,
+while tool arguments remain strictly in `params` without polluting business data with transport keys.
+Tool output text is delivered directly from the gateway's verbatim HTTP response (`res.text()`), ensuring
+numbers larger than 2^53 are never truncated or rounded by JavaScript JSON numeric parsing.
 ## Notification path
 
 The extension's background long-poll (`amg_wait`, 30 s) is the session's only notification path. It
@@ -105,6 +107,38 @@ reconnect or an ordinary list/detail query never re-steers an already-delivered 
   failure and the receipt-less unknown outcome are each logged truthfully as a one-line event-ID
   diagnostic (never token or message content), and neither is ever resent automatically: there is
   no reliable retry queue, cursor, ack or lease behind this path.
+
+## Unread hints and context hook
+
+A private, non-intrusive attention mechanism alerts the agent to pending unread items during normal
+conversation turns without triggering unsolicited turns or modifying persistent session history.
+
+- **Background query and freshness**: A background loop queries `amg_apps` every 60 seconds
+  (`CHECK_INTERVAL_MS = 60_000`). Cached unread snapshots expire after 120 seconds
+  (`SNAPSHOT_FRESHNESS_MS = 120_000`); missing or expired snapshots produce no hint.
+- **Display throttle**: Hints are throttled to at most once every 10 minutes
+  (`DISPLAY_THROTTLE_MS = 600_000`), formatted as:
+  `AMG 截至 HH:MM 有 N 条未读，可用 amg_apps 查看。可自行决定何时查看。`
+- **Normal turn temporary injection**: The `context` hook inspects the in-memory snapshot synchronously
+  before provider requests, introducing zero network latency. If eligible, it appends a normal user
+  message to the copy of `messages` sent to the model. The hint is temporary: it is never written to
+  the persistent session history, never triggers a turn, and never uses `followUp`, `steer`, or `sendMessage`.
+- **Independent generation guards**: Cached snapshots are protected by both `sessionGeneration` and an
+  independent `badgeGeneration`. An asynchronous badge response must match the active `sessionId`,
+  `sessionGeneration`, and `badgeGeneration` to be accepted; stale responses are dropped.
+- **Immediate invalidation on open or clear**: When `amg_open` or `amg_clear` (with `target: "badges"`) succeeds,
+  the extension immediately clears the snapshot, increments `badgeGeneration`, and triggers an active out-of-band
+  refresh (clearing notifications does not refresh badges). If the session switched while the tool was executing,
+  the new session's snapshot is left untouched. Stale in-flight responses from earlier queries are discarded.
+- **Network failures**: Any network or HTTP error during badge checking immediately clears the snapshot
+  and increments `badgeGeneration`, ensuring disconnected states never display pre-disconnect counts.
+  Only one in-flight badge query is permitted at a time; new queries supersede in-flight ones.
+- **Session switch and shutdown**: Switching sessions advances both `sessionGeneration` and
+  `badgeGeneration`, aborts in-flight checks, and clears both the snapshot and display throttle. Shutdown
+  stops all loops and aborts pending queries immediately.
+- **Local capabilities reporting**: On successful session registration, the extension inspects its verified
+  bindings and logs a truthful local capabilities report (`query`, `hint`, `notification`). Failed registration
+  does not start badge checking or polling and does not report active capabilities.
 
 ## Failure handling
 

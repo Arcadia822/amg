@@ -735,9 +735,21 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 	herdrPath := writeScript(t, dir, "herdr", script)
 
 	home := t.TempDir()
-	extensionSource := filepath.Join(t.TempDir(), "index.ts")
+	extFixtureDir := t.TempDir()
+	ompFixtureDir := filepath.Join(extFixtureDir, "extensions", "omp")
+	sharedFixtureDir := filepath.Join(extFixtureDir, "extensions", "shared")
+	if err := os.MkdirAll(ompFixtureDir, 0755); err != nil {
+		t.Fatalf("create omp fixture dir: %v", err)
+	}
+	if err := os.MkdirAll(sharedFixtureDir, 0755); err != nil {
+		t.Fatalf("create shared fixture dir: %v", err)
+	}
+	extensionSource := filepath.Join(ompFixtureDir, "index.ts")
 	if err := os.WriteFile(extensionSource, []byte("export default {};\n"), 0o644); err != nil {
 		t.Fatalf("write the extension fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "hints.ts"), []byte("export const TEST = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write the shared hints fixture: %v", err)
 	}
 
 	const sessionName = "amg-create-isolation"
@@ -861,8 +873,11 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 	if string(overlay) != "autoResume: false\n" {
 		t.Errorf("overlay content = %q, want %q", string(overlay), "autoResume: false\n")
 	}
-	if _, err := os.Stat(filepath.Join(ownedDir, "index.ts")); err != nil {
+	if _, err := os.Stat(filepath.Join(ownedDir, "omp", "index.ts")); err != nil {
 		t.Errorf("the deployed extension is not beside the overlay: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ownedDir, "shared", "hints.ts")); err != nil {
+		t.Errorf("the deployed shared hints is not beside the overlay: %v", err)
 	}
 
 	// The native start must carry the flags it needs and then this run's input file
@@ -915,7 +930,7 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 		}
 		return ""
 	}
-	if got := after("-e"); got != filepath.Join(ownedDir, "index.ts") {
+	if got := after("-e"); got != filepath.Join(ownedDir, "omp", "index.ts") {
 		t.Errorf("the start does not load this run's deployed extension: %q", got)
 	}
 	if got := after("--config"); got != overlayPath {

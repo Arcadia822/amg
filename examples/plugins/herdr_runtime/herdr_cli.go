@@ -340,10 +340,21 @@ func (c *HerdrClient) ensureDir(ctx context.Context, target TargetConfig, dir st
 	return nil
 }
 
-// DeployExtension writes the real OMP extension into an owned, session-scoped
-// directory on the target and returns the actual absolute path used.
-func (c *HerdrClient) DeployExtension(ctx context.Context, target TargetConfig, sessionName string, extensionContent []byte) (string, error) {
-	return c.deployOwnedFile(ctx, target, sessionName, "index.ts", 0o644, extensionContent)
+// DeployExtension writes the real OMP extension into this run's owned,
+// session-scoped bundle directory on the target, deploys the shared hints
+// dependency into shared/hints.ts, and returns the absolute path of the
+// extension entrypoint (omp/index.ts).
+func (c *HerdrClient) DeployExtension(ctx context.Context, target TargetConfig, sessionName string, extensionContent, sharedContent []byte) (string, error) {
+	if len(extensionContent) == 0 {
+		return "", errors.New("extension content is empty")
+	}
+	if len(sharedContent) == 0 {
+		return "", errors.New("shared hints content is empty")
+	}
+	if _, err := c.deployOwnedFile(ctx, target, sessionName, "shared/hints.ts", 0o644, sharedContent); err != nil {
+		return "", fmt.Errorf("failed to deploy shared hints: %w", err)
+	}
+	return c.deployOwnedFile(ctx, target, sessionName, "omp/index.ts", 0o644, extensionContent)
 }
 
 // DeployConfigOverlay writes this run's private configuration overlay beside the
@@ -372,6 +383,14 @@ func (c *HerdrClient) DeployInitialInput(ctx context.Context, target TargetConfi
 // remote targets resolve the same shape:
 // <home>/.amg/extensions/herdr_runtime/<session>/<name>.
 func (c *HerdrClient) deployOwnedFile(ctx context.Context, target TargetConfig, sessionName, name string, mode os.FileMode, content []byte) (string, error) {
+	if strings.Contains(name, "..") {
+		return "", fmt.Errorf("deployOwnedFile path %q must not contain '..'", name)
+	}
+	clean := path.Clean(name)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || path.IsAbs(clean) {
+		return "", fmt.Errorf("deployOwnedFile path %q is invalid or escapes session directory", name)
+	}
+
 	home := os.Getenv("HOME")
 	if target.SSHHost != "" {
 		resolvedHome, err := c.remoteHomeDir(ctx, target)
@@ -389,9 +408,11 @@ func (c *HerdrClient) deployOwnedFile(ctx context.Context, target TargetConfig, 
 		base = ".amg/extensions/herdr_runtime"
 	}
 	dir := path.Join(home, base, sessionName)
-	file := path.Join(dir, name)
-
-	if err := c.ensureDir(ctx, target, dir); err != nil {
+	file := path.Join(dir, clean)
+	if !strings.HasPrefix(file, dir+"/") {
+		return "", fmt.Errorf("deployOwnedFile path %q escapes session directory %q", name, dir)
+	}
+	if err := c.ensureDir(ctx, target, path.Dir(file)); err != nil {
 		return "", err
 	}
 

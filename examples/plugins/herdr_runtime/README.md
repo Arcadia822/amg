@@ -115,7 +115,8 @@ the shipped repository path resolved relative to the plugin directory
 (`../../../extensions/omp/index.ts`). There is no embedded or partial fallback and no
 search of unrelated working directories: an unreadable extension is an explicit
 creation failure. On a remote target the extension is written to an owned,
-session-scoped directory (`<remote home>/.amg/extensions/herdr_runtime/<session>/index.ts`)
+session-scoped directory (`<remote home>/.amg/extensions/herdr_runtime/<session>/omp/index.ts`)
+with its dependency at `<session>/shared/hints.ts`,
 using its resolved absolute path, which is then passed to the agent. No user extension
 file is ever overwritten.
 

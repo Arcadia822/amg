@@ -285,7 +285,7 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 
 	// Load the real OMP extension. There is no partial fallback: a missing
 	// extension is an explicit failure, not a silently degraded session.
-	extensionContent, err := loadExtensionContent()
+	extensionBundle, err := loadExtensionContent()
 	if err != nil {
 		msg := fmt.Sprintf("omp extension unavailable: %v", err)
 		_ = p.journal.RecordRejection(req.RequestID, msg)
@@ -302,7 +302,7 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// them is the session: a failure here is therefore a rejection, and a session
 	// that already carries this request's name belongs to somebody else and is
 	// never adopted.
-	extensionPath, err := p.client.DeployExtension(ctx, target, sessionName, extensionContent)
+	extensionPath, err := p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
 	if err != nil {
 		return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
 	}
@@ -857,37 +857,50 @@ func composeOperatorMessage(req RuntimeCreateRequest) string {
 	return strings.TrimSpace(b.String())
 }
 
-// loadExtensionContent loads the real shipped OMP extension. There is no
-// embedded or partial fallback: either the explicitly configured path or the
-// repository-relative shipped extension is used, or the creation fails.
-//
-// The plugin process runs with its own directory as the working directory
-// (internal/plugin sets cmd.Dir to the manifest directory), so
-// examples/plugins/tern_runtime resolves ../../../extensions/omp/index.ts.
-func loadExtensionContent() ([]byte, error) {
-	const shippedExtensionPath = "../../../extensions/omp/index.ts"
+// ExtensionBundle holds the shipped extension and its shared dependencies.
+type ExtensionBundle struct {
+	IndexContent  []byte
+	SharedContent []byte
+}
 
+// loadExtensionContent loads the real shipped OMP extension and its shared dependencies.
+// There is no embedded or partial fallback: either the explicitly configured path or the
+// repository-relative shipped extension and shared dependency are used, or the creation fails.
+func loadExtensionContent() (ExtensionBundle, error) {
+	const (
+		shippedExtensionPath = "../../../extensions/omp/index.ts"
+		shippedSharedPath    = "../../../extensions/shared/hints.ts"
+	)
+
+	var indexPath, sharedPath string
 	if explicit := strings.TrimSpace(os.Getenv("AMG_OMP_EXTENSION_PATH")); explicit != "" {
-		data, err := os.ReadFile(explicit)
-		if err != nil {
-			return nil, fmt.Errorf("AMG_OMP_EXTENSION_PATH %q could not be read: %w", explicit, err)
-		}
-		if len(data) == 0 {
-			return nil, fmt.Errorf("AMG_OMP_EXTENSION_PATH %q is empty", explicit)
-		}
-		return data, nil
+		indexPath = explicit
+		sharedPath = filepath.Join(filepath.Dir(explicit), "../shared/hints.ts")
+	} else {
+		indexPath = shippedExtensionPath
+		sharedPath = shippedSharedPath
 	}
 
-	abs, absErr := filepath.Abs(shippedExtensionPath)
-	if absErr != nil {
-		abs = shippedExtensionPath
-	}
-	data, err := os.ReadFile(shippedExtensionPath)
+	indexData, err := os.ReadFile(indexPath)
 	if err != nil {
-		return nil, fmt.Errorf("shipped OMP extension %s could not be read (%v); set AMG_OMP_EXTENSION_PATH", abs, err)
+		abs, _ := filepath.Abs(indexPath)
+		return ExtensionBundle{}, fmt.Errorf("OMP extension %s could not be read (%v); set AMG_OMP_EXTENSION_PATH", abs, err)
 	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("shipped OMP extension %s is empty", abs)
+	if len(indexData) == 0 {
+		return ExtensionBundle{}, fmt.Errorf("OMP extension %s is empty", indexPath)
 	}
-	return data, nil
+
+	sharedData, err := os.ReadFile(sharedPath)
+	if err != nil {
+		abs, _ := filepath.Abs(sharedPath)
+		return ExtensionBundle{}, fmt.Errorf("OMP extension shared dependency %s could not be read (%v); ensure extensions/shared/hints.ts exists", abs, err)
+	}
+	if len(sharedData) == 0 {
+		return ExtensionBundle{}, fmt.Errorf("OMP extension shared dependency %s is empty", sharedPath)
+	}
+
+	return ExtensionBundle{
+		IndexContent:  indexData,
+		SharedContent: sharedData,
+	}, nil
 }

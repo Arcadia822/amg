@@ -55,13 +55,27 @@
  *    replayed.
  *
  * Tool ABI: ExtensionAPI.registerTool takes ToolDefinition with a required `label` and
- * `execute(toolCallId, params, signal, onUpdate, ctx)`. The second argument is the tool
- * arguments object — never the tool call id.
+ * `execute(toolCallId, params, signal, onUpdate, ctx)`. `toolCallId` is forwarded as the
+ * HTTP `Idempotency-Key` header; tool arguments travel in `params` and are never polluted.
  */
 
 import { readFileSync } from "node:fs";
 import { Type } from "@sinclair/typebox";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import {
+	createInitialAttentionState,
+	selectUnreadHint,
+	canAttachUnreadContext,
+	attachUnreadContext,
+	parseAppsBadgeResult,
+	applyBadgeResult,
+	handleToolAttentionEffects,
+	invalidateAttentionBadges,
+	resetAttentionOnSessionChange,
+	buildLocalCapabilitiesReport,
+	CHECK_INTERVAL_MS,
+	BADGE_QUERY_TIMEOUT_MS,
+} from "../shared/hints.js";
 
 interface ToolSchemaItem {
 	name: string;
@@ -104,9 +118,21 @@ function notificationText(notif: AmgNotification): string {
 	return `[AMG] ${notif.app_id} notification. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
 }
 
-function delay(ms: number): Promise<void> {
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
-	setTimeout(resolve, ms);
+	if (signal?.aborted) {
+		resolve();
+		return promise;
+	}
+	const timer = setTimeout(resolve, ms);
+	signal?.addEventListener(
+		"abort",
+		() => {
+			clearTimeout(timer);
+			resolve();
+		},
+		{ once: true },
+	);
 	return promise;
 }
 
@@ -230,27 +256,29 @@ async function callAmgTool(
 	toolName: string,
 	params: Record<string, unknown>,
 	signal?: AbortSignal,
-): Promise<unknown> {
+	operationId?: string,
+): Promise<string> {
+	const headers: Record<string, string> = {
+		"Content-Type": "application/json",
+		"X-AMG-Session-ID": sessionId,
+		...authHeader(),
+	};
+	if (operationId) {
+		headers["Idempotency-Key"] = operationId;
+	}
+
 	const res = await fetch(`${gatewayUrl}/api/v1/tools/${toolName}`, {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			"X-AMG-Session-ID": sessionId,
-			...authHeader(),
-		},
+		headers,
 		body: JSON.stringify(params ?? {}),
 		signal,
 	});
 
 	if (!res.ok) {
-		const errText = await res.text().catch(() => "");
-		throw new AmgHttpError(res.status, toolName, errText);
+		const rawText = await res.text().catch(() => "");
+		throw new AmgHttpError(res.status, toolName, rawText);
 	}
 
-	const contentType = res.headers.get("content-type") || "";
-	if (contentType.includes("application/json")) {
-		return await res.json();
-	}
 	return await res.text();
 }
 
@@ -293,6 +321,116 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	// sendMessage returns void, so acceptance is not observable here.
 	const attemptedEventIDs = new Set<string>();
 
+	// Attention and unread hints state
+	const attentionState = createInitialAttentionState();
+	let currentBadgeAbort: AbortController | null = null;
+	let badgeCheckerGeneration = -1;
+	let badgeCheckerStopped = false;
+
+	const queryBadges = async (sessionId: string, gen: number): Promise<void> => {
+		if (
+			pollerStopped ||
+			badgeCheckerStopped ||
+			!sessionId ||
+			gen !== sessionGeneration ||
+			shutdownAbort.signal.aborted
+		) {
+			return;
+		}
+		if (currentBadgeAbort) {
+			currentBadgeAbort.abort("superseded");
+			currentBadgeAbort = null;
+		}
+		const badgeAbort = new AbortController();
+		currentBadgeAbort = badgeAbort;
+		const reqBadgeGen = attentionState.badgeGeneration;
+
+		try {
+			const timeoutSignal = AbortSignal.timeout(BADGE_QUERY_TIMEOUT_MS);
+			const combinedSignal = AbortSignal.any([
+				badgeAbort.signal,
+				shutdownAbort.signal,
+				timeoutSignal,
+			]);
+			const rawText = await callAmgTool(
+				gatewayUrl,
+				sessionId,
+				"amg_apps",
+				{},
+				combinedSignal,
+			);
+			if (currentBadgeAbort === badgeAbort) {
+				currentBadgeAbort = null;
+			}
+			const parsed = parseAppsBadgeResult(rawText);
+			applyBadgeResult(
+				attentionState,
+				{ sessionId, sessionGeneration: gen, badgeGeneration: reqBadgeGen },
+				{
+					activeSessionId,
+					sessionGeneration,
+					aborted: badgeAbort.signal.aborted || shutdownAbort.signal.aborted,
+				},
+				parsed,
+				Date.now(),
+			);
+		} catch (err) {
+			if (currentBadgeAbort === badgeAbort) {
+				currentBadgeAbort = null;
+			}
+			if (badgeAbort.signal.aborted || pollerStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
+				return;
+			}
+			if (
+				sessionId !== activeSessionId ||
+				gen !== sessionGeneration ||
+				reqBadgeGen !== attentionState.badgeGeneration
+			) {
+				return;
+			}
+			attentionState.snapshot = null;
+			attentionState.badgeGeneration++;
+			console.error(`[AMG] badge check failed, cleared snapshot: ${String(err)}`);
+		}
+	};
+
+	const startBadgeChecker = (sessionId: string, gen: number): void => {
+		if (pollerStopped || badgeCheckerStopped || !sessionId || gen !== sessionGeneration) {
+			return;
+		}
+		if (badgeCheckerGeneration === gen) {
+			return;
+		}
+		badgeCheckerGeneration = gen;
+		void (async () => {
+			while (
+				!pollerStopped &&
+				!badgeCheckerStopped &&
+				!shutdownAbort.signal.aborted &&
+				gen === sessionGeneration &&
+				sessionId === activeSessionId
+			) {
+				try {
+					await queryBadges(sessionId, gen);
+				} catch {
+				}
+				if (
+					pollerStopped ||
+					badgeCheckerStopped ||
+					shutdownAbort.signal.aborted ||
+					gen !== sessionGeneration ||
+					sessionId !== activeSessionId
+				) {
+					break;
+				}
+				try {
+					await delay(CHECK_INTERVAL_MS, shutdownAbort.signal);
+				} catch {
+					break;
+				}
+			}
+		})().catch(() => {});
+	};
 	const restartPoller = (): void => {
 		if (pollerStopped || !activeSessionId) {
 			return;
@@ -366,7 +504,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 					const pollAbort = new AbortController();
 					currentPollAbort = pollAbort;
 					try {
-						const result = await callAmgTool(
+						const rawText = await callAmgTool(
 							gatewayUrl,
 							sessionId,
 							"amg_wait",
@@ -378,8 +516,12 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 						if (gen !== sessionGeneration || sessionId !== activeSessionId) {
 							return;
 						}
-						if (isNotification(result)) {
-							injectNotification(result, sessionId, gen);
+						let parsed: unknown = null;
+						try {
+							parsed = JSON.parse(rawText);
+						} catch {}
+						if (isNotification(parsed)) {
+							injectNotification(parsed, sessionId, gen);
 						}
 					} catch (err) {
 						if (pollerStopped || gen !== sessionGeneration || shutdownAbort.signal.aborted) {
@@ -452,30 +594,20 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			});
 			if (!res.ok) {
 				const body = await res.text().catch(() => "");
-				// In-flight registration guard: if the process switched identity while this
-				// request was outstanding, the result belongs to a departed generation and
-				// must not start its listener or overwrite the newer identity's state; the
-				// session that is live now registers through its own lifecycle event.
 				if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
 					return;
 				}
 				console.error(`[AMG] Failed to register session: ${res.status} ${body}`);
-			} else {
-				const payload: unknown = await res.json().catch(() => null);
-				if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
-					return;
-				}
-				// Implementation contract: the gateway returns the resolved subscriber
-				// record, including its authoritative owner_id (derived from the trigger
-				// binding when present, caller-supplied owner, or harness+workspace).
-				// Capture it on successful registration so subsequent identity switches
-				// (/new, fork, resume) retain the same stable owner across the lifetime
-				// of this process without diverging to a re-derived fallback.
-				if (payload && typeof payload === "object" && "owner_id" in payload) {
-					const rawOwner = payload.owner_id;
-					if (typeof rawOwner === "string" && rawOwner.trim() !== "") {
-						resolvedOwnerId = rawOwner.trim();
-					}
+				return;
+			}
+			const payload: unknown = await res.json().catch(() => null);
+			if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
+				return;
+			}
+			if (payload && typeof payload === "object" && "owner_id" in payload) {
+				const rawOwner = payload.owner_id;
+				if (typeof rawOwner === "string" && rawOwner.trim() !== "") {
+					resolvedOwnerId = rawOwner.trim();
 				}
 			}
 		} catch (err) {
@@ -483,12 +615,15 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 				return;
 			}
 			console.error(`[AMG] Error during session registration: ${String(err)}`);
+			return;
 		}
 
-		// The poller is this session's notification path, including when a Runtime owns
-		// the session: no gateway-side injection carries AMG notifications into the
-		// conversation, so this poll is the one and only path and is never switched off.
 		startPoller(sessionId, gen);
+		startBadgeChecker(sessionId, gen);
+		const report = buildLocalCapabilitiesReport(true, true);
+		console.log(
+			`[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
+		);
 	};
 
 	// 1. Session Start Hook — first registration of the process's initial identity.
@@ -508,12 +643,18 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	// the send-time identity guard and the session_switch handler supersede it.
 	pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
 		sessionGeneration++;
+		resetAttentionOnSessionChange(attentionState);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const gen = sessionGeneration;
+		if (currentBadgeAbort) {
+			currentBadgeAbort.abort("session_before_switch");
+			currentBadgeAbort = null;
+		}
 		if (currentPollAbort) {
 			currentPollAbort.abort("session_before_switch");
 		}
 		startPoller(sessionId, gen);
+		startBadgeChecker(sessionId, gen);
 	});
 
 	// Identity switch, phase 2: the host completed the swap (reason "new", "fork"
@@ -525,6 +666,11 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	// already consumed, and the trigger association is never resent.
 	pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
 		sessionGeneration++;
+		resetAttentionOnSessionChange(attentionState);
+		if (currentBadgeAbort) {
+			currentBadgeAbort.abort("session_switch");
+			currentBadgeAbort = null;
+		}
 		await registerAndListen(ctx, false);
 	});
 
@@ -534,12 +680,18 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
 		liveCtx = ctx;
 		pollerStopped = true;
+		badgeCheckerStopped = true;
 		sessionGeneration++;
+		resetAttentionOnSessionChange(attentionState);
 		shutdownAbort.abort();
+		if (currentBadgeAbort) {
+			currentBadgeAbort.abort("shutdown");
+			currentBadgeAbort = null;
+		}
 		if (currentPollAbort) {
 			currentPollAbort.abort();
 		}
-		const sessionId = ctx.sessionManager.getSessionId();
+		const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
 		if (!sessionId) {
 			return;
 		}
@@ -553,6 +705,23 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			console.error(`[AMG] Error reporting session end: ${String(err)}`);
 		}
 	});
+	pi.on("context", async (event, ctx: ExtensionContext) => {
+		liveCtx = ctx;
+		if (ctx.sessionManager.getSessionId() !== activeSessionId) {
+			return;
+		}
+		if (!canAttachUnreadContext(event.messages)) {
+			return;
+		}
+		const hint = selectUnreadHint(attentionState, Date.now());
+		if (!hint) {
+			return;
+		}
+		return {
+			messages: attachUnreadContext(event.messages, hint),
+		};
+	});
+
 
 	// 3. Dynamic Tool Schemas Registration
 	// GET /api/v1/tool-schemas is the single source of tool definitions: the registered
@@ -586,8 +755,8 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			description: spec.description,
 			parameters: Type.Unsafe(spec.inputSchema),
 			// Tool ABI: (toolCallId, params, signal, onUpdate, ctx). `params` is the
-			// second argument; the first is the call id and must never be sent upstream.
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// tool arguments object. `toolCallId` travels upstream via Idempotency-Key header.
+			async execute(toolCallId, params, signal, _onUpdate, ctx) {
 				// Schema validation already ran; the SDK hands the validated argument
 				// object here as the second parameter, and it is forwarded to the gateway
 				// unchanged: a new-session snapshot resolves harness/workspace from this
@@ -598,28 +767,48 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 				// across the await — a switch mid-call cannot retarget it at another
 				// session, and no mutable id is re-read after the fact.
 				const sessionId = ctx.sessionManager.getSessionId();
+				const callGen = sessionGeneration;
+				const callSessionId = sessionId;
 				try {
-					const result = await callAmgTool(
+					const rawText = await callAmgTool(
 						gatewayUrl,
 						sessionId,
 						spec.name,
 						params as Record<string, unknown>,
+						signal,
+						toolCallId,
 					);
+					let parsed: unknown = null;
+					try {
+						parsed = JSON.parse(rawText);
+					} catch {}
 					// Record ids the agent consumed through its own wait, so the poller
 					// does not attempt to inject the same notification again.
-					if (spec.name === "amg_wait" && isNotification(result)) {
-						attemptedEventIDs.add(result.event_id);
+					if (spec.name === "amg_wait" && isNotification(parsed)) {
+						attemptedEventIDs.add(parsed.event_id);
 					}
 					// The Inbox creation result carries the receiver token; adopt it
 					// privately for this process's own requests.
 					if (spec.name === "amg_inbox_create") {
-						adoptCredentialFromResult(result);
+						adoptCredentialFromResult(parsed);
+					}
+					const effects = handleToolAttentionEffects(
+						attentionState,
+						spec.name,
+						params,
+						callGen,
+						sessionGeneration,
+						callSessionId,
+						activeSessionId,
+					);
+					if (effects.shouldRefreshBadges) {
+						void queryBadges(callSessionId, sessionGeneration);
 					}
 					return {
 						content: [
 							{
 								type: "text" as const,
-								text: typeof result === "string" ? result : JSON.stringify(result, null, 2),
+								text: rawText,
 							},
 						],
 						details: { tool: spec.name, ok: true },
