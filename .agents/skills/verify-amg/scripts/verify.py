@@ -387,6 +387,35 @@ def clear_target(run, state, session, target, app_id=None, event_id=None):
     save(run / f'clear-{target}.json', result)
     return result
 
+def connect(run, state, harness, session, workspace, output, token_file=None):
+    """Run amg connect to verify external harness integration and generate MCP config."""
+    cmd = [
+        state['binary'], 'connect',
+        '--harness', harness,
+        '--session', session,
+        '--workspace', workspace,
+        '--url', state['url'],
+        '--output', output,
+    ]
+    if token_file:
+        cmd.extend(['--token-file', token_file])
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    record(run, {
+        'kind': 'cli',
+        'command': cmd,
+        'exit_code': result.returncode,
+        'stdout': redact_response(result.stdout),
+        'stderr': result.stderr,
+    })
+    if result.returncode != 0:
+        raise RuntimeError(f'amg connect failed (exit {result.returncode}): {result.stderr or result.stdout}')
+    try:
+        report = json.loads(result.stdout)
+    except Exception:
+        report = {'raw': result.stdout}
+    save(run / 'connect.json', report)
+    return report
+
 
 def tern_probe(executable, ssh=None, timeout=10):
     """Read-only Tern capability probe: the version and the sessions it reports."""
@@ -479,7 +508,7 @@ def main():
         'launch', 'doctor', 'seed', 'check', 'open', 'cli', 'http', 'cleanup',
         'subscribe', 'subscribe-new-session', 'subscriptions', 'unsubscribe',
         'inbox-create', 'inbox-credential', 'management-key', 'program-send', 'retained-history',
-        'runtimes', 'journey-preflight', 'clear',
+        'runtimes', 'journey-preflight', 'clear', 'connect',
     ])
     parser.add_argument('--run', required=True, help='unique evidence directory name')
     parser.add_argument('--expect-seen', choices=['yes', 'no'], default='no')
@@ -507,6 +536,7 @@ def main():
     parser.add_argument('--token-file', help='path to private token file')
     parser.add_argument('--target', choices=['badges', 'notifications'], default='badges')
     parser.add_argument('--limit', type=int, default=30)
+    parser.add_argument('--output', help='output path for generated MCP configuration file')
     args, rest = parser.parse_known_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.run):
         parser.error('run must be one safe directory name')
@@ -569,6 +599,11 @@ def main():
                 if not args.session:
                     parser.error('clear requires --session')
                 result = clear_target(run, state, args.session, args.target, args.app, args.id)
+            elif args.action == 'connect':
+                if not args.session or not args.workspace or not args.output:
+                    parser.error('connect requires --session, --workspace, and --output')
+                result = connect(run, state, args.harness or 'claude-code', args.session,
+                                 args.workspace, args.output, args.token_file)
             elif args.action == 'cli':
                 result = cli(run, state, rest[1:] if rest[:1] == ['--'] else rest)
             else:

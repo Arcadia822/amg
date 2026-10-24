@@ -13,6 +13,7 @@ Agents send a direct message to a session or publish to a channel. Recipients in
 - `continuation` resumes an idle original coordinator and serializes messages while it is busy (accepted follow-ups stay queued in host queue, serial execution).
 - `reception-recovery`: missed notifications are never auto-injected upon reconnect; retained original events are retrieved via manual authenticated cursor history query (`amg_app` with `scope=retained`) with pagination; reconnect and manual queries never auto-steer model turns.
 - `takeover` lets a different coordinator subscribe to the same Inbox through ordinary `amg_subscribe` using its externally supplied token, preserving address and retained history without reviving ended sessions.
+- `unread-hints` extensions (OMP, Pi) periodically poll unread counts (60s) without auto-triggering turns, and attach gentle unread badge reminders to user prompts via context hooks during normal turns with freshness decay (120s) and throttling (10m).
 
 ## How to get to it (user POV)
 
