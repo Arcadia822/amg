@@ -198,6 +198,7 @@ func catalogFixture() *stubCatalog {
 	return &stubCatalog{apps: []model.App{
 		{
 			ID: "github", Name: "GitHub", Enabled: true, EventTypes: []string{"pull_request"},
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, DefaultMode: model.SubscriptionModeInSession},
 			Fields: []model.Field{
 				{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"pull_request"`)}},
 				{Path: "data.action", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"opened"`), json.RawMessage(`"closed"`)}},
@@ -208,6 +209,7 @@ func catalogFixture() *stubCatalog {
 		},
 		{
 			ID: "linear", Name: "Linear", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
 			Fields: []model.Field{
 				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"todo"`)}},
 			},
@@ -313,6 +315,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 	for _, request := range []string{
 		`{"app":"github"}`,
 		`{"app":"github","mode":"in-session"}`,
+		`{"app":"linear","mode":"in-session"}`,
 		`{"app":"github","mode":"in-session","enable-notify":true,"channel":"amg.github","behaviors":["b1"]}`,
 		`{"app":"github","mode":"in-session","filters":[{"path":"data.action","op":"eq","value":"opened"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"in","value":["opened","closed"]}]}`,
@@ -336,6 +339,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app_id":"github"}`,
 		`{"app":"github","enabled":false}`,
 		`{"app":"github","mode":"sometimes"}`,
+		`{"app":"linear","mode":"new-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
 		`{"app":"linear","filters":[{"path":"data.action","op":"eq","value":"opened"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"eq","value":"merged"}]}`,

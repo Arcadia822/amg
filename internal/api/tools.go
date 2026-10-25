@@ -70,11 +70,11 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 默认 in-session（随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话；filters 只支持严格 eq/in 且全条件 AND；enable-notify 只控制通知。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 只支持严格 eq/in 且全条件 AND；enable-notify 省略时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
 			"app":               str("应用稳定标识"),
-			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，默认 in-session"},
+			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
-			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，默认 false"},
+			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，省略时取 App 声明的默认通知，显式 false 保持关闭"},
 			"new-session-setup": newSessionSetup,
 			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
 			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
@@ -140,6 +140,9 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 			continue
 		}
 		properties := map[string]any{"app": map[string]any{"type": "string", "enum": []string{app.ID}}}
+		if len(app.Delivery.Modes) > 0 {
+			properties["mode"] = map[string]any{"type": "string", "enum": app.Delivery.Modes}
+		}
 		if len(app.Fields) > 0 {
 			properties["filters"] = filterSchema(app)
 		}
@@ -459,6 +462,9 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		}
 		if err := validateSubscribeArguments(fields, &p); err != nil {
 			return nil, err
+		}
+		if _, ok := fields["enable-notify"]; ok {
+			p.ExplicitNotify = &p.EnableNotify
 		}
 		// A tool call always writes on behalf of the calling session, and always
 		// creates an enabled subscription: enabling and disabling is a configuration

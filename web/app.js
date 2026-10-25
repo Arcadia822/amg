@@ -1642,6 +1642,26 @@ GET /api/v1/runtimes</pre>
       <div class="chipline">
         ${(app.event_types || []).map(t => `<span class="tag mono">${escapeHtml(t)}</span>`).join('') || '<span class="tag">全量事件</span>'}
       </div>
+      ${app.delivery && (app.delivery.modes || []).length ? `
+        <h4>交付模式声明 (App.delivery · Core 按此校验订阅)</h4>
+        <div class="rows">
+          <div class="row">
+            <div class="flbl">支持模式</div>
+            <div class="chipline">${app.delivery.modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join('')}</div>
+          </div>
+          <div class="row">
+            <div class="flbl">默认模式</div>
+            <div class="grow d"><code>${escapeHtml(app.delivery.default_mode || '-')}</code> · 默认通知: <code>${app.delivery.default_notify ? 'on' : 'off'}</code></div>
+          </div>
+          ${Object.entries(app.delivery.by_event_type || {}).map(([et, modes]) => `
+            <div class="row">
+              <div style="width:240px;flex:none;"><span class="tag mono">${escapeHtml(et)}</span></div>
+              <div class="grow d">${modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join(' ')}</div>
+            </div>
+          `).join('')}
+        </div>
+        <p class="cap">订阅按 App 声明校验：请求未给 mode 时取默认模式，未给 enable-notify 时取默认通知；按事件类型声明的子集逐类校验。</p>
+      ` : ''}
       ${(app.resources || []).length ? `
         <h4>公开资源 (App.resources · 不含 token)</h4>
         <div class="rows">
