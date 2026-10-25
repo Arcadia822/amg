@@ -1,0 +1,40 @@
+{
+  "description": "AMG session facts. SessionStart registers the session and prints one unread status line; UserPromptSubmit attaches a throttled unread hint; SessionEnd reports the end fact. Stop is deliberately not wired: it fires once per assistant turn, not at session end.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/amg_plugin.py\" hook session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/amg_plugin.py\" hook user-prompt",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "prompt_input_exit|logout|other",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/amg_plugin.py\" hook session-end",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

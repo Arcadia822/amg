@@ -16,6 +16,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - `amg_send` 仅接受 `format`、`target`、`title`、`content`、`data`。发送身份由当前注册会话取得，业务 KV 保存于消息内容中，不覆盖系统字段。重试操作标识通过传输元信息传递。
 - `amg connect` 核对登记、探测查询并生成独立 MCP 配置。配置准备完成与宿主实际加载、授权、消息往返分别报告。接入步骤见 [Agent 接入](docs/development/agent-connect.md)。
 - OMP 与 pi 扩展在正常模型请求中附带有节流的未读提示，后台检查不单独唤醒模型。打开或清红点保持已读语义，不增加业务 ACK。及时提醒仍需开启订阅通知。
+- Claude Code 原生插件（`plugins/claude/`）以 marketplace 元数据（`plugins/.claude-plugin/marketplace.json`）分发：`SessionStart` 用权威 `session_id` 登记会话并打印一行未读状态，`UserPromptSubmit` 附带节流未读提示，`SessionEnd` 回传结束事实；`Stop` 每轮触发，不作为结束事件。MCP 面仍是 `amg mcp` 的同一份网关工具列表。见 [Claude Code 插件](plugins/claude/README.md)。
 
 上述改动的当前验收结果另行记录，不沿用下方历史通过次数。
 
