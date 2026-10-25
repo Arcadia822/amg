@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Package the AMG Linux server delivery bundles (linux/amd64 and linux/arm64).
+# Produces self-contained tarballs containing the cross-compiled binary, web assets,
+# systemd unit, Dockerfile, compose.yaml, default configuration, and operations documentation.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+OUTPUT_DIR=""
+ARCH_ARG="amd64,arm64"
+WEB_DIR=""
+CONFIG_FILE=""
+SYSTEMD_UNIT=""
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Options:
+  -o, --output-dir DIR      Output directory for packages (default: <repo>/dist/server)
+      --arch ARCHES         Target architectures: amd64, arm64, or comma-separated (default: amd64,arm64)
+      --web-dir PATH        Web assets directory (default: <repo>/web)
+      --config-file PATH    Default config template (default: <repo>/config/amg.json)
+      --systemd-unit PATH   Systemd service template (default: <repo>/packaging/systemd/amg.service)
+  -h, --help                Show this help
+EOF
+    exit 0
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o|--output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --arch) ARCH_ARG="$2"; shift 2 ;;
+        --web-dir) WEB_DIR="$2"; shift 2 ;;
+        --config-file) CONFIG_FILE="$2"; shift 2 ;;
+        --systemd-unit) SYSTEMD_UNIT="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) echo "unknown option: $1" >&2; usage ;;
+    esac
+done
+
+if [[ -z "$OUTPUT_DIR" ]]; then
+    OUTPUT_DIR="$REPO_ROOT/dist/server"
+fi
+
+if [[ -z "$OUTPUT_DIR" || "$OUTPUT_DIR" == "/" || "$OUTPUT_DIR" == "." ]]; then
+    echo "refusing to use dangerous output directory: '$OUTPUT_DIR'" >&2
+    exit 1
+fi
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+[[ -n "$WEB_DIR" ]] || WEB_DIR="$REPO_ROOT/web"
+[[ -n "$CONFIG_FILE" ]] || CONFIG_FILE="$REPO_ROOT/config/amg.json"
+[[ -n "$SYSTEMD_UNIT" ]] || SYSTEMD_UNIT="$REPO_ROOT/packaging/systemd/amg.service"
+
+[[ -d "$WEB_DIR" ]] || { echo "web directory missing: $WEB_DIR" >&2; exit 1; }
+[[ -f "$CONFIG_FILE" ]] || { echo "config file missing: $CONFIG_FILE" >&2; exit 1; }
+[[ -f "$SYSTEMD_UNIT" ]] || { echo "systemd unit missing: $SYSTEMD_UNIT" >&2; exit 1; }
+
+IFS=',' read -ra ARCHES <<< "$ARCH_ARG"
+
+echo "==> Packaging AMG Linux Server for: ${ARCHES[*]}"
+mkdir -p "$OUTPUT_DIR"
+SHA_FILE="$OUTPUT_DIR/SHA256SUMS"
+rm -f "$SHA_FILE"
+
+for ARCH in "${ARCHES[@]}"; do
+    ARCH="$(echo "$ARCH" | tr -d ' ')"
+    [[ -n "$ARCH" ]] || continue
+
+    PKG_NAME="amg-server-linux-$ARCH"
+    STAGING_DIR="$OUTPUT_DIR/$PKG_NAME"
+    TARBALL="$OUTPUT_DIR/$PKG_NAME.tar.gz"
+
+    echo "==> [$ARCH] Staging: $STAGING_DIR"
+    rm -rf "$STAGING_DIR" "$TARBALL"
+    mkdir -p "$STAGING_DIR/bin" "$STAGING_DIR/config" "$STAGING_DIR/systemd"
+
+    echo "==> [$ARCH] Cross-compiling linux/$ARCH binary"
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags "-s -w" -o "$STAGING_DIR/bin/amg" ./cmd/amg)
+    chmod +x "$STAGING_DIR/bin/amg"
+
+    # Guard: verify ELF header on compiled binary
+    if ! head -c 4 "$STAGING_DIR/bin/amg" | grep -q $'\x7fELF'; then
+        echo "error: compiled binary $STAGING_DIR/bin/amg is not an ELF binary" >&2
+        exit 1
+    fi
+
+    echo "==> [$ARCH] Copying web assets and templates"
+    cp -R "$WEB_DIR" "$STAGING_DIR/web"
+    cp "$CONFIG_FILE" "$STAGING_DIR/config/amg.json"
+    cp "$SYSTEMD_UNIT" "$STAGING_DIR/systemd/amg.service"
+    cp "$REPO_ROOT/compose.yaml" "$STAGING_DIR/compose.yaml"
+    cp "$REPO_ROOT/.dockerignore" "$STAGING_DIR/.dockerignore"
+
+    # Packaged Dockerfile uses pre-compiled binary
+    cat > "$STAGING_DIR/Dockerfile" <<'EOF'
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates tzdata
+
+RUN addgroup -S -g 1000 amg && adduser -S -u 1000 -G amg -h /var/lib/amg amg
+
+RUN mkdir -p /var/lib/amg /etc/amg /var/cache/amg /opt/amg/web \
+    && chown -R amg:amg /var/lib/amg /var/cache/amg
+
+COPY bin/amg /usr/local/bin/amg
+COPY web/ /opt/amg/web/
+COPY config/amg.json /etc/amg/amg.json
+
+USER amg
+WORKDIR /var/lib/amg
+
+EXPOSE 17890
+
+VOLUME ["/var/lib/amg", "/etc/amg"]
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -q -O - http://127.0.0.1:17890/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/amg"]
+CMD ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "127.0.0.1:17890"]
+EOF
+
+    # Packaged README documenting directories, loopback, HA boundaries, backup/restore
+    cat > "$STAGING_DIR/README.md" <<EOF
+# AMG Server ($ARCH)
+
+Agent Message Gateway standalone Linux server delivery package for linux/$ARCH.
+
+## 1. Directory Layout
+
+The server requires three primary locations:
+
+- **Data Directory** (\`--data-dir PATH\`, default in systemd/docker: \`/var/lib/amg\`, local: \`./data\`):
+  Stores SQLite database (\`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`), embedded NATS JetStream event storage (\`jetstream/\`), operator credential (\`management.key\`, 0600), plugin state (\`plugins.json\`), and App state (\`apps/inbox.json\`).
+- **Configuration File** (\`--config FILE\`, default: \`/etc/amg/amg.json\`, local: \`./config/amg.json\`):
+  Declarative JSON bootstrap for agents, subscriptions, and plugins.
+- **Cache Directory** (\`/var/cache/amg\` or \`./cache\`):
+  Transient temporary workspace.
+- **Web Assets Directory** (\`--web-dir PATH\`, default: \`/usr/local/share/amg/web\` or \`./web\`):
+  Static UI files served by the gateway.
+
+## 2. Default Network Binding
+
+AMG listens on loopback (\`127.0.0.1:17890\`) by default.
+It does not expose itself to public interfaces unless explicitly requested via \`--listen\`.
+In container deployments, use port mapping \`127.0.0.1:17890:17890\` with container command \`--listen 0.0.0.0:17890\`.
+
+## 3. High Availability (HA) Boundary
+
+**High Availability (HA) is OUT OF SCOPE.**
+AMG is designed as a single-node gateway. Event storage uses in-process embedded NATS JetStream with \`DontListen\` mode; it does not cluster across nodes. Multi-master replication or distributed failover is not supported.
+
+## 4. Backup & Restore Procedures
+
+### Precondition: Stop Service First
+You MUST stop the AMG server before performing backup or restore operations.
+Backing up a running service risks capturing inconsistent state between SQLite WAL checkpoint and JetStream sequence records.
+
+### Complete Set Requirement
+**NEVER backup only SQLite (\`amg.db\`).**
+Event payloads reside exclusively in NATS JetStream (\`jetstream/\`). SQLite only contains metadata indexes and stream checkpoints. Restoring SQLite without JetStream corrupts event playback and loses payloads.
+
+A valid backup MUST include the entire data directory:
+- \`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`
+- \`jetstream/\`
+- \`management.key\` (0600)
+- \`plugins.json\`
+- \`apps/\` (including \`apps/inbox.json\`)
+
+### Backup Command
+\`\`\`bash
+# 1. Stop service
+systemctl stop amg  # or: docker compose stop amg
+
+# 2. Archive data directory
+tar -czf amg-backup-\$(date +%Y%m%d%H%M%S).tar.gz -C /var/lib/amg .
+
+# 3. Start service
+systemctl start amg  # or: docker compose start amg
+\`\`\`
+
+### Restore Command
+\`\`\`bash
+# 1. Stop service
+systemctl stop amg  # or: docker compose down
+
+# 2. Extract backup to data directory
+tar -xzf amg-backup-*.tar.gz -C /var/lib/amg
+
+# 3. Ensure permissions
+chown -R amg:amg /var/lib/amg
+chmod 700 /var/lib/amg
+chmod 600 /var/lib/amg/management.key /var/lib/amg/apps/inbox.json 2>/dev/null || true
+
+# 4. Start service
+systemctl start amg
+\`\`\`
+
+## 5. Deployment Options
+
+### Option A: Standalone Binary (Unprivileged)
+\`\`\`bash
+mkdir -p ./data ./cache
+./bin/amg serve --data-dir ./data --config ./config/amg.json --web-dir ./web --listen 127.0.0.1:17890
+\`\`\`
+
+### Option B: Systemd Service (Manual Installation)
+1. Copy binary: \`cp bin/amg /usr/local/bin/amg\`
+2. Copy web assets: \`cp -R web /usr/local/share/amg/web\`
+3. Copy config: \`mkdir -p /etc/amg && cp config/amg.json /etc/amg/amg.json\`
+4. Copy systemd unit: \`cp systemd/amg.service /etc/systemd/system/amg.service\`
+5. Create user and directories:
+   \`useradd -r -s /usr/sbin/nologin -d /var/lib/amg amg\`
+   \`mkdir -p /var/lib/amg /var/cache/amg && chown -R amg:amg /var/lib/amg /var/cache/amg\`
+6. Start service:
+   \`systemctl daemon-reload && systemctl enable --now amg\`
+
+### Option C: Docker / Compose
+\`\`\`bash
+docker compose up -d
+\`\`\`
+EOF
+
+    # Strict exclusion check: ensure no private state or credentials leaked
+    echo "==> [$ARCH] Verifying no private .amg, bin/ or tokens in staging"
+    if find "$STAGING_DIR" -name ".amg" -o -name "*.token" -o -name "management.key" | grep -q .; then
+        echo "error: forbidden private files detected in $STAGING_DIR" >&2
+        exit 1
+    fi
+
+    echo "==> [$ARCH] Creating tarball: $TARBALL"
+    tar -czf "$TARBALL" -C "$OUTPUT_DIR" "$PKG_NAME"
+
+    # Checksum calculation (portable across macOS shasum and Linux sha256sum)
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$OUTPUT_DIR" && sha256sum "$PKG_NAME.tar.gz" >> "$SHA_FILE")
+    else
+        (cd "$OUTPUT_DIR" && shasum -a 256 "$PKG_NAME.tar.gz" >> "$SHA_FILE")
+    fi
+
+    echo "==> [$ARCH] Built $TARBALL"
+done
+
+echo "==> Server packaging complete in: $OUTPUT_DIR"
+cat "$SHA_FILE"

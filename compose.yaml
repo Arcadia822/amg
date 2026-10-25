@@ -1,0 +1,29 @@
+services:
+  amg:
+    image: amg:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: amg-server
+    restart: unless-stopped
+    # Loopback port mapping: only accessible from host 127.0.0.1
+    ports:
+      - "127.0.0.1:17890:17890"
+    volumes:
+      - amg-data:/var/lib/amg
+      - amg-cache:/var/cache/amg
+      - ./config:/etc/amg:ro
+    # Listen on 0.0.0.0 inside container network to accept forwarded traffic from host loopback
+    command: ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "0.0.0.0:17890"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:17890/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  amg-data:
+    name: amg-data
+  amg-cache:
+    name: amg-cache
