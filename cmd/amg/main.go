@@ -33,7 +33,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -41,6 +41,9 @@ func run(args []string) error {
 	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])
+	}
+	if args[0] == "integrations" {
+		return runIntegrations(args[1:])
 	}
 	if args[0] == "management" {
 		// The documented form is `amg management key [--data-dir PATH]`: the

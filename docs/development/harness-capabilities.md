@@ -1,5 +1,7 @@
 # AMG M3 Harness 实际能力调查与 OMP 首条真实启动链路契约
 
+> **机器可读权威来源（2026-10-25 新增）**：本文的八个 Harness 能力事实已迁移到 Go 注册表 `internal/harness`（`registry.go`），通过 `amg integrations --json` 导出稳定 JSON（`schema: amg.integrations.v1`），供 `doctor`（FAC-24）与 `setup`/`unsetup`（FAC-28）共用同一份数据。实现是唯一权威，本文是渲染与历史证据记录，不再并行维护第二份字段定义。导出的每条记录包含 `capabilities`（register / notification_inject / badge_prompt / runtime_new_session / session_end_report）、`install`、`detection`、`verify`、`autonomy`（automatic / guided / manual）与带日期的 `evidence`；检测为只读、无写副作用、无网关也可列，且“已安装 binary”不等于“能注入 / 能启动”——能力状态以注册表证据为准，未验证项标 `unverified`，不支持项标 `unsupported`，不为不支持的 Harness 虚构自动安装命令。
+
 本文保留 2026-10-13 的 Harness 能力调查与真实调用证据，注明旧 Core 执行路径已被 Runtime 插件取代。2026-10-15 的当前边界由 [实施契约](implementation-contract.md#runtime-与-harness-接口) 定义；Runtime 提供方为独立可选插件（Herdr 与 Tern 两个实现，Core 不依赖任一具体 Runtime）。2026-10-16 的三机用户旅程属于当轮 Herdr 适配的独立证据，历史 pass 不自动继承；新增 Tern 提供方须按同一协议用新证据单独判定，未验收前不宣称通过。
 
 依据 AMG 核心约束（Standing Orders）与 `implementation-contract.md`：
