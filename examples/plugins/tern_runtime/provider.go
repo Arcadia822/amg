@@ -174,7 +174,6 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	}
 
 	// From here this request owns its record: read-only queries for the same
-	// request id answer unknown until this handler's outcome is written.
 	endCreate := p.beginCreate(req.RequestID)
 	defer endCreate()
 
@@ -183,8 +182,8 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(err.Error())
 	}
 
-	if req.Harness != "omp" {
-		return rejected(fmt.Sprintf("unsupported harness %q: the tern provider supports 'omp'", req.Harness))
+	if req.Harness != "omp" && req.Harness != "codex" {
+		return rejected(fmt.Sprintf("unsupported harness %q: the tern provider supports 'omp' and 'codex'", req.Harness))
 	}
 
 	sessionName, err := TernSessionName(req.RequestID)
@@ -283,14 +282,6 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(msg)
 	}
 
-	// Load the real OMP extension. There is no partial fallback: a missing
-	// extension is an explicit failure, not a silently degraded session.
-	extensionBundle, err := loadExtensionContent()
-	if err != nil {
-		msg := fmt.Sprintf("omp extension unavailable: %v", err)
-		_ = p.journal.RecordRejection(req.RequestID, msg)
-		return rejected(msg)
-	}
 
 	// Write-ahead journal entry. No native mutation is dispatched until this
 	// attempt is durably recorded.
@@ -302,47 +293,52 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// them is the session: a failure here is therefore a rejection, and a session
 	// that already carries this request's name belongs to somebody else and is
 	// never adopted.
-	extensionPath, err := p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
-	}
+	var extensionPath, overlayPath, inputPath, launchScriptPath string
+	if req.Harness == "codex" {
+		// Deploy Codex hooks and input.
+		hooksDir, err := p.client.DeployCodexHooks(ctx, target, sessionName)
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "codex hooks deployment", err)
+		}
+		inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
+		}
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
+			codexLaunchScript(envPairs, target.CodexPath, req.Args, hooksDir, inputPath, workspace))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		}
+	} else {
+		// Load the real OMP extension. There is no partial fallback: a missing
+		// extension is an explicit failure, not a silently degraded session.
+		extensionBundle, err := loadExtensionContent()
+		if err != nil {
+			msg := fmt.Sprintf("omp extension unavailable: %v", err)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
 
-	// Owned per-run session freshness. The Harness otherwise resumes its
-	// persistent history whatever the command line carries, so this run gets its
-	// own overlay: it is the only configuration the provider writes, it sits
-	// beside the extension it just deployed, and it is named by this run's launch
-	// script. No global or project configuration is read or written.
-	//
-	// The overlay is exactly the root document the Harness reads for a session:
-	// one key, no wrapper, newline terminated.
-	overlayPath, err := p.client.DeployConfigOverlay(ctx, target, sessionName, []byte("autoResume: false\n"))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "session overlay deployment", err)
-	}
+		extensionPath, err = p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
+		}
 
-	// This run's initial input, as one private file in the same owned directory.
-	// The Harness reads file arguments itself, so the instruction never has to
-	// survive a shell command line.
-	inputPath, err := p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
-	}
+		overlayPath, err = p.client.DeployConfigOverlay(ctx, target, sessionName, []byte("autoResume: false\n"))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "session overlay deployment", err)
+		}
 
-	// This run's environment and its launch command live in one private script,
-	// deployed over stdin like every other material of this run and handed to the
-	// native CLI by path only. No credential and no environment assignment
-	// travels in a command line, so nothing this run carries can be read back out
-	// of a process listing or a pane listing.
-	//
-	// The script exports exactly this run's environment, then execs the Harness
-	// with, in order: the extension, the arguments the frozen snapshot requires,
-	// this run's overlay — which must win over any global or project
-	// configuration — and last this run's initial input as a single file
-	// argument.
-	launchScriptPath, err := p.client.DeployLaunchScript(ctx, target, sessionName,
-		launchScript(envPairs, target.OMPPath, req.Args, extensionPath, overlayPath, inputPath))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
+		}
+
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
+			launchScript(envPairs, target.OMPPath, req.Args, extensionPath, overlayPath, inputPath))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		}
 	}
 
 	// Point of no return. The dispatch is recorded durably before it happens, so a
@@ -825,6 +821,33 @@ func launchScript(envPairs [][2]string, ompPath string, args []string, extension
 		b.WriteString(" ")
 		b.WriteString(shellQuote(element))
 	}
+	b.WriteString("\n")
+	return []byte(b.String())
+}
+
+// codexLaunchScript builds the launch script for the Codex harness.
+func codexLaunchScript(envPairs [][2]string, codexPath string, args []string, hooksDir, inputPath, workspace string) []byte {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("# AMG runtime launch for one request. This run's environment travels inside\n")
+	b.WriteString("# this file, which is private (0600) and deployed over stdin, never in a\n")
+	b.WriteString("# native command line: a command line is readable from a process listing\n")
+	b.WriteString("# and from the pane listing.\n")
+	for _, pair := range envPairs {
+		fmt.Fprintf(&b, "export %s=%s\n", pair[0], shellQuote(pair[1]))
+	}
+	fmt.Fprintf(&b, "export CODEX_HOOKS_DIR=%s\n", shellQuote(hooksDir))
+	tail := make([]string, 0, len(args)+6)
+	tail = append(tail, codexPath, "--dangerously-bypass-hook-trust", "-C", workspace)
+	tail = append(tail, args...)
+
+	b.WriteString("exec")
+	for _, element := range tail {
+		b.WriteString(" ")
+		b.WriteString(shellQuote(element))
+	}
+	b.WriteString(" < ")
+	b.WriteString(shellQuote(inputPath))
 	b.WriteString("\n")
 	return []byte(b.String())
 }

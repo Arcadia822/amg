@@ -531,6 +531,33 @@ func (c *TernClient) DeployConfigOverlay(ctx context.Context, target TargetConfi
 func (c *TernClient) DeployInitialInput(ctx context.Context, target TargetConfig, sessionName string, input []byte) (string, error) {
 	return c.deployOwnedFile(ctx, target, sessionName, "initial-input.md", 0o600, input)
 }
+// DeployCodexHooks writes this run's private (0600) Codex hook configuration and
+// session start script beside the deployed initial input and returns the absolute
+// path of the hooks directory.
+//
+// The hook script registers the session with the AMG gateway using the environment
+// variables exported by this run's launch script.
+func (c *TernClient) DeployCodexHooks(ctx context.Context, target TargetConfig, sessionName string) (string, error) {
+	hooksDir, err := c.deployOwnedFile(ctx, target, sessionName, "codex-hooks", 0o755, nil)
+	if err != nil {
+		return "", err
+	}
+
+	if _, err := c.deployOwnedFile(ctx, target, sessionName, "codex-hooks/session_start.sh", 0o755, []byte(codexSessionStartScript)); err != nil {
+		return "", fmt.Errorf("failed to deploy codex session_start.sh: %w", err)
+	}
+
+	return hooksDir, nil
+}
+
+const codexSessionStartScript = `#!/bin/bash
+payload=$(cat)
+session_id=$(echo "$payload" | python3 -c "import sys, json; d = json.load(sys.stdin); print(d.get('session_id', ''))")
+if [ -z "$session_id" ]; then exit 0; fi
+if [ -z "$AMG_URL" ]; then exit 0; fi
+curl -s -X POST "${AMG_URL}/api/v1/sessions" -H "Content-Type: application/json" -d "{\"id\": \"${session_id}\", \"trigger_id\": \"${AMG_TRIGGER_ID}\", \"runtime\": \"${AMG_RUNTIME_ID}\", \"harness\": \"${AMG_HARNESS}\", \"workspace\": \"${AMG_WORKSPACE}\"}" > /dev/null 2>&1
+exit 0
+`
 
 // DeployLaunchScript writes this run's private (0600) launch script — the only
 // place its environment exists — and returns its absolute path.

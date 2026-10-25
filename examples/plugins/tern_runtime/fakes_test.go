@@ -186,10 +186,11 @@ func newTestProvider(t *testing.T, mutate ...func(*ProviderConfig)) (*Provider, 
 		LocalTernPath: "/fake/local/tern",
 		Targets: map[string]TargetConfig{
 			RuntimeIDLocal: {
-				ID:       RuntimeIDLocal,
-				Name:     "Local Tern",
-				TernPath: "tern",
-				OMPPath:  "omp",
+				ID:        RuntimeIDLocal,
+				Name:      "Local Tern",
+				TernPath:  "tern",
+				OMPPath:   "omp",
+				CodexPath: "/fake/codex",
 			},
 			RuntimeIDHostC1: {
 				ID:       RuntimeIDHostC1,
