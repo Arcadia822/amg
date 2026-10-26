@@ -171,19 +171,22 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 	}
 }
 
-func (c *probeCatalog) Runtime(string) (model.RuntimeSpec, bool) { return model.RuntimeSpec{}, false }
+// RuntimeDirectory is the rest of what Core asks of the catalog. Runtime ownership
+// lives outside the plugin registry since FAC-46, so these answers belong to the
+// fixture instead of a Registry method: no execution target is declared, and a
+// creation or status request would be a test bug and says so.
+func (c *probeCatalog) Runtime(string) (model.RuntimeSpec, bool) {
+	return model.RuntimeSpec{}, false
+}
 
 func (c *probeCatalog) Runtimes() []model.RuntimeSpec { return nil }
 
-// The probe catalog is a catalog and authorizer, never a runtime directory. It
-// refuses a creation or status request loudly, so a test that reaches the
-// dispatch path fails on its own assertion instead of on a nil answer.
 func (c *probeCatalog) CreateRuntimeSession(context.Context, model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
-	return model.RuntimeCreateResult{}, errors.New("the probe catalog dispatches no creation request")
+	return model.RuntimeCreateResult{}, errors.New("the app context probe dispatches no runtime creation")
 }
 
 func (c *probeCatalog) RuntimeRequestStatus(context.Context, string, string) (model.RuntimeCreateResult, error) {
-	return model.RuntimeCreateResult{}, errors.New("the probe catalog queries no creation request")
+	return model.RuntimeCreateResult{}, errors.New("the app context probe queries no runtime creation")
 }
 
 func probeEvent(inboxID, content string) model.Event {

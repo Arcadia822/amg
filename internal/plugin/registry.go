@@ -785,6 +785,7 @@ func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
 			channels = append(channels, address)
 		}
 	}
+
 	return channels
 }
 
