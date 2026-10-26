@@ -174,7 +174,7 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 
 订阅、红点和通知只能由 Agent 通过工具改变，界面不提供修改入口；统一订阅对所有订阅者在 Pad 内只读展示，仅 Agent 级订阅者的 Pad 提供 Agent 设定（`runtime`、`harness`、`workspace`、`args`）入口，Session 级订阅者不显示该入口。修改 Agent 设定只更新该订阅者之后新建 Session 的默认执行参数，不改动已创建订阅的启动快照、已运行 Session 的启动事实或事件状态。界面不提供一般聊天或人工发布普通事件的入口；目标场景中的集中问答（Ask User Question）是针对挂起提问的专门回答回传能力，不等于自由聊天，其 UI 与接口尚未实现。插件安装、账户连接与来源范围属于接入配置，不修改运行会话订阅；后端管理接口与 Harness 启动链路已实现（OMP 已实测登记、启动与 `amg_open`；统一订阅协议的端到端证据已于 2026-10-16 补齐并通过验收），账户连接因 OAuth 未实现而不可用；查询分页与显示偏好的保存方式待实施设计确定。
 
-插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格 eq/in 校验。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
+插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格过滤校验（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`，操作符表同时驱动对外发布的工具 schema）。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
 
 管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭在受信任网络边界下直接执行，无独立管理鉴权门禁。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
 

@@ -336,6 +336,76 @@ func TestConditionOperatorAndTypeStrictness(t *testing.T) {
 	}
 }
 
+// TestActorIDUnionAndLargeExponentOrder pins two Sentry-shaped edge cases at the
+// plugin boundary: an actor id that is an integer for a user and a string for an
+// application, and an ordered comparison over a legal exponent past any
+// fixed-size rational.
+func TestActorIDUnionAndLargeExponentOrder(t *testing.T) {
+	compiled := mustCompileApp(t, `{
+	  "$schema": "https://json-schema.org/draft/2020-12/schema",
+	  "type": "object",
+	  "properties": {
+	    "type": { "type": "string", "enum": ["issue.resolved"] },
+	    "data": {
+	      "type": "object",
+	      "properties": {
+	        "actor": {
+	          "type": "object",
+	          "properties": { "id": { "type": ["string", "integer"] } }
+	        },
+	        "data": {
+	          "type": "object",
+	          "properties": {
+	            "issue": {
+	              "type": "object",
+	              "properties": { "userCount": { "type": "number" } }
+	            }
+	          }
+	        }
+	      }
+	    }
+	  }
+	}`)
+
+	actor := compiled.Fields["data.actor.id"]
+	if err := actor.Validate(json.Number("42")); err != nil {
+		t.Errorf("expected a numeric Sentry user actor id to validate, got %v", err)
+	}
+	if err := actor.Validate("app-actor"); err != nil {
+		t.Errorf("expected a string Sentry application actor id to validate, got %v", err)
+	}
+	if err := actor.Validate(true); err == nil {
+		t.Error("expected a boolean actor id to be rejected by the union")
+	}
+
+	// A numeric actor id is a valid subscription condition that matches the
+	// numeric id and never the string id rendering the same digits.
+	numericID := model.Condition{Path: "data.actor.id", Op: "eq", Value: json.RawMessage(`42`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{numericID}); err != nil {
+		t.Fatalf("numeric actor condition rejected: %v", err)
+	}
+	if !MatchCondition(numericID, model.Event{ID: "e1", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":42}}`)}) {
+		t.Error("expected the numeric actor condition to match a numeric actor id")
+	}
+	if MatchCondition(numericID, model.Event{ID: "e2", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":"42"}}`)}) {
+		t.Error("expected the numeric actor condition not to match the string actor id")
+	}
+
+	// An exponent past a fixed-size rational's limit still compares exactly.
+	huge := model.Event{ID: "e3", AppID: "inline", Data: json.RawMessage(`{"data":{"issue":{"userCount":1e1000001}}}`)}
+	atLeastZero := model.Condition{Path: "data.data.issue.userCount", Op: "gte", Value: json.RawMessage(`0`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{atLeastZero}); err != nil {
+		t.Fatalf("gte 0 condition rejected: %v", err)
+	}
+	if !MatchCondition(atLeastZero, huge) {
+		t.Error("expected gte 0 to match 1e1000001 instead of failing the comparison")
+	}
+	belowHuge := model.Condition{Path: "data.data.issue.userCount", Op: "lte", Value: json.RawMessage(`1e1000000`)}
+	if MatchCondition(belowHuge, huge) {
+		t.Error("expected lte 1e1000000 not to match 1e1000001")
+	}
+}
+
 func TestValidateEventEnforcesTypeEnum(t *testing.T) {
 	reg := newRegistry(t)
 
