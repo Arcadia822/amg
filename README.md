@@ -3,6 +3,16 @@ title: Project AMG 总览
 ---
 # Project AMG
 
+## 给你的 Agent / For your agent
+
+把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
+
+> **一句话（中文）**：按仓库内 `.agents/skills/amg-install/SKILL.md` 在这台机器上安装 AMG：检测 OS/架构与 Go 版本，构建 amg 并以默认本机模式启动网关，检测并接入我当前使用的 Harness，用 amg doctor 验证，完成后报告 Harness、配置位置与 doctor 原始输出。
+
+> **One line (English)**: Follow `.agents/skills/amg-install/SKILL.md` in this repository to install AMG on this machine: detect OS, architecture, and Go, build amg, start the gateway in default local mode, connect the harness you detect, verify with amg doctor, then report the harness, config locations, and doctor's raw output.
+
+本仓库当前为私有。上面的相对链接对具有仓库访问权限的人有效；绝对地址 `https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md` 同样只对有权访问该私有仓库的人生效。项目没有对外公开站点，请勿把本地 checkout 路径当作公网 URL 转发。服务器与远端 Hub 的部署执行（安装服务、开启监听、创建云资源）不在该 Skill 范围内：Skill 交付的是部署判定、只读预检与可审查的部署命令交接，实际部署由你明确选择后自行执行。
+
 Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；集中问答仍为待实现目标。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
 
 ## 当前状态
@@ -16,6 +26,13 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - `amg_send` 仅接受 `format`、`target`、`title`、`content`、`data`。发送身份由当前注册会话取得，业务 KV 保存于消息内容中，不覆盖系统字段。重试操作标识通过传输元信息传递。
 - `amg connect` 核对登记、探测查询并生成独立 MCP 配置。配置准备完成与宿主实际加载、授权、消息往返分别报告。接入步骤见 [Agent 接入](docs/development/agent-connect.md)。
 - OMP 与 pi 扩展在正常模型请求中附带有节流的未读提示，后台检查不单独唤醒模型。打开或清红点保持已读语义，不增加业务 ACK。及时提醒仍需开启订阅通知。
+- Claude Code 原生插件（`plugins/claude/`）经**独立私有** marketplace 仓库 `Arcadia822/amg-claude-marketplace` 分发（该仓库仅含 manifest 与 README，不含插件源码）：其 `git-subdir` source 指向本仓库 `plugins/claude`，`ref` 固定到 tag `amg--v0.1.0`，安装为 `claude plugin marketplace add Arcadia822/amg-claude-marketplace` 后 `claude plugin install amg@amg`（需可读两个私有仓库的 git 凭据）。也可用仓库根清单（`.claude-plugin/marketplace.json`）本地安装：`claude plugin marketplace add ./`。`SessionStart` 先校验网关 hello 协议，再用权威 `session_id` 登记会话并打印一行未读状态，`UserPromptSubmit` 附带节流未读提示，`SessionEnd` 回传结束事实；`Stop` 每轮触发，不作为结束事件。MCP 面仍是 `amg mcp` 的同一份网关工具列表。见 [Claude Code 插件](plugins/claude/README.md)。
+
+### 2026-10-26 诊断与状态
+
+- `amg doctor --json` 只读诊断网关 hello/协议/模式、注册表声明的 harness 接入与检测事实、Runtime 在线状态、当前会话最近 24 小时的 failed/unknown 触发、本机 data-dir 占用。每项检查给 `ok`/`warn`/`fail`/`not_configured`/`unknown` 与稳定 `code`、事实、可执行建议；有 `fail` 时退出码 2，命令自身无法运行为 1。
+- `amg status --json` 只输出当前身份的自我快照：网关事实、身份来源与 `active`/`ended`/`not_registered`/`no_identity` 等状态、Runtime 计数。没有会话身份时不伪造 active session；统计不可得时标为未知而非 0。
+- 两者只使用已有只读接口和明确给出的本机路径；不写网关、不写用户配置、不自动执行 setup。约定见 [诊断与状态](docs/development/doctor.md)。
 
 上述改动的当前验收结果另行记录，不沿用下方历史通过次数。
 
@@ -27,7 +44,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 ### 2026-10-26 App 存储后端（FAC-56）
 
-- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁、temp→file sync→rename→父目录 sync、损坏与未知版本 failClosed）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→目录链逐级 sync；同步范围在任何创建之前确定并持久记录于 `appstate/CEILING`，覆盖本轮新建的目录及创建时已存在的各级祖先，失败的初始化由重试补齐整条链后才可报成功，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎；默认引擎先于 DataDir 创建完成同步范围判定）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
 - **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）尚未接线，SDK 不得宣称已支持。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
 ### 2026-10-26 Task App 跨 Agent 派活与回执（FAC-33）
@@ -37,7 +54,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 准入与绑定：`MatchReceiverRules` 只查本 App 与具名目标的启用规则，0 条返回 `target_not_subscribed`、多条返回 `ambiguous_receiver`；接受时以 Core 的真实交付事实绑定（new-session 取该次派活触发器登记的会话，in-session 取目标会话的接收事实），模型参数不提供 caller、owner、operation 或执行会话。
 - 发布恢复：effect 与状态同一次提交，先提交再发布；发布响应丢失时以同 `dedup_key` 的 admission 事实核对为 `confirmed`，超出可核对期保留 `unknown` 可见缺口，不盲再发。
 - M7 ctx 窄接口已由 Core 实现并经 ctx 消费：`MatchReceiverRules`、`Deliveries`、`SessionFacts`、共享 `SchedulerContext`（FAC-31 真实调度器，deadline 以 `task.dl.<task_id>` 稳定步骤身份登记）与 `Cleanup`（App+步骤+owner+资源限定的不透明凭据）。Task 只依赖 `internal/model`，不 import Core，也不定义第二套 RPC。
-- **验收状态**：`internal/taskapp` 覆盖状态机、幂等与冲突、准备中断续做与重启恢复、截止到期（含准备期到期不发布 assigned）、明确结束才 orphan、发布恢复与 unknown 缺口、CAS 冲突、硬上限拒绝与允许的压缩；`internal/core/appcontext_m7_test.go` 覆盖 M7 查询与清理边界；`internal/api/task_journey_test.go` 在真实 Core（真实准入、索引、订阅匹配、触发、调度与文档存储）与真实工具边界上驱动 Claude 会话发起 → Codex 规则触发 → 执行会话 accepted/progress/completed → 发起方及其同 owner 新会话经 Task retained 读回同一条原事件链。**未覆盖**：FAC-55 的真实 Codex 进程拉起与权威会话登记完成后仍需补真实 Runtime 端到端（含 `make smoke` 实际进程证据）；本轮不以 stub Runtime 的旅程代替该验收。
+- **验收状态**：`internal/taskapp` 覆盖状态机、幂等与冲突、准备中断续做与重启恢复、截止到期（含准备期到期不发布 assigned）、明确结束才 orphan、发布恢复与 unknown 缺口、CAS 冲突、硬上限拒绝与允许的压缩；`internal/core/appcontext_m7_test.go` 覆盖 M7 查询与清理边界；`internal/api/task_journey_test.go` 在真实 Core（真实准入、索引、订阅匹配、触发、调度与文档存储）与真实工具边界上驱动 Claude 会话发起 → Codex 规则触发 → 执行会话 accepted/progress/completed → 发起方及其同 owner 新会话经 Task retained 读回同一条原事件链。**未覆盖**：FAC-55 的真实 Codex 进程拉起与权威会话登记完成后仍需真实 Harness 端到端复验。
 
 
 ## 实现与验收状态（2026-10-16）
@@ -72,6 +89,8 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [整体架构](docs/Architecture.md) | 组件职责、部署边界与已落地选型 |
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
+| [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
+| [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 
 ## 已确认的核心决定

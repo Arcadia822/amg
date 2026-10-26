@@ -12,7 +12,7 @@
 
 ## 统一数据形状
 
-Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 仅 eq/in；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
+Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 为 `eq`/`in`/`exists`/`gte`/`lte`/`prefix`；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
 
 SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。已提交的 `registered` / `ended` 事实另经 App 观察者下发（见“会话生命周期事实与 App 观察者”），重连、断线与重启都不产生结束事实。
 
@@ -96,7 +96,6 @@ Task App 是跨 Agent 派活与回执闭环的第一个 M7 消费方。它只经
 - **M7 ctx 接口**（`internal/model/app_context.go` 唯一正本，`internal/core/appcontext_m7.go` 实现，FAC-51 Timer 共用同一 `SchedulerContext` 与 handler 类型）：`MatchReceiverRules(target, event)` 只查本 App、具名目标与当前启用规则的匹配（0=拒绝、>1=歧义由调用方拒绝）；`Deliveries(dedupKey, target)` 返回该 App 事件是否 admitted 及真实 launch/接收事实；`SessionFacts(ids)` 返回持久会话事实；`SchedulerContext.Schedule/CancelSchedule` 与 FAC-31 同名语义，tool-call scope 只能登记一次性、interval/cron 需后台 App scope；`Cleanup(ref)` 只凭 Core 铸造、绑定 App+步骤+owner+资源的 opaque 凭据取消该资源，无法认领他 App 或相同 payload 的订阅。工具 scope 上所有方法都有 liveness 守卫。
 - **接线**：`internal/plugin` 编译 Task `CompiledApp`（`task.*` 根 Schema，无 `task.prepare` 类型，`RetainedHistory` 开启）并把两个工具加入 `AppTools`，`CallAppTool` 把整个 `call.Scope` 交给 `internal/taskapp`；`cmd/amg serve` 绑定 task 后台 scope、`SetAppScheduleHandler` 的 deadline 回调与 `SubscribeSessionFacts` 的 ended 通知。
 - **验证**：`internal/taskapp/taskapp_test.go`、`internal/core/appcontext_m7_test.go`、`internal/api/task_journey_test.go`。真实 Codex Runtime（FAC-55）未完成前，不宣称真实 Harness 端到端已通过。
-
 ## Inbox 与 Runtime 设计检查点（2026-10-15，已批准实施）
 
 本节记录本会话已批准实施的公开协议、核心模型和迁移。用户在读取修订方案后明确要求“好的，启动推进吧”；实现与真实用户旅程验收已于 2026-10-16 完成并通过，当轮以 Herdr 作为临时适配执行目标（本机 D、`host-c1` V6 与 `box-c1` V8 原生旅程通过自主首轮、返回入口交互、去重与取消，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/final-runtime-matrix.json`）。已确认的需求以 [接口语义](../interfaces.md) 的 Inbox、Runtime 章节为准；创建下发 token、接收统一走 `amg_subscribe`、非创建者外部取得 token 等要求维持既定约束。Runtime 提供方现为独立可选插件：Herdr 保持原状，新增 Tern 按本文同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐。

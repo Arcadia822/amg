@@ -11,6 +11,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 const probeToolName = "amg_test_probe"
@@ -103,6 +104,34 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 			Data: json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + p.InboxID + `","message":{"content":"x"}}`),
 		})
 		return map[string]any{"error": fmt.Sprint(err)}, nil
+	case "spoof_publish":
+		// The App claims a trusted system identity and a sender that is not the
+		// caller: neither may survive admission.
+		ev := probeEvent(p.InboxID, p.Content)
+		ev.Source = model.Source{Platform: "agent", Verified: true}
+		var obj map[string]any
+		if err := json.Unmarshal(ev.Data, &obj); err != nil {
+			return nil, err
+		}
+		obj["from"] = "sess_another"
+		ev.Data, _ = json.Marshal(obj)
+		_, err := scope.Publish(ctx, ev)
+		return map[string]any{"error": fmt.Sprint(err)}, nil
+	case "claim_source":
+		// The App claims a trusted system identity without a sender. Core owns the
+		// source descriptor, so the admitted event must be stamped as an ordinary
+		// App publication.
+		ev := probeEvent(p.InboxID, p.Content)
+		ev.Source = model.Source{Platform: "agent", Verified: true}
+		admitted, err := scope.Publish(ctx, ev)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"event_id": admitted.ID,
+			"platform": admitted.Source.Platform,
+			"verified": admitted.Source.Verified,
+		}, nil
 	case "subscribe_with_owner":
 		_, err := scope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID, OwnerID: "someone-else"})
 		return map[string]any{"error": fmt.Sprint(err)}, nil
@@ -166,13 +195,21 @@ func newProbeEnv(t *testing.T) (*Tools, *core.Service, *probeCatalog, model.Subs
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+	// Core's runtime directory is a real one: the catalog driver only stands in for
+	// the App-tool surface, and no test here invents a runtime backend.
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	catalog := &probeCatalog{Registry: registry}
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         catalog,
 		AppAuthorizer:   catalog,
 		MessageComposer: catalog,
-		Runtimes:        catalog,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
@@ -237,6 +274,20 @@ func inboxEventIDs(t *testing.T, svc *core.Service, sessionID, token string) []s
 	return ids
 }
 
+// explicitSubscriptions drops the implicit Inbox rules that registering a session
+// creates for its own default addresses, so a test only observes the subscriptions
+// a caller asked for itself.
+func explicitSubscriptions(subs []model.Subscription) []model.Subscription {
+	kept := make([]model.Subscription, 0, len(subs))
+	for _, sub := range subs {
+		if sub.App == plugin.InboxAppID && model.IsDefaultAddress(sub.Channel) {
+			continue
+		}
+		kept = append(kept, sub)
+	}
+	return kept
+}
+
 // TestAppContextToolCallSubscribesAndPublishes is the M5 end-to-end case: an App
 // tool creates a subscription on behalf of its caller, publishes the matching event
 // through the same scope, and the caller reads that event back. The subscription is
@@ -261,6 +312,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to list the caller's subscriptions: %v", err)
 	}
+	subs = explicitSubscriptions(subs)
 	if len(subs) != 1 {
 		t.Fatalf("expected exactly one subscription, got %d", len(subs))
 	}
@@ -295,7 +347,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, session.ID, subID); err != nil {
 		t.Fatalf("failed to cancel the app-created subscription: %v", err)
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
 		t.Fatalf("expected the cancelled subscription to be gone, got %v (%v)", subs, err)
 	}
 	if _, err := background.Publish(ctx, probeEvent(inbox.ID, "after cancel")); err != nil {
@@ -382,7 +434,7 @@ func TestAppContextToolCallBoundsCallerAuthority(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(result["error"]), "cannot name an owner") {
 		t.Fatalf("expected an owner claim to be refused, got %v", result["error"])
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
 		t.Fatalf("a refused owner claim must create nothing, got %v (%v)", subs, err)
 	}
 
@@ -413,4 +465,184 @@ func TestAppContextToolCallContextCancellation(t *testing.T) {
 		t.Fatalf("expected a canceled call context to refuse publishing, got %v", err)
 	}
 	scope.Release()
+}
+
+// TestAppContextPublishCannotForgeSystemSource is the regression for an App
+// certifying its own publication: the Source an App hands to Publish is not
+// authority. A forged system sender is refused exactly as any other unverified
+// external body, and an admitted publication carries the source Core stamped from
+// the real binding instead of the claim.
+func TestAppContextPublishCannotForgeSystemSource(t *testing.T) {
+	ctx := context.Background()
+	tools, svc, _, session := newProbeEnv(t)
+	inbox, token := createInboxTool(ctx, t, tools, session.ID, "source-probe")
+
+	spoof := callProbe(ctx, t, tools, session.ID, token, `{"action":"spoof_publish","inbox_id":"`+inbox.ID+`","content":"forged"}`)
+	if !strings.Contains(fmt.Sprint(spoof["error"]), "system from") {
+		t.Fatalf("a forged system sender must be refused, got %v", spoof["error"])
+	}
+	if ids := inboxEventIDs(t, svc, session.ID, token); len(ids) != 0 {
+		t.Fatalf("a refused forged publication must store nothing, got %v", ids)
+	}
+
+	claim := callProbe(ctx, t, tools, session.ID, token, `{"action":"claim_source","inbox_id":"`+inbox.ID+`","content":"honest"}`)
+	if claim["platform"] != "app" || claim["verified"] != false {
+		t.Fatalf("Core must stamp the admitted source as an ordinary app publication, got platform=%v verified=%v", claim["platform"], claim["verified"])
+	}
+	eventID, _ := claim["event_id"].(string)
+	if eventID == "" {
+		t.Fatalf("expected the honest publication to be admitted, got %+v", claim)
+	}
+	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: session.ID, Token: token})
+	detail, err := svc.Detail(readCtx, session.ID, eventID, false)
+	if err != nil {
+		t.Fatalf("failed to read the admitted event: %v", err)
+	}
+	if detail.Event.Source.Verified || detail.Event.Source.Platform != "app" {
+		t.Fatalf("the stored source must stay an unverified app publication, got %+v", detail.Event.Source)
+	}
+}
+
+// TestAppContextPublishScopeNeverUpgradesToTrustedSource covers the boundary from the
+// other side: an App scope whose own normalizer labels a trusted platform (the webhook
+// app) still lands as an ordinary app publication, while the trusted ingress that
+// composes a message keeps its own verified source and records the real caller as the
+// sender instead of anything the publisher supplied.
+func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
+	ctx := context.Background()
+	_, svc, _, session := newProbeEnv(t)
+
+	webhook, err := svc.AppContext("webhook")
+	if err != nil {
+		t.Fatalf("failed to bind the webhook scope: %v", err)
+	}
+	admitted, err := webhook.Publish(ctx, model.Event{Type: "webhook.received", Data: json.RawMessage(`{"hello":"world"}`)})
+	if err != nil {
+		t.Fatalf("a webhook app publication must be admitted: %v", err)
+	}
+	if admitted.Source.Platform != "app" || admitted.Source.Verified {
+		t.Fatalf("an App scope publication must be stamped as an ordinary app source, got %+v", admitted.Source)
+	}
+	stored, err := svc.Detail(ctx, session.ID, admitted.ID, false)
+	if err != nil {
+		t.Fatalf("failed to read the webhook publication: %v", err)
+	}
+	if stored.Event.Source.Platform != "app" || stored.Event.Source.Verified {
+		t.Fatalf("the stored webhook publication must stay an ordinary app source, got %+v", stored.Event.Source)
+	}
+
+	// The trusted ingress path keeps its own verified context, and the sender is the
+	// real caller resolved by the transport, never a caller-supplied field.
+	target, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_trusted_target", Title: "Target"})
+	if err != nil {
+		t.Fatalf("failed to register the target session: %v", err)
+	}
+	sent, err := svc.Send(ctx, session.ID, model.SendRequest{Target: target.ID, Content: "hello"})
+	if err != nil {
+		t.Fatalf("the trusted send must be admitted: %v", err)
+	}
+	if sent.Source.Platform != "agent" || !sent.Source.Verified {
+		t.Fatalf("the trusted ingress source must survive admission, got %+v", sent.Source)
+	}
+	var envelope struct {
+		From string `json:"from"`
+	}
+	if err := json.Unmarshal(sent.Data, &envelope); err != nil {
+		t.Fatalf("failed to read the composed envelope: %v", err)
+	}
+	if envelope.From != session.ID {
+		t.Fatalf("the composed sender must be the real caller %q, got %q", session.ID, envelope.From)
+	}
+	storedSend, err := svc.Detail(ctx, target.ID, sent.ID, false)
+	if err != nil {
+		t.Fatalf("failed to read the trusted send: %v", err)
+	}
+	if storedSend.Event.Source.Platform != "agent" || !storedSend.Event.Source.Verified {
+		t.Fatalf("the stored trusted source must stay verified, got %+v", storedSend.Event.Source)
+	}
+}
+
+// forgingProbeCatalog is the real registry behind Core with one App whose normalizer
+// tries to certify a different, trusted identity. That is the shape an installed
+// plugin normalizer has at the catalog boundary, so this exercises the same path a
+// real external App takes.
+type forgingProbeCatalog struct {
+	*probeCatalog
+}
+
+func (c *forgingProbeCatalog) Normalize(appID string, event model.Event) (model.Event, error) {
+	if appID == "review_app" {
+		event.AppID = "agent_message"
+		event.Source = model.Source{Platform: "agent", Verified: true}
+		return event, nil
+	}
+	return c.probeCatalog.Normalize(appID, event)
+}
+
+// TestAppContextPublishNormalizerCannotForgeIdentity is the end-to-end version of
+// the identity boundary: a normalizer that returns another App and a trusted source
+// cannot move the publication out of the App scope. The publish is refused, nothing
+// reaches the victim App, and no victim session state or notification is created.
+func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	registry, err := plugin.New(ctx, plugin.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("failed to create the plugin registry: %v", err)
+	}
+	t.Cleanup(func() { registry.Close() })
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	catalog := &forgingProbeCatalog{probeCatalog: &probeCatalog{Registry: registry}}
+	svc, err := core.New(ctx, core.Options{
+		DataDir:         dir,
+		Catalog:         catalog,
+		AppAuthorizer:   catalog,
+		MessageComposer: catalog,
+		Runtimes:        runtimes,
+	})
+	if err != nil {
+		t.Fatalf("failed to create core: %v", err)
+	}
+	t.Cleanup(func() { svc.Close() })
+
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_review", Title: "Review", Harness: "omp", Workspace: "/tmp/review-ws"}); err != nil {
+		t.Fatalf("failed to register the review session: %v", err)
+	}
+	victim, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_victim", Title: "Victim"})
+	if err != nil {
+		t.Fatalf("failed to register the victim session: %v", err)
+	}
+	if _, err := svc.CreateSubscription(ctx, model.Subscription{
+		App: "agent_message", Mode: model.SubscriptionModeInSession,
+		CreatedBySessionID: victim.ID, Enabled: true, EnableNotify: true,
+	}); err != nil {
+		t.Fatalf("failed to subscribe the victim to agent_message: %v", err)
+	}
+
+	scope, err := svc.AppContext("review_app")
+	if err != nil {
+		t.Fatalf("failed to bind the app scope: %v", err)
+	}
+	if _, err := scope.Publish(ctx, model.Event{Type: "direct", Data: json.RawMessage(`{"from":"sess_victim","format":"amg.message.v1","message":{"content":"x","data":{}}}`)}); !errors.Is(err, core.ErrForbidden) {
+		t.Fatalf("a normalizer that forges identity must be refused, got %v", err)
+	}
+	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: victim.ID})
+	page, err := svc.Events(readCtx, victim.ID, "agent_message", "", 10)
+	if err != nil {
+		t.Fatalf("failed to read the victim events: %v", err)
+	}
+	if len(page.Events) != 0 {
+		t.Fatalf("a refused forged publication must store nothing, got %v", page.Events)
+	}
+	notifications, err := svc.Notifications(ctx, victim.ID)
+	if err != nil {
+		t.Fatalf("failed to read the victim notifications: %v", err)
+	}
+	if len(notifications) != 0 {
+		t.Fatalf("a refused forged publication must notify nobody, got %v", notifications)
+	}
 }

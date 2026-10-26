@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 func newRegistry(t *testing.T) *Registry {
@@ -27,6 +28,42 @@ func newRegistry(t *testing.T) *Registry {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 	return reg
+}
+
+// newRegistryWithRuntimes builds a registry together with the runtime directory
+// it publishes through, in the order serve wires them: the directory loads its
+// persisted ownership first, plugins restore, then the owner claims.
+func newRegistryWithRuntimes(t *testing.T) (*Registry, *runtime.Directory) {
+	t.Helper()
+	dataDir := t.TempDir()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	reg, err := New(context.Background(), Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	reg.SetRuntimeOwner(runtimes)
+	t.Cleanup(func() {
+		_ = reg.Close()
+		_ = runtimes.Close()
+	})
+	return reg, runtimes
+}
+
+// wireRuntimeDirectory creates the runtime directory over dataDir and makes reg
+// publish through it, mirroring serve: plugins restore first, then the owner
+// claims what they declared.
+func wireRuntimeDirectory(t *testing.T, reg *Registry, dataDir string) *runtime.Directory {
+	t.Helper()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+	return runtimes
 }
 
 // testDelivery is the delivery declaration every test-compiled app carries so
@@ -333,6 +370,76 @@ func TestConditionOperatorAndTypeStrictness(t *testing.T) {
 		{Path: "data.action", Op: "eq", Value: json.RawMessage(`7`)},
 	}); err == nil {
 		t.Error("expected number for a string field to be rejected")
+	}
+}
+
+// TestActorIDUnionAndLargeExponentOrder pins two Sentry-shaped edge cases at the
+// plugin boundary: an actor id that is an integer for a user and a string for an
+// application, and an ordered comparison over a legal exponent past any
+// fixed-size rational.
+func TestActorIDUnionAndLargeExponentOrder(t *testing.T) {
+	compiled := mustCompileApp(t, `{
+	  "$schema": "https://json-schema.org/draft/2020-12/schema",
+	  "type": "object",
+	  "properties": {
+	    "type": { "type": "string", "enum": ["issue.resolved"] },
+	    "data": {
+	      "type": "object",
+	      "properties": {
+	        "actor": {
+	          "type": "object",
+	          "properties": { "id": { "type": ["string", "integer"] } }
+	        },
+	        "data": {
+	          "type": "object",
+	          "properties": {
+	            "issue": {
+	              "type": "object",
+	              "properties": { "userCount": { "type": "number" } }
+	            }
+	          }
+	        }
+	      }
+	    }
+	  }
+	}`)
+
+	actor := compiled.Fields["data.actor.id"]
+	if err := actor.Validate(json.Number("42")); err != nil {
+		t.Errorf("expected a numeric Sentry user actor id to validate, got %v", err)
+	}
+	if err := actor.Validate("app-actor"); err != nil {
+		t.Errorf("expected a string Sentry application actor id to validate, got %v", err)
+	}
+	if err := actor.Validate(true); err == nil {
+		t.Error("expected a boolean actor id to be rejected by the union")
+	}
+
+	// A numeric actor id is a valid subscription condition that matches the
+	// numeric id and never the string id rendering the same digits.
+	numericID := model.Condition{Path: "data.actor.id", Op: "eq", Value: json.RawMessage(`42`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{numericID}); err != nil {
+		t.Fatalf("numeric actor condition rejected: %v", err)
+	}
+	if !MatchCondition(numericID, model.Event{ID: "e1", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":42}}`)}) {
+		t.Error("expected the numeric actor condition to match a numeric actor id")
+	}
+	if MatchCondition(numericID, model.Event{ID: "e2", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":"42"}}`)}) {
+		t.Error("expected the numeric actor condition not to match the string actor id")
+	}
+
+	// An exponent past a fixed-size rational's limit still compares exactly.
+	huge := model.Event{ID: "e3", AppID: "inline", Data: json.RawMessage(`{"data":{"issue":{"userCount":1e1000001}}}`)}
+	atLeastZero := model.Condition{Path: "data.data.issue.userCount", Op: "gte", Value: json.RawMessage(`0`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{atLeastZero}); err != nil {
+		t.Fatalf("gte 0 condition rejected: %v", err)
+	}
+	if !MatchCondition(atLeastZero, huge) {
+		t.Error("expected gte 0 to match 1e1000001 instead of failing the comparison")
+	}
+	belowHuge := model.Condition{Path: "data.data.issue.userCount", Op: "lte", Value: json.RawMessage(`1e1000000`)}
+	if MatchCondition(belowHuge, huge) {
+		t.Error("expected lte 1e1000000 not to match 1e1000001")
 	}
 }
 
@@ -1334,6 +1441,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("reopen data dir: %v", err)
 	}
 	defer second.Close()
+	secondRuntimes := wireRuntimeDirectory(t, second, dataDir)
 	second.mu.RLock()
 	host := second.hosts["herdr_runtime"]
 	second.mu.RUnlock()
@@ -1349,7 +1457,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		}
 	}
 	// The disabled plugin's runtime must not be dispatchable: no live claim.
-	if _, ok := second.Runtime("herdr_target"); ok {
+	if _, ok := secondRuntimes.Runtime("herdr_target"); ok {
 		t.Error("expected the disabled plugin's runtime to be unresolvable")
 	}
 
