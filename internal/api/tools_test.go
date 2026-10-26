@@ -324,7 +324,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"linear","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
 		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":2}]}`,
 		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":10.5}]}`,
-		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"op"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"opened"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":true}]}`,
 		`{"app":"github","filters":[{"path":"data.number","op":"exists","value":false}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"exists","value":true}]}`,
@@ -376,6 +376,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":"yes"}]}`,
 		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":"2"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"op"}]}`,
 		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":[1]}]}`,
 		`{"app":"github","enable-notify":"sometimes"}`,
 	} {
@@ -397,6 +398,8 @@ func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
 				{Path: "data.action", Type: "string"},
 				{Path: "data.number", Type: "number"},
 				{Path: "data.payload"},
+				{Path: "data.actor", Type: "string", Types: []string{"string", "integer"}},
+				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"open"`), json.RawMessage(`"closed"`)}},
 			},
 		},
 		{
@@ -416,16 +419,24 @@ func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
 				return `2`
 			case "data.payload":
 				return `{"custom":true}`
+			case "data.state":
+				return `"open"`
 			}
 			return `"x"`
 		case "in":
-			if path == "data.number" {
+			switch path {
+			case "data.number":
 				return `[2]`
+			case "data.state":
+				return `["open"]`
 			}
 			return `["x"]`
 		case "exists":
 			return `true`
 		case "prefix":
+			if path == "data.state" {
+				return `"open"`
+			}
 			return `"x"`
 		default: // gte, lte
 			return `2`
@@ -436,6 +447,8 @@ func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
 		"data.action":  {"eq": true, "in": true, "exists": true, "prefix": true},
 		"data.number":  {"eq": true, "in": true, "exists": true, "gte": true, "lte": true},
 		"data.payload": {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.actor":   {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.state":   {"eq": true, "in": true, "exists": true, "prefix": true},
 	}
 	for path, operators := range allowed {
 		for _, op := range model.ConditionOperatorNames() {
@@ -447,6 +460,17 @@ func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
 			}
 		}
 	}
+
+	// The published value schema is the intersection with the field's own schema,
+	// never the bare operator shape: the runtime refuses a fractional bound on the
+	// string|integer actor id and a prefix outside the declared enum, so the served
+	// schema must refuse them too while keeping the valid forms available.
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42.5}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"lte","value":"42"}]}`)
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"open"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"op"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"gte","value":1}]}`)
 
 	// An app without declared fields publishes the whole registry.
 	for _, op := range model.ConditionOperatorNames() {

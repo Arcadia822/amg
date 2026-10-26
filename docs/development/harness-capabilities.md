@@ -121,7 +121,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_notifications` | — | 读通知概要，不改红点/已看 |
 | `amg_clear` | `target`* ∈ {`notifications`,`badges`}、`app_id`、`event_id` | 清除通知或红点；清红点将对应范围事件标为已读（`seen=true`），不再维护独立 `badge_cleared`；清通知不改变已看状态 |
 | `amg_wait` | `timeout_ms`（1 至 300000，默认 30000） | 有界等待下一条通知，不标已看 |
-| `amg_subscribe` | `app`*、`mode`（省略取 App 声明的默认模式，可选值按 App 交付声明收窄：`in-session` / `new-session`）、`filters[]`（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`，按字段声明类型提供可满足的操作符）、`enable-notify`（省略取 App 声明的默认通知，显式 `false` 保持关闭）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；未知或未声明模式被拒并列出支持模式 |
+| `amg_subscribe` | `app`*、`mode`（省略取 App 声明的默认模式，可选值按 App 交付声明收窄：`in-session` / `new-session`）、`filters[]`（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`，按字段声明类型与枚举求交后提供可满足的操作符与 value 形状）、`enable-notify`（省略取 App 声明的默认通知，显式 `false` 保持关闭）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；未知或未声明模式被拒并列出支持模式 |
 | `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
 | `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |

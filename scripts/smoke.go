@@ -6300,13 +6300,50 @@ func (r *runner) checkSentryActorFilter(e *env, f *fixture) {
 	}
 	_, numericNotified := notificationFor(notifications, numeric.ID)
 	_, stringNotified := notificationFor(notifications, stringActor.ID)
+	// The published schema must agree with the runtime on the value shape the
+	// field still allows: a fractional gte bound is refused by both surfaces, and
+	// an integral one is accepted by both. A schema that published the bare
+	// number shape would accept 42.5 while the runtime rejects it.
+	publishedAccepts := func(request string) bool {
+		entry, _, err := e.toolSchema("amg_subscribe")
+		if err != nil {
+			return false
+		}
+		input, ok := toolInputSchema(entry)
+		if !ok {
+			return false
+		}
+		compiled, err := compileInputSchema(input)
+		if err != nil {
+			return false
+		}
+		arguments, err := jsonschema.UnmarshalJSON(strings.NewReader(request))
+		if err != nil {
+			return false
+		}
+		return compiled.Validate(arguments) == nil
+	}
+	runtimeError := func(value any) string {
+		return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+			"app_id":     "sentry",
+			"conditions": []any{opCondition("data.actor.id", "gte", value)},
+		})
+	}
+	publishedInteger := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42}]}`)
+	publishedFraction := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42.5}]}`)
+	runtimeInteger := runtimeError(42)
+	runtimeFraction := runtimeError(42.5)
 	evidence := map[string]any{
-		"numeric_event":     numeric.ID,
-		"string_event":      stringActor.ID,
-		"numeric_notified":  numericNotified,
-		"string_notified":   stringNotified,
-		"numeric_dedup_key": numeric.DedupKey,
-		"string_dedup_key":  stringActor.DedupKey,
+		"numeric_event":            numeric.ID,
+		"string_event":             stringActor.ID,
+		"numeric_notified":         numericNotified,
+		"string_notified":          stringNotified,
+		"numeric_dedup_key":        numeric.DedupKey,
+		"string_dedup_key":         stringActor.DedupKey,
+		"published_actor_gte_int":  publishedInteger,
+		"published_actor_gte_frac": publishedFraction,
+		"runtime_actor_gte_int":    runtimeInteger,
+		"runtime_actor_gte_frac":   runtimeFraction,
 	}
 	switch {
 	case !numericNotified:
@@ -6315,8 +6352,12 @@ func (r *runner) checkSentryActorFilter(e *env, f *fixture) {
 		r.fail(check, "the string actor id \"42\" matched a numeric eq 42 condition", evidence)
 	case numeric.DedupKey == stringActor.DedupKey:
 		r.fail(check, "two different deliveries shared one dedup key", evidence)
+	case !publishedInteger || runtimeInteger != "":
+		r.fail(check, "an integral gte bound on the string|integer actor id is not accepted by both the published schema and the runtime", evidence)
+	case publishedFraction || runtimeFraction == "":
+		r.fail(check, "a fractional gte bound on the actor id is not refused by both the published schema and the runtime", evidence)
 	default:
-		r.pass(check, "a numeric Sentry user actor id is filterable and matches exact numeric eq while a string application actor id does not, and different deliveries carry distinct dedup identities", evidence)
+		r.pass(check, "a numeric Sentry user actor id is filterable and matches exact numeric eq while a string application actor id does not, different deliveries carry distinct dedup identities, and the published actor-id bound schema agrees with the runtime", evidence)
 	}
 }
 
@@ -9747,37 +9788,12 @@ func conditionNumber(v any) (*big.Rat, bool) {
 // satisfy it, with the value shape the validator requires.
 func (r *runner) checkSubscribeFilterOperators(entry map[string]any, fields []wireField) {
 	const check = "schema.filter_operator_contract"
-	var input map[string]any
-	for _, key := range []string{"inputSchema", "input_schema", "schema"} {
-		candidate, ok := entry[key].(map[string]any)
-		if !ok {
-			continue
-		}
-		if _, ok := candidate["properties"].(map[string]any); ok {
-			input = candidate
-			break
-		}
-	}
-	if input == nil {
+	input, ok := toolInputSchema(entry)
+	if !ok {
 		r.fail(check, "the subscribe entry declares no input object with properties", nil)
 		return
 	}
-	raw, err := json.Marshal(input)
-	if err != nil {
-		r.fail(check, "serialize the served subscribe schema: "+err.Error(), nil)
-		return
-	}
-	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		r.fail(check, "decode the served subscribe schema: "+err.Error(), nil)
-		return
-	}
-	compiler := jsonschema.NewCompiler()
-	if err := compiler.AddResource("subscribe.json", document); err != nil {
-		r.fail(check, "load the served subscribe schema: "+err.Error(), nil)
-		return
-	}
-	compiled, err := compiler.Compile("subscribe.json")
+	compiled, err := compileInputSchema(input)
 	if err != nil {
 		r.fail(check, "compile the served subscribe schema: "+err.Error(), nil)
 		return
@@ -9924,5 +9940,50 @@ func (r *runner) checkSubscribeFilterOperators(entry map[string]any, fields []wi
 			return
 		}
 	}
+	// A prefix value must also satisfy the field's own enum, exactly as the
+	// runtime validator requires: the github event type is an enum, so a prefix
+	// that is a declared type stays usable while a prefix outside the enum is
+	// refused by both surfaces.
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issues.opened"}]}`) != nil {
+		r.fail(check, "the served schema rejects a prefix that is a declared event type", evidence)
+		return
+	}
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issue."}]}`) == nil {
+		r.fail(check, "the served schema accepts a prefix outside the declared event type enum, which the runtime refuses", evidence)
+		return
+	}
 	r.pass(check, fmt.Sprintf("the served filter schema accepts every runtime operator on the fields that can satisfy it (gte/lte on %s, prefix on %s) and rejects the operators and value shapes the runtime refuses", numericPath, stringPath), evidence)
+}
+
+// toolInputSchema returns the input object of one served tool definition.
+func toolInputSchema(entry map[string]any) (map[string]any, bool) {
+	for _, key := range []string{"inputSchema", "input_schema", "schema"} {
+		candidate, ok := entry[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := candidate["properties"].(map[string]any); ok {
+			return candidate, true
+		}
+	}
+	return nil, false
+}
+
+// compileInputSchema compiles one served input schema with the real JSON Schema
+// library a consumer host uses, so a check can validate request documents against
+// the contract the gateway publishes.
+func compileInputSchema(input map[string]any) (*jsonschema.Schema, error) {
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("tool.json", document); err != nil {
+		return nil, err
+	}
+	return compiler.Compile("tool.json")
 }

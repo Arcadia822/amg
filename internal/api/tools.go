@@ -187,25 +187,30 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 }
 
 // filterSchema describes one app's filters as one alternative per declared field
-// and operator, coupling op and value so each operator publishes exactly the
-// value shape the runtime validator accepts: the field's declared value for eq,
-// an array of them for in, an explicit boolean for exists, a JSON number for
-// gte/lte and a string for prefix. Operators a field's declared type can never
-// satisfy are not published, and the accepted paths and their declared values
-// stay visible to the model.
+// and operator, coupling op and value so each published alternative accepts
+// exactly what the runtime validator accepts for that field: the field's own
+// declared value for eq, an array of them for in, an explicit boolean for
+// exists, and for gte/lte and prefix the operator's number/string shape
+// intersected with the field's declared type and enum. A combination whose
+// intersection is empty is not published at all, so the model never sees a
+// filter the runtime would refuse.
 func filterSchema(app model.App) map[string]any {
 	alternatives := make([]map[string]any, 0, len(app.Fields)*len(model.ConditionOperatorNames()))
 	for _, field := range app.Fields {
 		if field.Path == "" {
 			continue
 		}
-		for _, op := range fieldOperators(field) {
+		for _, op := range model.ConditionOperatorNames() {
+			value, ok := operatorValueSchema(field, op)
+			if !ok {
+				continue
+			}
 			alternatives = append(alternatives, map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"path":  map[string]any{"type": "string", "enum": []string{field.Path}},
 					"op":    map[string]any{"type": "string", "enum": []string{op}},
-					"value": valueSchema(field, op),
+					"value": value,
 				},
 				"required":             []string{"path", "op", "value"},
 				"additionalProperties": false,
@@ -218,86 +223,120 @@ func filterSchema(app model.App) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"oneOf": alternatives}}
 }
 
-// fieldOperators lists the operators that can validate for one declared field:
-// eq/in and exists always, gte/lte only where the declared type family (or an
-// enum member) can hold a number, and prefix only where it can hold a string. A
-// field that declares neither a type nor an enum stays open, so it offers the
-// whole registry.
-func fieldOperators(field model.Field) []string {
-	hasNumber, hasString := false, false
-	switch {
-	case len(field.Enum) > 0:
-		hasNumber, hasString = enumHoldsNumberOrString(field.Enum)
-	default:
-		types := field.Types
-		if len(types) == 0 && field.Type != "" {
-			types = []string{field.Type}
-		}
-		if len(types) == 0 {
-			return model.ConditionOperatorNames()
-		}
-		for _, declared := range types {
-			switch declared {
-			case "number", "integer":
-				hasNumber = true
-			case "string":
-				hasString = true
-			}
-		}
+// jsonFamily is one scalar JSON family an operator's value must belong to.
+type jsonFamily int
+
+const (
+	jsonNumberFamily jsonFamily = iota
+	jsonStringFamily
+)
+
+// operatorValueSchema renders the value schema for one field and operator: the
+// intersection of the operator's required shape (an explicit boolean for exists,
+// a JSON number for gte/lte, a string for prefix, the field value for eq/in) with
+// the field's own declared type and enum. It reports false when that intersection
+// is empty, so the alternative is never published. gte/lte therefore stay limited
+// to fields that can hold a number and prefix to fields that can hold a string,
+// narrowed further to what the enum admits.
+func operatorValueSchema(field model.Field, op string) (map[string]any, bool) {
+	kind, _ := model.SupportedConditionOp(op)
+	switch kind {
+	case model.ConditionValueBool:
+		// exists carries the predicate itself, not a field value.
+		return map[string]any{"type": "boolean"}, true
+	case model.ConditionValueNumber:
+		return familyValueSchema(field, jsonNumberFamily)
+	case model.ConditionValueString:
+		return familyValueSchema(field, jsonStringFamily)
 	}
-	operators := make([]string, 0, len(model.ConditionOperatorNames()))
-	for _, op := range model.ConditionOperatorNames() {
-		kind, _ := model.SupportedConditionOp(op)
-		switch kind {
-		case model.ConditionValueNumber:
-			if !hasNumber {
-				continue
-			}
-		case model.ConditionValueString:
-			if !hasString {
-				continue
-			}
-		}
-		operators = append(operators, op)
-	}
-	return operators
+	return fieldValueSchema(field, op), true
 }
 
-// enumHoldsNumberOrString reports which value families a declared enum holds, so
-// an enum-only field publishes only the operators its values can satisfy.
-func enumHoldsNumberOrString(values []json.RawMessage) (hasNumber, hasString bool) {
+// familyValueSchema intersects one scalar family with a field's declared type and
+// enum. A declared enum is the strictest constraint, so when it holds members of
+// the family the enum alone is published; otherwise the declared type decides,
+// narrowed to "integer" when that is the only numeric type the field allows.
+// A field that declares neither a type nor an enum stays open, so the operator's
+// own shape is the only constraint.
+func familyValueSchema(field model.Field, family jsonFamily) (map[string]any, bool) {
+	if len(field.Enum) > 0 {
+		members := enumMembersOfFamily(field.Enum, family)
+		if len(members) == 0 {
+			return nil, false
+		}
+		return map[string]any{"enum": members}, true
+	}
+	types := declaredFieldTypes(field)
+	familyType := ""
+	for _, declared := range types {
+		switch family {
+		case jsonNumberFamily:
+			switch declared {
+			case "number":
+				familyType = "number"
+			case "integer":
+				if familyType != "number" {
+					familyType = "integer"
+				}
+			}
+		case jsonStringFamily:
+			if declared == "string" {
+				familyType = "string"
+			}
+		}
+	}
+	if len(types) > 0 && familyType == "" {
+		return nil, false // the field can never hold a value of this shape
+	}
+	if familyType == "" {
+		familyType = "number"
+		if family == jsonStringFamily {
+			familyType = "string"
+		}
+	}
+	return map[string]any{"type": familyType}, true
+}
+
+// declaredFieldTypes returns a field's declared JSON types, preferring the
+// explicit union over the primary type.
+func declaredFieldTypes(field model.Field) []string {
+	if len(field.Types) > 0 {
+		return field.Types
+	}
+	if field.Type != "" {
+		return []string{field.Type}
+	}
+	return nil
+}
+
+// enumMembersOfFamily keeps the enum members whose JSON type belongs to one
+// family; null and members of another type never satisfy an ordered or prefix
+// value.
+func enumMembersOfFamily(values []json.RawMessage, family jsonFamily) []json.RawMessage {
+	members := make([]json.RawMessage, 0, len(values))
 	for _, value := range values {
 		trimmed := bytes.TrimSpace(value)
 		if len(trimmed) == 0 {
 			continue
 		}
-		switch trimmed[0] {
-		case '"':
-			hasString = true
-		case 't', 'f', 'n':
-			// A boolean or null member satisfies no ordered/prefix operator.
-		default:
-			hasNumber = true
+		switch family {
+		case jsonStringFamily:
+			if trimmed[0] == '"' {
+				members = append(members, value)
+			}
+		case jsonNumberFamily:
+			if trimmed[0] != '"' && trimmed[0] != 't' && trimmed[0] != 'f' && trimmed[0] != 'n' {
+				members = append(members, value)
+			}
 		}
 	}
-	return hasNumber, hasString
+	return members
 }
 
-// valueSchema describes the accepted value of one filter field for the given
-// operator. The registry names the shape: exists is a boolean, gte/lte a JSON
-// number and prefix a string for every field; eq keeps the field's declared enum
-// or type (scalar for normal fields, preserving array for actual array-typed
-// fields) and in wraps those field values in an array.
-func valueSchema(field model.Field, op string) map[string]any {
-	kind, _ := model.SupportedConditionOp(op)
-	switch kind {
-	case model.ConditionValueBool:
-		return map[string]any{"type": "boolean"}
-	case model.ConditionValueNumber:
-		return map[string]any{"type": "number"}
-	case model.ConditionValueString:
-		return map[string]any{"type": "string"}
-	}
+// fieldValueSchema is the eq/in value schema: the field's declared enum or type
+// (scalar for normal fields, preserving array for actual array-typed fields) for
+// eq, wrapped in an array for in.
+func fieldValueSchema(field model.Field, op string) map[string]any {
 	base := map[string]any{}
 	switch {
 	case len(field.Enum) > 0:
@@ -325,12 +364,16 @@ func valueSchema(field model.Field, op string) map[string]any {
 func genericFilter() map[string]any {
 	alternatives := make([]map[string]any, 0, len(model.ConditionOperatorNames()))
 	for _, op := range model.ConditionOperatorNames() {
+		value, ok := operatorValueSchema(model.Field{}, op)
+		if !ok {
+			continue
+		}
 		alternatives = append(alternatives, map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path":  map[string]any{"type": "string"},
 				"op":    map[string]any{"type": "string", "enum": []string{op}},
-				"value": valueSchema(model.Field{}, op),
+				"value": value,
 			},
 			"required":             []string{"path", "op", "value"},
 			"additionalProperties": false,

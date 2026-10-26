@@ -78,7 +78,7 @@ Runtime 插件负责与 AMG 建立连接、报告心跳、接收新会话创建�
 
 ## 3. 条件校验与过滤操作符
 
-条件项为 `path` / `op` / `value`，`op` 仅 `eq`、`in`、`exists`、`gte`、`lte`、`prefix`。其他操作符显式拒绝，不按“永不匹配”静默接受。这份操作符表（`internal/model.ConditionOperators`）同时驱动 Core matcher、插件校验与匹配器以及 `amg_subscribe` 对外发布的输入 schema：schema 按字段声明类型给出可满足的操作符与对应 value 形状，不会只在运行时一侧新增操作符。
+条件项为 `path` / `op` / `value`，`op` 仅 `eq`、`in`、`exists`、`gte`、`lte`、`prefix`。其他操作符显式拒绝，不按“永不匹配”静默接受。这份操作符表（`internal/model.ConditionOperators`）同时驱动 Core matcher、插件校验与匹配器以及 `amg_subscribe` 对外发布的输入 schema：schema 按字段声明类型给出可满足的操作符与对应 value 形状，不会只在运行时一侧新增操作符。发布的 value 是操作符形状与字段自身类型/枚举的交集（例如 `type` 的 `prefix` 只能是枚举成员，`string|integer` 的 actor id 上 `gte`/`lte` 边界必须是整数）；交集为空的 (字段, 操作符) 组合不发布，因此 `tools/list` 与运行期校验对同一请求给出一致结论。
 
 1. **路径必须已声明**：未在目录中的路径 → 拒绝。不存在 root 缺 `data.` 前缀的平行 fallback。
 2. **值由编译子 schema 校验**——不由手写类型判断：

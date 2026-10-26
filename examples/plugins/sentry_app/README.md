@@ -51,6 +51,7 @@ Sentry 侧（人工步骤，本仓库不自动化）：
 | `gte` / `lte` | JSON number | 精确十进制比较：符号、有效数字与指数规范化后直接比较，不经 float64、不构造有理数，`1e1000001` 这类大指数也按数学值比较；字段非数字不匹配 |
 | `prefix` | JSON string | 仅字符串前缀匹配 |
 `data.actor.id` 声明为 `string | integer` 联合：Sentry 官方序列化对用户 actor 给出数字 id，对应用 actor 给出字符串 id。数字条件 `eq 42` 与字符串条件 `eq "42"` 都能订阅，且匹配按严格 JSON 类型进行，不会把两者混同。
+对外发布的 `amg_subscribe` filters schema 在这些规则上再与字段自身类型/枚举求交：`type` 的 `prefix` 只能是枚举成员，`data.actor.id` 的 `gte`/`lte` 边界必须是整数，交集为空的组合不发布，因此发布契约与运行期校验对同一请求结论一致。
 
 示例：
 
