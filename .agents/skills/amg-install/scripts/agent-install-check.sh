@@ -45,6 +45,11 @@ else
 fi
 printf 'port: %s\n\n' "$PORT"
 
+if ! have python3; then
+  printf 'python3 is required for the JSON assertions; run the commands from SKILL.md directly instead.\n' >&2
+  exit 2
+fi
+
 if (cd "$ROOT" && go build -o "$BIN" ./cmd/amg); then
   pass "build amg from source"
 else
@@ -111,7 +116,6 @@ else
   fail "amg_apps returns the app list"
 fi
 
-if have python3; then
   if python3 - "$BIN" "$URL" "$SESSION" <<'PY'
 import json, select, subprocess, sys
 
@@ -155,13 +159,6 @@ PY
   else
     fail "stdio MCP initialize, tools/list, tools/call"
   fi
-else
-  skip "stdio MCP handshake (python3 absent)"
-  skip "doctor, integrations, setup checks (python3 absent)"
-  printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
-  [ "$FAIL" -eq 0 ]
-  exit $?
-fi
 
 case "$HELP" in
   *"  doctor "*)
