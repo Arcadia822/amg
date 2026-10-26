@@ -43,8 +43,11 @@ with one:
   for automation that already vets its hook sources.
 - The initial instruction is typed into the pane this provider just created:
   the provider waits for Codex's composer to be visible (or refuses to type into
-  a blocking dialog), pastes, confirms the text is in the pane, then presses
-  Enter. The bound for that one argument is `maxCodexInputBytes` (128 KiB).
+  a blocking dialog), pastes, confirms the paste is in the composer, then presses
+  Enter. A paste Codex collapses above its own threshold is confirmed by the
+  composer's `[Pasted Content N chars]` placeholder for exactly this payload's
+  length; a literal paste is confirmed by its visible text. The bound for that
+  one argument is `maxCodexInputBytes` (128 KiB).
 - `extensions/codex/session_start.sh` registers the **authoritative** Codex
   session id from the SessionStart payload with `/api/v1/sessions`, carrying the
   frozen trigger id and launch settings, and writes the same id to a 0600 file

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Provider implements the Runtime side of the AMG plugin protocol for Tern.
@@ -79,7 +80,7 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 		{
 			ID:          RuntimeIDLocal,
 			Name:        "Local Tern",
-			Harnesses:   []string{"omp"},
+			Harnesses:   []string{"omp", "codex"}, // codex runs as its real TUI in a Tern pane
 			Description: "Local Tern runtime target",
 			Enabled:     true,
 		},
@@ -1170,7 +1171,13 @@ func (p *Provider) awaitCodexInputEcho(ctx context.Context, target TargetConfig,
 		if err != nil {
 			return fmt.Errorf("reading the pane after typing into it failed: %w", err)
 		}
-		if strings.Contains(foldWhitespace(capture), foldWhitespace(probe)) {
+		// A paste above Codex's own collapse threshold is rendered as its paste
+		// placeholder ("[Pasted Content N chars]") instead of the literal body. That
+		// placeholder is the composer's own statement that a payload of exactly this
+		// length is staged, so it confirms this one paste as precisely as the visible
+		// fragment does; an empty composer never shows it.
+		if strings.Contains(foldWhitespace(capture), foldWhitespace(probe)) ||
+			strings.Contains(capture, codexPastePlaceholder(input)) {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -1200,6 +1207,14 @@ func codexInputProbe(input string) string {
 		return string(runes)
 	}
 	return ""
+}
+
+// codexPastePlaceholder is the composer text Codex shows in place of a collapsed
+// paste. The count is the payload's character length, and Codex renders no
+// placeholder at all for a paste it keeps literal, so a match only ever confirms
+// this exact input.
+func codexPastePlaceholder(input string) string {
+	return fmt.Sprintf("[Pasted Content %d chars]", utf8.RuneCountInString(input))
 }
 
 // foldWhitespace collapses every run of whitespace to one space, so a composer

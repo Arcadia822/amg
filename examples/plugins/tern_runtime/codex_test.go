@@ -147,6 +147,63 @@ func TestCodexCreateDeliversTheInstructionThroughThePane(t *testing.T) {
 	}
 }
 
+// TestCodexCreateConfirmsACollapsedPasteByItsPlaceholder proves that a paste
+// Codex renders as its own "[Pasted Content N chars]" placeholder still confirms
+// delivery and is submitted exactly once, instead of being left unsubmitted as
+// an invisible paste.
+func TestCodexCreateConfirmsACollapsedPasteByItsPlaceholder(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	logPath := enableInvocationLog(t)
+	req := codexTestRequest(home, strings.Repeat("one long instruction line\n", 40))
+	sessionName, err := TernSessionName(req.RequestID)
+	if err != nil {
+		t.Fatalf("failed to derive the session name: %v", err)
+	}
+
+	restoreTimeout := shortenCodexTimeouts(t, 2*time.Second, 3*time.Second)
+	defer restoreTimeout()
+	placeholder := codexPastePlaceholder(composeOperatorMessage(req))
+	counter := filepath.Join(t.TempDir(), "capture.counter")
+	captureBody := "\tc=$(cat " + shellQuote(counter) + " 2>/dev/null || echo 0); c=$((c+1)); echo $c > " + shellQuote(counter) + "\n" +
+		"\tif [ \"$c\" -le 2 ]; then echo 'starting codex'; else echo '› " + placeholder + "'; echo '? for shortcuts'; fi\n"
+
+	script := writeFakeTern(t, fakeTernOptions{
+		Listing:       listingJSON(sessionName, 42, 43, req.Workspace),
+		Tree:          treeJSON(43, req.Workspace),
+		Create:        `{"session":42,"tab":44,"block":43}`,
+		CreatedMarker: filepath.Join(t.TempDir(), "created"),
+		CaptureBody:   captureBody,
+	})
+	provider, journal, _ := newTestProvider(t, withLocalTern(script, nil))
+
+	res, err := provider.HandleCreateSession(context.Background(), req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Status != RuntimeStatusCreated {
+		t.Fatalf("expected created, got %q (%s)", res.Status, res.Error)
+	}
+	if res.Error != "" {
+		t.Errorf("the collapsed paste must be confirmed, got note %q", res.Error)
+	}
+	if rec, ok := journal.GetRecord(req.RequestID); !ok || rec.State != RuntimeStatusCreated {
+		t.Fatalf("expected a created record, got %+v", rec)
+	}
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("failed to read the invocation log: %v", err)
+	}
+	logText := string(rawLog)
+	spec := sessionName + "/43"
+	if strings.Count(logText, "send"+fakeArgSeparator+spec+fakeArgSeparator+"paste"+fakeArgSeparator) != 1 {
+		t.Errorf("expected exactly one paste into this run's pane %q:\n%q", spec, logText)
+	}
+	if strings.Count(logText, "send"+fakeArgSeparator+spec+fakeArgSeparator+"keys"+fakeArgSeparator+"Enter") != 1 {
+		t.Errorf("expected exactly one submit with Enter:\n%s", logText)
+	}
+}
+
 // TestCodexCreateRecordsADeliveryFailureWithoutRejectingTheSession proves a pane
 // that never shows its composer is reported as an unconfirmed delivery beside a
 // created session, instead of being typed into blind or reported as a rejection.
