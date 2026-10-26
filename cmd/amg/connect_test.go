@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -806,5 +807,69 @@ func TestMCPStartupRequiresSession(t *testing.T) {
 	err := run([]string{"mcp"})
 	if err == nil || !strings.Contains(err.Error(), "mcp requires --session or AMG_SESSION_ID") {
 		t.Fatalf("expected error requiring session, got: %v", err)
+	}
+}
+
+// TestMCPExplicitSessionEnvBeatsInheritedSession proves the host-exported
+// variable is the authority: an inherited AMG_SESSION_ID and an explicit
+// --session never override it.
+func TestMCPExplicitSessionEnvBeatsInheritedSession(t *testing.T) {
+	const authoritative = "host-authoritative"
+	var mu sync.Mutex
+	seen := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("X-AMG-Session-ID"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/subscribers" {
+			_ = json.NewEncoder(w).Encode([]model.Subscriber{{ID: authoritative, Kind: "session", Status: "active"}})
+			return
+		}
+		http.Error(w, "the bridge stops here in this test", http.StatusTeapot)
+	}))
+	defer server.Close()
+
+	t.Setenv("AMG_SESSION_ID", "inherited-wrong")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", authoritative)
+	err := run([]string{
+		"mcp", "--url", server.URL, "--harness", "claude-code",
+		"--session", "flag-wrong", "--session-env", "CLAUDE_CODE_SESSION_ID",
+	})
+	if err == nil {
+		t.Fatal("expected the bridge to stop after the schema probe")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("the gateway never saw a request")
+	}
+	for _, id := range seen {
+		if id != authoritative {
+			t.Errorf("gateway saw session %q, want %q", id, authoritative)
+		}
+	}
+}
+
+// TestMCPExplicitSessionEnvEmptyFailsWithoutFallback proves an empty
+// authoritative variable is a hard failure, never a fallback to an inherited or
+// flagged session id.
+func TestMCPExplicitSessionEnvEmptyFailsWithoutFallback(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, "unreachable", http.StatusTeapot)
+	}))
+	defer server.Close()
+
+	t.Setenv("AMG_SESSION_ID", "inherited-wrong")
+	t.Setenv("AMG_TEST_EMPTY_SESSION_ENV", "")
+	t.Setenv("AMG_HOST_SESSION_UNSET", "")
+	err := run([]string{"mcp", "--url", server.URL, "--harness", "claude-code", "--session-env", "AMG_HOST_SESSION_UNSET"})
+	if err == nil || !strings.Contains(err.Error(), "that variable is empty") {
+		t.Fatalf("expected an empty-authoritative-session failure, got: %v", err)
+	}
+	if requests != 0 {
+		t.Errorf("the gateway was contacted %d times despite a missing authoritative session id", requests)
 	}
 }
