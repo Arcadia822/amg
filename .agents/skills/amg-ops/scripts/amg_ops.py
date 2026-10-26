@@ -239,6 +239,10 @@ def scan_serve_processes(data_dir):
     target = os.path.realpath(data_dir)
     result = subprocess.run(
         ["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "cannot scan 'amg serve' processes: "
+            + (result.stderr.strip() or f"ps exited {result.returncode}"))
     owned, unresolved = [], []
     for line in result.stdout.splitlines():
         line = line.strip()
