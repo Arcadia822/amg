@@ -158,3 +158,35 @@ func TestStatusRequiresJSONFlag(t *testing.T) {
 		t.Fatalf("runStatus without --json = %v, want a --json error", err)
 	}
 }
+
+// The snapshot must drop the whole userinfo block, including a credential that
+// carries a raw '@' and a URL that will not parse.
+func TestStatusRedactsWholeURLUserinfo(t *testing.T) {
+	const secret = "fac24-super-secret-token"
+	const tail = "pass-tail"
+	ts, _ := testGateway(t)
+	host := strings.TrimPrefix(ts.URL, "http://")
+	for _, gateway := range []string{
+		"http://probe:" + secret + "@" + tail + "@" + host,
+		"http://probe:p%40ss@" + host,
+		"http://probe:" + secret + "@" + tail + "@" + host + ":notaport",
+	} {
+		var runErr error
+		out := captureStdout(t, func() { runErr = runStatus([]string{"--json", "--url", gateway}) })
+		if runErr != nil {
+			t.Fatalf("runStatus failed: %v", runErr)
+		}
+		for _, leaked := range []string{secret, tail, "p%40ss", "p@ss"} {
+			if strings.Contains(out, leaked) {
+				t.Errorf("status printed %q from --url", leaked)
+			}
+		}
+		var report StatusReport
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("stdout is not a status report: %v", err)
+		}
+		if strings.Contains(report.Gateway.URL, "@") {
+			t.Errorf("gateway.url still carries userinfo: %q", report.Gateway.URL)
+		}
+	}
+}

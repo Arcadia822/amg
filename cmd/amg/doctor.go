@@ -967,13 +967,40 @@ func storageCheck(opts doctorOptions) DoctorCheck {
 	return check
 }
 
-var userinfoPattern = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s"']+@`)
+// urlTextPattern finds each URL a report may quote, up to the whitespace or quote
+// that ends it. The userinfo span inside a match is decided by url.Parse, not by
+// the first '@', so a password that itself contains '@' cannot leave a tail behind.
+var urlTextPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s"']+`)
 
-// redactUserinfo removes URL userinfo from any text a report quotes, including a
+// redactUserinfo removes the whole userinfo of every URL in text, including a
 // malformed URL that url.Parse rejects. Transport errors and the configured --url
-// must both pass through it: neither may carry a credential into stdout.
+// both pass through it: neither may carry a credential into stdout.
 func redactUserinfo(text string) string {
-	return userinfoPattern.ReplaceAllString(text, "${1}redacted@")
+	return urlTextPattern.ReplaceAllStringFunc(text, redactURLUserinfo)
+}
+
+// redactURLUserinfo drops everything before the last '@' of the authority, which
+// is the boundary url.Parse itself uses to split userinfo from host. A candidate
+// that will not parse has no proven credential boundary, so it is masked whole
+// instead of echoing its raw input.
+func redactURLUserinfo(candidate string) string {
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return "[redacted-url]"
+	}
+	if parsed.User == nil {
+		return candidate
+	}
+	schemeEnd := strings.Index(candidate, "://") + 3
+	authority := candidate[schemeEnd:]
+	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+		authority = authority[:end]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return "[redacted-url]"
+	}
+	return candidate[:schemeEnd] + candidate[schemeEnd+at+1:]
 }
 
 func isLoopbackURL(raw string) bool {

@@ -761,3 +761,52 @@ func TestDoctorExitCodeErrorCarriesFailureCode(t *testing.T) {
 		t.Fatalf("exit code = %d, want %d", exit.Code, doctorExitFail)
 	}
 }
+
+// A userinfo block is redacted whole: a raw '@' inside the credential must not
+// leave its tail behind, a percent-encoded '@' is dropped with the block, and a
+// URL that cannot be parsed is masked instead of echoed.
+func TestDoctorRedactsWholeURLUserinfo(t *testing.T) {
+	const secret = "fac24-super-secret-token"
+	const tail = "pass-tail"
+	ts, _ := testGateway(t)
+	host := strings.TrimPrefix(ts.URL, "http://")
+	cases := []struct {
+		name    string
+		gateway string
+		fails   bool
+	}{
+		{"raw at inside the credential", "http://probe:" + secret + "@" + tail + "@" + host, false},
+		{"percent-encoded at", "http://probe:p%40ss@" + host, false},
+		{"unparseable url", "http://probe:" + secret + "@" + tail + "@" + host + ":notaport", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var runErr error
+			out := captureStdout(t, func() {
+				runErr = runDoctor([]string{"--json", "--url", tc.gateway, "--timeout", "2s"})
+			})
+			if tc.fails {
+				if !errors.As(runErr, &exitCodeError{}) {
+					t.Fatalf("runDoctor error = %v, want the failure exit code", runErr)
+				}
+			} else if runErr != nil {
+				t.Fatalf("runDoctor failed: %v", runErr)
+			}
+			for _, leaked := range []string{secret, tail, "p%40ss", "p@ss"} {
+				if strings.Contains(out, leaked) {
+					t.Errorf("doctor printed %q from --url", leaked)
+				}
+			}
+			var report DoctorReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("stdout is not a doctor report: %v", err)
+			}
+			if strings.Contains(report.Gateway.URL, "@") {
+				t.Errorf("gateway.url still carries userinfo: %q", report.Gateway.URL)
+			}
+			if !tc.fails && report.Gateway.URL != ts.URL {
+				t.Errorf("gateway.url = %q, want the endpoint without userinfo %q", report.Gateway.URL, ts.URL)
+			}
+		})
+	}
+}
