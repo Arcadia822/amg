@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/arcadia/amg/internal/model"
@@ -240,5 +241,38 @@ func TestNewFailureReleasesRealEngineLock(t *testing.T) {
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close reopened engine: %v", err)
+	}
+}
+
+// TestDefaultEngineSyncRangeCoversCreatedDataDirAncestors pins the default
+// consumption path's durable sync range: with a DataDir whose ancestors do not
+// exist yet, New must let the engine fix the range before anything is created,
+// so the chain that makes the new DataDir and its created ancestors durable
+// reaches the root that already existed. Otherwise New → AppStore → Commit
+// would report a revision whose holding directory entries were never flushed.
+func TestDefaultEngineSyncRangeCoversCreatedDataDirAncestors(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "mk1", "mk2", "data")
+	svc, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("start service: %v", err)
+	}
+	defer svc.Close()
+
+	recorded, err := os.ReadFile(filepath.Join(dataDir, "appstate", "CEILING"))
+	if err != nil {
+		t.Fatalf("engine never recorded its durable sync range: %v", err)
+	}
+	if got := strings.TrimSpace(string(recorded)); got != root {
+		t.Fatalf("recorded sync range = %q, want the ancestor that existed before New: %q", got, root)
+	}
+
+	store, err := svc.AppStore("inbox")
+	if err != nil {
+		t.Fatalf("bind app store: %v", err)
+	}
+	if rev, err := store.Commit(ctx, "settings", model.RevisionAbsent, json.RawMessage(`{"ok":true}`)); err != nil || rev != 1 {
+		t.Fatalf("commit through the default engine = (%d, %v), want revision 1", rev, err)
 	}
 }

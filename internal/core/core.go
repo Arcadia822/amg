@@ -92,8 +92,8 @@ type Service struct {
 	composer   model.AppMessageComposer
 	runtimes   model.RuntimeDirectory
 	engine     storage.Engine
-	retention  time.Duration
 	vault      model.VaultAccess
+	retention  time.Duration
 	dataDir    string
 	closed     bool
 	waitersMu  sync.Mutex
@@ -180,6 +180,33 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if dataDir == "" {
 		dataDir = ".amg/data"
 	}
+
+	retention := opts.Retention
+	if retention <= 0 {
+		retention = 30 * 24 * time.Hour
+	}
+
+	// The App document engine is opened before this process creates anything:
+	// its exclusive lock on the engine directory is what refuses a second Core
+	// on the same data dir, and the engine must decide how far its durable
+	// directory chain reaches on the directory tree as it exists now — before
+	// Core's own creation of the data dir could narrow that range. The data dir
+	// is also the boundary for the engine's directory flushes.
+	if stateEngine == nil {
+		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open app state engine: %w", err)
+		}
+		stateEngine = opened
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
+	}
+	// A default engine created the data dir as part of its durable chain; an
+	// injected engine manages its own storage, so Core keeps creating the
+	// working tree for the database and broker it owns.
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create data dir: %w", err)
 	}
@@ -195,28 +222,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 			return nil, err
 		}
 		vault = opened
-	}
-
-	retention := opts.Retention
-	if retention <= 0 {
-		retention = 30 * 24 * time.Hour
-	}
-
-	// The App document engine is opened before anything else: its exclusive lock
-	// on the engine directory is what refuses a second Core on the same data dir,
-	// and it must refuse before this process writes any state. The data dir is
-	// also the durable boundary for the engine's directory flushes.
-	if stateEngine == nil {
-		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open app state engine: %w", err)
-		}
-		stateEngine = opened
-		defer func() {
-			if !engineOwned {
-				_ = stateEngine.Close()
-			}
-		}()
 	}
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
@@ -306,7 +311,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		composer:    opts.MessageComposer,
 		runtimes:    opts.Runtimes,
 		retention:   retention,
-		vault:       vault,
 		dataDir:     dataDir,
 		gatewayURL:  opts.GatewayURL,
 		waiters:     make(map[string][]chan *model.Notification),
@@ -314,6 +318,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		ctx:         svcCtx,
 		cancel:      cancel,
 		engine:      stateEngine,
+		vault:       vault,
 		factSubs:    make(map[string]*factSubscription),
 	}
 	// The Service now owns the engine and the vault: Close releases both exactly once
