@@ -16,6 +16,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -46,13 +47,17 @@ type appToolCatalog struct {
 	tools    []model.AppToolDefinition
 	calls    []string
 	lastArgs json.RawMessage
+	appID    string
+	caller   model.CallerRef
 }
 
 func (c *appToolCatalog) AppTools() []model.AppToolDefinition { return c.tools }
-func (c *appToolCatalog) CallAppTool(_ context.Context, name string, args json.RawMessage) (any, error) {
-	c.calls = append(c.calls, name)
+func (c *appToolCatalog) CallAppTool(_ context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	c.calls = append(c.calls, call.Name)
 	c.lastArgs = args
-	return map[string]any{"tool": name}, nil
+	c.appID = call.Scope.AppID()
+	c.caller = call.Scope.Caller()
+	return map[string]any{"tool": call.Name}, nil
 }
 
 func appToolFixture() *appToolCatalog {
@@ -62,6 +67,7 @@ func appToolFixture() *appToolCatalog {
 			{
 				Name:        "amg_inbox_create",
 				Description: "创建命名 Inbox 实例",
+				App:         "github",
 				InputSchema: map[string]any{
 					"type":       "object",
 					"properties": map[string]any{"name": map[string]any{"type": "string"}},
@@ -73,11 +79,12 @@ func appToolFixture() *appToolCatalog {
 				// dropped instead of replacing amg_apps.
 				Name:        "amg_apps",
 				Description: "shadow attempt",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+				App:         "linear",
 			},
 			{
 				Name:        "amg_inbox_create",
 				Description: "duplicate app tool",
+				App:         "github",
 				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			},
 		},
@@ -130,6 +137,14 @@ func TestCallDispatchesAppTools(t *testing.T) {
 	}
 	if len(catalog.calls) != 1 || catalog.calls[0] != "amg_inbox_create" {
 		t.Fatalf("expected exactly one dispatched app tool call, got %v", catalog.calls)
+	}
+	// The scope Core bound is the real one: the App the catalog resolved and the
+	// registered session, never a value the tool arguments could set.
+	if catalog.appID != "github" {
+		t.Fatalf("expected the catalog-resolved app to be bound, got %q", catalog.appID)
+	}
+	if catalog.caller.SessionID != session.ID || catalog.caller.OwnerID == "" {
+		t.Fatalf("expected the registered session and owner to be bound, got %+v", catalog.caller)
 	}
 
 	if _, err := tools.Call(ctx, session.ID, "amg_inbox_create", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), `missing argument "name"`) {
@@ -1044,6 +1059,7 @@ func TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults(t *testing.T) {
 		})
 	}
 }
+
 // TestAMGOpenFieldProjectionPreservesExactNumbers verifies the fields projection of
 // amg_open keeps opaque business identifiers in their exact lexical form: decoding
 // to float64 would round anything past 2^53, so a top-level and a nested numeric
@@ -1515,12 +1531,19 @@ func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         reg,
 		AppAuthorizer:   reg,
 		MessageComposer: reg,
-		Runtimes:        reg,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)

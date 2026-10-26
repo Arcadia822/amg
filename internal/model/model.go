@@ -101,11 +101,14 @@ type AppToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
+	// App is the App that owns this tool. The catalog fills it at discovery time;
+	// it is never part of the served definition and never supplied by a model.
+	App string `json:"-"`
 }
 
 type AppToolCatalog interface {
 	AppTools() []AppToolDefinition
-	CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+	CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
 }
 
 type AppResourceManager interface {
@@ -739,20 +742,24 @@ func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
 // that created it, a new-session record by a stable Agent identity (never a
 // session row). NewSessionSetup is set for new-session records only.
 type Subscription struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id,omitempty"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel,omitempty"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       bool             `json:"enable-notify"`
-	ExplicitNotify     *bool            `json:"-"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            bool             `json:"enabled"`
-	Behaviors          []string         `json:"behaviors,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id,omitempty"`
+	// CreatedByApp is the App that created this subscription on its caller's
+	// behalf. It is always an App ID, never a plugin ID, and only the App scope
+	// sets it: a request can restate neither it nor the owner.
+	CreatedByApp    string           `json:"created_by_app,omitempty"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel,omitempty"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    bool             `json:"enable-notify"`
+	ExplicitNotify  *bool            `json:"-"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         bool             `json:"enabled"`
+	Behaviors       []string         `json:"behaviors,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -760,19 +767,21 @@ type Subscription struct {
 // different from an explicit false: enabled defaults to true and enable-notify to
 // false. Subscription applies those defaults and yields the stored record.
 type SubscriptionRequest struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       *bool            `json:"enable-notify"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            *bool            `json:"enabled"`
-	Behaviors          []string         `json:"behaviors"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id"`
+	// CreatedByApp is bound by the App scope, never decoded from a request.
+	CreatedByApp    string           `json:"-"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    *bool            `json:"enable-notify"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         *bool            `json:"enabled"`
+	Behaviors       []string         `json:"behaviors"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
@@ -821,6 +830,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Mode:               r.Mode,
 		OwnerID:            r.OwnerID,
 		CreatedBySessionID: r.CreatedBySessionID,
+		CreatedByApp:       r.CreatedByApp,
 		App:                r.App,
 		Channel:            r.Channel,
 		Filters:            r.Filters,
@@ -941,6 +951,52 @@ type AppDelivery struct {
 	ByEventType   map[string][]string `json:"by_event_type,omitempty"`
 }
 
+// Inbound signature schemes the gateway executes. A scheme names one digest and its
+// exact header framing together, so a declaration either describes a complete
+// verification the gateway can perform or is refused at compile time.
+const (
+	// AppSignatureSHA256 is HMAC-SHA256 framed as "sha256=<hex>", the shape GitHub
+	// sends in X-Hub-Signature-256.
+	AppSignatureSHA256 = "sha256"
+	// AppSignatureSHA256Hex is bare lowercase hex HMAC-SHA256, the shape Linear sends
+	// in Linear-Signature.
+	AppSignatureSHA256Hex = "sha256-hex"
+	// AppSignatureSHA1 is HMAC-SHA1 framed as "sha1=<hex>", the shape Vercel sends
+	// in x-vercel-signature.
+	AppSignatureSHA1 = "sha1"
+)
+
+// AppSignatureSchemes lists the schemes the gateway can execute.
+var AppSignatureSchemes = []string{AppSignatureSHA256, AppSignatureSHA256Hex, AppSignatureSHA1}
+
+// AppSignature declares how the gateway authenticates this App's inbound webhook
+// requests. It is a declaration only: the gateway inbound boundary executes it on
+// the raw request body and headers before anything is parsed, sanitized or stored,
+// and no plugin process ever sees the signature or the secret.
+type AppSignature struct {
+	// Header carries the signature, for example "X-Hub-Signature-256".
+	Header string `json:"header"`
+	// Scheme is the digest and framing the gateway verifies.
+	Scheme string `json:"scheme"`
+	// Secret names the App vault credential holding the shared signing secret. The
+	// value never appears in the declaration.
+	Secret string `json:"secret"`
+	// Identity headers mark a request as belonging to this App. When one is present
+	// the signature header is required: a request that claims this source without
+	// proving it is refused instead of being stored as an unverified event.
+	Identity []string `json:"identity,omitempty"`
+}
+
+// SupportsSignatureScheme reports whether the gateway can execute one declared scheme.
+func SupportsSignatureScheme(scheme string) bool {
+	for _, supported := range AppSignatureSchemes {
+		if scheme == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportedModes returns the modes supported for a specific event type,
 // or the overall Modes if the event type has no specific restriction.
 func (d AppDelivery) SupportedModes(eventType string) []string {
@@ -993,21 +1049,33 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 }
 
 type App struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	Icon            string          `json:"icon,omitempty"`
-	PluginID        string          `json:"plugin_id"`
-	Enabled         bool            `json:"enabled"`
-	Protected       bool            `json:"protected,omitempty"`
-	RetainedHistory bool            `json:"retained_history,omitempty"`
-	Delivery        AppDelivery     `json:"delivery"`
-	Schema          json.RawMessage `json:"schema"`
-	EventTypes      []string        `json:"event_types"`
-	Fields          []Field         `json:"fields"`
-	Templates       []RuleTemplate  `json:"templates"`
-	TitleTemplate   string          `json:"title_template,omitempty"`
-	BodyTemplate    string          `json:"body_template,omitempty"`
-	Resources       []AppResource   `json:"resources,omitempty"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Icon            string      `json:"icon,omitempty"`
+	PluginID        string      `json:"plugin_id"`
+	Enabled         bool        `json:"enabled"`
+	Protected       bool        `json:"protected,omitempty"`
+	RetainedHistory bool        `json:"retained_history,omitempty"`
+	Delivery        AppDelivery `json:"delivery"`
+	// Signature declares how the gateway authenticates this App's inbound webhook
+	// requests. The gateway executes it; an App never marks its own source verified.
+	Signature     *AppSignature   `json:"signature,omitempty"`
+	Schema        json.RawMessage `json:"schema"`
+	EventTypes    []string        `json:"event_types"`
+	Fields        []Field         `json:"fields"`
+	Templates     []RuleTemplate  `json:"templates"`
+	TitleTemplate string          `json:"title_template,omitempty"`
+	BodyTemplate  string          `json:"body_template,omitempty"`
+	Resources     []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {

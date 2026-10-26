@@ -499,6 +499,25 @@ func TestNormalizeInboxEventStripsSourceCredentials(t *testing.T) {
 	}
 }
 
+// fixtureToolCall is a minimal ToolCallScope for a unit test that exercises app
+// tool dispatch without Core. The real binding is Core's and is covered end to end
+// in internal/api; this fixture only carries the identity the dispatch must read.
+type fixtureToolCall struct {
+	appID  string
+	caller model.CallerRef
+}
+
+func (c fixtureToolCall) AppID() string { return c.appID }
+func (c fixtureToolCall) Publish(context.Context, model.Event) (model.Event, error) {
+	return model.Event{}, nil
+}
+func (c fixtureToolCall) Store() model.DocumentStore { return nil }
+func (c fixtureToolCall) Caller() model.CallerRef    { return c.caller }
+func (c fixtureToolCall) Subscribe(context.Context, model.SubscriptionRequest) (model.Subscription, error) {
+	return model.Subscription{}, nil
+}
+func (c fixtureToolCall) Release() {}
+
 func TestInboxAppToolsAndManagement(t *testing.T) {
 	dir := t.TempDir()
 	reg, err := New(context.Background(), Options{DataDir: dir})
@@ -513,6 +532,9 @@ func TestInboxAppToolsAndManagement(t *testing.T) {
 	for _, tool := range tools {
 		if tool.Name == "amg_inbox_create" {
 			found = true
+			if tool.App != InboxAppID {
+				t.Fatalf("expected amg_inbox_create to belong to %q, got %q", InboxAppID, tool.App)
+			}
 			break
 		}
 	}
@@ -522,9 +544,15 @@ func TestInboxAppToolsAndManagement(t *testing.T) {
 
 	// Create inbox via tool directly without admin gate
 	ctxSession := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: "sess_agent"})
-	rawResult, err := reg.CallAppTool(ctxSession, "amg_inbox_create", json.RawMessage(`{"name":"Agent Created Inbox"}`))
+	scope := fixtureToolCall{appID: InboxAppID, caller: model.CallerRef{SessionID: "sess_agent", OwnerID: "owner_agent"}}
+	rawResult, err := reg.CallAppTool(ctxSession, model.AppToolCall{Name: "amg_inbox_create", App: InboxAppID, Scope: scope}, json.RawMessage(`{"name":"Agent Created Inbox"}`))
 	if err != nil {
 		t.Fatalf("CallAppTool amg_inbox_create: %v", err)
+	}
+	// A call bound to another App must never reach this App's tool.
+	otherScope := fixtureToolCall{appID: "github", caller: model.CallerRef{SessionID: "sess_agent"}}
+	if _, err := reg.CallAppTool(ctxSession, model.AppToolCall{Name: "amg_inbox_create", App: InboxAppID, Scope: otherScope}, json.RawMessage(`{"name":"cross"}`)); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected a scope bound to another app to be refused, got %v", err)
 	}
 
 	resMap, ok := rawResult.(map[string]any)
@@ -744,31 +772,31 @@ func TestRuntimeProbeHeartbeatTracking(t *testing.T) {
 
 func TestValidateRuntimeEntry(t *testing.T) {
 	// Valid URL entry
-	err := validateRuntimeEntry(json.RawMessage(`{"kind":"url","url":"http://localhost:8080/session/1"}`))
+	err := model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"url","url":"http://localhost:8080/session/1"}`))
 	if err != nil {
 		t.Errorf("expected valid url entry, got: %v", err)
 	}
 
 	// Missing URL
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"url","url":""}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"url","url":""}`))
 	if err == nil {
 		t.Errorf("expected error for empty url")
 	}
 
 	// Valid Command entry
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"command","command":["omp","attach","sess_1"]}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"command","command":["omp","attach","sess_1"]}`))
 	if err != nil {
 		t.Errorf("expected valid command entry, got: %v", err)
 	}
 
 	// Empty Command argv
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"command","command":[]}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"command","command":[]}`))
 	if err == nil {
 		t.Errorf("expected error for empty command argv")
 	}
 
 	// Unknown kind
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"magic","url":"foo"}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"magic","url":"foo"}`))
 	if err == nil {
 		t.Errorf("expected error for invalid kind")
 	}
@@ -819,14 +847,14 @@ func writeManifestFile(t *testing.T, manifest map[string]any) string {
 // plugin does not release a durable execution-target identity: a frozen snapshot
 // naming the runtime must never be answered by a second provider.
 func TestRuntimeIDStaysReservedWhileOwnerDisabled(t *testing.T) {
-	reg := newRegistry(t)
+	reg, runtimes := newRegistryWithRuntimes(t)
 	ctx := context.Background()
 
 	owner := declarativeRuntimeManifest(t, "runtime_owner", "owner_app", "shared_target")
 	if err := reg.Install(ctx, owner); err != nil {
 		t.Fatalf("install owner: %v", err)
 	}
-	if _, ok := reg.Runtime("shared_target"); !ok {
+	if _, ok := runtimes.Runtime("shared_target"); !ok {
 		t.Fatal("declared runtime missing from the directory")
 	}
 
@@ -847,7 +875,7 @@ func TestRuntimeIDStaysReservedWhileOwnerDisabled(t *testing.T) {
 		t.Fatalf("re-enable owner: %v", err)
 	}
 	found := 0
-	for _, spec := range reg.Runtimes() {
+	for _, spec := range runtimes.Runtimes() {
 		if spec.ID != "shared_target" {
 			continue
 		}
@@ -907,6 +935,7 @@ func TestRestoreAppliesOwnershipChecks(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
 	compiled, ok := reg.Compiled(InboxAppID)
 	if !ok {
@@ -943,7 +972,7 @@ func TestRestoreAppliesOwnershipChecks(t *testing.T) {
 		t.Errorf("the legitimate runtime owner must stay enabled: %+v", info)
 	}
 
-	for _, spec := range reg.Runtimes() {
+	for _, spec := range runtimes.Runtimes() {
 		if spec.ID == "restore_target" && spec.PluginID != "restore_owner" {
 			t.Errorf("runtime %q restored under the wrong owner %q", spec.ID, spec.PluginID)
 		}
@@ -1063,8 +1092,14 @@ func TestRuntimeCreateWriteIsBoundedWhenPluginStalls(t *testing.T) {
 	defer cancel()
 
 	done := make(chan error, 1)
+	// The write bound lives in the stdio host itself; the registry no longer
+	// routes, so the installed host is the surface this test exercises.
+	host := reg.hosts["stall"]
+	if host == nil {
+		t.Fatal("stall plugin was not installed")
+	}
 	go func() {
-		_, err := reg.CreateRuntimeSession(callCtx, req)
+		_, err := host.CreateRuntimeSession(callCtx, req)
 		done <- err
 	}()
 

@@ -211,10 +211,50 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `apps[].templates` | 否 | 规则模板，参数与条件都按同一份编译 schema 校验 |
 | `behaviors` | 否 | 下游行为标识符列表 |
 | `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
+| `apps[].credentials` | 否 | 该 App 需要的秘密值声明：`{name, env, required, help}`。**值不写进清单**，只声明名称与注入变量 |
+| `apps[].signature` | 否 | 入站验签声明：`{header, scheme, secret, identity}`。`header` 携带签名；`scheme` 只能是 `sha256`（`sha256=<hex>`）、`sha256-hex`（裸 hex）或 `sha1`（`sha1=<hex>`）；`secret` 必须声明为该 App 的 credential；`identity` 是标记该来源的请求头（如 `X-GitHub-Event`），出现其一时该签名头必须存在 |
+| `apps[].settings` | 否 | 该 App 的非秘密配置声明：`{name, env, default, help}`。`default` 随清单分发，因此不得放秘密；必须保密的值声明为 credential |
 
 App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。`delivery` 必须显式声明：缺声明、未知模式、`default_mode` 不在 `modes`、`by_event_type` 的模式越出 `modes` 或事件类型不在 Schema 派生目录，安装/加载即失败，没有兼容默认。订阅时由 Core 按该声明统一校验，`amg_subscribe` 的工具 schema 也按它收窄可选 `mode`。
 
 声明式插件以清单 `apps` 为准；带 `command` 的进程插件以握手后 `apps` RPC 为准，清单 `apps` 只作握手前的兜底，因此一份 schema 应只维护在一处。Sentry 告警包的 `plugin.json` 用 `//go:embed` 编进插件进程并由 `apps` RPC 原样返回，是“清单即唯一来源”的参考实现。
+
+凭据与设置按 **App** 声明，不按插件：一个值只属于一个 App，只注入给声明该 App 的那个插件进程，管理面、吊销与元数据都以 `(app, name)` 为单位。安装期校验以下情况并拒绝：名称为空或含非法字符、同一 App 内重复、同一插件内 env 名重复、env 名非法、env 用 `AMG_VAULT_` 前缀（主密钥命名空间）、以及 credential/setting 的 env 与清单 `env` 的明文变量重名（否则无法确定谁生效）。
+
+验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**只有已验证事件可以触发 new-session 启动**。
+
+---
+
+## 6.1 凭据与设置存储（App vault，A3 / FAC-34 已实现）
+
+| 项 | 契约 |
+| :--- | :--- |
+| 位置 | 记录文件 `<dataDir>/vault/vault.json`（0600，目录 0700）；主密钥 `<dataDir>/vault.key`（0600） |
+| 加密 | AES-256-GCM，每条记录独立 12 字节随机 nonce；每 App 数据密钥 `HKDF-SHA256(master, info="amg/vault/v1/app/"+appID)` |
+| 绑定 | AAD 含信封版本、App、名称与种类；密文搬到别的 App、别的名称或改种类都会认证失败 |
+| 版本信封 | `{version:1, kdf:"hkdf-sha256", aead:"aes-256-gcm", entries:[{app,name,kind,nonce,ciphertext,rev,updated_at,deleted?}]}`；未知版本拒绝而不是猜测 |
+| 并发 | 写入/删除按记录 `rev` compare-and-set，`rev: 0` 表示“尚无值”；不匹配返回 conflict，不覆盖。吊销留下**墓碑记录**（`deleted:true`，保留 rev、清空密文），重建从墓碑 rev 之上继续：持有旧 rev 的陈旧客户端既不能替换也不能吊销后来重建的值（无 ABA） |
+| 落盘 | 统一走 `internal/storage.CommitFile`（与 App state 引擎同一实现）：同目录 temp → 写 → 文件 fsync → rename → 父目录 fsync；不写 `.bak`、不自动回退旧备份。rename 前失败 = 普通错误；**已安装但持久性未确认 = 进入 `unknown` 状态**，旧内存视图不再被当作权威 |
+| 失败形态 | 状态机 `ready → sealed / unknown / closed`，三者都是 fail-closed 且进程内不可回退（恢复 = 重启并重载已安装文件）：打开时**认证全部密文**后才接受任何记录（错误但长度合法的 key 或任一条被篡改都整库拒绝，绝不先返回别的明文）；解析/版本/认证失败 = sealed，不重建空库、不回退明文；主密钥缺失但存在 vault 数据时明确报错且**绝不新造密钥**；`unknown` = 最后一次写入已落盘但持久性未确认；`closed` = Core 关闭能力并释放密钥。sealed/unknown/closed 时停止所有仍持有已解析值的插件进程 |
+| 权限 | 主密钥与记录文件 0600；更宽松时收紧为 0600，无法收紧即 fail-closed |
+| 注入 | 只在 spawn 时进入子进程环境：继承环境先剔除 `AMG_VAULT_*` 与清单已声明的变量名，再追加清单 `env`、设置默认值与已解密值。缺 `required` 值时该插件进程不启动并给出明确错误（含 `app/name (ENV)`） |
+| 值不下发 | 值不进 JSON-RPC 参数/结果、工具返回、事件信封、URL、日志或插件启动命令行；管理列表只返回元数据 |
+| 变更与吊销 | 写入/替换/吊销后先落盘，再停止曾声明该 App 的插件进程；下次调用重新拉起并重新解析环境（不沿用旧值）。**只停插件进程**，不结束 Harness 会话、不改历史事件与订阅 |
+| 备份 | 主密钥随数据目录备份：一次备份即可完整恢复，代价是备份本身等价明文凭据，必须按 secret 保管。磁盘删除不保证物理擦除 |
+
+人可见的操作面（都在既有“来源”配置面内，不新增页面）：
+
+```bash
+amg vault list APP                               # 元数据：名称/种类/env/是否已保存/rev（已吊销带 tombstone_rev）
+printf '%s' "$VALUE" | amg vault put APP NAME    # 值只从 stdin 或 --value-file 读入
+amg vault put APP NAME --value-file PATH --rev N # 替换（rev 必须匹配）
+amg vault reveal APP NAME                        # 单值显式查看，stdout 只输出该值
+amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停持有进程
+```
+
+值**从不**作为参数、环境变量或 URL 传递：参数会出现在进程列表与 shell 历史里。等价的 HTTP 管理面是 `GET /api/v1/apps/{app}/vault`（元数据）、`PUT /api/v1/apps/{app}/vault/{name}`（body `{value, rev}`）、`DELETE …/{name}`（body `{rev}`）、`GET …/{name}/reveal`（单值）。
+
+未实现且不得宣称：OS keychain 后端、KMS/HSM、多写/HA、跨机同步、主密钥轮换工具、凭据历史版本、平台凭据有效性预检、`amg backup` 自动打包主密钥。当前范围是单机单 Core（data 目录级单写者）。非秘密配置应走 `settings` 默认值或普通 App state，不要当凭据保存。
 
 ---
 
@@ -258,7 +298,42 @@ type AppAuthorizer interface {
 // model.AppToolCatalog 允许 App 导出自定义工具定义并统一调用分派
 type AppToolCatalog interface {
     AppTools() []AppToolDefinition
-    CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+    CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
+}
+
+// AppToolDefinition.App 是该工具的归属 App（JSON 不暴露）；AppToolCall 由目录
+// 解析 Name/App，由 Core 绑定 Scope，二者都不来自工具参数。
+type AppToolCall struct {
+    Name  string
+    App   string
+    Scope ToolCallScope
+}
+
+// 长期 App scope：只发布本 App 事件并读写本 App 命名 document，没有 caller。
+type AppContext interface {
+    AppID() string
+    Publish(context.Context, Event) (Event, error)
+    Store() DocumentStore
+}
+
+// 短期工具调用 scope：额外绑定真实 caller，可代调用方创建订阅；Release 后失效。
+type ToolCallScope interface {
+    AppContext
+    Caller() CallerRef
+    Subscribe(context.Context, SubscriptionRequest) (Subscription, error)
+    Release()
+}
+
+type CallerRef struct {
+    SessionID   string
+    OwnerID     string
+    OperationID string
+}
+
+// Core 实现的范围提供者；Host 只向它索取 scope，不由插件参数构造权限。
+type AppScopeProvider interface {
+    AppContext(appID string) (AppContext, error)
+    ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
 }
 
 // model.AppResourceManager 提供受保护资源的管理接口（在受信任的网络边界内直接执行，无管理凭据要求）
@@ -290,6 +365,10 @@ type RuntimeDirectory interface {
 - 授权范围：`App.Protected` 要求有效授权；`App.RetainedHistory` 表达保留历史能力，不能代替读权限。请求与范围字段以 [model.AppAccessRequest / AppAccessScope](../../internal/model/model.go) 为准；受限范围没有 channel 时不授予读取权限。
 - 状态取值：`RuntimeStatusCreated = "created"`、`RuntimeStatusRejected = "rejected"`、`RuntimeStatusUnknown = "unknown"`。
 - 交付错误：`model.RuntimeDeliveryError{Dispatched: bool, Err: error}` 明确区分发送前离线（`Dispatched=false`）与发送后不确定（`Dispatched=true`）。
+- **M5 已实现**：`AppContext`（Publish + Store，无 caller）与 `ToolCallScope`（真实 caller + 代建订阅，Release 后失效）由 Core 按目录解析的 App 与登记 Session 绑定；App 工具经 `AppToolCall` 统一分派，订阅写入 `created_by_app`。发布与所有入站路径共用 Normalize、编译根 Schema 校验、发布授权和 Core Ingest；普通 document store 不返回 secret。
+- **准入与 scope 边界**：App scope 的发布由 Core 掌握身份——Normalize 之前先置为普通 App 来源（`verified=false`，normalizer 的可信判断因此按未验证外部载荷处理，系统 `from` 一律拒绝），Normalize 之后再从真实绑定重新派生并覆盖；normalizer 只允许改 payload/type/summary，改写 App 绑定被拒绝、改写 Source 被覆盖，App 侧永远没有升级为 `agent`/verified 的通道。受信 ingress（webhook/github/linear 识别、受信 Inbox 组合与 agent compose）走 Core 侧自己的入口上下文，保留其验签后的来源标签；同一个 App（例如 webhook）经 scope 发布则按普通 App 落 `platform=app`/`verified=false`。声明 `Protected` 的 App 必须在目录侧提供根 Schema 校验能力，缺失时发布 fail closed，授权通过不能替代结构校验；未声明保护的 App 保持原有公共准入，不为其伪造结构错误。`ToolCallScope.Subscribe` 在落库边界与 `Release`/调用 context 取消原子线性化：等待外部 App 授权时不持有 scope guard，最终检查通过后才写入，先结束的 scope 不落任何订阅。下游行为在入站 pipeline 锁释放后由单一批发队列按事件序列执行：每次准入在持锁时登记自己的 turn（队列顺序=流顺序），同一事件的 notify→behavior→runtime 按序，后一事件不越位前一事件未完成的派发，补洞按事件逐条成批而非按类别聚合。非重入发布只等待自己的 turn，不等待后续事件；behavior 用其收到的 dispatch ctx 再次发布时，完成持久准入后登记自己的 turn 并立即返回（排到已排队事件之后），因此既不越过已排队事件也不会等待自身。队列中的 turn 使用独立的派发生命周期上下文（只从调用方 ctx 复制值、不继承其取消，取消由服务生命周期约束），所以发布方可以在返回后立即取消自己的 ctx，不影响已准入 turn 的行为执行与结果落库。`Close` 在 drain pipeline 后等待已登记的派发 turn 与 runtime 投递，然后停止派发 worker。
+- **M7 未暴露**：调度、取消、生命周期钩子、会话事实查询与凭据（Credential）尚无 ctx 方法。FAC-31/32/34 的后端落地前不提供空 stub，也不在 M5 接口里占位。
+
 ---
 
 ## 8. 下游行为：真实副作用与触发点
