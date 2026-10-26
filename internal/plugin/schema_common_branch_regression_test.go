@@ -160,9 +160,10 @@ func TestBranchSelectionKeepsNestedCommonFieldsValid(t *testing.T) {
 
 func TestTemplateParametersKeepCommonFieldsValid(t *testing.T) {
 	compiled, err := CompileApp(model.App{
-		ID:     "branchy",
-		Name:   "Branchy",
-		Schema: json.RawMessage(rootCommonBranchSchema),
+		ID:       "branchy",
+		Name:     "Branchy",
+		Delivery: testDelivery(),
+		Schema:   json.RawMessage(rootCommonBranchSchema),
 		Templates: []model.RuleTemplate{
 			{
 				ID:         "alpha_rule",

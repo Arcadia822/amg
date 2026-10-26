@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/arcadia/amg/internal/model"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -66,9 +67,13 @@ type CompiledApp struct {
 	CommonFields map[string]bool
 }
 
-// CompileApp validates the app schema, derives the catalog from the compiled
-// graph, and caches compiled field validators.
+// CompileApp validates the app schema and delivery declaration, derives the catalog
+// from the compiled graph, and caches compiled field validators.
 func CompileApp(app model.App) (*CompiledApp, error) {
+	if err := validateAppDelivery(app); err != nil {
+		return nil, fmt.Errorf("app %q: %w", app.ID, err)
+	}
+
 	schema, err := normalizeSchema(app.Schema)
 	if err != nil {
 		return nil, fmt.Errorf("app %q: %w", app.ID, err)
@@ -93,6 +98,20 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 		app.EventTypes = eventTypes
 	}
 
+	for et := range app.Delivery.ByEventType {
+		if len(eventTypes) > 0 {
+			found := false
+			for _, declared := range eventTypes {
+				if declared == et {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("app %q delivery by_event_type[%q]: unknown event type", app.ID, et)
+			}
+		}
+	}
 	return &CompiledApp{
 		App:          app,
 		RootSchema:   root,
@@ -101,6 +120,47 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 		BranchPath:   branchPath,
 		CommonFields: commonFields,
 	}, nil
+}
+
+func validateAppDelivery(app model.App) error {
+	if len(app.Delivery.Modes) == 0 {
+		return fmt.Errorf("missing delivery declaration: delivery.modes must be explicitly declared")
+	}
+	seen := make(map[string]bool)
+	for _, m := range app.Delivery.Modes {
+		m = strings.TrimSpace(m)
+		if m != model.SubscriptionModeInSession && m != model.SubscriptionModeNewSession {
+			return fmt.Errorf("unsupported delivery mode %q: must be %q or %q", m, model.SubscriptionModeInSession, model.SubscriptionModeNewSession)
+		}
+		if seen[m] {
+			return fmt.Errorf("duplicate delivery mode %q", m)
+		}
+		seen[m] = true
+	}
+	defaultMode := strings.TrimSpace(app.Delivery.DefaultMode)
+	if defaultMode == "" {
+		return fmt.Errorf("missing delivery.default_mode: default mode must be explicitly declared")
+	}
+	if !seen[defaultMode] {
+		return fmt.Errorf("default_mode %q is not in declared modes (%s)", defaultMode, strings.Join(app.Delivery.Modes, ", "))
+	}
+	for et, modes := range app.Delivery.ByEventType {
+		if len(modes) == 0 {
+			return fmt.Errorf("by_event_type[%q]: modes must not be empty", et)
+		}
+		etSeen := make(map[string]bool)
+		for _, m := range modes {
+			m = strings.TrimSpace(m)
+			if !seen[m] {
+				return fmt.Errorf("by_event_type[%q]: mode %q is not in app delivery modes (%s)", et, m, strings.Join(app.Delivery.Modes, ", "))
+			}
+			if etSeen[m] {
+				return fmt.Errorf("by_event_type[%q]: duplicate mode %q", et, m)
+			}
+			etSeen[m] = true
+		}
+	}
+	return nil
 }
 
 func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
