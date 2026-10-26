@@ -19,6 +19,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // smokeSecret is the value the real plugin child authenticates with. Every response and
@@ -211,9 +212,15 @@ func TestVaultCredentialDrivesRealPluginThenRevokeStopsIt(t *testing.T) {
 		t.Fatalf("new registry: %v", err)
 	}
 	t.Cleanup(func() { _ = registry.Close() })
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("new runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir: dataDir, Catalog: registry, AppAuthorizer: registry,
-		MessageComposer: registry, Runtimes: registry, Vault: vault,
+		MessageComposer: registry, Runtimes: runtimes, Vault: vault,
 	})
 	if err != nil {
 		t.Fatalf("new core: %v", err)

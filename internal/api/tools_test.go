@@ -16,6 +16,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -1515,12 +1516,19 @@ func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         reg,
 		AppAuthorizer:   reg,
 		MessageComposer: reg,
-		Runtimes:        reg,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)

@@ -13,6 +13,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // TestSessionFactSubscriptionSeesHTTPRegisterAndEnd is the isolated driver for
@@ -30,12 +31,18 @@ func TestSessionFactSubscriptionSeesHTTPRegisterAndEnd(t *testing.T) {
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create the core service: %v", err)
