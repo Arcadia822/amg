@@ -78,9 +78,9 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 ## 来源与授权
 
-Webhook 入口收到的请求先交给已安装插件识别：识别成功的归入对应三方应用，识别失败的留在内置 Webhook 应用。来源状态为未验证。事件已有的 owner、触发者与 installation 按原值提取，缺失保持未知，不等于授权账户，不自动选择操作凭据。
+`POST /webhook` 是 server 自带的入站 endpoint，没有账户凭据门禁。请求先交给已安装插件识别：识别成功的归入对应三方应用；无认领、或认领后被 App 规范化拒绝（类型/字段/内容不合法）时，请求以 `unrecognized.received` 事件暂存在内置 Unrecognized App：信封为 `{format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`（`reason` 为 `no_plugin_claimed` / `schema_invalid`，预留 `signature_invalid`）。原始字节无损保存（JSON 原样、文本 JSON 字符串、其余 base64），凭据类头部不落库；该 App 只声明 in-session 且默认不通知，所以暂存永不唤醒会话；只有真实 provider 投递身份（如 `X-GitHub-Delivery`）才作为去重键，无身份的同内容请求各自独立。来源状态一律 `verified=false`；信任判定留给后续入站签名环节。
 
-Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
+退役 App 的历史（`agent_message` 的 `direct`/`channel` 事件与旧 `webhook` 事件）由一次性迁移重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、`summary`、`source` 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息，索引行与流检查点在同一事务内切换；`event_states`、triggers 与更早的检查点进度不变。归档没有 catalog 条目，只授予读权限（未看徽标、按原 ID `amg_open`、`scope=retained` 分页），拒绝发布、订阅与规范化。`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在原载荷内保留。
 
 Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 

@@ -256,8 +256,18 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	if err := json.Unmarshal(body, &fallback); err != nil {
 		t.Fatalf("decode fallback: %v", err)
 	}
-	if fallback.AppID != "webhook" {
-		t.Fatalf("a non-deployment Vercel body must fall through to the generic webhook app, got %q", fallback.AppID)
+	if fallback.AppID != plugin.UnrecognizedAppID {
+		t.Fatalf("a non-deployment Vercel body must be staged under the unrecognized App, got %q", fallback.AppID)
+	}
+	var staged struct {
+		Format string `json:"format"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(fallback.Data, &staged); err != nil {
+		t.Fatalf("decode staged envelope: %v", err)
+	}
+	if staged.Format != plugin.UnrecognizedEnvelopeFormat || staged.Reason != plugin.UnrecognizedReasonNoPluginClaimed {
+		t.Fatalf("staged envelope = %+v, want the unclaimed-request record", staged)
 	}
 
 	// The current-state notification of one project environment is replaced;
