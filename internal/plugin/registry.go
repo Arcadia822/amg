@@ -262,15 +262,24 @@ func (r *Registry) restoreLocked(ctx context.Context, state StateFile) error {
 				host.recordErr(err)
 				startErr = err
 			} else if err := r.revalidateRuntimeOwnership(host); err != nil {
+				// The runtime claim is refused, but the App directory is still
+				// this plugin's history: it must be published (disabled) so
+				// retained events stay readable, and the host must not stay
+				// routable. Stopping the child is the demotion.
 				_ = host.Stop()
+				host.setEnabled(false)
 				demoteCause = err
 			}
 		}
 
-		if err := r.commitHostLocked(host, pending, p); err != nil {
+		// A demoted host publishes its App directory without re-claiming the
+		// refused runtime id; the demotion below marks it unavailable.
+		if err := r.commitHostLockedWith(host, pending, p, demoteCause != nil); err != nil {
 			// A manifest that was read but could not be published is still an
 			// installed plugin, so its path is recorded too; dropping it here would
-			// lose the plugin on the next start.
+			// lose the plugin on the next start. The child, if it was started, is
+			// released so a failed restore leaves no orphan process behind.
+			_ = host.Stop()
 			r.retainUnavailable(host, p, err)
 			continue
 		}
@@ -1413,6 +1422,13 @@ func samePluginSource(configuredPath, installedPath string) bool {
 
 // prepareAppsLocked validates ids and compiles schemas without touching children.
 func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*CompiledApp, error) {
+	return r.prepareAppsLockedWith(host, false)
+}
+
+// prepareAppsLockedWith compiles one host's Apps. A host whose runtime claim
+// was already refused still publishes its App directory (allowRuntimeConflict),
+// so its history stays readable even though the runtime id stays unroutable.
+func (r *Registry) prepareAppsLockedWith(host *ExternalPluginHost, allowRuntimeConflict bool) (map[string]*CompiledApp, error) {
 	pending := make(map[string]*CompiledApp)
 	for _, app := range host.CachedApps() {
 		if _, exists := pending[app.ID]; exists {
@@ -1427,8 +1443,10 @@ func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*Comp
 		}
 		pending[app.ID] = compiled
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
-		return nil, err
+	if !allowRuntimeConflict {
+		if err := r.runtimeConflictLocked(host); err != nil {
+			return nil, err
+		}
 	}
 	return pending, nil
 }
@@ -1505,12 +1523,21 @@ func (r *Registry) commitInstallLocked(host *ExternalPluginHost, pending map[str
 // holds r.mu. Both installation and restoration publish through this path, so a
 // restart can never bypass the ownership checks an install performs.
 func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string]*CompiledApp, path string) error {
+	return r.commitHostLockedWith(host, pending, path, false)
+}
+
+// commitHostLockedWith publishes one host. allowRuntimeConflict publishes the
+// App directory of a host whose runtime claim was already refused, so its
+// historical Apps stay readable while the host itself is demoted: the runtime
+// id must never become routable, but losing the history would be a different,
+// destructive outcome.
+func (r *Registry) commitHostLockedWith(host *ExternalPluginHost, pending map[string]*CompiledApp, path string, allowRuntimeConflict bool) error {
 	// A plugin with a process may have replaced its manifest declarations at
 	// initialize (schema, delivery, ask, resources), so the published catalog is
 	// rebuilt from what the process actually declared. A declaration-only
 	// plugin has no handshake: its manifest is the declaration.
 	if host.manifest.Command != "" {
-		refreshed, err := r.prepareAppsLocked(host)
+		refreshed, err := r.prepareAppsLockedWith(host, allowRuntimeConflict)
 		if err != nil {
 			return err
 		}
@@ -1530,8 +1557,10 @@ func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string
 			return fmt.Errorf("app id collision: %q was claimed by active plugin %q while starting", id, existing.App.PluginID)
 		}
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
-		return err
+	if !allowRuntimeConflict {
+		if err := r.runtimeConflictLocked(host); err != nil {
+			return err
+		}
 	}
 
 	// A published host owns its declarations again, so an earlier rejection of this

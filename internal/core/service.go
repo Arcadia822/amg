@@ -921,7 +921,15 @@ func (s *Service) ingest(ctx context.Context, event model.Event, afterNormalize 
 	var turn *dispatchTurn
 	if len(batches) > 0 {
 		s.deliveryWG.Add(dispatchRuntimeCount(batches))
-		turn = &dispatchTurn{ctx: ctx, batches: batches, done: make(chan struct{})}
+		// The queued turn must outlive the admitting call: a behavior may publish
+		// with a context it cancels on return, and the caller of Publish may cancel
+		// as soon as the admission is back. Values still come from the admitting
+		// context, but cancellation is bounded by the service lifetime instead.
+		turn = &dispatchTurn{
+			ctx:     dispatchContext{values: ctx, lifetime: s.ctx},
+			batches: batches,
+			done:    make(chan struct{}),
+		}
 		s.dispatchMu.Lock()
 		s.dispatchQ = append(s.dispatchQ, turn)
 		s.dispatchMu.Unlock()
@@ -950,6 +958,20 @@ type dispatchTurn struct {
 	batches []dispatchBatch
 	done    chan struct{}
 }
+
+// dispatchContext keeps the values of the admitting context but not its
+// cancellation: a caller may cancel right after Publish returns, while the queued
+// turn still has to run and record its results. Only the service lifetime bounds it,
+// which is also what lets Close cancel in-flight dispatches.
+type dispatchContext struct {
+	values   context.Context
+	lifetime context.Context
+}
+
+func (c dispatchContext) Deadline() (time.Time, bool) { return c.lifetime.Deadline() }
+func (c dispatchContext) Done() <-chan struct{}       { return c.lifetime.Done() }
+func (c dispatchContext) Err() error                  { return c.lifetime.Err() }
+func (c dispatchContext) Value(key any) any           { return c.values.Value(key) }
 
 // wakeDispatch nudges the worker without ever blocking an admission.
 func (s *Service) wakeDispatch() {
