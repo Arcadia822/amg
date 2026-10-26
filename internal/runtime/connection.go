@@ -15,18 +15,39 @@ import (
 )
 
 const (
-	// maxPendingRPCs bounds one connection's in-flight calls. A full queue is
-	// rejected before any frame is written, so backpressure is explicit instead
-	// of an unbounded backlog.
-	maxPendingRPCs = 64
+	// maxPendingCreates bounds one connection's in-flight creation requests. A
+	// full creation backlog is rejected before any frame is written, so
+	// backpressure is explicit instead of an unbounded queue.
+	maxPendingCreates = 64
+	// maxPendingQueries bounds in-flight status and request-status lookups
+	// separately from creations: a full creation backlog never starves the status
+	// probes, and a probe burst never starves a creation.
+	maxPendingQueries = 64
 	// commandQueueDepth is how many written-ahead commands may wait for the
-	// stream. It matches the pending bound so a full waiter set is never able to
-	// block a queue send.
-	commandQueueDepth   = 64
+	// stream. It covers both pending budgets, so a full waiter set is never able
+	// to block a queue send.
+	commandQueueDepth   = maxPendingCreates + maxPendingQueries
 	heartbeatInterval   = 15 * time.Second
 	streamIdleTimeout   = 30 * time.Second
 	streamWriteDeadline = 15 * time.Second
 )
+
+// rpcKind classifies one command for its pending quota: creations and
+// status/query lookups each get their own budget, so a saturated one cannot
+// block the other.
+type rpcKind int
+
+const (
+	kindCreate rpcKind = iota
+	kindQuery
+)
+
+func kindOf(method string) rpcKind {
+	if method == "runtime.create_session" {
+		return kindCreate
+	}
+	return kindQuery
+}
 
 type outboundState int
 
@@ -44,7 +65,8 @@ type outbound struct {
 }
 
 type waiter struct {
-	ch chan model.HostRPC
+	ch   chan model.HostRPC
+	kind rpcKind
 }
 
 // Connection is the Hub side of one registered host generation: the command
@@ -55,14 +77,16 @@ type Connection struct {
 	hostID     string
 	generation int64
 
-	mu         sync.Mutex
-	attached   bool
-	closed     bool
-	cause      string
-	queue      chan *outbound
-	waiters    map[int64]*waiter
-	nextID     int64
-	lastActive time.Time
+	mu             sync.Mutex
+	attached       bool
+	closed         bool
+	cause          string
+	queue          chan *outbound
+	waiters        map[int64]*waiter
+	pendingCreates int
+	pendingQueries int
+	nextID         int64
+	lastActive     time.Time
 
 	dead      chan struct{}
 	deadOnce  sync.Once
@@ -123,6 +147,7 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 	if err != nil {
 		return nil, false, err
 	}
+	kind := kindOf(method)
 
 	c.mu.Lock()
 	if c.closed || !c.attached {
@@ -133,10 +158,15 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 		}
 		return nil, false, errors.New(cause)
 	}
-	if len(c.waiters) >= maxPendingRPCs {
-		c.mu.Unlock()
-		return nil, false, fmt.Errorf("host %q has %d RPCs in flight; refusing before send", c.hostID, maxPendingRPCs)
+	pending, limit := c.pendingCreates, maxPendingCreates
+	if kind == kindQuery {
+		pending, limit = c.pendingQueries, maxPendingQueries
 	}
+	if pending >= limit {
+		c.mu.Unlock()
+		return nil, false, fmt.Errorf("host %q has %d %s RPCs in flight; refusing before send", c.hostID, limit, kindName(kind))
+	}
+	c.notePendingLocked(kind, 1)
 	c.nextID++
 	id := c.nextID
 	out := &outbound{
@@ -146,20 +176,30 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 		},
 		done: make(chan struct{}),
 	}
-	w := &waiter{ch: make(chan model.HostRPC, 1)}
+	w := &waiter{ch: make(chan model.HostRPC, 1), kind: kind}
 	c.waiters[id] = w
 	c.mu.Unlock()
+
+	// dropWaiter releases one waiter from its quota. The caller holds c.mu.
+	dropWaiter := func(id int64) {
+		w, ok := c.waiters[id]
+		if !ok {
+			return
+		}
+		delete(c.waiters, id)
+		c.notePendingLocked(w.kind, -1)
+	}
 
 	select {
 	case c.queue <- out:
 	case <-c.dead:
 		c.mu.Lock()
-		delete(c.waiters, id)
+		dropWaiter(id)
 		c.mu.Unlock()
 		return nil, false, c.deathError()
 	case <-ctx.Done():
 		c.mu.Lock()
-		delete(c.waiters, id)
+		dropWaiter(id)
 		c.mu.Unlock()
 		return nil, false, ctx.Err()
 	}
@@ -171,11 +211,11 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 		if out.state == outboundQueued {
 			out.state = outboundAbandoned
 			close(out.done)
-			delete(c.waiters, id)
+			dropWaiter(id)
 			c.mu.Unlock()
 			return nil, false, ctx.Err()
 		}
-		delete(c.waiters, id)
+		dropWaiter(id)
 		c.mu.Unlock()
 		return nil, true, ctx.Err()
 	}
@@ -185,7 +225,7 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 	c.mu.Unlock()
 	if state == outboundAbandoned {
 		c.mu.Lock()
-		delete(c.waiters, id)
+		dropWaiter(id)
 		c.mu.Unlock()
 		return nil, false, c.deathError()
 	}
@@ -198,7 +238,7 @@ func (c *Connection) Call(ctx context.Context, method string, params any) (json.
 		return rpc.Result, true, nil
 	case <-ctx.Done():
 		c.mu.Lock()
-		delete(c.waiters, id)
+		dropWaiter(id)
 		c.mu.Unlock()
 		return nil, true, ctx.Err()
 	}
@@ -216,6 +256,7 @@ func (c *Connection) Deliver(frame model.HostResultFrame) error {
 	w, ok := c.waiters[frame.RPC.ID]
 	if ok {
 		delete(c.waiters, frame.RPC.ID)
+		c.notePendingLocked(w.kind, -1)
 	}
 	c.lastActive = time.Now()
 	c.mu.Unlock()
@@ -252,6 +293,7 @@ func (c *Connection) Close(cause string) {
 	}
 	waiters := c.waiters
 	c.waiters = map[int64]*waiter{}
+	c.pendingCreates, c.pendingQueries = 0, 0
 	c.mu.Unlock()
 
 	for _, w := range waiters {
@@ -261,6 +303,22 @@ func (c *Connection) Close(cause string) {
 		}
 	}
 	c.deadOnce.Do(func() { close(c.dead) })
+}
+
+// notePendingLocked adjusts one kind's pending count. The caller holds c.mu.
+func (c *Connection) notePendingLocked(kind rpcKind, delta int) {
+	if kind == kindCreate {
+		c.pendingCreates += delta
+	} else {
+		c.pendingQueries += delta
+	}
+}
+
+func kindName(kind rpcKind) string {
+	if kind == kindCreate {
+		return "create"
+	}
+	return "query"
 }
 
 // Serve writes the ready frame and then the generation's command stream. It is

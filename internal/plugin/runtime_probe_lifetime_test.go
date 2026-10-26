@@ -142,9 +142,8 @@ func pluginProcessAlive(pid int) bool {
 // shutdownGeneration, and the later probe reported "plugin slowprobe is not running".
 func TestStatusProbeDeadlineDoesNotEndPluginProcess(t *testing.T) {
 	reg := newRegistry(t)
-	// This test performs the poll's own call itself, so polling is stopped first: a
-	// background probe could otherwise answer for this test or race its probe cache.
-	reg.pollCancel()
+	// The registry itself never probes anymore - probing belongs to the runtime
+	// directory - so this test's own calls are the only ones in flight.
 	if err := reg.Install(context.Background(), writeSlowStatusPlugin(t, 600, false)); err != nil {
 		t.Fatalf("install slow status plugin: %v", err)
 	}
@@ -287,7 +286,6 @@ func TestStatusProbeDeadlineDoesNotEndPluginProcess(t *testing.T) {
 // waiting for an answer that can never come.
 func TestClosedProviderStdoutBroadcastsTerminalError(t *testing.T) {
 	reg := newRegistry(t)
-	reg.pollCancel()
 	if err := reg.Install(context.Background(), writeSlowStatusPlugin(t, 0, true)); err != nil {
 		t.Fatalf("install stdout-closed fixture: %v", err)
 	}

@@ -478,7 +478,9 @@ func (d *Directory) Close() error {
 }
 
 // Runtime resolves one claimed runtime. It performs no I/O: the status is the
-// last cached probe, and being online is never a routing condition.
+// last cached probe, and being online is never a routing condition. A disabled
+// owner keeps its id reserved against rivals but its runtime is not routable,
+// so it resolves to nothing until the owner is enabled again.
 func (d *Directory) Runtime(id string) (model.RuntimeSpec, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -487,19 +489,22 @@ func (d *Directory) Runtime(id string) (model.RuntimeSpec, bool) {
 	d.mu.Lock()
 	c := d.claims[id]
 	d.mu.Unlock()
-	if c == nil {
+	if c == nil || !c.spec.Enabled {
 		return model.RuntimeSpec{}, false
 	}
 	return c.backend.CachedRuntimeStatus(c.spec), true
 }
 
 // Runtimes lists every claimed runtime in deterministic id order, local and
-// remote in the same list.
+// remote in the same list. A disabled owner's claim is reserved but not
+// routable, so it is left out of this dispatchable view.
 func (d *Directory) Runtimes() []model.RuntimeSpec {
 	d.mu.Lock()
 	claims := make([]*claim, 0, len(d.claims))
 	for _, c := range d.claims {
-		claims = append(claims, c)
+		if c.spec.Enabled {
+			claims = append(claims, c)
+		}
 	}
 	d.mu.Unlock()
 	sort.Slice(claims, func(i, j int) bool { return claims[i].spec.ID < claims[j].spec.ID })

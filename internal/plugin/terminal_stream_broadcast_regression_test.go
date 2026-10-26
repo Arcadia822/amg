@@ -38,9 +38,8 @@ func TestTerminalStreamEndFailsEveryInflightRuntimeCaller(t *testing.T) {
 	const consumerBudget = 1 * time.Second
 
 	reg := newRegistry(t)
-	// Runtime polling probes the generation on its own and would consume the
-	// fixture's stdout close before this test's consumers are in flight.
-	reg.pollCancel()
+	// The registry itself never probes anymore - probing belongs to the runtime
+	// directory - so this test's own consumers are the only ones in flight.
 	if err := reg.Install(context.Background(), writeSlowStatusPlugin(t, 0, true)); err != nil {
 		t.Fatalf("install stdout-closed fixture: %v", err)
 	}

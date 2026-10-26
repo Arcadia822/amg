@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 func newRegistry(t *testing.T) *Registry {
@@ -27,6 +28,42 @@ func newRegistry(t *testing.T) *Registry {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 	return reg
+}
+
+// newRegistryWithRuntimes builds a registry together with the runtime directory
+// it publishes through, in the order serve wires them: the directory loads its
+// persisted ownership first, plugins restore, then the owner claims.
+func newRegistryWithRuntimes(t *testing.T) (*Registry, *runtime.Directory) {
+	t.Helper()
+	dataDir := t.TempDir()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	reg, err := New(context.Background(), Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	reg.SetRuntimeOwner(runtimes)
+	t.Cleanup(func() {
+		_ = reg.Close()
+		_ = runtimes.Close()
+	})
+	return reg, runtimes
+}
+
+// wireRuntimeDirectory creates the runtime directory over dataDir and makes reg
+// publish through it, mirroring serve: plugins restore first, then the owner
+// claims what they declared.
+func wireRuntimeDirectory(t *testing.T, reg *Registry, dataDir string) *runtime.Directory {
+	t.Helper()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+	return runtimes
 }
 
 // testDelivery is the delivery declaration every test-compiled app carries so
@@ -1334,6 +1371,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("reopen data dir: %v", err)
 	}
 	defer second.Close()
+	secondRuntimes := wireRuntimeDirectory(t, second, dataDir)
 	second.mu.RLock()
 	host := second.hosts["herdr_runtime"]
 	second.mu.RUnlock()
@@ -1349,7 +1387,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		}
 	}
 	// The disabled plugin's runtime must not be dispatchable: no live claim.
-	if _, ok := second.Runtime("herdr_target"); ok {
+	if _, ok := secondRuntimes.Runtime("herdr_target"); ok {
 		t.Error("expected the disabled plugin's runtime to be unresolvable")
 	}
 

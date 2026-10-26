@@ -21,9 +21,13 @@ import (
 )
 
 const (
-	// maxHostRPCs bounds this host's concurrent command handlers. A frame that
+	// maxHostCreates bounds this host's concurrent creation handlers and
+	// maxHostQueries bounds its concurrent status/query handlers. They are
+	// separate so a saturated creation backlog never starves a status probe, the
+	// same split the Hub enforces on its own pending quotas. A frame that
 	// arrives at the bound is answered with an error instead of being dropped.
-	maxHostRPCs = 64
+	maxHostCreates = 64
+	maxHostQueries = 64
 	// streamStallTimeout ends a session whose stream delivered no line for three
 	// heartbeat intervals.
 	streamStallTimeout = 45 * time.Second
@@ -67,16 +71,17 @@ type ClientOptions struct {
 // the Hub's command stream, and posts results back. It never serves an inbound
 // connection and never runs a Harness itself.
 type Client struct {
-	hubURL   string
-	hostID   string
-	bindings map[string]Binding
-	entries  map[string]EntryTemplate
-	http     *http.Client
-	slots    chan struct{}
+	hubURL      string
+	hostID      string
+	bindings    map[string]Binding
+	entries     map[string]EntryTemplate
+	http        *http.Client
+	createSlots chan struct{}
+	querySlots  chan struct{}
 }
 
 // NewClient builds one host client. The Hub URL is the address this host
-// reaches, never the Hub's bind address.
+// reaches, never the Hub's own bind address.
 func NewClient(opts ClientOptions) (*Client, error) {
 	hubURL, err := NormalizeHubURL(opts.HubURL)
 	if err != nil {
@@ -94,12 +99,13 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		}
 	}
 	return &Client{
-		hubURL:   hubURL,
-		hostID:   opts.HostID,
-		bindings: opts.Bindings,
-		entries:  opts.Entries,
-		http:     &http.Client{},
-		slots:    make(chan struct{}, maxHostRPCs),
+		hubURL:      hubURL,
+		hostID:      opts.HostID,
+		bindings:    opts.Bindings,
+		entries:     opts.Entries,
+		http:        &http.Client{},
+		createSlots: make(chan struct{}, maxHostCreates),
+		querySlots:  make(chan struct{}, maxHostQueries),
 	}, nil
 }
 
@@ -289,10 +295,14 @@ func (c *Client) onEvent(ctx context.Context, generation int64, event string, da
 }
 
 func (c *Client) dispatch(ctx context.Context, generation int64, rpc model.HostRPC) {
+	slots := c.querySlots
+	if rpc.Method == "runtime.create_session" {
+		slots = c.createSlots
+	}
 	select {
-	case c.slots <- struct{}{}:
+	case slots <- struct{}{}:
 		go func() {
-			defer func() { <-c.slots }()
+			defer func() { <-slots }()
 			c.handle(ctx, generation, rpc)
 		}()
 	default:

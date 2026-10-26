@@ -390,16 +390,29 @@ func (r *Registry) ExpandTemplate(appID, templateID string, parameters map[strin
 }
 
 // SetRuntimeOwner wires the single ownership authority. Hosts restored before
-// the owner was set claim here too: a plugin whose ids conflict with a
-// persisted remote owner is demoted instead of being published. A registry left
-// without an owner keeps its local-only collision check for the host-side
-// export view.
+// the owner was set claim here too, in deterministic id order, so a refused
+// claimant never outranks a legitimate owner. A host already marked unavailable
+// is skipped: its declarations were refused, so it re-claims nothing. A plugin
+// whose ids conflict with a persisted remote owner is demoted instead of being
+// published. A registry left without an owner keeps its local-only collision
+// check for the host-side export view.
 func (r *Registry) SetRuntimeOwner(owner runtime.Owner) {
 	r.mu.Lock()
 	r.runtimeOwner = owner
-	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
-	for _, h := range r.hosts {
-		hosts = append(hosts, h)
+	ids := make([]string, 0, len(r.hosts))
+	for id := range r.hosts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	hosts := make([]*ExternalPluginHost, 0, len(ids))
+	for _, id := range ids {
+		// A host already refused keeps its declaration out of the directory: it
+		// never published a claim, so it must not re-claim here and steal an id a
+		// legitimate owner holds.
+		if r.unavailable[id] {
+			continue
+		}
+		hosts = append(hosts, r.hosts[id])
 	}
 	r.mu.Unlock()
 
