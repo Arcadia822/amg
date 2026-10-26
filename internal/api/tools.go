@@ -90,12 +90,12 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送消息，通过 target 指定接收目标（inbox.<id>、channel:<name> 或会话ID）。", map[string]any{
+		{"amg_send", "发送消息，target 决定接收目标（session.<id>、agent.<owner>、inbox.<id>、channel:<name> 或注册会话ID）。回复地址 reply_to 由网关按发送会话自动填写，不能自报。", map[string]any{
 			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
-			"target":  str("目标地址：inbox.<id> 或裸资源ID（直达Inbox）、channel:<name>（频道广播）、或注册 session ID（直达会话）"),
-			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名生成概要"},
+			"target":  str("目标地址：session.<id>（该会话默认地址）、agent.<owner>（owner 默认地址，无 resident 会话时只保留待补取）、inbox.<id> 或裸资源ID（具名Inbox）、channel:<name>（频道广播）、或注册 session ID（直达会话）"),
+			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要"},
 			"content": str("消息正文"),
-			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，省略时规范化为空对象", "additionalProperties": true},
+			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
@@ -683,10 +683,10 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &rawMap); err != nil {
 			return nil, err
 		}
-		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from"}
+		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from", "reply_to", "correlation_id"}
 		for _, param := range rejectedParams {
 			if _, exists := rawMap[param]; exists {
-				return nil, fmt.Errorf("parameter %q is deprecated and not supported: amg_send accepts only format, target, title, content, and data; from is derived from session binding", param)
+				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes only format, target, title, content and data; from and reply_to derive from the registered session, and correlation_id is filled by Task or amg_ask", param)
 			}
 		}
 

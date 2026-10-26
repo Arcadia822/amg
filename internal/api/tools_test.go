@@ -1044,7 +1044,6 @@ func TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults(t *testing.T) {
 		})
 	}
 }
-
 // TestAMGOpenFieldProjectionPreservesExactNumbers verifies the fields projection of
 // amg_open keeps opaque business identifiers in their exact lexical form: decoding
 // to float64 would round anything past 2^53, so a top-level and a nested numeric
