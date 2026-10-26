@@ -23,7 +23,7 @@ AppKit 要求 `[NSApplication sharedApplication]`、窗口与 `[NSApp run]` 运�
 
 `WKWebViewConfiguration` 显式设置 `config.defaultWebpagePreferences.allowsContentJavaScript = YES;`（macOS 11+ 的正式属性）。`preferences.javaScriptEnabled` 自 macOS 11 起弃用，不再使用。
 
-原生管理桥通过 `WKScriptMessageHandler` 接收网关页面的请求，按精确 origin 校验来源，再由宿主携带管理凭据调用网关。回传时，宿主解码 UTF-8 JSON 并执行 `JSON.parse`，将包含 `id`、`status`、`body` 的对象交给 `window.__amgNativeResolve`，由 `id` 找到并完成对应请求。若直接传入 JSON 字符串，回调取不到 `id`，即使网关返回 HTTP 200，页面仍会等待至超时。管理密钥留在宿主，接收 token 仅在人点击查看凭据后显示。
+原生管理桥通过 `WKScriptMessageHandler` 接收网关页面的请求，按精确 origin 校验来源，再由宿主原样转发给网关，不附加任何凭据；网关在受信任的本地网络边界下直接执行管理作用域请求（2026-10-26 FAC-18 起无全局管理密钥）。回传时，宿主解码 UTF-8 JSON 并执行 `JSON.parse`，将包含 `id`、`status`、`body` 的对象交给 `window.__amgNativeResolve`，由 `id` 找到并完成对应请求。若直接传入 JSON 字符串，回调取不到 `id`，即使网关返回 HTTP 200，页面仍会等待至超时。接收 token 仅在人点击查看凭据后显示。
 
 
 ```mermaid
