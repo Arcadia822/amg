@@ -15,6 +15,10 @@ import (
 // into a conflict: the other writer's content stays untouched.
 var errConcurrentChange = errors.New("target changed while AMG was preparing its write")
 
+// errUnverifiedWrite reports that a rename was issued but the target does not
+// verifiably carry the staged file. AMG claims nothing from this state.
+var errUnverifiedWrite = errors.New("the staged file could not be verified at the target")
+
 // acquireWriterLock serializes AMG's own setup and unsetup processes for one
 // state directory, so two AMG runs never race each other over the same targets.
 // It is advisory: a non-AMG writer never takes it, which is why commitAtomic
@@ -42,69 +46,109 @@ func acquireWriterLock(stateDir string) (func(), error) {
 // means for its edit.
 type targetEdit func(src []byte) (next []byte, created []string, err error)
 
-// commitOutcome reports what a commit actually did.
+// commitStatus is what one commit attempt actually achieved. Ownership follows
+// only from commitInstalled; the other two states describe a target AMG either
+// did not change or cannot claim.
+type commitStatus string
+
+const (
+	// commitInstalled: AMG's staged file was renamed into place and the target
+	// was verified to still carry exactly that file.
+	commitInstalled commitStatus = "installed"
+	// commitNotWritten: AMG changed nothing — a check refused, or the target
+	// already held the wanted bytes, possibly written by someone else.
+	commitNotWritten commitStatus = "notWritten"
+	// commitUnknown: a rename was issued but the target does not verifiably
+	// carry the staged file. AMG claims nothing and rolls nothing back.
+	commitUnknown commitStatus = "unknown"
+)
+
+// commitOutcome reports what a commit actually did, and which file AMG staged:
+// the identity a caller may record ownership with, or compare against later.
 type commitOutcome struct {
+	Status commitStatus
 	// Created lists the containers the applied edit created, deepest last.
 	Created []string
 	// FileCreated is true when the target did not exist at commit time, so
 	// unsetup may remove it once AMG's entries are gone.
 	FileCreated bool
+	// Identity is the staged file's device/inode pair.
+	Identity FileIdentity
 }
+
+// stageFunc persists the staged write before the rename can land, so an
+// interrupted commit can later be told apart from a foreign file that happens
+// to hold the same bytes.
+type stageFunc func(ident FileIdentity) error
 
 // commitAtomic replaces path with data only while the file still holds
 // expected; a nil expected means the file must still be absent.
 //
-// The replacement is prepared beside the target, the target is re-read, and
-// only a matching read is renamed into place. On a mismatch edit recomputes the
-// change against the fresh document and the check repeats exactly once; a
-// second mismatch is errConcurrentChange and nothing is written.
+// The replacement is written and staged beside the target, the target is
+// re-read, and only a matching read is renamed into place; a rename that lands
+// is verified to still be the staged file. On a mismatch edit recomputes the
+// change against the fresh document and the check repeats exactly once.
 //
 // This narrows the read-to-rename window; it cannot close it. rename(2) swaps
 // the new file in without inspecting the old one, and no filesystem available
 // to AMG offers compare-and-swap rename, so a non-AMG writer landing in the
-// microseconds after the final read is still lost. The AMG writer lock keeps
-// AMG's own processes out of that window, and the state directory is not
-// presented as a transaction log: no rollback is promised, only that a detected
-// conflict preserves the other writer's bytes.
-func commitAtomic(path string, expected, data []byte, created []string, mode os.FileMode, edit targetEdit) (commitOutcome, error) {
-	err := writeChecked(path, expected, data, mode)
+// microseconds after the final read is still lost. What AMG does guarantee is
+// that it claims ownership only from a verified commit: a refused check, a
+// target that already held the wanted bytes, and an unverifiable rename all
+// leave nothing for unsetup to act on.
+func commitAtomic(path string, expected, data []byte, created []string, mode os.FileMode, edit targetEdit, stage stageFunc) (commitOutcome, error) {
+	outcome := commitOutcome{Status: commitNotWritten, Created: created, FileCreated: expected == nil}
+	err := renameAttempt(path, expected, data, mode, &outcome, stage)
 	if err == nil {
-		return commitOutcome{Created: created, FileCreated: expected == nil}, nil
+		outcome.Status = commitInstalled
+		return outcome, nil
 	}
-	if !errors.Is(err, errConcurrentChange) {
-		return commitOutcome{}, err
+	if outcome.Status != commitNotWritten || !errors.Is(err, errConcurrentChange) {
+		return outcome, err
 	}
 	cur, readErr := os.ReadFile(path)
 	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
-		return commitOutcome{}, readErr
+		return outcome, readErr
 	}
 	if errors.Is(readErr, fs.ErrNotExist) {
 		cur = nil
 	}
-	next, created, err := edit(cur)
+	// The retry decides against these bytes, so whether AMG is creating the
+	// file must follow them, not the first attempt's guess.
+	outcome.FileCreated = cur == nil
+	next, editCreated, err := edit(cur)
+	outcome.Created = editCreated
 	if err != nil {
-		return commitOutcome{}, err
+		return outcome, err
 	}
-	outcome := commitOutcome{Created: created, FileCreated: cur == nil}
 	if bytes.Equal(next, cur) {
-		// Another writer already produced the state this edit wanted.
+		// Another writer already produced the state this edit wanted. AMG
+		// changed nothing here, so it has nothing to claim.
 		return outcome, nil
 	}
-	if err := writeChecked(path, cur, next, mode); err != nil {
-		return commitOutcome{}, err
+	if err := renameAttempt(path, cur, next, mode, &outcome, stage); err != nil {
+		return outcome, err
 	}
+	outcome.Status = commitInstalled
 	return outcome, nil
 }
 
-// writeChecked writes data beside path and renames it into place only while
-// path still holds expected. A mismatch removes the prepared file and reports
-// errConcurrentChange, so the caller can re-read and decide again.
-func writeChecked(path string, expected, data []byte, mode os.FileMode) error {
-	tmp, err := writeTemp(path, data, mode)
+// renameAttempt stages data beside path and renames it into place only while
+// path still holds expected. A detectable mismatch before the rename is
+// errConcurrentChange: nothing was written. A rename that landed but no longer
+// verifies is commitUnknown.
+func renameAttempt(path string, expected, data []byte, mode os.FileMode, outcome *commitOutcome, stage stageFunc) error {
+	tmp, ident, err := writeTempIdent(path, data, mode)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
+	outcome.Identity = ident
+	if stage != nil {
+		if err := stage(ident); err != nil {
+			return err
+		}
+	}
 	cur, readErr := os.ReadFile(path)
 	switch {
 	case readErr != nil && !errors.Is(readErr, fs.ErrNotExist):
@@ -115,11 +159,52 @@ func writeChecked(path string, expected, data []byte, mode os.FileMode) error {
 	case !bytes.Equal(cur, expected):
 		return errConcurrentChange
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return classifyRenameError(path, expected, ident, outcome, err)
+	}
+	installed, err := fileIdentity(path)
+	if err != nil {
+		outcome.Status = commitUnknown
+		return fmt.Errorf("%w: %v", errUnverifiedWrite, err)
+	}
+	if installed != ident {
+		outcome.Status = commitUnknown
+		return errUnverifiedWrite
+	}
+	return nil
+}
+
+// classifyRenameError decides a failed rename from the target itself: a rename
+// either replaced the target or left it alone, so the target's identity says
+// which happened. Anything else is ambiguous and claims nothing.
+func classifyRenameError(path string, expected []byte, ident FileIdentity, outcome *commitOutcome, renameErr error) error {
+	if now, err := fileIdentity(path); err == nil && now == ident {
+		return nil
+	}
+	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, expected) {
+		return renameErr
+	}
+	outcome.Status = commitUnknown
+	return fmt.Errorf("%w: rename failed with %v and the target's state is ambiguous", errUnverifiedWrite, renameErr)
+}
+
+// writeTempIdent writes data to a fresh temporary file beside path and reports
+// the identity that file will keep once it is renamed into place.
+func writeTempIdent(path string, data []byte, mode os.FileMode) (string, FileIdentity, error) {
+	tmp, err := writeTemp(path, data, mode)
+	if err != nil {
+		return "", FileIdentity{}, err
+	}
+	ident, err := fileIdentity(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", FileIdentity{}, err
+	}
+	return tmp, ident, nil
 }
 
 // removeChecked deletes path only while it still holds expected. The same
-// read-to-unlink window applies as in writeChecked: a writer landing after the
+// read-to-unlink window applies as in renameAttempt: a writer landing after the
 // read is not protected by anything the filesystem offers.
 func removeChecked(path string, expected []byte) error {
 	cur, err := os.ReadFile(path)

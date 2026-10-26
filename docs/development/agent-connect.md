@@ -254,15 +254,17 @@ amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
 ### 3. 写入纪律
 
 1. **先备份，后写入**：任何已存在文件在修改前复制到 `<state-dir>/backups/<harness>-<name>-<nanos>.bak`（`0600`）。备份永不自动还原，也永不覆盖其它备份。
-2. **记录具体 owned 事实**：`<state-dir>/records/<harness>.json` 记录每个文件的 `kind`、`file_created`、`created_containers`、`config_root`，以及每条 owned entry 的 `pointer` 与对应 sha256。JSON 成员按 **canonical JSON**（紧凑重编码后的语义值）计算，宿主或用户重新排版不算 drift；整文件按文件自身字节计算。
-3. **原子写与提交前自检**：同目录临时文件 + `fsync`；`rename` 之前重读目标，只有仍等于本次编辑所依据的字节时才覆盖（新建文件则要求目标仍不存在）。不匹配时用最新字节重算一次并重试；第二次仍不匹配 → `conflict`，保留对方字节，`exit 3`。`setup`/`unsetup` 全程持有 `<state-dir>/writer.lock` 的 `flock`，AMG 自己的进程彼此串行。
+2. **记录具体 owned 事实**：`<state-dir>/records/<harness>.json` 记录每个文件的 `kind`、`file_created`、`created_containers`、`config_root`、`root_identity`（配置根解析后的真实目录 dev/inode），每个文件条目还记录 `identity`（AMG 提交时核对过的文件 dev/inode），每条 owned entry 记录 `pointer` 与对应 sha256。JSON 成员按 **canonical JSON**（紧凑重编码后的语义值）计算，宿主或用户重新排版不算 drift；整文件按文件自身字节计算。
+3. **原子写与提交前自检**：同目录临时文件 + `fsync`；`rename` 之前重读目标，只有仍等于本次编辑所依据的字节时才覆盖（新建文件则要求目标仍不存在）。不匹配时用最新字节重算一次并重试；第二次仍不匹配 → `conflict`，保留对方字节，`exit 3`。`setup`/`unsetup` 全程持有 `<state-dir>/writer.lock` 的 `flock`，AMG 自己的进程彼此串行；**ownership record 与 write intent 都在拿到锁之后才读取**，等待过锁的进程不会拿旧快照覆盖对方记录。
+   提交结果只有三种，且只有第一种能产生 ownership：`installed`（本步的临时文件被 rename 进目标，且 rename 后目标仍是该文件身份）、`notWritten`（AMG 没有改动目标：检查被拒，或目标已持有想要的内容——可能来自他人）、`unknown`（rename 已发出但无法核实目标仍是本步暂存的文件）。
    诚实限制：`rename(2)` 不提供 compare-and-swap，最终读取到 `rename` 之间的微秒窗口对**非协作的外部编辑器**无法完全消除；state 目录不是事务日志，任何情况下都不承诺回滚，只承诺检测到的冲突不覆盖对方内容。
 4. **只动自己写的字节**：JSON 编辑按字节区间插入/替换/删除成员，不重新序列化整份文件；路径含空格时同样成立；文档以空白开头时保留其真实根对象偏移。
-5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动 → 同样保留并 `exit 3`，record 保留以便日后重试。内容与 AMG 要写的一致但没有 record 也没有 write intent 时，视为外来内容：不登记 ownership，`unsetup` 不删除。
+5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动、或文件身份已不是 AMG 提交时核对的那一个 → 同样保留并 `exit 3`，record 保留以便日后重试。内容与 AMG 要写的一致但没有 record 也没有可核实的 write intent 时，视为外来内容：`setup` 报 `unchanged` 且不登记 ownership，`unsetup` 不删除。
 6. **不越权**：`unsetup` 只在 `file_created` 为真且文件已空时删除该文件，并只回收 AMG 自己创建的容器（如空的 `mcpServers`）；他人后来新增的成员与文件永不删除。
 7. **幂等**：重复 `setup` 报 `unchanged`，不改写文件（mtime 不变）；重复 `unsetup` 在 record 已删除后报 `noop`。
-8. **先证明可记录，再改目标**：写目标前先预检 state 目录可写，并把 write intent 落到 `<state-dir>/intents/<harness>.json`；record 落盘失败因此发生在目标修改之前，不会留下无法证明 ownership 的半安装。若进程在目标提交与 record 保存之间中断，下一次 `setup` 用 intent 认领那批字节，`unsetup` 也按 intent 撤销；intent 只覆盖 AMG 亲自写下的 bytes。
-9. **record 绑定 config root**：`setup`/`unsetup` 只处理 record 里记录的 config root；同一 `--state-dir` 上换 root 会 `conflict`、`exit 3`，不动任何文件。
+8. **先证明可记录、再改目标，且只认亲自写下的文件身份**：写入顺序是「同目录临时文件 + `fsync` → 在 rename 前把该临时文件的 dev/inode 连同 digest 落到 `<state-dir>/intents/<harness>.json` → 核对目标 → `rename` → 核对目标身份」。因此 record 落盘失败或进程在提交与 record 保存之间中断时，intent 能指名 AMG 亲手写进哪个文件。相反，pre-rename 的明确失败（权限、并发冲突、临时文件写失败）会清掉本步骤未提交的 intent（多文件安装只移除本步骤那一条，其它文件的证据保留），不会留下任何删除授权。rename 已发出但无法核实的 `unknown` 不产生 ownership，intent 保留可见。
+9. **root 与文件身份按真实目录/文件判定**：`setup`/`unsetup` 只处理 record 与 intent 里记录的 config root，比较的是解析 symlink 后的真实目录 dev/inode（`root_identity`），不是路径字符串；同一 `--state-dir` 上换 root、或 root / 祖先目录的 symlink 改指向，都算另一个 root：`conflict`（有 record 时）或 `noop`（只有别的 root 的 intent 时），不动任何文件。文件级同理：record 里的 `identity` 与当前文件不一致（被替换、被整改写）时，`unsetup` 视为无法证明，保留原样并 `exit 3`。
+10. **崩溃后的人工路径（不假装全自动恢复）**：intent 存在但无法用「文件身份 + digest」核实（例如崩溃发生在 rename 之前而目标已被别人改动、或目标已不存在）时，`setup` / `unsetup` 都报 `conflict`、`exit 3`，**不删除任何用户内容，也不自动回滚**，intent 留在 `<state-dir>/intents/<harness>.json` 里等待处置。人工核对顺序：读 intent 里的 `path` / `identity` / `digest`，对照目标当前字节与 `stat` 身份，确认后再决定删除该 intent 或手工修正配置；intent 不在，`unsetup` 就只按 record 行动。record 缺失 `identity` / `root_identity`、或 root 已不可解析时同样按冲突处理，需要人工确认。
 
 ### 4. 退出码
 

@@ -190,19 +190,22 @@ func setupClaudeCode(integ harness.Integration, opts Options, report *Report) (*
 	if err != nil {
 		return report, err
 	}
-	rec, err := loadRecord(opts.StateDir, integ.ID)
-	if err != nil {
-		return report, err
-	}
-	if !checkRecordRoot(rec, opts, report) {
-		return report, nil
-	}
 	if !opts.DryRun {
 		release, err := acquireWriterLock(opts.StateDir)
 		if err != nil {
 			return report, err
 		}
 		defer release()
+	}
+	// The record is read only once the writer lock is held: a run that waited
+	// for another AMG process must see that process's ownership, not a stale
+	// snapshot taken before the wait.
+	rec, err := loadRecord(opts.StateDir, integ.ID)
+	if err != nil {
+		return report, err
+	}
+	if !checkRecordRoot(rec, opts, report) {
+		return report, nil
 	}
 	if err := applyJSONMember(integ, opts, report, rec, file, pointer, value, 0o600); err != nil {
 		return report, err
@@ -327,24 +330,28 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 	if action == "unchanged" {
 		switch {
 		case ownedDigest == digestValue:
-			return persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), false, nil)
+			return persistRecord(opts, integ, report, rec, file, pointer, writeRecord{Digest: digestValue, Size: len(desired)})
 		default:
-			previous, proven, err := intentMemberRecord(opts.StateDir, integ.ID, opts.ConfigRoot, file, pointer, digestValue)
+			previous, found, proven, err := intentMemberRecord(opts.StateDir, integ.ID, opts.ConfigRoot, file, pointer, digestValue)
 			if err != nil {
 				return err
 			}
-			if !proven {
+			if found && !proven {
+				return keepContent(report, file, pointerName, fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target; ownership was not recorded and the write intent was kept at %s", file, intentPath(opts.StateDir, integ.ID)))
+			}
+			if !found {
 				report.Notes = append(report.Notes, fmt.Sprintf("%s already holds the amg entry but AMG has no record of writing it; nothing is recorded, so unsetup will leave it alone.", file))
 				return nil
 			}
 			report.Notes = append(report.Notes, fmt.Sprintf("%s was written by an earlier AMG install whose record never landed; ownership was adopted from its write intent.", file))
-			if err := persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), previous.FileCreated, previous.CreatedContainers); err != nil {
+			adopted := writeRecord{Digest: digestValue, Size: len(desired), FileCreated: previous.FileCreated, Containers: previous.CreatedContainers, Identity: previous.Identity}
+			if err := persistRecord(opts, integ, report, rec, file, pointer, adopted); err != nil {
 				return err
 			}
 			if opts.DryRun {
 				return nil
 			}
-			return clearIntent(opts.StateDir, integ.ID)
+			return clearIntentFile(opts.StateDir, integ.ID, file)
 		}
 	}
 	if opts.DryRun {
@@ -367,32 +374,66 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 		CreatedContainers: createdContainers,
 		Entries:           []Entry{{Pointer: pointer, Digest: digestValue, Bytes: len(desired)}},
 	}
-	if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
-		return err
+	// The stage closure records the intent twice at most: the first staged
+	// identity, and a retry's, which replaces it. Whatever the last one is, a
+	// commit that does not land rewinds to the intent from before the step.
+	staged, prevCaptured := false, false
+	var prevIntent *Intent
+	stage := func(ident FileIdentity) error {
+		pending.Identity = &ident
+		prev, err := recordWriteIntent(opts, integ.ID, pending)
+		if !prevCaptured {
+			prevIntent, prevCaptured = prev, true
+		}
+		if err != nil {
+			return err
+		}
+		staged = true
+		return nil
 	}
 	expected := orig
 	if !existed {
 		expected = nil
 	}
-	outcome, err := commitAtomic(file, expected, next, createdContainers, fileMode(file, mode), edit)
-	if errors.Is(err, errConcurrentChange) {
-		return keepContent(report, file, pointerName, "the file changed while AMG was preparing its write; the newer content is preserved untouched")
-	}
-	if err != nil {
-		return err
+	outcome, err := commitAtomic(file, expected, next, createdContainers, fileMode(file, mode), edit, stage)
+	if outcome.Status != commitInstalled {
+		if outcome.Status == commitUnknown {
+			// Conservative: nothing is claimed, nothing is rolled back, and the
+			// staged intent stays visible for the operator.
+			return keepContent(report, file, pointerName, fmt.Sprintf("AMG's write to %s could not be verified at the target, so ownership was not recorded; the write intent was kept at %s for manual inspection", file, intentPath(opts.StateDir, integ.ID)))
+		}
+		if staged {
+			if restoreErr := restoreIntent(opts.StateDir, integ.ID, prevIntent); restoreErr != nil {
+				return restoreErr
+			}
+		}
+		switch {
+		case errors.Is(err, errConcurrentChange):
+			return keepContent(report, file, pointerName, "the file changed while AMG was preparing its write; the newer content is preserved untouched")
+		case err != nil:
+			return err
+		}
+		// The target already held the wanted bytes and AMG did not write them.
+		report.Changes[len(report.Changes)-1].Action = "unchanged"
+		report.Status = "unchanged"
+		if ownedDigest != digestValue {
+			report.Notes = append(report.Notes, fmt.Sprintf("%s already held the amg entry when AMG was ready to commit, so nothing was written and no ownership was recorded; unsetup will leave it alone.", file))
+		}
+		return nil
 	}
 	if outcome.FileCreated != pending.FileCreated {
 		pending.FileCreated = outcome.FileCreated
 		pending.CreatedContainers = outcome.Created
-		if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
+		if _, err := recordWriteIntent(opts, integ.ID, pending); err != nil {
 			return err
 		}
 	}
 	report.Status = "installed"
-	if err := persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), outcome.FileCreated, outcome.Created); err != nil {
+	written := writeRecord{Digest: digestValue, Size: len(desired), FileCreated: outcome.FileCreated, Containers: outcome.Created, Identity: &outcome.Identity}
+	if err := persistRecord(opts, integ, report, rec, file, pointer, written); err != nil {
 		return err
 	}
-	return clearIntent(opts.StateDir, integ.ID)
+	return clearIntentFile(opts.StateDir, integ.ID, file)
 }
 
 // keepContent records that a target holds content AMG must not replace, and
@@ -404,8 +445,20 @@ func keepContent(report *Report, file, pointerName, reason string) error {
 	return nil
 }
 
+// writeRecord is the verified result of one committed write: the digests
+// unsetup later compares, and the file identity the commit proved. Identity nil
+// means the record already carries the identity and this save must not
+// re-associate it.
+type writeRecord struct {
+	Digest      string
+	Size        int
+	FileCreated bool
+	Containers  []string
+	Identity    *FileIdentity
+}
+
 // persistRecord records ownership of the member just written.
-func persistRecord(opts Options, integ harness.Integration, report *Report, rec *Record, file string, pointer []string, digestValue string, size int, fileCreated bool, createdContainers []string) error {
+func persistRecord(opts Options, integ harness.Integration, report *Report, rec *Record, file string, pointer []string, written writeRecord) error {
 	if opts.DryRun {
 		return nil
 	}
@@ -420,17 +473,20 @@ func persistRecord(opts Options, integ harness.Integration, report *Report, rec 
 	if !ok {
 		fr = FileRecord{Path: file, Kind: KindJSON}
 	}
-	fr.FileCreated = fr.FileCreated || fileCreated
-	fr.CreatedContainers = mergeContainers(fr.CreatedContainers, createdContainers)
+	if written.Identity != nil {
+		fr.Identity = written.Identity
+	}
+	fr.FileCreated = fr.FileCreated || written.FileCreated
+	fr.CreatedContainers = mergeContainers(fr.CreatedContainers, written.Containers)
 	updated := false
 	for i, e := range fr.Entries {
 		if equalPointer(e.Pointer, pointer) {
-			fr.Entries[i] = Entry{Pointer: pointer, Digest: digestValue, Bytes: size}
+			fr.Entries[i] = Entry{Pointer: pointer, Digest: written.Digest, Bytes: written.Size}
 			updated = true
 		}
 	}
 	if !updated {
-		fr.Entries = append(fr.Entries, Entry{Pointer: pointer, Digest: digestValue, Bytes: size})
+		fr.Entries = append(fr.Entries, Entry{Pointer: pointer, Digest: written.Digest, Bytes: written.Size})
 	}
 	rec.setFile(fr)
 	if err := saveRecord(opts.StateDir, rec); err != nil {
@@ -459,7 +515,8 @@ func mergeContainers(existing, added []string) []string {
 // removeRecordedFiles deletes every recorded entry whose bytes AMG still owns.
 // It acts only for the config root the record was written for, and it can also
 // finish an install whose ownership record never landed by trusting the write
-// intent that preceded that install's target commit.
+// intent that preceded that install's target commit — but only where the target
+// still proves that write landed.
 func removeRecordedFiles(integ harness.Integration, opts Options, report *Report) error {
 	if !opts.DryRun {
 		release, err := acquireWriterLock(opts.StateDir)
@@ -481,21 +538,27 @@ func removeRecordedFiles(integ harness.Integration, opts Options, report *Report
 		if intent == nil {
 			report.Status = "noop"
 			report.Record = ""
-			report.Notes = append(report.Notes, "No ownership record for this harness; nothing to remove.")
+			other, err := loadIntent(opts.StateDir, integ.ID)
+			if err != nil {
+				return err
+			}
+			if other != nil {
+				report.Notes = append(report.Notes, fmt.Sprintf("An unfinished install is recorded at %s but does not belong to this config root (or the root cannot be verified); it was left untouched for manual review.", intentPath(opts.StateDir, integ.ID)))
+			} else {
+				report.Notes = append(report.Notes, "No ownership record for this harness; nothing to remove.")
+			}
 			return nil
 		}
 		report.Record = intentPath(opts.StateDir, integ.ID)
 		report.Notes = append(report.Notes, "Finishing an interrupted AMG install: its write intent names exactly the bytes this command removes.")
-		rec = &Record{Harness: integ.ID, ConfigRoot: intent.ConfigRoot, Files: intent.Files}
+		rec = &Record{Harness: integ.ID, ConfigRoot: intent.ConfigRoot, RootIdentity: intent.RootIdentity}
 	}
 	if !checkRecordRoot(rec, opts, report) {
 		return nil
 	}
 	if intent != nil {
-		for _, fr := range intent.Files {
-			if _, ok := rec.file(fr.Path); !ok {
-				rec.Files = append(rec.Files, fr)
-			}
+		if err := mergeIntentFiles(rec, intent, opts, report); err != nil {
+			return err
 		}
 	}
 	for _, fr := range rec.Files {
@@ -514,23 +577,139 @@ func removeRecordedFiles(integ harness.Integration, opts Options, report *Report
 	if err := deleteRecord(opts.StateDir, integ.ID); err != nil {
 		return err
 	}
-	if err := clearIntent(opts.StateDir, integ.ID); err != nil {
-		return err
+	// Only this root's intent is cleared; another root's evidence stays.
+	if intent != nil {
+		if err := clearIntent(opts.StateDir, integ.ID); err != nil {
+			return err
+		}
 	}
 	report.Record = ""
 	return nil
 }
 
+// mergeIntentFiles folds an unfinished install's evidence into the record, but
+// only where the target still proves it: the intent names the file AMG staged
+// and the target still carries that file's identity and staged digests. An
+// entry that cannot be proven is reported as a conflict and left on disk; it
+// never authorizes a removal.
+func mergeIntentFiles(rec *Record, intent *Intent, opts Options, report *Report) error {
+	conflict := func(fr FileRecord, reason string) {
+		report.Conflicts = append(report.Conflicts, Conflict{
+			Path:   fr.Path,
+			Reason: fmt.Sprintf("%s; the write intent was kept at %s for manual review", reason, intentPath(opts.StateDir, intent.Harness)),
+		})
+		report.Status = "conflict"
+	}
+	for _, fr := range intent.Files {
+		owned, recorded := rec.file(fr.Path)
+		current, statErr := fileIdentity(fr.Path)
+		missing := errors.Is(statErr, fs.ErrNotExist)
+		if statErr != nil && !missing {
+			return statErr
+		}
+		stagedHere := !missing && fr.Identity != nil && current == *fr.Identity
+		switch {
+		case stagedHere:
+		case recorded && !missing && owned.Identity != nil && current == *owned.Identity:
+			// The target still is the file the record installed, so this
+			// intent's write never landed and proves nothing here.
+			continue
+		case recorded && missing:
+			// The record covers the path; its own check reports the state.
+			continue
+		case missing:
+			conflict(fr, "an unfinished AMG write names a file that no longer exists, so the write cannot be verified")
+			continue
+		default:
+			conflict(fr, "an unfinished AMG write does not match the file now at the target, so ownership cannot be proven")
+			continue
+		}
+		intact, err := intentIntact(fr)
+		if err != nil {
+			return err
+		}
+		if !intact {
+			conflict(fr, "the file changed after the unfinished AMG write, so ownership cannot be proven")
+			continue
+		}
+		mergeIntentFile(rec, fr)
+	}
+	return nil
+}
+
+// mergeIntentFile folds one proven intent entry into the record, keeping every
+// ownership the record already holds for the same path.
+func mergeIntentFile(rec *Record, fr FileRecord) {
+	owned, ok := rec.file(fr.Path)
+	if !ok {
+		rec.Files = append(rec.Files, fr)
+		return
+	}
+	owned.Identity = fr.Identity
+	owned.FileCreated = owned.FileCreated || fr.FileCreated
+	owned.CreatedContainers = mergeContainers(owned.CreatedContainers, fr.CreatedContainers)
+	for _, e := range fr.Entries {
+		replaced := false
+		for i := range owned.Entries {
+			if equalPointer(owned.Entries[i].Pointer, e.Pointer) {
+				owned.Entries[i] = e
+				replaced = true
+			}
+		}
+		if !replaced {
+			owned.Entries = append(owned.Entries, e)
+		}
+	}
+	rec.setFile(owned)
+}
+
+// intentIntact reports whether the target still holds every value the intent's
+// file record staged for it.
+func intentIntact(fr FileRecord) (bool, error) {
+	raw, err := os.ReadFile(fr.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fr.Kind == KindFile {
+		return len(fr.Entries) == 1 && digest(raw) == fr.Entries[0].Digest, nil
+	}
+	if !json.Valid(raw) {
+		return false, nil
+	}
+	for _, e := range fr.Entries {
+		current, present, err := pathValue(raw, e.Pointer)
+		if err != nil && !errors.Is(err, errMissing) {
+			return false, err
+		}
+		if !present || digestOf(current) != e.Digest {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // checkRecordRoot refuses to act on a record written for another config root:
 // one state directory may serve several roots, and only the root a record was
-// created for may be uninstalled from it.
+// created for may be uninstalled from it. The root is compared by the directory
+// it resolved to, so a symlink that now points elsewhere is a different root
+// even though its spelling never changed.
 func checkRecordRoot(rec *Record, opts Options, report *Report) bool {
-	if rec == nil || sameRoot(rec.ConfigRoot, opts.ConfigRoot) {
+	if rec == nil {
 		return true
+	}
+	if rec.RootIdentity.sameAs(opts.ConfigRoot) {
+		return true
+	}
+	recorded := "an identity this build does not record"
+	if rec.RootIdentity != nil {
+		recorded = rec.RootIdentity.Resolved
 	}
 	report.Conflicts = append(report.Conflicts, Conflict{
 		Path:   recordPath(opts.StateDir, rec.Harness),
-		Reason: fmt.Sprintf("ownership record belongs to config root %s, not %s; nothing was touched", rec.ConfigRoot, opts.ConfigRoot),
+		Reason: fmt.Sprintf("ownership record belongs to config root %s (resolved %s), which is not the directory %s resolves to now; nothing was touched", rec.ConfigRoot, recorded, opts.ConfigRoot),
 	})
 	report.Status = "conflict"
 	return false
@@ -545,6 +724,22 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 			return nil
 		}
 		return readErr
+	}
+	// Ownership is acted on only while the target still is the file the commit
+	// verified: identical bytes are not proof that AMG wrote this file.
+	installed, err := stillInstalled(file, fr)
+	if err != nil {
+		return err
+	}
+	if !installed {
+		reason := "the file was replaced by another writer after AMG installed it (its identity changed); preserved untouched"
+		if fr.Identity == nil {
+			reason = "the ownership record carries no installed file identity; AMG cannot prove it wrote this file, so it was preserved untouched"
+		}
+		report.Conflicts = append(report.Conflicts, Conflict{Path: file, Reason: reason})
+		report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: "file"})
+		report.Status = "conflict"
+		return nil
 	}
 	if fr.Kind == KindFile {
 		return removeOwnedFile(opts, report, fr, src)
@@ -652,7 +847,10 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 		report.Status = "removed"
 		return nil
 	}
-	outcome, err := commitAtomic(file, src, next, pruned, fileMode(file, 0o600), edit)
+	outcome, err := commitAtomic(file, src, next, pruned, fileMode(file, 0o600), edit, nil)
+	if outcome.Status == commitUnknown {
+		return keepContent(report, file, "file", "AMG's removal could not be verified at the target; the ownership record was kept so a later run can retry")
+	}
 	if err != nil {
 		if errors.Is(err, errConcurrentChange) {
 			return keepContent(report, file, "file", "the file changed while AMG was preparing its removal; the newer content is preserved untouched")

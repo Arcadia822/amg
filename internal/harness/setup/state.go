@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +33,77 @@ const (
 	KindFile = "file"
 )
 
+// FileIdentity pins the file AMG's bytes landed in. A rename or a fresh create
+// installs a new device/inode pair, so a file someone else wrote never carries
+// the identity of the file AMG staged, even when the bytes are identical.
+type FileIdentity struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
+}
+
+// RootIdentity pins the directory a config root actually resolved to. It is
+// recorded once, when the root is first used, and compared against the root as
+// it resolves now: a symlink keeps its spelling while pointing elsewhere, so
+// only the resolved device/inode pair can tell the two roots apart.
+type RootIdentity struct {
+	Resolved string `json:"resolved"`
+	Dev      uint64 `json:"dev"`
+	Ino      uint64 `json:"ino"`
+}
+
+func fileIdentity(path string) (FileIdentity, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return FileIdentity{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return FileIdentity{}, fmt.Errorf("cannot read the device/inode identity of %s", path)
+	}
+	return FileIdentity{Dev: uint64(stat.Dev), Ino: uint64(stat.Ino)}, nil
+}
+
+func rootIdentity(path string) (RootIdentity, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return RootIdentity{}, err
+	}
+	ident, err := fileIdentity(resolved)
+	if err != nil {
+		return RootIdentity{}, err
+	}
+	return RootIdentity{Resolved: resolved, Dev: ident.Dev, Ino: ident.Ino}, nil
+}
+
+// sameAs reports whether the root recorded here still is the directory at
+// path. The resolved spelling is informational; the device/inode pair decides.
+func (r *RootIdentity) sameAs(path string) bool {
+	if r == nil {
+		return false
+	}
+	current, err := rootIdentity(path)
+	if err != nil {
+		return false
+	}
+	return current.Dev == r.Dev && current.Ino == r.Ino
+}
+
+// stillInstalled reports whether path still carries the file AMG staged: the
+// same device/inode pair. Identical bytes written by someone else do not pass.
+func stillInstalled(path string, fr FileRecord) (bool, error) {
+	if fr.Identity == nil {
+		return false, nil
+	}
+	ident, err := fileIdentity(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return ident == *fr.Identity, nil
+}
+
 // Entry is one owned change. Digest is the sha256 of what AMG wrote for that
 // member: the canonical JSON encoding of the value, not the bytes surrounding
 // it. Host or user reformatting therefore never looks like drift, while any
@@ -46,6 +118,11 @@ type Entry struct {
 type FileRecord struct {
 	Path string `json:"path"`
 	Kind string `json:"kind"`
+	// Identity is the file AMG's bytes landed in: the device/inode pair the
+	// commit verified. It separates AMG's own file from a foreign file that
+	// happens to hold identical bytes, so a removal refuses a path whose
+	// identity changed.
+	Identity *FileIdentity `json:"identity,omitempty"`
 	// FileCreated is true when AMG created the file itself, so unsetup removes
 	// it once every owned member is gone.
 	FileCreated bool `json:"file_created,omitempty"`
@@ -59,15 +136,18 @@ type FileRecord struct {
 // Record is the ownership manifest for one harness. It is the only source of
 // truth for what AMG may remove.
 type Record struct {
-	Schema     string       `json:"schema"`
-	Harness    string       `json:"harness"`
-	ConfigRoot string       `json:"config_root"`
-	GatewayURL string       `json:"gateway_url"`
-	TokenFile  string       `json:"token_file,omitempty"`
-	AMGBinary  string       `json:"amg_binary"`
-	CreatedAt  string       `json:"created_at"`
-	UpdatedAt  string       `json:"updated_at"`
-	Files      []FileRecord `json:"files"`
+	Schema     string `json:"schema"`
+	Harness    string `json:"harness"`
+	ConfigRoot string `json:"config_root"`
+	// RootIdentity is the config root as it resolved when the record was
+	// created; every later run must still resolve to it.
+	RootIdentity *RootIdentity `json:"root_identity,omitempty"`
+	GatewayURL   string        `json:"gateway_url"`
+	TokenFile    string        `json:"token_file,omitempty"`
+	AMGBinary    string        `json:"amg_binary"`
+	CreatedAt    string        `json:"created_at"`
+	UpdatedAt    string        `json:"updated_at"`
+	Files        []FileRecord  `json:"files"`
 }
 
 func digest(data []byte) string {
@@ -104,6 +184,13 @@ func saveRecord(stateDir string, rec *Record) error {
 		rec.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if rec.RootIdentity == nil {
+		root, err := rootIdentity(rec.ConfigRoot)
+		if err != nil {
+			return fmt.Errorf("failed to record the identity of config root %s: %w", rec.ConfigRoot, err)
+		}
+		rec.RootIdentity = &root
+	}
 	sort.SliceStable(rec.Files, func(i, j int) bool { return rec.Files[i].Path < rec.Files[j].Path })
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {

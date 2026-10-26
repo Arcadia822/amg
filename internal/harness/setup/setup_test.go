@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/arcadia/amg/internal/harness"
 )
@@ -613,7 +616,7 @@ func TestSetupAdoptsOwnershipFromWriteIntent(t *testing.T) {
 	if err := deleteRecord(state, "claude-code"); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordWriteIntent(opts, "claude-code", fr); err != nil {
+	if _, err := recordWriteIntent(opts, "claude-code", fr); err != nil {
 		t.Fatal(err)
 	}
 
@@ -671,7 +674,7 @@ func TestUnsetupFinishesInstallFromWriteIntent(t *testing.T) {
 	if err := deleteRecord(state, "claude-code"); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordWriteIntent(opts, "claude-code", fr); err != nil {
+	if _, err := recordWriteIntent(opts, "claude-code", fr); err != nil {
 		t.Fatal(err)
 	}
 
@@ -704,7 +707,7 @@ func TestCommitAtomicPreservesConcurrentContent(t *testing.T) {
 	if err := os.WriteFile(path, edited, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, refuse); !errors.Is(err, errConcurrentChange) {
+	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, refuse, nil); !errors.Is(err, errConcurrentChange) {
 		t.Fatalf("commit over a changed file = %v, want errConcurrentChange", err)
 	}
 	if got := readFile(t, path); got != string(edited) {
@@ -715,7 +718,7 @@ func TestCommitAtomicPreservesConcurrentContent(t *testing.T) {
 		next, err := insertMember(cur, nil, "amg", []byte(`{"k":"v"}`))
 		return next, nil, err
 	}
-	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, merge); err != nil {
+	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, merge, nil); err != nil {
 		t.Fatalf("retried commit failed: %v", err)
 	}
 	merged := readFile(t, path)
@@ -732,7 +735,7 @@ func TestCommitAtomicPreservesConcurrentContent(t *testing.T) {
 		next, err := insertMember(cur, nil, "amg", []byte(`{"k":"v"}`))
 		return next, nil, err
 	}
-	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, overtake); !errors.Is(err, errConcurrentChange) {
+	if _, err := commitAtomic(path, original, []byte("stale\n"), nil, 0o600, overtake, nil); !errors.Is(err, errConcurrentChange) {
 		t.Fatalf("commit overtaken during the retry = %v, want errConcurrentChange", err)
 	}
 	if got := readFile(t, path); strings.Contains(got, `"amg"`) || !strings.Contains(got, `"keep": 3`) {
@@ -807,5 +810,751 @@ func copyTree(t *testing.T, src, dst string) {
 	})
 	if err != nil {
 		t.Fatalf("failed to copy %s: %v", src, err)
+	}
+}
+
+// notesContain reports whether any note states the given fact.
+func notesContain(report *Report, want string) bool {
+	for _, note := range report.Notes {
+		if strings.Contains(note, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// intentPause stops a running command at its next write-intent read by putting
+// a FIFO where the intent file belongs. It is how a test lands a foreign write
+// exactly between AMG's read of the target and its commit.
+type intentPause struct {
+	stop     chan struct{}
+	release  chan struct{}
+	attached chan struct{}
+}
+
+// newIntentPause arms the pause; it must be created before the command starts.
+func newIntentPause(t *testing.T, state, harness string) *intentPause {
+	t.Helper()
+	path := intentPath(state, harness)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pause := &intentPause{stop: make(chan struct{}), release: make(chan struct{}), attached: make(chan struct{})}
+	var once sync.Once
+	attach := func() { once.Do(func() { close(pause.attached) }) }
+	go func() {
+		f, err := openFIFOWriter(path, pause.stop)
+		if err != nil {
+			attach()
+			return
+		}
+		attach()
+		select {
+		case <-pause.release:
+		case <-pause.stop:
+			_ = f.Close()
+			return
+		}
+		// Answer the intent read with an empty intent: no pending evidence.
+		empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: harness})
+		if err == nil {
+			_, _ = f.Write(empty)
+		}
+		_ = f.Close()
+	}()
+	t.Cleanup(func() { close(pause.stop) })
+	return pause
+}
+
+// waitAndRun waits until the paused command is blocked on the intent read, runs
+// prepare while it stays blocked, then lets the command continue.
+func (p *intentPause) waitAndRun(t *testing.T, prepare func()) {
+	t.Helper()
+	select {
+	case <-p.attached:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the command never read the write intent")
+	}
+	prepare()
+	close(p.release)
+}
+
+// openFIFOWriter waits for a reader to attach without blocking the caller's
+// only goroutine, and gives up once the test is torn down.
+func openFIFOWriter(path string, stop <-chan struct{}) (*os.File, error) {
+	for {
+		select {
+		case <-stop:
+			return nil, errors.New("stopped")
+		default:
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			return nil, err
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestFailedCommitLeavesNoDeleteAuthorization proves a commit that fails before
+// it writes anything does not leave a write intent behind that a later unsetup
+// would mistake for ownership.
+func TestFailedCommitLeavesNoDeleteAuthorization(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	if err := os.Chmod(root, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o700) })
+
+	if _, err := Setup(integ, opts); err == nil {
+		t.Fatalf("setup succeeded with an unwritable config root")
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Fatalf("a failed setup left a write intent behind, stat err=%v", err)
+	}
+	if _, err := os.Stat(recordPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Fatalf("a failed setup left an ownership record behind, stat err=%v", err)
+	}
+
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The user places the exact AMG configuration themselves.
+	producer, producerRoot, _ := newOptions(t, "claude-code")
+	if _, err := Setup(integ, producer); err != nil {
+		t.Fatalf("producer setup failed: %v", err)
+	}
+	installed := readFile(t, filepath.Join(producerRoot, ".claude.json"))
+	file := filepath.Join(root, ".claude.json")
+	if err := os.WriteFile(file, []byte(installed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "noop" {
+		t.Fatalf("unsetup status = %q, want noop: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, file); got != installed {
+		t.Errorf("unsetup deleted a user file a failed setup never wrote:\n%s", got)
+	}
+}
+
+// TestSetupDoesNotClaimForeignBytesWrittenAtCommitTime proves the retry that
+// finds the wanted bytes already in place records no ownership: those bytes
+// were not written by AMG, however identical they are.
+func TestSetupDoesNotClaimForeignBytesWrittenAtCommitTime(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	producer, producerRoot, _ := newOptions(t, "claude-code")
+	if _, err := Setup(integ, producer); err != nil {
+		t.Fatalf("producer setup failed: %v", err)
+	}
+	installed := readFile(t, filepath.Join(producerRoot, ".claude.json"))
+
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	if err := os.WriteFile(file, []byte("{\n  \"numStartups\": 4\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pause := newIntentPause(t, state, "claude-code")
+	done := make(chan error, 1)
+	var report *Report
+	go func() {
+		var err error
+		report, err = Setup(integ, opts)
+		done <- err
+	}()
+	// Another writer lands the exact AMG entry while AMG is between its read of
+	// the target and its commit.
+	pause.waitAndRun(t, func() {
+		if err := os.WriteFile(file, []byte(installed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "unchanged" {
+		t.Fatalf("setup status = %q, want unchanged", report.Status)
+	}
+	if len(report.Changes) != 1 || report.Changes[0].Action != "unchanged" {
+		t.Errorf("setup changes = %+v, want one unchanged entry", report.Changes)
+	}
+	if !notesContain(report, "when AMG was ready to commit") {
+		t.Errorf("setup did not explain that nothing was recorded: %v", report.Notes)
+	}
+	if _, err := os.Stat(recordPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Fatalf("setup recorded ownership of bytes it did not write, stat err=%v", err)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Errorf("a commit that wrote nothing left a write intent behind, stat err=%v", err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "noop" {
+		t.Errorf("unsetup status = %q, want noop", report.Status)
+	}
+	if got := readFile(t, file); got != installed {
+		t.Errorf("unsetup deleted bytes AMG never wrote:\n%s", got)
+	}
+}
+
+// TestSetupDoesNotClaimForeignTargetCreatedAtCommitTime proves the same for a
+// target that did not exist when AMG started: losing that create race to
+// identical foreign bytes records no ownership either.
+func TestSetupDoesNotClaimForeignTargetCreatedAtCommitTime(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	producer, producerRoot, _ := newOptions(t, "claude-code")
+	if _, err := Setup(integ, producer); err != nil {
+		t.Fatalf("producer setup failed: %v", err)
+	}
+	installed := readFile(t, filepath.Join(producerRoot, ".claude.json"))
+
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	pause := newIntentPause(t, state, "claude-code")
+	done := make(chan error, 1)
+	var report *Report
+	go func() {
+		var err error
+		report, err = Setup(integ, opts)
+		done <- err
+	}()
+	pause.waitAndRun(t, func() {
+		if err := os.WriteFile(file, []byte(installed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "unchanged" {
+		t.Fatalf("setup status = %q, want unchanged", report.Status)
+	}
+	if _, err := os.Stat(recordPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Fatalf("setup recorded ownership of a file it did not create, stat err=%v", err)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Errorf("a commit that wrote nothing left a write intent behind, stat err=%v", err)
+	}
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "noop" {
+		t.Errorf("unsetup status = %q, want noop", report.Status)
+	}
+	if got := readFile(t, file); got != installed {
+		t.Errorf("unsetup deleted a file AMG never wrote:\n%s", got)
+	}
+}
+
+// TestExtensionSetupDoesNotClaimForeignIdenticalFile proves the whole-file path
+// behaves the same: an identical package.json AMG did not write stays unowned,
+// and unsetup removes only the files AMG actually installed.
+func TestExtensionSetupDoesNotClaimForeignIdenticalFile(t *testing.T) {
+	source := repoExtensions(t)
+	integ := mustIntegration(t, "pi")
+	layout, err := layoutFor("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, root, state := newOptions(t, "pi")
+	opts.ExtensionSource = source
+	pkg := filepath.Join(root, layout.Dir)
+	manifest, err := manifestBytes(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause := newIntentPause(t, state, "pi")
+	done := make(chan error, 1)
+	var report *Report
+	go func() {
+		var err error
+		report, err = Setup(integ, opts)
+		done <- err
+	}()
+	pause.waitAndRun(t, func() {
+		if err := os.MkdirAll(pkg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg, "package.json"), manifest, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "installed" {
+		t.Fatalf("setup status = %q, want installed for the remaining files", report.Status)
+	}
+	rec, err := loadRecord(state, "pi")
+	if err != nil || rec == nil {
+		t.Fatalf("record after setup = %v, %v", rec, err)
+	}
+	if _, ok := rec.file(filepath.Join(pkg, "package.json")); ok {
+		t.Fatalf("setup recorded a package.json it did not write: %+v", rec.Files)
+	}
+
+	report, err = Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Fatalf("unsetup status = %q, want removed", report.Status)
+	}
+	if got := readFile(t, filepath.Join(pkg, "package.json")); got != string(manifest) {
+		t.Errorf("unsetup deleted or changed a package.json AMG never wrote:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(pkg, "index.ts")); !os.IsNotExist(err) {
+		t.Errorf("unsetup did not remove the file AMG installed, stat err=%v", err)
+	}
+}
+
+// TestUnsetupRefusesFileReplacedByIdenticalBytes proves identical bytes are not
+// proof of authorship: a file replaced under AMG (same bytes, new file) is
+// preserved, and the record survives so a later run can retry.
+func TestUnsetupRefusesFileReplacedByIdenticalBytes(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	if _, err := Setup(integ, opts); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	installed := readFile(t, file)
+	replacement := filepath.Join(root, ".claude.json.replacement")
+	if err := os.WriteFile(replacement, []byte(installed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, file); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "conflict" || report.ExitCode() != ExitConflict {
+		t.Fatalf("unsetup = status %q exit %d, want a conflict: %+v", report.Status, report.ExitCode(), report.Conflicts)
+	}
+	if got := readFile(t, file); got != installed {
+		t.Errorf("unsetup touched a file it did not install:\n%s", got)
+	}
+	if _, err := os.Stat(recordPath(state, "claude-code")); err != nil {
+		t.Errorf("record must survive so a later run can retry: %v", err)
+	}
+}
+
+// TestRetargetedRootSymlinkCannotAuthorizeRemoval proves the config root is
+// remembered by the directory it resolved to: a symlink that now points
+// elsewhere is a different root, whether the evidence is an intent or a record.
+func TestRetargetedRootSymlinkCannotAuthorizeRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	integ := mustIntegration(t, "claude-code")
+	producer, producerRoot, _ := newOptions(t, "claude-code")
+	if _, err := Setup(integ, producer); err != nil {
+		t.Fatalf("producer setup failed: %v", err)
+	}
+	installed := readFile(t, filepath.Join(producerRoot, ".claude.json"))
+
+	base := t.TempDir()
+	rootA, rootB := filepath.Join(base, "a"), filepath.Join(base, "b")
+	for _, dir := range []string{rootA, rootB} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(base, "root")
+	if err := os.Symlink(rootA, link); err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	records := filepath.Join(state, recordDir)
+	if err := os.MkdirAll(records, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(records, 0o700) })
+	opts := Options{
+		Harness:    "claude-code",
+		ConfigRoot: link,
+		StateDir:   state,
+		GatewayURL: "http://127.0.0.1:17890",
+		AMGBinary:  "/opt/amg/bin/amg",
+	}
+
+	// The commit lands but the record save fails, so only the write intent
+	// survives — exactly the evidence a crash would leave.
+	if _, err := Setup(integ, opts); err == nil {
+		t.Fatalf("setup succeeded with an unwritable records directory")
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+		t.Fatalf("the interrupted install left no write intent: %v", err)
+	}
+	if got := readFile(t, filepath.Join(rootA, ".claude.json")); got != installed {
+		t.Fatalf("setup did not install into the directory the symlink named:\n%s", got)
+	}
+	if err := os.WriteFile(filepath.Join(rootB, ".claude.json"), []byte(installed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retarget the symlink; the intent's bytes are unchanged.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rootB, link); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup through the retargeted root failed: %v", err)
+	}
+	if report.Status != "noop" {
+		t.Fatalf("unsetup status = %q, want noop: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, filepath.Join(rootB, ".claude.json")); got != installed {
+		t.Errorf("unsetup deleted the other directory's user file:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(rootA, ".claude.json")); err != nil {
+		t.Errorf("unsetup touched the installed directory: %v", err)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+		t.Errorf("another root's intent must stay visible: %v", err)
+	}
+
+	// The same boundary holds for a record that did survive.
+	base2 := t.TempDir()
+	rootC, rootD := filepath.Join(base2, "c"), filepath.Join(base2, "d")
+	for _, dir := range []string{rootC, rootD} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link2 := filepath.Join(base2, "root")
+	if err := os.Symlink(rootC, link2); err != nil {
+		t.Fatal(err)
+	}
+	optsC := opts
+	optsC.ConfigRoot = link2
+	optsC.StateDir = t.TempDir()
+	if _, err := Setup(integ, optsC); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootD, ".claude.json"), []byte(installed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rootD, link2); err != nil {
+		t.Fatal(err)
+	}
+	report, err = Unsetup(integ, optsC)
+	if err != nil {
+		t.Fatalf("unsetup through the retargeted record root failed: %v", err)
+	}
+	if report.Status != "conflict" || report.ExitCode() != ExitConflict {
+		t.Fatalf("unsetup = status %q exit %d, want a conflict", report.Status, report.ExitCode())
+	}
+	if got := readFile(t, filepath.Join(rootD, ".claude.json")); got != installed {
+		t.Errorf("unsetup deleted the other directory's user file:\n%s", got)
+	}
+	if _, err := os.Stat(recordPath(optsC.StateDir, "claude-code")); err != nil {
+		t.Errorf("record must survive a root refusal: %v", err)
+	}
+}
+
+// TestUnsetupFinishesUpdateWhoseRecordSaveFailed proves an update whose
+// ownership record never landed is still undone: the intent names the file AMG
+// staged and its digest, so unsetup removes exactly that and not a conflict.
+func TestUnsetupFinishesUpdateWhoseRecordSaveFailed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	original := "{\n  \"mcpServers\": {\n    \"other\": {\"type\": \"stdio\"}\n  }\n}\n"
+	if err := os.WriteFile(file, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Setup(integ, opts); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	records := filepath.Join(state, recordDir)
+	if err := os.Chmod(records, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(records, 0o700) })
+
+	updated := opts
+	updated.GatewayURL = "http://127.0.0.1:17999"
+	if _, err := Setup(integ, updated); err == nil {
+		t.Fatalf("setup succeeded with an unwritable records directory")
+	}
+	if got := readFile(t, file); !strings.Contains(got, "17999") {
+		t.Fatalf("the update was not committed before the record save failed:\n%s", got)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+		t.Fatalf("the committed update left no write intent: %v", err)
+	}
+	if err := os.Chmod(records, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup after the failed record save failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Fatalf("unsetup status = %q, want removed: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, file); got != original {
+		t.Errorf("unsetup did not restore the pre-install file:\n%s", got)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Errorf("intent must be cleared once consumed, stat err=%v", err)
+	}
+}
+
+// TestSecondRootWaitsForLockAndNeverOverwritesOwnership proves the record is
+// read under the writer lock: a run for another root that waited for the lock
+// sees the ownership that run left, refuses, and never clobbers it.
+func TestSecondRootWaitsForLockAndNeverOverwritesOwnership(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	optsA, rootA, state := newOptions(t, "claude-code")
+	optsB := optsA
+	optsB.ConfigRoot = t.TempDir()
+	pause := newIntentPause(t, state, "claude-code")
+
+	type result struct {
+		report *Report
+		err    error
+	}
+	doneA := make(chan result, 1)
+	go func() {
+		report, err := Setup(integ, optsA)
+		doneA <- result{report, err}
+	}()
+	doneB := make(chan result, 1)
+	pause.waitAndRun(t, func() {
+		// The first run holds the writer lock while it is paused here, so the
+		// second run can only block on it.
+		go func() {
+			report, err := Setup(integ, optsB)
+			doneB <- result{report, err}
+		}()
+		time.Sleep(250 * time.Millisecond)
+	})
+	if a := <-doneA; a.err != nil {
+		t.Fatalf("first root setup failed: %v", a.err)
+	}
+	b := <-doneB
+	if b.err != nil {
+		t.Fatalf("second root setup errored: %v", b.err)
+	}
+	if b.report.Status != "conflict" || b.report.ExitCode() != ExitConflict {
+		t.Fatalf("second root setup = status %q exit %d, want a conflict", b.report.Status, b.report.ExitCode())
+	}
+	if _, err := os.Stat(filepath.Join(optsB.ConfigRoot, ".claude.json")); !os.IsNotExist(err) {
+		t.Errorf("the second root wrote while another root owned the state directory, stat err=%v", err)
+	}
+	rec, err := loadRecord(state, "claude-code")
+	if err != nil || rec == nil {
+		t.Fatalf("record after both runs = %v, %v", rec, err)
+	}
+	if !rec.RootIdentity.sameAs(rootA) {
+		t.Errorf("the second root overwrote the first root's ownership record: %+v", rec)
+	}
+
+	report, err := Unsetup(integ, optsA)
+	if err != nil {
+		t.Fatalf("unsetup of the owning root failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Errorf("unsetup of the owning root = status %q, want removed", report.Status)
+	}
+}
+
+// TestUnverifiableIntentBlocksUnsetup proves an intent whose staged file cannot
+// be verified at the target blocks removal instead of authorizing it: nothing
+// is deleted, and the evidence stays visible for the operator.
+func TestUnverifiableIntentBlocksUnsetup(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	producer, producerRoot, _ := newOptions(t, "claude-code")
+	if _, err := Setup(integ, producer); err != nil {
+		t.Fatalf("producer setup failed: %v", err)
+	}
+	prodFile := filepath.Join(producerRoot, ".claude.json")
+	producerFR, ok := recordFile(t, producer.StateDir, prodFile)
+	if !ok {
+		t.Fatalf("producer record has no entry for %s", prodFile)
+	}
+
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	foreign := "{\n  \"numStartups\": 9\n}\n"
+	if err := os.WriteFile(file, []byte(foreign), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A crash between staging and the rename would leave exactly this: an
+	// intent naming a file identity that is not at the target.
+	decoy := filepath.Join(root, "decoy.json")
+	if err := os.WriteFile(decoy, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoyIdent, err := fileIdentity(decoy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := producerFR
+	staged.Path = file
+	staged.Identity = &decoyIdent
+	staged.FileCreated = false
+	if _, err := recordWriteIntent(opts, "claude-code", staged); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "conflict" || report.ExitCode() != ExitConflict {
+		t.Fatalf("unsetup = status %q exit %d, want a conflict", report.Status, report.ExitCode())
+	}
+	if got := readFile(t, file); got != foreign {
+		t.Errorf("unsetup touched a file it could not prove it wrote:\n%s", got)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+		t.Errorf("the unverifiable intent must stay visible for the operator: %v", err)
+	}
+}
+
+// TestStaleIntentDoesNotBlockRecordedRemoval proves an intent whose write never
+// landed is not mistaken for a conflict while the record itself still proves
+// every byte: the removal proceeds.
+func TestStaleIntentDoesNotBlockRecordedRemoval(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	original := "{\n  \"numStartups\": 2\n}\n"
+	if err := os.WriteFile(file, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Setup(integ, opts); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	fr, ok := recordFile(t, state, file)
+	if !ok {
+		t.Fatalf("record has no entry for %s", file)
+	}
+	// The staged file of the losing attempt is a different file that never
+	// reached the target, exactly as a crash before the rename would leave it.
+	decoy := filepath.Join(root, "decoy.json")
+	if err := os.WriteFile(decoy, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoyIdent, err := fileIdentity(decoy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := fr
+	stale.Identity = &decoyIdent
+	if _, err := recordWriteIntent(opts, "claude-code", stale); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Fatalf("unsetup status = %q, want removed: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, file); got != original {
+		t.Errorf("unsetup did not restore the file:\n%s", got)
+	}
+	if _, err := os.Stat(intentPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Errorf("a consumed intent must be cleared, stat err=%v", err)
+	}
+}
+
+// recordFile loads one file record from a state directory's ownership record.
+func recordFile(t *testing.T, stateDir, path string) (FileRecord, bool) {
+	t.Helper()
+	rec, err := loadRecord(stateDir, "claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec == nil {
+		t.Fatalf("no ownership record in %s", stateDir)
+	}
+	return rec.file(path)
+}
+
+// TestSetupRetryDoesNotClaimTheForeignFileItMergedInto proves the retry records
+// the target as pre-existing: AMG inserted one member into a file another
+// writer created, so unsetup must not delete that file when its member is gone.
+func TestSetupRetryDoesNotClaimTheForeignFileItMergedInto(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	foreign := "{\"numStartups\": 11}"
+	pause := newIntentPause(t, state, "claude-code")
+	done := make(chan error, 1)
+	var report *Report
+	go func() {
+		var err error
+		report, err = Setup(integ, opts)
+		done <- err
+	}()
+	pause.waitAndRun(t, func() {
+		if err := os.WriteFile(file, []byte(foreign), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "installed" {
+		t.Fatalf("setup status = %q, want installed", report.Status)
+	}
+	rec, err := loadRecord(state, "claude-code")
+	if err != nil || rec == nil {
+		t.Fatalf("record after setup = %v, %v", rec, err)
+	}
+	fr, ok := rec.file(file)
+	if !ok {
+		t.Fatalf("record has no entry for %s", file)
+	}
+	if fr.FileCreated {
+		t.Fatalf("record claims AMG created a file another writer created: %+v", fr)
+	}
+
+	report, err = Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Fatalf("unsetup status = %q, want removed: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, file); got != foreign {
+		t.Errorf("unsetup did not leave the other writer's file exactly as it was:\n%s", got)
 	}
 }
