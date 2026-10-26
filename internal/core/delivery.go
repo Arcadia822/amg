@@ -46,8 +46,12 @@ const (
 // a window batch needs. PolicyJSON is the frozen policy the batch stores, so a
 // later revision can never change how an open window is judged.
 type deliverySubscription struct {
-	ID         string
-	Revision   int
+	ID       string
+	Revision int
+	// Generation distinguishes a re-created subscription that reuses the same ID:
+	// cancellation removes the revision history, so (ID, revision) alone would let
+	// a new subscription inherit the blocked window of the one before it.
+	Generation int64
 	Mode       string
 	OwnerID    string
 	AppID      string
@@ -113,6 +117,12 @@ func normalizeDeliveryPolicy(raw *model.DeliveryPolicy) (*model.DeliveryPolicy, 
 		if zone == "" {
 			return nil, fmt.Errorf("%w: delivery-policy.dnd.tz is required and must name an IANA zone", ErrInvalid)
 		}
+		// "Local" resolves to whatever zone the host happens to run in, so two
+		// gateways with identical configuration would judge the same window
+		// differently after a move. Only an explicit IANA name is portable.
+		if strings.EqualFold(zone, "Local") {
+			return nil, fmt.Errorf("%w: delivery-policy.dnd.tz %q must name an explicit IANA zone, not the host-local zone", ErrInvalid, zone)
+		}
 		loc, err := time.LoadLocation(zone)
 		if err != nil {
 			return nil, fmt.Errorf("%w: delivery-policy.dnd.tz %q is not an IANA zone: %v", ErrInvalid, zone, err)
@@ -130,21 +140,34 @@ func normalizeDeliveryPolicy(raw *model.DeliveryPolicy) (*model.DeliveryPolicy, 
 }
 
 // parseDeliveryClock reads one wall-clock HH:MM value as minutes since midnight.
+// Exactly two digits per field are required: a signed or padded variant such as
+// "+1:00" or "-0:00" is a different string and is refused instead of reinterpreted.
 func parseDeliveryClock(raw string) (int, error) {
 	value := strings.TrimSpace(raw)
-	parts := strings.Split(value, ":")
-	if len(parts) != 2 {
+	if len(value) != 5 || value[2] != ':' {
 		return 0, errors.New("must be HH:MM")
 	}
-	hour, err := strconv.Atoi(parts[0])
-	if err != nil || len(parts[0]) != 2 || hour < 0 || hour > 23 {
+	if !isClockDigits(value[0:2]) || !isClockDigits(value[3:5]) {
+		return 0, errors.New("hour and minute must be two digits each")
+	}
+	hour := int(value[0]-'0')*10 + int(value[1]-'0')
+	if hour > 23 {
 		return 0, errors.New("hour must be two digits from 00 to 23")
 	}
-	minute, err := strconv.Atoi(parts[1])
-	if err != nil || len(parts[1]) != 2 || minute < 0 || minute > 59 {
+	minute := int(value[3]-'0')*10 + int(value[4]-'0')
+	if minute > 59 {
 		return 0, errors.New("minute must be two digits from 00 to 59")
 	}
 	return hour*60 + minute, nil
+}
+
+func isClockDigits(value string) bool {
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // formatDeliveryClock renders minutes since midnight as canonical HH:MM.
@@ -207,6 +230,7 @@ func appendDeliveryEventTx(ctx context.Context, tx *sql.Tx, sub deliverySubscrip
 	}
 	window := time.Duration(sub.Policy.WindowSeconds) * time.Second
 	start, end, key := deliveryWindow(event.ReceivedAt, window)
+	key = key + ":" + strconv.FormatInt(sub.Generation, 10)
 	now := time.Now().UTC()
 
 	var batchID, state, idsJSON string
@@ -325,7 +349,7 @@ func aggregateDeliveryInstruction(instruction string, events []deliveryEventFact
 // schedule exists. The tick is the only clock the windows have; a row left
 // disabled by an earlier shutdown starts again here.
 func (s *Service) registerDeliverySweep(ctx context.Context) error {
-	sweepCtx := WithAppScope(ctx, deliverySchedulerOwner)
+	sweepCtx := withCoreScope(ctx, deliverySchedulerOwner)
 	if err := s.SetScheduleHandler(sweepCtx, func(fireCtx context.Context, _ ScheduleFire) {
 		s.sweepDeliveryBatches(fireCtx)
 	}); err != nil {

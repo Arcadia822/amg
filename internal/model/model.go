@@ -732,7 +732,7 @@ type SubscriptionRequest struct {
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
-	DeliveryPolicy     *DeliveryPolicy  `json:"delivery-policy"`
+	DeliveryPolicy     *DeliveryPolicy  `json:"delivery-policy,omitempty"`
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the

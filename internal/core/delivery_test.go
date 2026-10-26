@@ -387,9 +387,18 @@ func TestDeliveryWindowNewSessionOneLaunchNamesEveryID(t *testing.T) {
 	if triggers[0].BatchID == "" || triggers[0].EventID != ids[len(ids)-1] {
 		t.Fatalf("the trigger must identify its window and its last event, got %+v", triggers[0])
 	}
-	launched, err := svc.Events(ctx, "sess_window_launched", "github", "", 10)
-	if err != nil || len(launched.Events) != 3 {
-		t.Fatalf("the launched session must see every collected event, got %d (err %v)", len(launched.Events), err)
+	// The trigger is recorded before the Runtime's session registers itself; the
+	// association is a separate fact, so wait for it instead of racing the callback.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		launched, err := svc.Events(ctx, "sess_window_launched", "github", "", 10)
+		if err == nil && len(launched.Events) == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the launched session must see every collected event, got %d (err %v)", len(launched.Events), err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -685,5 +694,174 @@ func TestDeliveryBatchDueIsClaimedAtMostOnce(t *testing.T) {
 	notifications, err := svc.Notifications(ctx, session.ID)
 	if err != nil || len(notifications) != 1 {
 		t.Fatalf("expected exactly one notification after the claim, got %d (err %v)", len(notifications), err)
+	}
+}
+
+// TestDeliveryDisableBlocksOpenWindow proves a disabled subscription cannot keep
+// collecting or dispatch after it is enabled again: the write that stores
+// enabled=false also closes the window it already opened, visibly.
+func TestDeliveryDisableBlocksOpenWindow(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_disable_window", Title: "Disable"})
+	if err != nil {
+		t.Fatalf("failed to register session: %v", err)
+	}
+	sub := subscribeInSession(t, svc, session.ID, model.Subscription{
+		App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+	})
+	ingestDeliveryEvents(t, svc, 1)
+
+	update := func(enabled bool) {
+		t.Helper()
+		if _, err := svc.CreateSubscription(ctx, model.Subscription{
+			ID: sub.ID, Mode: model.SubscriptionModeInSession, OwnerID: session.ID,
+			App: "github", EnableNotify: true, Enabled: enabled, DeliveryPolicy: deliveryPolicy(2),
+		}); err != nil {
+			t.Fatalf("failed to update the subscription: %v", err)
+		}
+	}
+	update(false)
+	blocked := waitDeliveryOutcome(t, svc, session.ID, sub.ID, model.DeliveryBatchBlocked)
+	if !strings.Contains(blocked.Delivery.BlockedReason, "禁用") || blocked.Delivery.EventCount != 1 {
+		t.Fatalf("disabling must block the open window with its reason, got %+v", blocked.Delivery)
+	}
+
+	// Re-enabling starts a new revision but must not revive the blocked window.
+	update(true)
+	time.Sleep(2500 * time.Millisecond)
+	svc.sweepDeliveryBatches(ctx)
+	if notifications, err := svc.Notifications(ctx, session.ID); err != nil || len(notifications) != 0 {
+		t.Fatalf("a window collected while disabled must never dispatch, got %+v (err %v)", notifications, err)
+	}
+}
+
+// TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow proves that cancelling and
+// re-creating the same id starts a fresh window generation: the new subscription's
+// event is delivered, while the cancelled window stays blocked.
+func TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_recreate_window", Title: "Recreate"})
+	if err != nil {
+		t.Fatalf("failed to register session: %v", err)
+	}
+	alignDeliveryWindow(2 * time.Second)
+	sub := subscribeInSession(t, svc, session.ID, model.Subscription{
+		App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+	})
+	cancelledIDs := ingestDeliveryEvents(t, svc, 1)
+	if err := svc.Unsubscribe(ctx, session.ID, sub.ID); err != nil {
+		t.Fatalf("failed to cancel the subscription: %v", err)
+	}
+	recreated := subscribeInSession(t, svc, session.ID, model.Subscription{
+		ID: sub.ID, App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+	})
+	if recreated.ID != sub.ID {
+		t.Fatalf("expected the same subscription id, got %q", recreated.ID)
+	}
+	deliveredIDs := ingestDeliveryEvents(t, svc, 1)
+
+	decided := waitDeliveryOutcome(t, svc, session.ID, sub.ID, model.DeliveryBatchDispatched)
+	if decided.Delivery.EventCount != 1 {
+		t.Fatalf("the rebuilt subscription must own its own one-event window, got %+v", decided.Delivery)
+	}
+	notifications, err := svc.Notifications(ctx, session.ID)
+	if err != nil || len(notifications) != 1 {
+		t.Fatalf("re-created subscription must deliver its event once, got %d (err %v)", len(notifications), err)
+	}
+	if !strings.Contains(notifications[0].Summary.Body, deliveredIDs[0]) || strings.Contains(notifications[0].Summary.Body, cancelledIDs[0]) {
+		t.Fatalf("the new window must carry only its own event, got %q", notifications[0].Summary.Body)
+	}
+
+	rows, err := svc.db.QueryContext(ctx, `
+		SELECT state, event_ids_json FROM delivery_batches WHERE subscription_id = ? ORDER BY created_at
+	`, sub.ID)
+	if err != nil {
+		t.Fatalf("failed to read the windows: %v", err)
+	}
+	defer rows.Close()
+	var states []string
+	for rows.Next() {
+		var state, idsJSON string
+		if err := rows.Scan(&state, &idsJSON); err != nil {
+			t.Fatalf("failed to scan a window: %v", err)
+		}
+		states = append(states, state)
+		if state == model.DeliveryBatchDispatched && !strings.Contains(idsJSON, deliveredIDs[0]) {
+			t.Fatalf("the delivered window must name the rebuilt subscription's event, got %s", idsJSON)
+		}
+	}
+	if len(states) != 2 {
+		t.Fatalf("expected one cancelled and one delivered window, got %v", states)
+	}
+}
+
+// alignDeliveryWindow waits until just after an epoch-aligned window boundary so a
+// test's events land in one fresh window instead of racing the previous one.
+func alignDeliveryWindow(window time.Duration) {
+	rem := time.Duration(time.Now().UnixNano() % int64(window))
+	if rem < 0 {
+		rem += window
+	}
+	if rem > 200*time.Millisecond {
+		time.Sleep(window - rem + 100*time.Millisecond)
+	}
+}
+
+// TestDeliveryWakeJudgesEveryMatchedPolicy proves that overlapping subscriptions are
+// judged together: a quiet subscription created first must not suppress the wake of
+// an awake subscription that also matches the same event.
+func TestDeliveryWakeJudgesEveryMatchedPolicy(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	now := time.Now()
+	quiet := func() model.Subscription {
+		return model.Subscription{
+			App: "github", EnableNotify: true,
+			DeliveryPolicy: &model.DeliveryPolicy{DND: dndAround(now, -1*time.Hour, 1*time.Hour)},
+		}
+	}
+	normal := func() model.Subscription {
+		return model.Subscription{App: "github", EnableNotify: true}
+	}
+	quietFirst, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_quiet_first", Title: "Quiet First"})
+	if err != nil {
+		t.Fatalf("failed to register the first session: %v", err)
+	}
+	normalFirst, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_normal_first", Title: "Normal First"})
+	if err != nil {
+		t.Fatalf("failed to register the second session: %v", err)
+	}
+	subscribeInSession(t, svc, quietFirst.ID, quiet())
+	subscribeInSession(t, svc, quietFirst.ID, normal())
+	subscribeInSession(t, svc, normalFirst.ID, normal())
+	subscribeInSession(t, svc, normalFirst.ID, quiet())
+
+	type outcome struct {
+		notification *model.Notification
+		err          error
+	}
+	wait := func(sessionID string) chan outcome {
+		ch := make(chan outcome, 1)
+		go func() {
+			notification, err := svc.Wait(ctx, sessionID, 3*time.Second)
+			ch <- outcome{notification: notification, err: err}
+		}()
+		return ch
+	}
+	firstWait, secondWait := wait(quietFirst.ID), wait(normalFirst.ID)
+	time.Sleep(50 * time.Millisecond)
+	ingestDeliveryEvents(t, svc, 1)
+
+	for name, ch := range map[string]chan outcome{"quiet subscription first": firstWait, "normal subscription first": secondWait} {
+		select {
+		case got := <-ch:
+			if got.err != nil || got.notification == nil {
+				t.Fatalf("%s: an awake matching subscription must wake the waiter, got %+v (err %v)", name, got.notification, got.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the waiter was never woken", name)
+		}
 	}
 }

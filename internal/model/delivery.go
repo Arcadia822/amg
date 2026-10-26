@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -69,9 +70,11 @@ func (p *DeliveryPolicy) UnmarshalJSON(data []byte) error {
 		if string(bytes.TrimSpace(raw)) == "null" {
 			return errors.New("delivery-policy.window-seconds must be an integer of at least 0, got null")
 		}
-		if err := json.Unmarshal(raw, &p.WindowSeconds); err != nil {
-			return fmt.Errorf("delivery-policy.window-seconds must be an integer: %w", err)
+		seconds, err := decodeDeliveryWindowSeconds(raw)
+		if err != nil {
+			return err
 		}
+		p.WindowSeconds = seconds
 	}
 	if raw, ok := fields["dnd"]; ok {
 		if string(bytes.TrimSpace(raw)) == "null" {
@@ -84,6 +87,33 @@ func (p *DeliveryPolicy) UnmarshalJSON(data []byte) error {
 		p.DND = &dnd
 	}
 	return nil
+}
+
+// decodeDeliveryWindowSeconds accepts any JSON number that is mathematically an
+// integer, which is exactly what the published `integer` schema says: a stated
+// `1.0` is a legal integer and must not be refused by a stricter decoder than
+// the schema the caller was handed. Non-integral numbers and non-numbers stay
+// refused, and fractional values are never rounded.
+func decodeDeliveryWindowSeconds(raw json.RawMessage) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+		return 0, errors.New("delivery-policy.window-seconds must be an integer")
+	}
+	var number json.Number
+	if err := json.Unmarshal(trimmed, &number); err != nil {
+		return 0, fmt.Errorf("delivery-policy.window-seconds must be an integer: %w", err)
+	}
+	if value, err := number.Int64(); err == nil {
+		return int(value), nil
+	}
+	value, err := number.Float64()
+	if err != nil {
+		return 0, fmt.Errorf("delivery-policy.window-seconds must be an integer: %w", err)
+	}
+	if value != math.Trunc(value) || value < math.MinInt || value > math.MaxInt {
+		return 0, errors.New("delivery-policy.window-seconds must be an integer")
+	}
+	return int(value), nil
 }
 
 // UnmarshalJSON decodes the three fields a quiet period may state and refuses

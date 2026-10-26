@@ -480,6 +480,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	type subRow struct {
 		id         string
 		revision   int
+		generation int64
 		channel    string
 		conditions []model.Condition
 		notify     bool
@@ -498,7 +499,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT s.id, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json
+			SELECT s.id, s.created_at, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json
 			FROM subscriptions s
 			JOIN subscription_revisions rv ON rv.subscription_id = s.id
 			WHERE s.mode = ?
@@ -520,8 +521,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			var subID string
 			var ch, delivery sql.NullString
 			var condJSON, behavJSON string
+			var createdAt time.Time
 			var revision, notifyInt int
-			if err := qRows.Scan(&subID, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery); err != nil {
+			if err := qRows.Scan(&subID, &createdAt, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery); err != nil {
 				qRows.Close()
 				return nil, nil, nil, fmt.Errorf("failed to scan subscription: %w", err)
 			}
@@ -539,6 +541,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			subs = append(subs, subRow{
 				id:         subID,
 				revision:   revision,
+				generation: createdAt.UnixNano(),
 				channel:    ch.String,
 				conditions: conds,
 				notify:     notifyInt != 0,
@@ -574,13 +577,24 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// One notification per session is written here, and only for a matching
 		// notify subscription that does not aggregate: a windowed subscription
 		// defers its single wake to the batch that closes the window, so it never
-		// creates a notification at admission. A silent subscription never wakes
-		// merely because aggregation configured the subscription.
+		// creates a notification at admission. Every matched subscription's policy
+		// is judged: any non-quiet path wakes the session, while a quiet path only
+		// suppresses the notification when no other matched path is awake.
 		var immediate *subRow
+		immediateQuiet := false
 		for i := range matchedSubs {
-			if matchedSubs[i].notify && !deliveryWindowed(matchedSubs[i].policy) {
+			if !matchedSubs[i].notify || deliveryWindowed(matchedSubs[i].policy) {
+				continue
+			}
+			quiet := deliveryQuiet(matchedSubs[i].policy, event.ReceivedAt)
+			if !quiet {
 				immediate = &matchedSubs[i]
+				immediateQuiet = false
 				break
+			}
+			if immediate == nil {
+				immediate = &matchedSubs[i]
+				immediateQuiet = true
 			}
 		}
 		notifySubscriptionID := ""
@@ -618,7 +632,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 					notification:   notif,
 					// A quiet period records the notification without a wake: the event
 					// keeps its badge and stays readable, and nothing is injected later.
-					suppress: deliveryQuiet(immediate.policy, event.ReceivedAt),
+					suppress: immediateQuiet,
 				})
 			}
 
@@ -627,6 +641,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 					if _, err := appendDeliveryEventTx(ctx, tx, deliverySubscription{
 						ID:         sub.id,
 						Revision:   sub.revision,
+						Generation: sub.generation,
 						Mode:       model.SubscriptionModeInSession,
 						OwnerID:    sess.id,
 						AppID:      event.AppID,
@@ -668,6 +683,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	type newSessionRow struct {
 		id          string
 		revision    int
+		generation  int64
 		ownerID     string
 		filters     []model.Condition
 		instruction string
@@ -682,7 +698,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	// retroactively to an older event. The launch configuration is read from that
 	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json, rv.delivery_json
+		SELECT rv.subscription_id, s.created_at, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json, rv.delivery_json
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -703,8 +719,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var row newSessionRow
 		var filtersJSON string
 		var setupJSON, budgetJSON, delivery sql.NullString
+		var createdAt time.Time
 		var notifyInt int
-		if err := nRows.Scan(&row.id, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON, &delivery); err != nil {
+		if err := nRows.Scan(&row.id, &createdAt, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON, &delivery); err != nil {
 			nRows.Close()
 			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
@@ -720,6 +737,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				row.policy = &parsed
 			}
 		}
+		row.generation = createdAt.UnixNano()
 		row.notify = notifyInt != 0
 		pending = append(pending, row)
 	}
@@ -755,6 +773,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			if _, err := appendDeliveryEventTx(ctx, tx, deliverySubscription{
 				ID:         subscription.id,
 				Revision:   subscription.revision,
+				Generation: subscription.generation,
 				Mode:       model.SubscriptionModeNewSession,
 				OwnerID:    subscription.ownerID,
 				AppID:      event.AppID,
@@ -2274,6 +2293,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, budgetArg, deliveryArg, now)
 	if err != nil {
 		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
+	}
+
+	// Disabling a subscription stops the windows it already opened in the same
+	// transaction that writes the flag, so a re-enable can never make an event
+	// collected while disabled wake later: the window stays visibly blocked.
+	if enabledInt == 0 {
+		if err := blockSubscriptionDeliveryTx(ctx, tx, sub.ID, deliveryCancelledReason, now); err != nil {
+			return sub, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

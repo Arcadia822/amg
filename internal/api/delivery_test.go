@@ -143,6 +143,26 @@ func TestDeliveryPolicyHTTPStrictness(t *testing.T) {
 			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":-1}}`,
 			"delivery-policy.window-seconds must be between 0 and 86400",
 		},
+		{
+			"signed hour",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"dnd":{"start":"+1:00","end":"08:00","tz":"UTC"}}}`,
+			"delivery-policy.dnd.start",
+		},
+		{
+			"negative zero hour",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"dnd":{"start":"-0:00","end":"08:00","tz":"UTC"}}}`,
+			"delivery-policy.dnd.start",
+		},
+		{
+			"host local zone",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"dnd":{"start":"22:00","end":"08:00","tz":"Local"}}}`,
+			"explicit IANA zone",
+		},
+		{
+			"fractional window",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1.5}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
 	} {
 		status, body := post(tc.body)
 		if status != http.StatusBadRequest {
@@ -176,6 +196,20 @@ func TestDeliveryPolicyHTTPStrictness(t *testing.T) {
 		t.Fatalf("expected the created subscription in the listing, got %+v", listed)
 	}
 	assertDeliveryPolicy(t, listed[0].DeliveryPolicy, 45, "22:00", "08:00", "Asia/Shanghai")
+
+	// The published `integer` schema also accepts a mathematically integral float,
+	// so the route normalizes it instead of refusing a schema-valid request.
+	status, body = post(`{"owner_id":"sess_delivery_http","id":"sub_delivery_float","app":"github","mode":"in-session","filters":[],"delivery-policy":{"window-seconds":1.0}}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected an integral float window to be accepted, got %d (%s)", status, body)
+	}
+	var integral model.Subscription
+	if err := json.Unmarshal([]byte(body), &integral); err != nil {
+		t.Fatalf("failed to decode the integral-float subscription: %v", err)
+	}
+	if integral.DeliveryPolicy == nil || integral.DeliveryPolicy.WindowSeconds != 1 {
+		t.Fatalf("expected the integral float to normalize to 1, got %+v", integral.DeliveryPolicy)
+	}
 }
 
 func assertDeliveryPolicy(t *testing.T, policy *model.DeliveryPolicy, window int, start, end, zone string) {
@@ -239,6 +273,21 @@ func TestDeliveryPolicyToolStrictness(t *testing.T) {
 			`{"app":"github","delivery":{"state":"dispatched"}}`,
 			`unknown argument "delivery"`,
 		},
+		{
+			"signed hour",
+			`{"app":"github","delivery-policy":{"dnd":{"start":"+1:00","end":"08:00","tz":"UTC"}}}`,
+			"delivery-policy.dnd.start",
+		},
+		{
+			"host local zone",
+			`{"app":"github","delivery-policy":{"dnd":{"start":"22:00","end":"08:00","tz":"Local"}}}`,
+			"explicit IANA zone",
+		},
+		{
+			"fractional window",
+			`{"app":"github","delivery-policy":{"window-seconds":1.5}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
 	} {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
 		if err == nil {
@@ -270,6 +319,16 @@ func TestDeliveryPolicyToolStrictness(t *testing.T) {
 		t.Fatalf("expected the created subscription in the listing, got %+v", managed)
 	}
 	assertDeliveryPolicy(t, managed[0].DeliveryPolicy, 45, "22:00", "08:00", "Asia/Shanghai")
+
+	integral, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(
+		`{"app":"github","mode":"in-session","delivery-policy":{"window-seconds":1.0}}`,
+	))
+	if err != nil {
+		t.Fatalf("an integral float window must be accepted, got %v", err)
+	}
+	if policy := integral.(model.Subscription).DeliveryPolicy; policy == nil || policy.WindowSeconds != 1 {
+		t.Fatalf("expected the integral float to normalize to 1, got %+v", policy)
+	}
 }
 
 // TestDeliveryPolicySchemaMatchesRuntime derives the published delivery-policy
@@ -353,6 +412,23 @@ func TestDeliveryPolicySchemaMatchesRuntime(t *testing.T) {
 	schema.accepts(t, zero)
 	if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(zero)); err != nil {
 		t.Fatalf("zero must disable aggregation through both surfaces: %v", err)
+	}
+
+	// JSON Schema `integer` admits any number with a zero fractional part, so the
+	// decoder must agree instead of imposing a narrower lexical rule.
+	for _, request := range []string{
+		`{"app":"github","delivery-policy":{"window-seconds":1.0}}`,
+		`{"app":"github","delivery-policy":{"window-seconds":1e2}}`,
+	} {
+		schema.accepts(t, request)
+		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(request)); err != nil {
+			t.Fatalf("the schema accepts %s but the runtime refused it: %v", request, err)
+		}
+	}
+	fractional := `{"app":"github","delivery-policy":{"window-seconds":1.5}}`
+	schema.rejects(t, fractional)
+	if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(fractional)); err == nil {
+		t.Fatalf("the schema refuses %s but the runtime accepted it", fractional)
 	}
 }
 
