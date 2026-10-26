@@ -162,7 +162,12 @@ func BuildGitHubApp() (*CompiledApp, error) {
 		Icon:     "github.png",
 		PluginID: "github",
 		Enabled:  true,
-		Schema:   gitHubSchema,
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
+		Schema: gitHubSchema,
 		Templates: []model.RuleTemplate{
 			{
 				ID:    "check_run_failed",

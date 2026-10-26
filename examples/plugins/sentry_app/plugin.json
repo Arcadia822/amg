@@ -1,7 +1,7 @@
 {
   "id": "sentry",
   "name": "Sentry Error Monitoring",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "protocol_version": 1,
   "command": "go",
   "args": ["run", "main.go"],
@@ -10,38 +10,111 @@
       "id": "sentry",
       "name": "Sentry",
       "icon": "sentry.png",
+      "delivery": {
+        "modes": ["in-session", "new-session"],
+        "default_mode": "in-session",
+        "default_notify": false,
+        "by_event_type": {
+          "issue.resolved": ["in-session"]
+        }
+      },
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "SentryEvent",
+        "title": "SentryIssueWebhook",
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "enum": ["issue.created", "issue.resolved"],
-            "description": "Sentry event type"
+            "enum": ["issue.created", "issue.regressed", "issue.resolved"],
+            "description": "Event type mapped from the Sentry issue action and substatus"
           },
           "data": {
             "type": "object",
+            "description": "The complete Sentry issue webhook payload",
             "properties": {
               "action": {
                 "type": "string",
-                "enum": ["created", "resolved"],
-                "description": "Webhook action"
+                "enum": ["created", "resolved", "unresolved"],
+                "description": "Webhook action; only the mapped actions are admitted"
               },
-              "issue": {
+              "actor": {
                 "type": "object",
                 "properties": {
-                  "id": { "type": "string", "description": "Sentry Issue ID" },
-                  "title": { "type": ["string", "null"], "description": "Issue error title" },
-                  "level": {
-                    "type": ["string", "null"],
-                    "enum": ["fatal", "error", "warning", "info", null],
-                    "description": "Severity level"
+                  "id": {
+                    "type": ["string", "integer"],
+                    "description": "Sentry actor id: an integer for a user actor, a string for an application actor"
                   },
-                  "project": {
+                  "name": { "type": "string" },
+                  "type": { "type": "string" }
+                }
+              },
+              "installation": {
+                "type": "object",
+                "properties": {
+                  "uuid": { "type": "string" }
+                }
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "issue": {
                     "type": "object",
                     "properties": {
-                      "slug": { "type": "string", "description": "Project slug" }
+                      "id": { "type": "string", "description": "Sentry issue id; the source's grouping identity" },
+                      "shortId": { "type": "string" },
+                      "title": { "type": "string" },
+                      "culprit": { "type": ["string", "null"] },
+                      "level": {
+                        "type": ["string", "null"],
+                        "enum": ["fatal", "error", "warning", "info", "debug", null],
+                        "description": "Sentry severity level"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": ["unresolved", "resolved", "ignored"]
+                      },
+                      "substatus": {
+                        "type": ["string", "null"],
+                        "enum": [
+                          "archived_until_escalating",
+                          "archived_until_condition_met",
+                          "archived_forever",
+                          "escalating",
+                          "ongoing",
+                          "regressed",
+                          "new",
+                          null
+                        ],
+                        "description": "Sentry substatus; regressed marks a resolved issue that recurred"
+                      },
+                      "url": { "type": "string" },
+                      "web_url": { "type": "string" },
+                      "project_url": { "type": "string" },
+                      "platform": { "type": "string" },
+                      "type": { "type": "string" },
+                      "issueType": { "type": "string" },
+                      "issueCategory": { "type": "string" },
+                      "count": { "type": "string" },
+                      "userCount": { "type": "number" },
+                      "firstSeen": { "type": "string" },
+                      "lastSeen": { "type": "string" },
+                      "metadata": {
+                        "type": "object",
+                        "properties": {
+                          "title": { "type": "string" },
+                          "type": { "type": ["string", "null"] },
+                          "value": { "type": ["string", "null"] }
+                        }
+                      },
+                      "project": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string" },
+                          "name": { "type": "string" },
+                          "slug": { "type": "string" },
+                          "platform": { "type": "string" }
+                        }
+                      }
                     }
                   }
                 }
@@ -50,8 +123,47 @@
           }
         }
       },
-      "title_template": "[Sentry] {{data.issue.level}} in {{data.issue.project.slug}}",
-      "body_template": "{{data.issue.title}}"
+      "templates": [
+        {
+          "id": "issue_created_watch",
+          "title": "New Sentry issue in project",
+          "parameters": [
+            { "path": "data.data.issue.project.slug", "type": "string", "description": "Sentry project slug" },
+            { "path": "data.data.issue.level", "type": "string", "description": "Sentry severity level" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "issue.created" },
+            { "path": "data.data.issue.project.slug", "op": "eq", "value": "{{data.data.issue.project.slug}}" },
+            { "path": "data.data.issue.level", "op": "eq", "value": "{{data.data.issue.level}}" }
+          ]
+        },
+        {
+          "id": "issue_regressed_watch",
+          "title": "Sentry issue regressed in project",
+          "parameters": [
+            { "path": "data.data.issue.project.slug", "type": "string", "description": "Sentry project slug" },
+            { "path": "data.data.issue.level", "type": "string", "description": "Sentry severity level" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "issue.regressed" },
+            { "path": "data.data.issue.project.slug", "op": "eq", "value": "{{data.data.issue.project.slug}}" },
+            { "path": "data.data.issue.level", "op": "eq", "value": "{{data.data.issue.level}}" }
+          ]
+        },
+        {
+          "id": "issue_resolved_track",
+          "title": "Sentry issue resolved in project",
+          "parameters": [
+            { "path": "data.data.issue.project.slug", "type": "string", "description": "Sentry project slug" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "issue.resolved" },
+            { "path": "data.data.issue.project.slug", "op": "eq", "value": "{{data.data.issue.project.slug}}" }
+          ]
+        }
+      ],
+      "title_template": "[Sentry] {{data.data.issue.level}} in {{data.data.issue.project.slug}}",
+      "body_template": "{{data.data.issue.title}}"
     }
   ],
   "behaviors": []

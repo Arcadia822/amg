@@ -46,11 +46,11 @@ var inboxSchema = json.RawMessage(`{
     "type": {
       "type": "string",
       "enum": ["inbox.message"],
-      "description": "Named Inbox message arrival"
+      "description": "Inbox message arrival at a named or default address"
     },
     "channel": {
       "type": "string",
-      "description": "Stable Inbox address, as reported by discovery"
+      "description": "Destination address: a named Inbox address, or a default session.<id> / agent.<owner>"
     },
     "data": {
       "type": "object",
@@ -58,7 +58,7 @@ var inboxSchema = json.RawMessage(`{
         "format": { "type": "string", "enum": ["amg.message.v1"] },
         "inbox_id": {
           "type": "string",
-          "description": "Stable Inbox identifier"
+          "description": "Stable Inbox identifier, or a default address (session.<id> / agent.<owner>)"
         },
         "from": {
           "type": ["string", "null"],
@@ -69,7 +69,7 @@ var inboxSchema = json.RawMessage(`{
           "properties": {
             "title": { "type": ["string", "null"], "description": "Message title" },
             "content": { "type": "string", "description": "Message text content" },
-            "data": { "type": "object", "description": "Structured business payload" }
+            "data": { "type": "object", "description": "Structured business KV; keys such as mentions carry no special meaning and numbers keep their exact JSON value" }
           },
           "required": ["content", "data"]
         }
@@ -90,9 +90,14 @@ func BuildInboxApp() (*CompiledApp, error) {
 		Enabled:         true,
 		Protected:       true,
 		RetainedHistory: true,
-		Schema:          inboxSchema,
-		TitleTemplate:   "Inbox",
-		BodyTemplate:    "{{data.message.content}}",
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
+		Schema:        inboxSchema,
+		TitleTemplate: "Inbox",
+		BodyTemplate:  "{{data.message.content}}",
 	})
 }
 
@@ -501,12 +506,21 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 		return ev, fmt.Errorf("inbox data.inbox_id %q is not a canonical inbox id", inboxID)
 	}
 
-	instance, ok := store.ResourceByID(inboxID)
-	if !ok {
-		return ev, fmt.Errorf("unknown inbox %q", inboxID)
-	}
-	if instance.Status == AppResourceStatusClosed {
-		return ev, fmt.Errorf("inbox %q is closed", inboxID)
+	// A default address is its own resource: session.<id> and agent.<owner> have no
+	// store record, no token and no closure state, while a named instance keeps its
+	// record as the source of its canonical channel and display name.
+	channel := inboxID
+	displayName := inboxID
+	if !model.IsDefaultAddress(inboxID) {
+		instance, ok := store.ResourceByID(inboxID)
+		if !ok {
+			return ev, fmt.Errorf("unknown inbox %q", inboxID)
+		}
+		if instance.Status == AppResourceStatusClosed {
+			return ev, fmt.Errorf("inbox %q is closed", inboxID)
+		}
+		channel = instance.Channel
+		displayName = instance.Name
 	}
 
 	if ev.Type == "" {
@@ -516,14 +530,14 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 		return ev, fmt.Errorf("inbox event type must be %q, got %q", InboxEventType, ev.Type)
 	}
 
-	if ev.Channel != "" && ev.Channel != instance.Channel {
-		return ev, fmt.Errorf("inbox channel %q does not match inbox_id %q (%s)", ev.Channel, inboxID, instance.Channel)
+	if ev.Channel != "" && ev.Channel != channel {
+		return ev, fmt.Errorf("inbox channel %q does not match inbox_id %q (%s)", ev.Channel, inboxID, channel)
 	}
-	ev.Channel = instance.Channel
+	ev.Channel = channel
 
 	// A retry reuses the sender's own key; the stored key is always scoped to this
-	// instance, so two Inboxes never share one dedup identity.
-	prefix := instance.ID + ":"
+	// address, so two Inboxes never share one dedup identity.
+	prefix := inboxID + ":"
 	if ev.DedupKey != "" {
 		if !strings.HasPrefix(ev.DedupKey, prefix) {
 			ev.DedupKey = prefix + ev.DedupKey
@@ -535,7 +549,7 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 	ev.AppID = InboxAppID
 	title := env.Message.Title
 	if title == "" {
-		title = instance.Name
+		title = displayName
 	}
 	if ev.Summary.Title == "" {
 		ev.Summary.Title = TruncateRunes(title, MaxTitleRunes)
@@ -590,12 +604,19 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 		return model.Event{}, fmt.Errorf("inbox target is required")
 	}
 
-	instance, ok := store.ResourceByID(target)
-	if !ok {
-		return model.Event{}, fmt.Errorf("unknown inbox %q", target)
-	}
-	if instance.Status == AppResourceStatusClosed {
-		return model.Event{}, fmt.Errorf("inbox %q is closed", target)
+	// A named instance must exist and be open; an implicit address was validated by
+	// the routing that resolved it here and stays deliverable whether or not its
+	// session or owner currently has a resident session.
+	channel := target
+	if !model.IsDefaultAddress(target) {
+		instance, ok := store.ResourceByID(target)
+		if !ok {
+			return model.Event{}, fmt.Errorf("unknown inbox %q", target)
+		}
+		if instance.Status == AppResourceStatusClosed {
+			return model.Event{}, fmt.Errorf("inbox %q is closed", target)
+		}
+		channel = instance.Channel
 	}
 
 	msgContent, err := ParseMessageContent(req.Title, req.Content, req.Data)
@@ -605,7 +626,7 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 
 	env := InboxMessageEnvelope{
 		Format:  "amg.message.v1",
-		InboxID: instance.ID,
+		InboxID: target,
 		From:    sender,
 		Message: msgContent,
 	}
@@ -618,7 +639,7 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 	ev := model.Event{
 		AppID:      InboxAppID,
 		Type:       InboxEventType,
-		Channel:    instance.Channel,
+		Channel:    channel,
 		Data:       data,
 		OccurredAt: time.Now().UTC(),
 		ReceivedAt: time.Now().UTC(),

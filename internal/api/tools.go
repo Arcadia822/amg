@@ -70,57 +70,106 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 默认 in-session（随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话；filters 只支持严格 eq/in 且全条件 AND；enable-notify 只控制通知；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作。", map[string]any{
 			"app":               str("应用稳定标识"),
-			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，默认 in-session"},
+			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
-			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，默认 false"},
+			"enable-notify":     map[string]any{"type": []string{"boolean", "null"}, "description": "是否通知，省略或 null 时取 App 声明的默认通知，显式 false 保持关闭"},
 			"once":              map[string]any{"type": "boolean", "description": "单次订阅：首个匹配事件落地即终止，默认 false；终止的订阅不会因再次修改而复活，续订须新订阅"},
 			"deadline":          map[string]any{"type": "string", "format": "date-time", "description": "RFC3339 截止时间，必须在未来；到期即终止，事件只在到达早于截止时匹配；无截止请省略字段（空串与 null 一律拒绝）"},
 			"new-session-setup": newSessionSetup,
-			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
-			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
-		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions()},
+			"launch-budget": map[string]any{
+				"type":        "object",
+				"description": "new-session 启动预算，缺省每 1h 固定翻滚窗口最多 10 次启动；随订阅修订冻结，只影响之后收到的事件",
+				"properties": map[string]any{
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "description": "固定翻滚窗口内最多启动的新会话次数，至少 1"},
+					"window": map[string]any{"type": "string", "description": "固定翻滚窗口时长（Go duration，如 30m、1h），必须为正"},
+				},
+				"additionalProperties": false,
+			},
+			"channel":   str("Agent消息频道，可用NATS层级通配；仅 in-session"),
+			"behaviors": stringsArray("订阅命中时执行的行为标识；仅 in-session"),
+		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送消息，通过 target 指定接收目标（inbox.<id>、channel:<name> 或会话ID）。", map[string]any{
+		{"amg_send", "发送消息，target 决定接收目标（session.<id>、agent.<owner>、inbox.<id>、channel:<name> 或注册会话ID）。回复地址 reply_to 由网关按发送会话自动填写，不能自报。", map[string]any{
 			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
-			"target":  str("目标地址：inbox.<id> 或裸资源ID（直达Inbox）、channel:<name>（频道广播）、或注册 session ID（直达会话）"),
-			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名生成概要"},
+			"target":  str("目标地址：session.<id>（该会话默认地址）、agent.<owner>（owner 默认地址，无 resident 会话时只保留待补取）、inbox.<id> 或裸资源ID（具名Inbox）、channel:<name>（频道广播）、或注册 session ID（直达会话）"),
+			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要"},
 			"content": str("消息正文"),
-			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，省略时规范化为空对象", "additionalProperties": true},
+			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
-		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
+		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
 }
 
 // subscribeConditions states the mode-dependent requirements: a new-session
-// subscription needs its setup (with an instruction) and has no channel or
-// behaviors, while an in-session one never carries a setup.
-func subscribeConditions() []map[string]any {
-	return []map[string]any{
-		{
-			"if": map[string]any{
-				"required":   []string{"mode"},
-				"properties": map[string]any{"mode": map[string]any{"enum": []string{model.SubscriptionModeNewSession}}},
+// subscription needs its setup (with an instruction) and is the only mode with a
+// launch budget, while an in-session one carries neither and owns channel and
+// behaviors. An explicit mode decides for itself; an omitted mode is the App's
+// declared default at the call, so those requirements are derived from the same
+// catalog the branches come from instead of a second, hand-kept list of defaults.
+func subscribeConditions(catalog model.Catalog) []map[string]any {
+	newSession := func() map[string]any {
+		return map[string]any{
+			"required": []string{"new-session-setup"},
+			"not":      map[string]any{"required": []string{"channel"}},
+			"properties": map[string]any{
+				"new-session-setup": map[string]any{"required": []string{"instruction"}},
+				// new-session rejects any behaviors key, empty included, so the
+				// published schema forbids the property instead of the value: a
+				// schema-valid request can never carry behaviors at all.
+				"behaviors": false,
 			},
-			"then": map[string]any{
-				"required": []string{"new-session-setup"},
-				"not":      map[string]any{"required": []string{"channel"}},
-				"properties": map[string]any{
-					"new-session-setup": map[string]any{"required": []string{"instruction"}},
-					// new-session rejects any behaviors key, empty included, so the
-					// published schema forbids the property instead of the value: a
-					// schema-valid request can never carry behaviors at all.
-					"behaviors": false,
-				},
-			},
-			"else": map[string]any{
-				"not": map[string]any{"required": []string{"new-session-setup"}},
-			},
-		},
+		}
 	}
+	noSetup := func() map[string]any {
+		return map[string]any{
+			"not": map[string]any{"required": []string{"new-session-setup"}},
+			// launch-budget only ever governs new-session launches, so an
+			// in-session request cannot carry the property at all.
+			"properties": map[string]any{"launch-budget": false},
+		}
+	}
+	explicitMode := func(mode string) map[string]any {
+		return map[string]any{
+			"required":   []string{"mode"},
+			"properties": map[string]any{"mode": map[string]any{"enum": []string{mode}}},
+		}
+	}
+
+	conditions := []map[string]any{
+		{"if": explicitMode(model.SubscriptionModeNewSession), "then": newSession()},
+		{"if": explicitMode(model.SubscriptionModeInSession), "then": noSetup()},
+	}
+	if catalog == nil {
+		// Without a catalog the call folds an omitted mode into in-session, so the
+		// published schema refuses the setup the call would refuse too.
+		omittedAnyMode := map[string]any{"not": map[string]any{"required": []string{"mode"}}}
+		return append(conditions, map[string]any{"if": omittedAnyMode, "then": noSetup()})
+	}
+	apps := append([]model.App(nil), catalog.Apps()...)
+	sort.Slice(apps, func(i, j int) bool { return apps[i].ID < apps[j].ID })
+	for _, app := range apps {
+		if app.ID == "" || !app.Enabled {
+			continue
+		}
+		// An omitted mode is the App's declared default once the call resolves it,
+		// so the schema holds exactly the requirement Call will enforce: a
+		// new-session default demands its setup, every other default refuses it.
+		then := noSetup()
+		if app.Delivery.DefaultMode == model.SubscriptionModeNewSession {
+			then = newSession()
+		}
+		omittedMode := map[string]any{
+			"required":   []string{"app"},
+			"properties": map[string]any{"app": map[string]any{"enum": []string{app.ID}}},
+			"not":        map[string]any{"required": []string{"mode"}},
+		}
+		conditions = append(conditions, map[string]any{"if": omittedMode, "then": then})
+	}
+	return conditions
 }
 
 // subscribeBranches builds one discriminator branch per catalog app: the branch
@@ -142,6 +191,9 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 			continue
 		}
 		properties := map[string]any{"app": map[string]any{"type": "string", "enum": []string{app.ID}}}
+		if len(app.Delivery.Modes) > 0 {
+			properties["mode"] = map[string]any{"type": "string", "enum": app.Delivery.Modes}
+		}
 		if len(app.Fields) > 0 {
 			properties["filters"] = filterSchema(app)
 		}
@@ -150,23 +202,31 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 	return branches
 }
 
-// filterSchema describes one app's filters as two alternatives per declared field
-// (one for eq, one for in), coupling op and value so eq takes a scalar (or the
-// field's declared type) and in takes an array of field values. Both the accepted
-// paths and each path's declared values stay visible to the model.
+// filterSchema describes one app's filters as one alternative per declared field
+// and operator, coupling op and value so each published alternative accepts
+// exactly what the runtime validator accepts for that field: the field's own
+// declared value for eq, an array of them for in, an explicit boolean for
+// exists, and for gte/lte and prefix the operator's number/string shape
+// intersected with the field's declared type and enum. A combination whose
+// intersection is empty is not published at all, so the model never sees a
+// filter the runtime would refuse.
 func filterSchema(app model.App) map[string]any {
-	alternatives := make([]map[string]any, 0, len(app.Fields)*2)
+	alternatives := make([]map[string]any, 0, len(app.Fields)*len(model.ConditionOperatorNames()))
 	for _, field := range app.Fields {
 		if field.Path == "" {
 			continue
 		}
-		for _, op := range []string{"eq", "in"} {
+		for _, op := range model.ConditionOperatorNames() {
+			value, ok := operatorValueSchema(field, op)
+			if !ok {
+				continue
+			}
 			alternatives = append(alternatives, map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"path":  map[string]any{"type": "string", "enum": []string{field.Path}},
 					"op":    map[string]any{"type": "string", "enum": []string{op}},
-					"value": valueSchema(field, op),
+					"value": value,
 				},
 				"required":             []string{"path", "op", "value"},
 				"additionalProperties": false,
@@ -179,10 +239,120 @@ func filterSchema(app model.App) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"oneOf": alternatives}}
 }
 
-// valueSchema describes the accepted value of one filter field for the given
-// operator: a declared enum or type (scalar for normal fields, preserving array
-// for actual array-typed fields) for eq, and an array of field values for in.
-func valueSchema(field model.Field, op string) map[string]any {
+// jsonFamily is one scalar JSON family an operator's value must belong to.
+type jsonFamily int
+
+const (
+	jsonNumberFamily jsonFamily = iota
+	jsonStringFamily
+)
+
+// operatorValueSchema renders the value schema for one field and operator: the
+// intersection of the operator's required shape (an explicit boolean for exists,
+// a JSON number for gte/lte, a string for prefix, the field value for eq/in) with
+// the field's own declared type and enum. It reports false when that intersection
+// is empty, so the alternative is never published. gte/lte therefore stay limited
+// to fields that can hold a number and prefix to fields that can hold a string,
+// narrowed further to what the enum admits.
+func operatorValueSchema(field model.Field, op string) (map[string]any, bool) {
+	kind, _ := model.SupportedConditionOp(op)
+	switch kind {
+	case model.ConditionValueBool:
+		// exists carries the predicate itself, not a field value.
+		return map[string]any{"type": "boolean"}, true
+	case model.ConditionValueNumber:
+		return familyValueSchema(field, jsonNumberFamily)
+	case model.ConditionValueString:
+		return familyValueSchema(field, jsonStringFamily)
+	}
+	return fieldValueSchema(field, op), true
+}
+
+// familyValueSchema intersects one scalar family with a field's declared type and
+// enum. A declared enum is the strictest constraint, so when it holds members of
+// the family the enum alone is published; otherwise the declared type decides,
+// narrowed to "integer" when that is the only numeric type the field allows.
+// A field that declares neither a type nor an enum stays open, so the operator's
+// own shape is the only constraint.
+func familyValueSchema(field model.Field, family jsonFamily) (map[string]any, bool) {
+	if len(field.Enum) > 0 {
+		members := enumMembersOfFamily(field.Enum, family)
+		if len(members) == 0 {
+			return nil, false
+		}
+		return map[string]any{"enum": members}, true
+	}
+	types := declaredFieldTypes(field)
+	familyType := ""
+	for _, declared := range types {
+		switch family {
+		case jsonNumberFamily:
+			switch declared {
+			case "number":
+				familyType = "number"
+			case "integer":
+				if familyType != "number" {
+					familyType = "integer"
+				}
+			}
+		case jsonStringFamily:
+			if declared == "string" {
+				familyType = "string"
+			}
+		}
+	}
+	if len(types) > 0 && familyType == "" {
+		return nil, false // the field can never hold a value of this shape
+	}
+	if familyType == "" {
+		familyType = "number"
+		if family == jsonStringFamily {
+			familyType = "string"
+		}
+	}
+	return map[string]any{"type": familyType}, true
+}
+
+// declaredFieldTypes returns a field's declared JSON types, preferring the
+// explicit union over the primary type.
+func declaredFieldTypes(field model.Field) []string {
+	if len(field.Types) > 0 {
+		return field.Types
+	}
+	if field.Type != "" {
+		return []string{field.Type}
+	}
+	return nil
+}
+
+// enumMembersOfFamily keeps the enum members whose JSON type belongs to one
+// family; null and members of another type never satisfy an ordered or prefix
+// value.
+func enumMembersOfFamily(values []json.RawMessage, family jsonFamily) []json.RawMessage {
+	members := make([]json.RawMessage, 0, len(values))
+	for _, value := range values {
+		trimmed := bytes.TrimSpace(value)
+		if len(trimmed) == 0 {
+			continue
+		}
+		switch family {
+		case jsonStringFamily:
+			if trimmed[0] == '"' {
+				members = append(members, value)
+			}
+		case jsonNumberFamily:
+			if trimmed[0] != '"' && trimmed[0] != 't' && trimmed[0] != 'f' && trimmed[0] != 'n' {
+				members = append(members, value)
+			}
+		}
+	}
+	return members
+}
+
+// fieldValueSchema is the eq/in value schema: the field's declared enum or type
+// (scalar for normal fields, preserving array for actual array-typed fields) for
+// eq, wrapped in an array for in.
+func fieldValueSchema(field model.Field, op string) map[string]any {
 	base := map[string]any{}
 	switch {
 	case len(field.Enum) > 0:
@@ -204,19 +374,28 @@ func valueSchema(field model.Field, op string) map[string]any {
 	return base
 }
 
-// genericFilter is the app-independent filter item used when the catalog declares no
-// fields for an app.
+// genericFilter is the app-independent filter item used when the catalog declares
+// no fields for an app: one alternative per supported operator, each carrying the
+// value shape the runtime validator requires for that operator.
 func genericFilter() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path":  map[string]any{"type": "string"},
-			"op":    map[string]any{"type": "string", "enum": []string{"eq", "in"}},
-			"value": map[string]any{},
-		},
-		"required":             []string{"path", "op", "value"},
-		"additionalProperties": false,
+	alternatives := make([]map[string]any, 0, len(model.ConditionOperatorNames()))
+	for _, op := range model.ConditionOperatorNames() {
+		value, ok := operatorValueSchema(model.Field{}, op)
+		if !ok {
+			continue
+		}
+		alternatives = append(alternatives, map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":  map[string]any{"type": "string"},
+				"op":    map[string]any{"type": "string", "enum": []string{op}},
+				"value": value,
+			},
+			"required":             []string{"path", "op", "value"},
+			"additionalProperties": false,
+		})
 	}
+	return map[string]any{"oneOf": alternatives}
 }
 
 // Schema renders the JSON schema of one tool, including its app discriminator
@@ -272,9 +451,8 @@ func Definitions(catalog model.Catalog) []map[string]any {
 
 func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any, error) {
 	// One call authorizes as exactly one session. The caller names it explicitly, or
-	// the transport already derived it from the request; a credential that arrives
-	// with the request (the receiver token, or the verified management key) is kept
-	// as presented and never replaced by the session identity.
+	// the transport already derived it from the request; a receiver token that arrives
+	// with the request is kept as presented and never replaced by the session identity.
 	accessCtx := model.AccessContextFrom(ctx)
 	if sessionID == "" {
 		sessionID = accessCtx.SessionID
@@ -459,8 +637,24 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, fmt.Errorf("invalid amg_subscribe arguments: %w", err)
 		}
+		// An omitted mode carries no preference, and validateSubscribeArguments
+		// below folds it into in-session, so the App's declared default is applied
+		// first, the same rule the configuration path applies.
+		if strings.TrimSpace(p.Mode) == "" && t.Catalog != nil {
+			for _, app := range t.Catalog.Apps() {
+				if app.ID == strings.TrimSpace(p.App) {
+					p.Mode = app.Delivery.DefaultMode
+					break
+				}
+			}
+		}
 		if err := validateSubscribeArguments(fields, &p); err != nil {
 			return nil, err
+		}
+		// enable-notify: null carries no preference, unlike an explicit false, so
+		// only a non-null value may set the explicit marker.
+		if raw, ok := fields["enable-notify"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			p.ExplicitNotify = &p.EnableNotify
 		}
 		// A tool call always writes on behalf of the calling session, and always
 		// creates an enabled subscription: enabling and disabling is a configuration
@@ -491,10 +685,10 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &rawMap); err != nil {
 			return nil, err
 		}
-		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from"}
+		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from", "reply_to", "correlation_id"}
 		for _, param := range rejectedParams {
 			if _, exists := rawMap[param]; exists {
-				return nil, fmt.Errorf("parameter %q is deprecated and not supported: amg_send accepts only format, target, title, content, and data; from is derived from session binding", param)
+				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes only format, target, title, content and data; from and reply_to derive from the registered session, and correlation_id is filled by Task or amg_ask", param)
 			}
 		}
 
@@ -656,8 +850,12 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 		}
 	}
 	_, hasSetup := fields["new-session-setup"]
+	_, hasBudget := fields["launch-budget"]
 	if hasSetup && p.NewSessionSetup == nil {
 		return errors.New("new-session-setup must be a JSON object")
+	}
+	if hasBudget && p.LaunchBudget == nil {
+		return errors.New("launch-budget must be a JSON object")
 	}
 	if hasSetup {
 		var setupFields map[string]json.RawMessage
@@ -687,6 +885,9 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	}
 	if hasSetup {
 		return errors.New("new-session-setup is only valid with mode=new-session")
+	}
+	if hasBudget {
+		return errors.New("launch-budget is only valid with mode=new-session")
 	}
 	return nil
 }

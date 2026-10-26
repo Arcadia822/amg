@@ -11,9 +11,8 @@ extern void goOnNavigationFinished(const char *url);
 extern void goOnNavigationFailed(const char *url, const char *error);
 // The page bridge hands one request over as a strdup'ed JSON copy that Go owns and
 // frees, together with a strdup'ed copy of the origin the native frame actually
-// reports. The payload carries method, path and body only: the management key never
-// travels through the page, and the origin is stated by WebKit rather than by the
-// document, so a page cannot claim an origin it does not have.
+// reports. The payload carries method, path and body only, and the origin is stated
+// by WebKit rather than by the document, so a page cannot claim an origin it does not have.
 extern void goOnNativeRequest(char *payloadJson, char *frameOrigin);
 // goTrustedOrigin returns the one document origin the bridge serves. It is a
 // malloc'ed string the caller frees, and empty until the gateway reports its
@@ -29,9 +28,9 @@ extern char *goTrustedOrigin(void);
 @end
 
 // The management bridge exposed to the loaded page. Page script can ask for a
-// management-scope read; Go attaches the gateway's management key as a standard
-// Authorization header, and only the resulting status and body come back. The key
-// exists in this process and in no HTTP route, tool, or browser storage.
+// management read or the resource close action; Go forwards the request to the
+// local gateway and only the resulting status and body come back. No credential
+// exists in this process, any HTTP route, tool, or browser storage.
 static NSString *AMGNativeBridgeShim(void) {
     return
         @"(function () {"
