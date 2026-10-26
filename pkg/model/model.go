@@ -483,6 +483,9 @@ type App struct {
 	TitleTemplate   string          `json:"title_template,omitempty"`
 	BodyTemplate    string          `json:"body_template,omitempty"`
 	Resources       []AppResource   `json:"resources,omitempty"`
+	// Ask declares a channel App's question capability. It is nil for an App
+	// that cannot ask a human through its own transport.
+	Ask *AppAsk `json:"ask,omitempty"`
 }
 
 type PluginInfo struct {

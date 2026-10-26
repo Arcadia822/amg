@@ -45,6 +45,7 @@ const (
 	KindInvalid          = "invalid"
 	KindBusy             = "busy"
 	KindApp              = "app"
+	KindAsk              = "ask"
 )
 
 // Domain error codes pair with the kinds above.
@@ -100,6 +101,13 @@ func wireError(code int, kind, message string, data any) *WireError {
 // sentinels keep their identity through data.kind, so the peer reconstructs
 // the same typed error instead of parsing messages.
 func WireErrorFrom(err error) *WireError {
+	var askErr *model.AskError
+	if errors.As(err, &askErr) {
+		return wireError(CodeAppError, KindAsk, askErr.Message, map[string]any{
+			"code":       askErr.Code,
+			"dispatched": askErr.Dispatched,
+		})
+	}
 	switch {
 	case err == nil:
 		return nil
@@ -185,6 +193,15 @@ func ErrFromWire(e *WireError) error {
 		return fmt.Errorf("%s: %w", e.Message, model.ErrDocUnavailable)
 	case KindInvalid:
 		return fmt.Errorf("%s: %w", e.Message, model.ErrDocInvalid)
+	case KindAsk:
+		askErr := &model.AskError{Message: e.Message}
+		if outer, ok := e.Data.(map[string]any); ok {
+			if detail, ok := outer["detail"].(map[string]any); ok {
+				askErr.Code = stringFromAny(detail["code"])
+				askErr.Dispatched, _ = detail["dispatched"].(bool)
+			}
+		}
+		return askErr
 	case KindBusy:
 		return fmt.Errorf("%s: %w", e.Message, ErrBusy)
 	default:
