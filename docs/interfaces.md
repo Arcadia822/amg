@@ -78,7 +78,7 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 | `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）；`new-session-setup` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
-| `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为直达会话、频道广播或 Inbox 资源 | 写入事件，由普通订阅决定接收 |
+| `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为 Inbox 默认地址（`session.<id>` / `agent.<owner>`）、具名 Inbox 资源、频道广播或注册会话 ID。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task、`amg_ask` 等工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
@@ -139,6 +139,18 @@ Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者�
 HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。人在管理面通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；管理面无全局管理密钥门禁，依赖受信任网络边界（默认 loopback，非 loopback 监听时启动日志与 `hello` 输出无鉴权提示）。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
 
 `amg_app {app_id: "inbox", scope: "retained"}` 及 HTTP `scope=retained` 查询只覆盖本次授权资源，按事件索引升序分页。游标绑定 App、channel 和位置，越权或跨资源游标被拒绝；超过保留范围明确返回历史缺口。查询不产生历史红点或实时输入，新 Session 重订阅也不回放旧通知。Core 使用通用 App 权限与历史能力，不维护 Inbox 专有历史表。
+
+### Inbox 默认地址与信封关联字段（2026-10-26，FAC-22 已实现）
+
+每个已登记会话自动拥有两个隐式地址：`session.<session_id>` 与 `agent.<owner_id>`。它们属于 Inbox App，但与具名 Inbox 不同：不需要 token、不产生 Inbox 资源记录、也不新增 Core 专属历史表，Core 仍只用通用事件表与通用 App 授权。
+
+- **注册即收**：会话首次登记时 Core 通过 Inbox 授权建立两条 `in-session` 规则，分别订阅自己的会话地址与 owner 地址。会话行先提交（授权器以它作为地址背后的登记事实），随后逐条登记规则，并在全部完成后于会话行记录持久完成标记（`inbox_defaults_done`）：首次写规则失败会返回错误，但下次登记（首次重试或重连）补齐缺失规则；已完成初始化不再重跑，所以重连不会复活已取消的规则。两条规则出现在 `amg_subscriptions` 中并可用 `amg_unsubscribe` 取消；会话结束后随其它 `in-session` 规则一并删除。该标记只记录初始化完成与否，不构成地址或历史权限，也不绕过 Inbox 授权器：未接授权器的网关仍没有隐式地址，App 拒绝时按 App 的答案不建立该地址。
+- **发送目标**：`target` 可为 `session.<id>`（该会话默认地址）或 `agent.<owner>`（owner 默认地址）。`session.<id>` 必须指向 `kind=session` 的已登记行（含已 ended：消息保留给同 owner 的 replacement 补取）；前缀之后是 Agent 行则被拒绝——该地址没有可接管的会话 owner，会变成无人可消费的成功投递。`agent.<owner>` 不要求 owner 有登记行或常驻会话。具名 Inbox 仍用 `inbox.<id>` / 裸资源 ID 与 token 规则；`channel:<name>` 与裸 session ID 仍是既有 `agent_message` 直达路径，将在 FAC-23 随 `agent_message` 一次性迁移，本轮不提供长期别名，也不同时保留两套写法。
+- **回复地址**：Core 在投递前把 `reply_to` 填成发送会话的默认地址（`session.<sender_id>`），接收方直接向该地址回复即可回到发送方；`from`、`reply_to`、`correlation_id` 都不接受模型参数，其中 `correlation_id` 由 Task、`amg_ask` 等拥有请求-回答关系的工具填写。两个字段随事件保存在事件信封中，`amg_open` 详情与发布回执都可见。
+- **读取范围**：默认地址不看 token，只看当前已登记 caller 与其规则作用域：会话读取自己规则覆盖的地址；同一 owner 的其它会话地址按“owner 关系”这一登记事实授权（例如 replacement 补读前任会话未处理的消息），由通用查询直接在会话表上判定，不依赖也不受限于任何“最近 N 个 sibling”列表——已知旧事件 ID 与保存期内的同 owner 历史都不会被静默截断，目录列表仍按游标分页。其它 owner 的默认地址与具名 Inbox 一律拒绝；未看数、通知与清除走同一授权。该 owner 关系只扩展同一 owner 的既有会话地址，不新增账户、不跨 owner、也不绕过 Inbox 授权器。
+- **会话未常驻**：目标 owner 没有常驻会话时消息照常接收并留在保留期内，不触发任何新会话；该 owner 的会话回来后可显式 `retained` 补取。已读状态按 session 维护、不跨会话共享，重连也不回放旧通知。
+- **交付模式**：默认地址与具名 Inbox 一样只支持 `in-session`，`new-session` 订阅由统一交付声明校验拒绝。
+- **业务载荷**：`data` 是普通 KV，按 JSON 原样保存，超过 float64 范围的整数不丢精度，`mentions` 等键没有特殊语义。
 
 ## 平台接入契约
 

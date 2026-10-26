@@ -93,6 +93,8 @@ CLI：`cli.session_register_end`、`cli.agent_set`、`cli.subscription_put_delet
 
 Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_is_a_filter`、`inbox.discovery_secret_free`、`inbox.subscribe_requires_bearer`、`inbox.no_token_tool_parameter`、`inbox.multiple_receivers_and_token_denial`、`inbox.external_publish_delivered`、`inbox.duplicate_scoped_per_inbox`、`inbox.open_full_body`、`inbox.history_cursor_pages_with_key`、`inbox.token_never_logged`、`inbox.management_credential_reveal`、`inbox.ended_receiver_new_session`。
 
+默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
+
 ## 状态口径
 
 报告只产生 `pass` 与 `fail`：任何「无法证实」的单项（缺前置、缺证据、窗口内未观测）一律记为 `fail` 并带上原因，`make smoke` 以非零退出；不存在把自己算作通过的 skip。
@@ -196,3 +198,36 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
    - **历史测试清理**：3 机已完成的测试会话及其独占 launch 材料均已精确清理（`runtime-box-c1-cleanup.json`、`coordinators-ended.json` 等）；未再使用的本机 regression/control/wrapper 脚手架和 box 旧的隔离兼容目录已全数删除（`scaffold-cleanup.json`）。
    - **原生界面交付（2026-10-17）**：原生 AMG 应用当前构建已启动（服务 `AMGUserInterface1792203282152`，PID 71389，默认 `.amg/data`，网关 `http://127.0.0.1:56483`）；经 AX 菜单 `amg.menu.item.open` 真实唤出，截图 `native-window-448065-presented.png` 及元数据确认真实渲染呈现。今日再次执行 `make check`（Go build/vet/test 所有包及 `amg-mac` 构建，27.07s）完整通过。
    - **当前实时传输状态（独立于历史通过记录）**：host 模型代理已由新持久主连接 `AMGTernHostMaster1792131945449` 恢复并实际 HTTP health 200 通过；Box LAN/TS 直连受限，via-host 建立 BoxMaster 后发生 `Timeout, server 100.68.219.107 not responding` exit 255，当前两条转发**未恢复**（证据 `current-interface-and-transport-status.json`）。旧 R5 残留的远端 sshd-session 68378 监听 60756 已由启动时间精确对齐后定向清理，未触碰系统 sshd。不可写全部当前实例依赖可用或当前三机复验通过。
+
+## 本轮聚焦验证：Inbox 默认地址与自动回复地址（2026-10-26）
+
+本轮新增 Inbox 默认地址：每个已登记会话拥有 `session.<id>`，每个稳定 owner 身份拥有 `agent.<owner>`；两者都不需要 token（只要求调用方已登记），`amg_send` 向默认地址发送时由 Core 自动填写 `reply_to = session.<sender>`，已读与通知按会话独立记录，离开的接收方历史可由同一 owner 的后续会话按授权补取（`scope=retained`）。
+
+本轮完成的是隔离实例上的聚焦验证：独立网关 `127.0.0.1:18793`，仅经 CLI/HTTP 驱动（不涉及 Runtime 与模型）。证据目录为 `.amg/logs/fac-22-verify/`（gitignored，下表文件名均相对该目录）：
+
+| 验证 | 观测结果 | 证据 |
+| --- | --- | --- |
+| 自动回复地址 | `sess_a` 发往 `session.sess_b` 的准入回执为 `channel=session.sess_b`、`reply_to=session.sess_a` | `send_a_to_b.json` |
+| 接收方列表与打开 | 接收方 `amg_app` 列出该事件；`amg_open` 返回 `reply_to=session.sess_a`，64 位整数 `9007199254740993` 逐字保留 | `sess_b_inbox.json`、`sess_b_open.json` |
+| 回复到达 | `sess_b` 回复 `session.sess_a`，回执 `channel=session.sess_a`、`reply_to=session.sess_b`，发送方收到 | `reply_b_to_a.json` |
+| owner 广播 | `agent.agent_a` 广播投递到该 owner 的会话 | `replacement_retained.json` |
+| 无驻留会话的 owner | 发往 `agent.agent_absent` 被准入且不创建触发；该 owner 之后的会话以 `scope=retained` 读到该消息，`received` 保持为空 | `send_dormant_owner.json`、`retained_dormant.json` |
+| 结束与会话替换 | 结束 `sess_a` 后其默认规则消失；同 owner 的 `sess_a2` 以 retained 读回前会话地址上的消息；无关 owner 读到 `{"events":[]}` | `replacement_retained.json`、`summary.json` |
+| 凭据边界 | 命名 Inbox 无 token 订阅 401、错误 token 403、正确 token 通过；默认地址无 token `amg_open` 401、错误 token 403 | `named_inbox.json`、`summary.json` |
+| 生命周期限制 | 默认地址上 `mode=new-session` 被拒（400）；已取消的规则在重连后仍为取消，该地址不再投递 | `summary.json` |
+
+本节记录的是聚焦验证与新场景，不构成完整套件通过。`scripts/smoke.go` 新增场景组 `inbox.default_addresses`（默认包含在完整 `make smoke` 内，可用 `--scenario inbox` 或 `--scenario inbox.default_addresses` 单独执行），含检查 `inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session`，断言范围即上文「覆盖的命名检查」中的描述。
+
+新增场景组已单独真实执行：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**，`inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session` 均为 pass，证据在该目录的 `smoke-results.json`。本轮未运行完整 `make smoke`；完整套件仍须由集成方在合并后执行一次，以其 `passed`/`failed` 计数为准，本文不预填该结果。
+
+### 审查修复与行为回归（2026-10-26）
+
+审查在 `f9170df` 上确认三项问题，均已修复并补行为回归（`internal/core/inbox_default_address_test.go`、`internal/plugin/inbox_default_address_test.go`）：
+
+1. **同 owner 历史不再被 sibling 上限截断**：读作用域改为携带 owner 关系（`SameOwnerSessions{Owner, Caller}`），Core 用通用事实查询在会话表上判定 `received`/`retained`/未看/清除谓词与单通道读取，不再物化“最近 128 条 sibling”列表，保留游标绑定该关系。已知旧事件 ID 与保存期内的同 owner 历史都可读，其他 owner 仍拒绝。回归 `TestSameOwnerHistoryBeyondSiblingLimit`：同一 owner 又登记 130 个更新会话后，replacement 仍以 `retained` 读回并 `amg_open` 打开旧事件，无关 owner 得到 `unauthorized` 与空列表。
+2. **默认规则初始化可续**：会话行先提交（授权器以它作登记事实），规则随后逐条经 Inbox 授权写入，完成点持久记录在 `subscribers.inbox_defaults_done`；第二条规则写失败会返回错误，下次登记（首次重试或重连）补齐缺失规则，而完成的初始化不再重跑，已取消的规则重连不复活。回归 `TestDefaultRuleInitializationResumesAfterFailure`（SQLite 触发器注入第二条规则写失败后重试补齐，再取消并重连验证不复活）。该标记不构成地址或历史权限，也不绕过 Inbox 授权器。
+3. **session 地址目标校验 kind**：`session.<id>` 必须指向 `kind=session` 行；Agent 行被拒绝（400，`not a session`），不再产生无人可消费的成功投递，ended Session 地址仍接收投递。回归 `TestSessionAddressTargetRequiresSessionKind`。
+
+文档同步：`docs/interfaces.md`（注册即收的初始化事务与完成点、发送目标 kind、同 owner 读取策略）与 `docs/data-model.md`（owner 关系读取、初始化标记）。
+
+聚焦真实执行（提交 `7e5b887` 后从干净工作树构建，二进制 `vcs.revision=7e5b887cbfc4`、`vcs.modified=false`）：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**（`smoke-results.json` 中 `ok=true`）。`go test ./...` 各包通过；`examples/plugins/herdr_runtime` 的 `TestLocalStatusAnswersAfterStalledRemoteProbe` 在整包并行负载下超时一次，单独重跑通过，本轮未改动该包。

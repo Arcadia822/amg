@@ -196,6 +196,7 @@ var knownScenarioGroups = []string{
 	"mcp.transport",
 	"plugin.external",
 	"inbox.protected_app",
+	"inbox.default_addresses",
 	"subscription.unified",
 	"trigger.failure",
 	"trigger.rules",
@@ -3149,6 +3150,261 @@ func (r *runner) checkInbox(e *env) {
 	}
 }
 
+// checkDefaultInboxAddresses proves the implicit Inbox identities one
+// registration establishes against the isolated gateway: session.<id> and
+// agent.<owner> need no token, a message addressed to session.<receiver> is
+// admitted with the sender's own address as reply_to, the receiver reads the
+// 64-bit integer back verbatim, and a reply to session.<sender> reaches the
+// sender the same way. The rules behind those addresses are visible to the
+// session and never become new-session rules.
+func (r *runner) checkDefaultInboxAddresses(e *env) {
+	if !r.group("inbox.default_addresses") {
+		return
+	}
+	const replyCheck = "inbox.default_addresses_and_reply"
+	const ruleCheck = "inbox.default_address_rejects_new_session"
+
+	sender, receiver := "smoke-sess-default-sender", "smoke-sess-default-receiver"
+	senderOwner, receiverOwner := "smoke-owner-default-sender", "smoke-owner-default-receiver"
+	senderAddress, receiverAddress := "session."+sender, "session."+receiver
+	receiverAgentAddress := "agent." + receiverOwner
+	evidence := map[string]any{
+		"sender":           sender,
+		"receiver":         receiver,
+		"sender_owner":     senderOwner,
+		"receiver_owner":   receiverOwner,
+		"sender_address":   senderAddress,
+		"receiver_address": receiverAddress,
+	}
+
+	// ---- two registrations with distinct owners ----------------------------
+	senderSub, senderErr := e.registerOwnedSession(sender, "Smoke default address sender", senderOwner, "", "", false)
+	receiverSub, receiverErr := e.registerOwnedSession(receiver, "Smoke default address receiver", receiverOwner, "", "", false)
+	evidence["sender_owner_id"] = senderSub.OwnerID
+	evidence["receiver_owner_id"] = receiverSub.OwnerID
+	evidence["register_errors"] = errText(senderErr) + errText(receiverErr)
+
+	// ---- a message to the receiver's default address -----------------------
+	//
+	// The 64-bit integer travels inside data, so every hop has to keep it exact:
+	// a float64 decode anywhere would answer 9007199254740992 instead.
+	const bigOrder = int64(9007199254740993)
+	bigOrderText := strconv.FormatInt(bigOrder, 10)
+	sendRaw, sendErr := e.tool(sender, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  receiverAddress,
+		"title":   "Smoke default address ping",
+		"content": "ping through the default address",
+		"data":    map[string]any{"order_id": bigOrder},
+	})
+	var admission struct {
+		ID      string `json:"id"`
+		AppID   string `json:"app_id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	sendDecodeErr := error(nil)
+	if sendErr == nil {
+		sendDecodeErr = json.Unmarshal(sendRaw, &admission)
+	}
+	evidence["sent_admission"] = admission
+	evidence["send_errors"] = errText(sendErr) + errText(sendDecodeErr)
+
+	delivered, deliveryProbe := false, "no listing"
+	if admission.ID != "" {
+		delivered, deliveryProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(receiver, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			row, ok := findEvent(page, admission.ID)
+			if !ok {
+				return false, "the receiver's Inbox does not list the message yet"
+			}
+			return true, fmt.Sprintf("listed with seen=%v notify=%v", row.State.Seen, row.State.Notify)
+		})
+	}
+
+	var opened wireOpen
+	openErr := error(nil)
+	if admission.ID != "" {
+		openRaw, err := e.tool(receiver, "amg_open", map[string]any{"event_id": admission.ID})
+		if err != nil {
+			openErr = err
+		} else if err := json.Unmarshal(openRaw, &opened); err != nil {
+			openErr = err
+		}
+	}
+	var openData map[string]any
+	openDecodeErr := error(nil)
+	if openErr == nil {
+		decoder := json.NewDecoder(strings.NewReader(opened.Content))
+		decoder.UseNumber()
+		openDecodeErr = decoder.Decode(&openData)
+	}
+	// The reply address and channel are top-level envelope fields; the payload the
+	// sender wrote travels under data.message.data.
+	openReplyTo, _ := openData["reply_to"].(string)
+	openChannel, _ := openData["channel"].(string)
+	openOrder := ""
+	if envelope, ok := openData["data"].(map[string]any); ok {
+		if message, ok := envelope["message"].(map[string]any); ok {
+			if inner, ok := message["data"].(map[string]any); ok {
+				if number, ok := inner["order_id"].(json.Number); ok {
+					openOrder = number.String()
+				}
+			}
+		}
+	}
+
+	// ---- the receiver answers the sender's own address ---------------------
+	replyRaw, replyErr := e.tool(receiver, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  senderAddress,
+		"title":   "Smoke default address pong",
+		"content": "pong through the default address",
+	})
+	var replyAdmission struct {
+		ID      string `json:"id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	replyDecodeErr := error(nil)
+	if replyErr == nil {
+		replyDecodeErr = json.Unmarshal(replyRaw, &replyAdmission)
+	}
+	replyDelivered, replyProbe := false, "no listing"
+	if replyAdmission.ID != "" {
+		replyDelivered, replyProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(sender, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			if _, ok := findEvent(page, replyAdmission.ID); !ok {
+				return false, "the sender's Inbox does not list the reply yet"
+			}
+			return true, "listed"
+		})
+	}
+
+	// ---- no model-supplied address or correlation is accepted --------------
+	replyToStatus, replyToBody, replyToErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":   "amg.message.v1",
+		"target":   receiverAddress,
+		"content":  "must not be admitted",
+		"reply_to": receiverAddress,
+	}, "")
+	correlationStatus, correlationBody, correlationErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":         "amg.message.v1",
+		"target":         receiverAddress,
+		"content":        "must not be admitted",
+		"correlation_id": "smoke-correlation",
+	}, "")
+
+	evidence["delivered_to_receiver"] = delivered
+	evidence["delivery_probe"] = deliveryProbe
+	evidence["opened_event"] = opened.EventID
+	evidence["opened_content"] = tail(opened.Content, 600)
+	evidence["open_reply_to"] = openReplyTo
+	evidence["open_channel"] = openChannel
+	evidence["open_order_id"] = openOrder
+	evidence["expected_order_id"] = bigOrderText
+	evidence["open_errors"] = errText(openErr) + errText(openDecodeErr)
+	evidence["reply_admission"] = replyAdmission
+	evidence["reply_errors"] = errText(replyErr) + errText(replyDecodeErr)
+	evidence["reply_delivered_to_sender"] = replyDelivered
+	evidence["reply_probe"] = replyProbe
+	evidence["reply_to_parameter_status"] = replyToStatus
+	evidence["reply_to_parameter_error"] = errorText(replyToBody)
+	evidence["correlation_id_parameter_status"] = correlationStatus
+	evidence["correlation_id_parameter_error"] = errorText(correlationBody)
+	evidence["parameter_probe_errors"] = errText(replyToErr) + errText(correlationErr)
+
+	switch {
+	case evidence["register_errors"].(string) != "":
+		r.fail(replyCheck, "registering the sender and receiver failed: "+evidence["register_errors"].(string), evidence)
+	case sendErr != nil || sendDecodeErr != nil || admission.ID == "":
+		r.fail(replyCheck, "amg_send to the receiver's default address failed: "+evidence["send_errors"].(string), evidence)
+	case admission.ReplyTo != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission carries reply_to=%q, not the sender's own address %q", admission.ReplyTo, senderAddress), evidence)
+	case admission.Channel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission channel is %q, not the addressed default address %q", admission.Channel, receiverAddress), evidence)
+	case !delivered:
+		r.fail(replyCheck, "the receiver's Inbox never listed the message: "+deliveryProbe, evidence)
+	case openErr != nil || openDecodeErr != nil:
+		r.fail(replyCheck, "amg_open on the default-address message failed: "+evidence["open_errors"].(string), evidence)
+	case openReplyTo != senderAddress || openChannel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("amg_open returned reply_to=%q channel=%q, not %q / %q", openReplyTo, openChannel, senderAddress, receiverAddress), evidence)
+	case openOrder != bigOrderText:
+		r.fail(replyCheck, fmt.Sprintf("the opened 64-bit integer is %q, not %q", openOrder, bigOrderText), evidence)
+	case replyErr != nil || replyDecodeErr != nil || replyAdmission.ID == "":
+		r.fail(replyCheck, "the reply to the sender's default address failed: "+evidence["reply_errors"].(string), evidence)
+	case replyAdmission.ReplyTo != receiverAddress || replyAdmission.Channel != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the reply admission is channel=%q reply_to=%q, not %q / %q",
+			replyAdmission.Channel, replyAdmission.ReplyTo, senderAddress, receiverAddress), evidence)
+	case !replyDelivered:
+		r.fail(replyCheck, "the sender's Inbox never listed the reply: "+replyProbe, evidence)
+	case evidence["parameter_probe_errors"].(string) != "":
+		r.fail(replyCheck, "an address-parameter probe failed at the transport: "+evidence["parameter_probe_errors"].(string), evidence)
+	case replyToStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a reply_to argument (HTTP %d)", replyToStatus), evidence)
+	case correlationStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a correlation_id argument (HTTP %d)", correlationStatus), evidence)
+	default:
+		r.pass(replyCheck, fmt.Sprintf("session.%s and session.%s exchanged messages without a token: the admission stamped reply_to=%s, amg_open returned the same reply address and the exact 64-bit integer %s, and the reply reached the sender while reply_to/correlation_id arguments were refused",
+			sender, receiver, senderAddress, bigOrderText), evidence)
+	}
+
+	// ---- the rules behind the addresses, and the refused lifecycle ---------
+	subs, subsErr := e.toolSubscriptions(receiver)
+	addresses := []string{}
+	for _, sub := range subs {
+		if sub.App == "inbox" && sub.Mode == modeInSession && sub.Enabled {
+			addresses = append(addresses, sub.Channel)
+		}
+	}
+	newSessionStatus, newSessionBody, newSessionErr := e.toolAuthorized(receiver, "amg_subscribe", map[string]any{
+		subscribeAppArg:     "inbox",
+		subscribeModeArg:    modeNewSession,
+		subscribeFiltersArg: []any{eqCondition("data.inbox_id", receiverAddress)},
+		subscribeNotifyArg:  false,
+		subscribeSetupArg:   setupArg("smoke-default-address-runtime", "omp", e.workspace, "smoke default address probe"),
+	}, "")
+	ruleEvidence := map[string]any{
+		"receiver":               receiver,
+		"receiver_address":       receiverAddress,
+		"receiver_agent_address": receiverAgentAddress,
+		"addresses":              addresses,
+		"subscriptions_error":    errText(subsErr),
+		"new_session_status":     newSessionStatus,
+		"new_session_error":      errorText(newSessionBody),
+		"probe_error":            errText(newSessionErr),
+	}
+	switch {
+	case subsErr != nil:
+		r.fail(ruleCheck, "reading the receiver's subscriptions failed: "+subsErr.Error(), ruleEvidence)
+	case !containsString(addresses, receiverAddress) || !containsString(addresses, receiverAgentAddress):
+		r.fail(ruleCheck, fmt.Sprintf("registration did not create both default rules (%v)", addresses), ruleEvidence)
+	case newSessionErr != nil:
+		r.fail(ruleCheck, "the new-session probe failed at the transport: "+newSessionErr.Error(), ruleEvidence)
+	case newSessionStatus < 400:
+		r.fail(ruleCheck, fmt.Sprintf("amg_subscribe accepted a new-session rule on the default address (HTTP %d)", newSessionStatus), ruleEvidence)
+	case !strings.Contains(errorText(newSessionBody), modeNewSession):
+		r.fail(ruleCheck, "the new-session attempt was refused without naming the unsupported mode: "+errorText(newSessionBody), ruleEvidence)
+	default:
+		r.pass(ruleCheck, fmt.Sprintf("registration created the visible rules %s and %s, and a new-session rule on the default address was refused (HTTP %d)",
+			receiverAddress, receiverAgentAddress, newSessionStatus), ruleEvidence)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // driver
 // ---------------------------------------------------------------------------
@@ -3338,6 +3594,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkPlugins(e, f)
 	r.checkCatalogRefresh(e, f)
 	r.checkInbox(e)
+	r.checkDefaultInboxAddresses(e)
 	r.checkUnifiedSubscriptions(e, f)
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)

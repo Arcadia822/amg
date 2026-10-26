@@ -38,6 +38,29 @@ func WithOperationID(ctx context.Context, opID string) context.Context {
 	return WithAccessContext(ctx, scope)
 }
 
+// AppAccessCaller is the registration fact Core resolves for the session making
+// one access request: the identity an App needs to decide addresses derived from
+// registration (an implicit session or agent address) without Core ever learning
+// the App's own address rules. RuleChannels are the canonical channels of the
+// caller's active in-session rules for this App, so an App can require a rule
+// without reading Core's tables.
+type AppAccessCaller struct {
+	SessionID    string   `json:"session_id,omitempty"`
+	OwnerID      string   `json:"owner_id,omitempty"`
+	Registered   bool     `json:"registered,omitempty"`
+	RuleChannels []string `json:"rule_channels,omitempty"`
+}
+
+// SameOwnerSessions is the owner relation an authorized scope may carry: the
+// default session addresses of every session registered under Owner except
+// Caller. Core evaluates it as a general owner-relation fact instead of a
+// materialized sibling list, so same-owner history inside the retention window
+// is never silently capped by a bound.
+type SameOwnerSessions struct {
+	Owner  string `json:"owner"`
+	Caller string `json:"caller"`
+}
+
 type AppAccessRequest struct {
 	App       string      `json:"app"`
 	Operation string      `json:"operation"`
@@ -47,6 +70,15 @@ type AppAccessRequest struct {
 	// (in-session or new-session). An App that authorizes only one lifecycle can
 	// therefore refuse the other without Core knowing anything App specific.
 	Mode string `json:"mode,omitempty"`
+	// SameOwnerSessionChannel is filled by Core for a read of one Channel: it
+	// reports that the Channel is the default session address of a session this
+	// caller's owner registered, other than the caller itself. Core resolves it
+	// from the owner relation in SQL, so a known older address inside retention
+	// is authorized by fact instead of a bounded list of newer siblings.
+	SameOwnerSessionChannel bool `json:"same_owner_session_channel,omitempty"`
+	// Caller is filled by Core from the registered session behind this request;
+	// a caller the gateway never registered arrives with Registered false.
+	Caller AppAccessCaller `json:"caller,omitempty"`
 }
 
 type AppAccessScope struct {
@@ -54,6 +86,9 @@ type AppAccessScope struct {
 	Channels     []string `json:"channels,omitempty"`
 	Unrestricted bool     `json:"unrestricted,omitempty"`
 	Retained     bool     `json:"retained,omitempty"`
+	// SameOwnerSessions extends Channels to the session addresses the owner
+	// relation resolves; an empty Owner carries no such history.
+	SameOwnerSessions SameOwnerSessions `json:"same_owner_sessions"`
 }
 
 type AppAuthorizer interface {
@@ -138,12 +173,20 @@ type Source struct {
 }
 
 type Event struct {
-	ID         string          `json:"id"`
-	AppID      string          `json:"app_id"`
-	Type       string          `json:"type"`
-	Channel    string          `json:"channel,omitempty"`
-	DedupKey   string          `json:"dedup_key,omitempty"`
-	MergeKey   string          `json:"merge_key,omitempty"`
+	ID       string `json:"id"`
+	AppID    string `json:"app_id"`
+	Type     string `json:"type"`
+	Channel  string `json:"channel,omitempty"`
+	DedupKey string `json:"dedup_key,omitempty"`
+	MergeKey string `json:"merge_key,omitempty"`
+	// CorrelationID links a reply or receipt back to the request it answers; it is
+	// filled by the tools that own that relationship (Task, amg_ask), never by a
+	// message sender.
+	CorrelationID string `json:"correlation_id,omitempty"`
+	// ReplyTo is the address an answer reaches the sender at. Core stamps it from
+	// the registered sending session, so a model can never claim another sender's
+	// reply address.
+	ReplyTo    string          `json:"reply_to,omitempty"`
 	OccurredAt time.Time       `json:"occurred_at"`
 	ReceivedAt time.Time       `json:"received_at"`
 	Summary    Summary         `json:"summary"`

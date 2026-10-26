@@ -237,6 +237,18 @@ func inboxEventIDs(t *testing.T, svc *core.Service, sessionID, token string) []s
 	return ids
 }
 
+// appCreatedSubscriptions keeps the subscriptions an App tool created on behalf of
+// its caller, dropping the implicit Inbox rules a registration materializes.
+func appCreatedSubscriptions(subs []model.Subscription) []model.Subscription {
+	created := make([]model.Subscription, 0, len(subs))
+	for _, sub := range subs {
+		if sub.CreatedByApp != "" {
+			created = append(created, sub)
+		}
+	}
+	return created
+}
+
 // TestAppContextToolCallSubscribesAndPublishes is the M5 end-to-end case: an App
 // tool creates a subscription on behalf of its caller, publishes the matching event
 // through the same scope, and the caller reads that event back. The subscription is
@@ -261,11 +273,14 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to list the caller's subscriptions: %v", err)
 	}
-	if len(subs) != 1 {
-		t.Fatalf("expected exactly one subscription, got %d", len(subs))
+	// Registration also materializes the session's implicit Inbox rules, which
+	// name no creating App; the tool-created subscription is the only one that does.
+	created := appCreatedSubscriptions(subs)
+	if len(created) != 1 {
+		t.Fatalf("expected exactly one app-created subscription, got %v", created)
 	}
-	if subs[0].ID != subID || subs[0].OwnerID != session.ID || subs[0].CreatedByApp != plugin.InboxAppID {
-		t.Fatalf("unexpected stored subscription %+v", subs[0])
+	if created[0].ID != subID || created[0].OwnerID != session.ID || created[0].CreatedByApp != plugin.InboxAppID {
+		t.Fatalf("unexpected stored subscription %+v", created[0])
 	}
 
 	ids := inboxEventIDs(t, svc, session.ID, token)
@@ -295,7 +310,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, session.ID, subID); err != nil {
 		t.Fatalf("failed to cancel the app-created subscription: %v", err)
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(appCreatedSubscriptions(subs)) != 0 {
 		t.Fatalf("expected the cancelled subscription to be gone, got %v (%v)", subs, err)
 	}
 	if _, err := background.Publish(ctx, probeEvent(inbox.ID, "after cancel")); err != nil {
@@ -382,7 +397,8 @@ func TestAppContextToolCallBoundsCallerAuthority(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(result["error"]), "cannot name an owner") {
 		t.Fatalf("expected an owner claim to be refused, got %v", result["error"])
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+	subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID)
+	if err != nil || len(appCreatedSubscriptions(subs)) != 0 {
 		t.Fatalf("a refused owner claim must create nothing, got %v (%v)", subs, err)
 	}
 
