@@ -2046,6 +2046,9 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 // the subscription stay as history, and a running session is never terminated. A
 // launch-budget window that is still running outlives the subscription, so a
 // re-created id can never refresh a budget it already spent.
+//
+// A legacy counter's recovered expiry is persisted before its revision history
+// is removed, so the window it still holds survives that removal.
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2065,6 +2068,13 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// A legacy counter without a stored expiry is judged by this subscription's
+	// revision history, and that history goes away below: materialize the
+	// recovered expiry now so a re-created id can never end a window that is
+	// still running.
+	if err := persistLegacyLaunchBudgetExpiry(ctx, tx, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription revisions: %w", err)
 	}

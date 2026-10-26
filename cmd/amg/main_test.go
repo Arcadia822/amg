@@ -240,6 +240,11 @@ func TestConfigurationRefusesNullLaunchBudget(t *testing.T) {
 			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","launch-budget":{"limit":1,"window":null}}]}`,
 			"launch-budget.window must be a string",
 		},
+		{
+			"case-variant null budget",
+			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","Launch-Budget":null}]}`,
+			"launch-budget must be a JSON object",
+		},
 	} {
 		var cfg configuration
 		if err := json.Unmarshal([]byte(tc.raw), &cfg); err == nil || !strings.Contains(err.Error(), tc.want) {

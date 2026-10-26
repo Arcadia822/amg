@@ -315,6 +315,11 @@ func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":1,"window":null}}`,
 			"launch-budget.window must be a string",
 		},
+		{
+			"case-variant null budget",
+			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"Launch-Budget":null}`,
+			"unknown argument",
+		},
 	} {
 		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("the tool surface must refuse %s with %q, got %v", tc.name, tc.want, err)
@@ -345,9 +350,9 @@ func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 	}
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
-	put := func(body string) (int, string) {
+	send := func(method, path, body string) (int, string) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/subscriptions/sub_budget_route", strings.NewReader(body))
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatalf("failed to build the management request: %v", err)
 		}
@@ -383,11 +388,46 @@ func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":1,"window":null}}`,
 			"launch-budget.window must be a string",
 		},
+		{
+			"case-variant null budget",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"Launch-Budget":null}`,
+			"launch-budget must be a JSON object",
+		},
+		{
+			"valid budget plus case-variant null",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":1,"window":"1h"},"Launch-Budget":null}`,
+			"launch-budget must be a JSON object",
+		},
 	} {
-		status, body := put(tc.body)
+		status, body := send(http.MethodPut, "/api/v1/subscriptions/sub_budget_route", tc.body)
 		if status != http.StatusBadRequest || !strings.Contains(body, tc.want) {
 			t.Fatalf("the management route must refuse %s with %q, got %d %s", tc.name, tc.want, status, body)
 		}
+		status, body = send(http.MethodPost, "/api/v1/subscriptions", tc.body)
+		if status != http.StatusBadRequest || !strings.Contains(body, tc.want) {
+			t.Fatalf("the management POST must refuse %s with %q, got %d %s", tc.name, tc.want, status, body)
+		}
+	}
+
+	// A typed request without a budget marshals without the key, so a caller
+	// that encodes its own request and re-submits it is never refused for its
+	// own output.
+	typed, err := json.Marshal(model.SubscriptionRequest{
+		ID:        "sub_typed_budget_roundtrip",
+		Mode:      model.SubscriptionModeInSession,
+		OwnerID:   session.ID,
+		App:       "github",
+		CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("failed to encode the typed request: %v", err)
+	}
+	if strings.Contains(string(typed), "launch-budget") {
+		t.Fatalf("a request without a budget must marshal without the key, got %s", typed)
+	}
+	status, body := send(http.MethodPost, "/api/v1/subscriptions", string(typed))
+	if status < 200 || status >= 300 {
+		t.Fatalf("a typed request must survive its own roundtrip, got %d %s", status, body)
 	}
 }
 

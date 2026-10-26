@@ -787,3 +787,107 @@ func TestRecoverLaunchBudgetWindowBoundsAHistorylessCounter(t *testing.T) {
 		t.Fatalf("a historyless counter must fall back to the default window, got %s", window)
 	}
 }
+
+// TestLaunchBudgetLegacyRevisionHistoryStillReceives pins the recovery scan
+// against a revision written before budgets existed: its NULL budget states the
+// documented default instead of failing the dispatch, so the event is received
+// and a later event of another app is never blocked behind the gap a failure
+// inside the dispatch transaction would have left.
+func TestLaunchBudgetLegacyRevisionHistoryStillReceives(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_nullrev"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+
+	// The revision is legacy: it stores no budget at all, exactly like one
+	// written before the budget field existed.
+	if _, err := svc.db.Exec(`
+		UPDATE subscription_revisions SET budget_json = NULL WHERE subscription_id = ? AND revision = 1
+	`, subscription.ID); err != nil {
+		t.Fatalf("failed to drop the legacy revision budget: %v", err)
+	}
+	// The counter is legacy too, and its window has already ended.
+	stale := time.Now().UTC().Add(-2 * time.Hour)
+	if _, err := svc.db.Exec(`
+		UPDATE launch_budget_counters SET window_start = ?, expires_at = NULL WHERE subscription_id = ?
+	`, stale, subscription.ID); err != nil {
+		t.Fatalf("failed to age the legacy counter: %v", err)
+	}
+
+	received := ingestGithubPush(t, svc)
+	if launch := triggerForEvent(t, svc, agentID, received.ID); launch.Status == TriggerStatusFailed {
+		t.Fatalf("a NULL legacy revision must not fail the dispatch, got status=%q error=%q",
+			launch.Status, launch.Error)
+	}
+	waitForCreations(t, runtimes, 2)
+
+	// A failure inside the dispatch transaction leaves an unfinished sequence,
+	// so the next event of any app would be blocked behind the gap it opened.
+	other, err := svc.Ingest(ctx, model.Event{
+		AppID:   "webhook",
+		Type:    "push",
+		Summary: model.Summary{Title: "Push", Body: "after the legacy revision"},
+	})
+	if err != nil || other.ID == "" {
+		t.Fatalf("an event after the recovered revision must be admitted, got id=%q err=%v", other.ID, err)
+	}
+}
+
+// TestCancelledLegacyCounterKeepsRecoveredWindow pins the cancellation order:
+// cancel materializes a legacy counter's recovered expiry before it removes the
+// revision history, so re-creating the same id with a shorter window can never
+// end the longer window that is still running.
+func TestCancelledLegacyCounterKeepsRecoveredWindow(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_recancel_legacy"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1, Window: "24h"},
+	})
+
+	ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+
+	// The counter is legacy - no stored expiry - and its day-long window still
+	// runs with the one launch it already spent.
+	stale := time.Now().UTC().Add(-2 * time.Hour)
+	if _, err := svc.db.Exec(`
+		UPDATE launch_budget_counters SET window_start = ?, expires_at = NULL WHERE subscription_id = ?
+	`, stale, subscription.ID); err != nil {
+		t.Fatalf("failed to age the legacy counter: %v", err)
+	}
+
+	if err := svc.CancelSubscription(ctx, subscription.ID); err != nil {
+		t.Fatalf("failed to cancel subscription: %v", err)
+	}
+	edited := subscription
+	edited.LaunchBudget = &model.LaunchBudget{Limit: 1, Window: "1ns"}
+	if _, err := svc.CreateSubscription(ctx, edited); err != nil {
+		t.Fatalf("the cancelled id must be re-creatable: %v", err)
+	}
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
+		t.Fatalf("a re-created id must not refresh the running recovered window, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 1 {
+		t.Fatalf("the recovered 24h window may not admit a launch after the rebuild, got %d", got)
+	}
+	windowStart, expiresAt, used := budgetCounter(t, svc, subscription.ID)
+	if used != 1 || !windowStart.Add(24*time.Hour).Equal(expiresAt) {
+		t.Fatalf("cancel must persist the recovered 24h expiry, got %d in %s..%s", used, windowStart, expiresAt)
+	}
+}

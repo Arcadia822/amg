@@ -342,7 +342,7 @@ type SubscriptionRequest struct {
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       *bool            `json:"enable-notify"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget"`
+	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
@@ -357,8 +357,13 @@ func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	if raw, ok := fields["launch-budget"]; ok && string(raw) == "null" {
-		return errors.New("launch-budget must be a JSON object, got null")
+	for key, raw := range fields {
+		// The standard decoder matches field names case-insensitively, so every
+		// spelling of the budget key must refuse an explicit null the same way:
+		// a case variant may never widen a stated budget into the default.
+		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
+			return errors.New("launch-budget must be a JSON object, got null")
+		}
 	}
 	type plain SubscriptionRequest
 	dec := json.NewDecoder(bytes.NewReader(data))
