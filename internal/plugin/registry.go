@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/timerapp"
 )
 
 // Options configuration for Plugin Registry.
@@ -33,6 +34,10 @@ type Registry struct {
 	// owns its instances, addresses and tokens, and because no external plugin may
 	// claim the inbox app id.
 	inbox *InboxStore
+	// timer is the Timer App's own domain. It lives here for the same reason
+	// inbox does: the App owns its records, and no external plugin may claim the
+	// timer app id.
+	timer *timerapp.App
 
 	// closed is set once Close has begun. A registry never publishes a host
 	// afterwards, so a child started by an install that raced the shutdown is
@@ -96,6 +101,13 @@ func New(ctx context.Context, opts Options) (*Registry, error) {
 		return nil, fmt.Errorf("build inbox app: %w", err)
 	}
 	reg.compiled[inboxApp.App.ID] = inboxApp
+
+	reg.timer = timerapp.New()
+	timerApp, err := BuildTimerApp()
+	if err != nil {
+		return nil, fmt.Errorf("build timer app: %w", err)
+	}
+	reg.compiled[timerApp.App.ID] = timerApp
 
 	gh, err := BuildGitHubApp()
 	if err != nil {
@@ -731,7 +743,7 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 // names the App that owns it, so dispatch can check that a call was bound to the
 // same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
-	return []model.AppToolDefinition{
+	definitions := []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
@@ -748,6 +760,22 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 			},
 		},
 	}
+	return append(definitions, timerapp.ToolDefinitions()...)
+}
+
+// BackgroundApps returns the in-process Apps that own durable scheduled work. The
+// host binds each one's long-lived scope and due handler at serve startup and
+// never before: an occurrence that came due while nothing was running stays
+// pending until its App is ready to act on it. A disabled App is left out, and
+// its stored timers stay inert instead of publishing into a closed App.
+func (r *Registry) BackgroundApps() []model.BackgroundApp {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	app, ok := r.compiled[timerapp.AppID]
+	if !ok || !app.App.Enabled || r.timer == nil {
+		return nil
+	}
+	return []model.BackgroundApp{r.timer}
 }
 
 // appToolOwner reports the App that owns one tool, and whether the tool exists.
@@ -772,6 +800,12 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	}
 	if call.Scope == nil || call.App != owner || call.Scope.AppID() != owner {
 		return nil, fmt.Errorf("%w: app tool %q belongs to app %q", model.ErrForbidden, name, owner)
+	}
+	if owner == timerapp.AppID {
+		if r.timer == nil {
+			return nil, fmt.Errorf("timer app is unavailable")
+		}
+		return r.timer.Call(ctx, call, args)
 	}
 	switch name {
 	case "amg_inbox_create":
@@ -967,6 +1001,8 @@ func (r *Registry) Normalize(appID string, event model.Event) (model.Event, erro
 		return NormalizeLinear(event)
 	case InboxAppID:
 		return NormalizeInboxEvent(r.inbox, event)
+	case timerapp.AppID:
+		return NormalizeTimerEvent(event)
 	}
 
 	if host != nil && host.isEnabled() {

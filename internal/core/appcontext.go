@@ -203,3 +203,46 @@ func (s scopedStore) Commit(ctx context.Context, name model.DocName, expected mo
 	}
 	return s.inner.Commit(ctx, name, expected, payload)
 }
+
+// Schedule registers one schedule for the bound App. The App identity comes from
+// the scope, so the registration is owned by the App and not by any caller; the
+// receipt carries the next occurrence the scheduler will claim.
+func (c *appContext) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	receipt, err := c.svc.Schedule(WithAppScope(ctx, c.appID), ScheduleSpec{
+		Kind:    ScheduleKind(req.Kind),
+		At:      req.At,
+		In:      req.In,
+		Every:   req.Every,
+		Cron:    req.Cron,
+		Payload: req.Payload,
+	}, req.OperationID)
+	if err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	return model.ScheduleReceipt{ID: receipt.ID, NextFireAt: receipt.NextFireAt}, nil
+}
+
+// CancelSchedule retires one of the bound App's own schedules. An unknown or
+// already-cancelled id is reported as absent instead of as a failure, because
+// cancellation converges on "no future occurrence" either way.
+func (c *appContext) CancelSchedule(ctx context.Context, id string) error {
+	err := c.svc.CancelSchedule(WithAppScope(ctx, c.appID), ScheduleID(id))
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: schedule %s", model.ErrScheduleAbsent, id)
+	}
+	return err
+}
+
+// Schedule is the tool-call form of the same capability: a call may register the
+// single occurrence it is about to report, but recurring authority belongs to
+// the App's background scope, which outlives the call that granted it.
+func (t *toolCallScope) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	if err := t.valid(ctx); err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	if req.Kind == model.ScheduleKindInterval || req.Kind == model.ScheduleKindCron {
+		return model.ScheduleReceipt{}, fmt.Errorf(
+			"%w: %s schedules require the App background scope", ErrForbidden, req.Kind)
+	}
+	return t.appContext.Schedule(ctx, req)
+}
