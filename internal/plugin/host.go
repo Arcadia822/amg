@@ -97,6 +97,12 @@ type ExternalPluginHost struct {
 	// a vault change stopped: the next call re-spawns it with the current values.
 	vault      model.VaultAccess
 	vaultStale bool
+	// injectedRefs is the set of declared refs this process generation actually
+	// resolved from the vault at spawn time. The stop decision reads this, never
+	// the current catalog: a dynamic apps handshake may replace the app list, but
+	// it cannot change what a running child already holds. Cleared with the
+	// generation it describes.
+	injectedRefs []model.VaultRef
 
 	// The read pump of the current process generation, and the request ids this
 	// generation's callers already abandoned. Both are created with the generation
@@ -447,6 +453,7 @@ func (h *ExternalPluginHost) shutdownGeneration(gen int64, graceful bool) {
 	frames := h.frames
 	h.stdin, h.stdout, h.cmd = nil, nil, nil
 	h.frames, h.retired = nil, nil
+	h.injectedRefs = nil
 	h.state = hostStopped
 	h.mu.Unlock()
 

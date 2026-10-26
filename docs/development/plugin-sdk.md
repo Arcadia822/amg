@@ -213,10 +213,10 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 | 位置 | 记录文件 `<dataDir>/vault/vault.json`（0600，目录 0700）；主密钥 `<dataDir>/vault.key`（0600） |
 | 加密 | AES-256-GCM，每条记录独立 12 字节随机 nonce；每 App 数据密钥 `HKDF-SHA256(master, info="amg/vault/v1/app/"+appID)` |
 | 绑定 | AAD 含信封版本、App、名称与种类；密文搬到别的 App、别的名称或改种类都会认证失败 |
-| 版本信封 | `{version:1, kdf:"hkdf-sha256", aead:"aes-256-gcm", entries:[{app,name,kind,nonce,ciphertext,rev,updated_at}]}`；未知版本拒绝而不是猜测 |
-| 并发 | 写入/删除按记录 `rev` compare-and-set，`rev: 0` 表示“尚无值”；不匹配返回 conflict，不覆盖 |
-| 落盘 | 同目录 temp → 写 → 文件 fsync → rename → 父目录 fsync；不写 `.bak`、不自动回退旧备份 |
-| 失败形态 | 解析/版本/认证失败 = fail-closed：拒绝该文件全部读写，不重建空库、不回退明文；主密钥缺失但存在 vault 数据时明确报错且**绝不新造密钥** |
+| 版本信封 | `{version:1, kdf:"hkdf-sha256", aead:"aes-256-gcm", entries:[{app,name,kind,nonce,ciphertext,rev,updated_at,deleted?}]}`；未知版本拒绝而不是猜测 |
+| 并发 | 写入/删除按记录 `rev` compare-and-set，`rev: 0` 表示“尚无值”；不匹配返回 conflict，不覆盖。吊销留下**墓碑记录**（`deleted:true`，保留 rev、清空密文），重建从墓碑 rev 之上继续：持有旧 rev 的陈旧客户端既不能替换也不能吊销后来重建的值（无 ABA） |
+| 落盘 | 统一走 `internal/storage.CommitFile`（与 App state 引擎同一实现）：同目录 temp → 写 → 文件 fsync → rename → 父目录 fsync；不写 `.bak`、不自动回退旧备份。rename 前失败 = 普通错误；**已安装但持久性未确认 = 进入 `unknown` 状态**，旧内存视图不再被当作权威 |
+| 失败形态 | 状态机 `ready → sealed / unknown / closed`，三者都是 fail-closed 且进程内不可回退（恢复 = 重启并重载已安装文件）：打开时**认证全部密文**后才接受任何记录（错误但长度合法的 key 或任一条被篡改都整库拒绝，绝不先返回别的明文）；解析/版本/认证失败 = sealed，不重建空库、不回退明文；主密钥缺失但存在 vault 数据时明确报错且**绝不新造密钥**；`unknown` = 最后一次写入已落盘但持久性未确认；`closed` = Core 关闭能力并释放密钥。sealed/unknown/closed 时停止所有仍持有已解析值的插件进程 |
 | 权限 | 主密钥与记录文件 0600；更宽松时收紧为 0600，无法收紧即 fail-closed |
 | 注入 | 只在 spawn 时进入子进程环境：继承环境先剔除 `AMG_VAULT_*` 与清单已声明的变量名，再追加清单 `env`、设置默认值与已解密值。缺 `required` 值时该插件进程不启动并给出明确错误（含 `app/name (ENV)`） |
 | 值不下发 | 值不进 JSON-RPC 参数/结果、工具返回、事件信封、URL、日志或插件启动命令行；管理列表只返回元数据 |

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/storage"
 )
 
 // The vault is Core's dedicated credential store. It is deliberately not a
@@ -58,10 +59,54 @@ type vaultRecord struct {
 	App        string    `json:"app"`
 	Name       string    `json:"name"`
 	Kind       string    `json:"kind"`
-	Nonce      []byte    `json:"nonce"`
-	Ciphertext []byte    `json:"ciphertext"`
+	Nonce      []byte    `json:"nonce,omitempty"`
+	Ciphertext []byte    `json:"ciphertext,omitempty"`
 	Rev        uint64    `json:"rev"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	// Deleted marks a tombstone: the value is revoked but the record stays so its
+	// revision keeps advancing. A recreated value continues above the tombstone
+	// revision, so a stale compare-and-set holding an older revision can never
+	// operate on the later value (ABA). A tombstone is never served as a value.
+	Deleted bool `json:"deleted,omitempty"`
+}
+
+// vaultState is the vault's whole lifecycle state machine. Every operation checks
+// it before touching key material or records:
+//
+//	ready   — the key and every stored record authenticated at open; operations run
+//	sealed  — key or data cannot be trusted; the recorded cause is what every
+//	          operation returns
+//	unknown — the last commit is installed on disk but its durability is not
+//	          confirmed; the in-memory view is no longer the authority
+//	closed  — the owner closed the capability; terminal for this process
+//
+// ready -> sealed and ready -> unknown each happen at most once, and both are
+// terminal until a restart reloads the installed file. Any state -> closed is
+// terminal and releases the key. No transition ever returns to ready inside a
+// process: recovery is always a restart, never an in-place repair.
+type vaultState int
+
+const (
+	vaultReady vaultState = iota
+	vaultSealed
+	vaultUnknown
+	vaultClosed
+)
+
+// String renders the state for diagnostics. It never carries a value.
+func (s vaultState) String() string {
+	switch s {
+	case vaultReady:
+		return "ready"
+	case vaultSealed:
+		return "sealed"
+	case vaultUnknown:
+		return "unknown"
+	case vaultClosed:
+		return "closed"
+	default:
+		return "invalid"
+	}
 }
 
 // Vault is the encrypted credential and setting store for every App of one gateway.
@@ -72,10 +117,11 @@ type vaultRecord struct {
 // writer that somehow bypassed that lock loses an update to the atomic rename instead
 // of corrupting the file.
 //
-// A vault that cannot authenticate its file or its key is sealed: every read and
-// write then returns the sealed error. There is no plaintext fallback, no empty
-// rebuild and no .bak rescue path, because any of those would hide exactly the
-// failure an operator has to see.
+// A vault that cannot authenticate its key or its file is sealed, and a vault whose
+// last commit has an unconfirmed on-disk outcome enters the unknown state; in both
+// states every read and write returns the recorded cause. There is no plaintext
+// fallback, no empty rebuild and no .bak rescue path, because any of those would hide
+// exactly the failure an operator has to see.
 type Vault struct {
 	mu       sync.Mutex
 	dir      string
@@ -83,7 +129,22 @@ type Vault struct {
 	keyPath  string
 	key      []byte
 	file     vaultFile
-	sealed   error
+	state    vaultState
+	// cause is the recorded reason for a non-ready state; every operation returns
+	// it unchanged so the operator sees the failure that actually happened.
+	cause error
+	// sealHook, when set, runs exactly once after the vault leaves ready. It runs
+	// without mu held: the listener (the plugin registry) stops child processes,
+	// and a stop must never wait on the vault lock.
+	sealHook func()
+	// sealPending marks a transition out of ready whose hook has not run yet; an
+	// ordinary operation never consumes the hook on its own.
+	sealPending bool
+	// commitFn is the shared persistence implementation. Tests replace it to
+	// produce a commit whose on-disk outcome is unknown; production always uses
+	// storage.CommitFile, the one atomic commit both the vault and the App-state
+	// engine are written through.
+	commitFn func(dir, name string, data []byte, perm os.FileMode) (bool, error)
 }
 
 // OpenVault opens (and, on a fresh data directory, initialises) the vault below
@@ -108,15 +169,102 @@ func OpenVault(dataDir string) (*Vault, error) {
 	// the file commit follows: without this, a crash right after creating the vault could
 	// leave the key and the records in a directory the filesystem never recorded.
 	if err := syncDir(filepath.Dir(v.dir)); err != nil {
-		v.sealed = sealedf("sync data dir after creating the vault dir: %v", err)
+		v.sealLocked(vaultSealed, sealedf("sync data dir after creating the vault dir: %v", err))
 		return v, nil
 	}
 	if err := restrictPath(v.dir, vaultDirPerm); err != nil {
-		v.sealed = err
+		v.sealLocked(vaultSealed, err)
 		return v, nil
 	}
-	v.sealed = v.load()
+	if err := v.load(); err != nil {
+		v.sealLocked(vaultSealed, err)
+	}
 	return v, nil
+}
+
+// checkLocked reports the recorded cause unless the vault is ready. Caller holds mu.
+func (v *Vault) checkLocked() error {
+	if v.state == vaultReady {
+		return nil
+	}
+	return v.cause
+}
+
+// sealLocked records a trust failure. It fires only on the single transition out of
+// ready: a later failure never replaces the cause of the first, so the operator sees
+// the original one. It only marks the transition pending; finish (or Close) consumes
+// the pending hook while releasing the lock, so a listener never runs under the vault
+// lock and is never invoked by an ordinary operation. Caller holds mu.
+func (v *Vault) sealLocked(state vaultState, cause error) {
+	if v.state != vaultReady {
+		return
+	}
+	v.state = state
+	v.cause = cause
+	v.sealPending = true
+	clear(v.key)
+	v.key = nil
+}
+
+// finish releases the vault lock and runs the pending seal hook outside it. It is a
+// no-op for a call that did not leave the ready state, so an ordinary read or write
+// never stops a plugin process. Call it with mu held.
+func (v *Vault) finish() {
+	if !v.sealPending {
+		v.mu.Unlock()
+		return
+	}
+	v.sealPending = false
+	hook := v.sealHook
+	v.sealHook = nil
+	v.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+// OnSeal registers the listener that runs once when the vault leaves the ready
+// state. The plugin registry uses it to stop every process whose environment was
+// resolved from a store that can no longer be trusted. Registering on a vault that
+// is already non-ready runs the hook immediately: the listener must learn about a
+// sealed store before anything spawns from it.
+func (v *Vault) OnSeal(hook func()) {
+	v.mu.Lock()
+	if v.state == vaultReady {
+		v.sealHook = hook
+		v.mu.Unlock()
+		return
+	}
+	v.sealPending = false
+	v.sealHook = nil
+	v.mu.Unlock()
+	hook()
+}
+
+// Close seals the capability for the rest of the process and releases the key
+// material. It is idempotent and terminal: Core closes the vault at shutdown, and a
+// deferred Close on a failed startup path may call it again without changing the
+// recorded cause.
+func (v *Vault) Close() error {
+	v.mu.Lock()
+	if v.state == vaultClosed {
+		v.mu.Unlock()
+		return nil
+	}
+	if v.state == vaultReady {
+		v.cause = fmt.Errorf("%w: closed by its owner at shutdown", model.ErrVaultClosed)
+	}
+	v.state = vaultClosed
+	v.sealPending = true
+	clear(v.key)
+	v.key = nil
+	hook := v.sealHook
+	v.sealHook = nil
+	v.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return nil
 }
 
 // Vault returns the credential store this Service owns. It is a Core capability, not
@@ -134,12 +282,13 @@ func (s *Service) Credential(ctx context.Context, appID, name string) (string, e
 	return s.vault.Value(ctx, appID, name)
 }
 
-// Status reports why the vault is sealed, or nil while it is usable. The message is
-// safe to show: it names files and revisions, never a value.
+// Status reports why the vault is not ready (sealed, unknown or closed), or nil
+// while it is usable. The message is safe to show: it names files and revisions,
+// never a value.
 func (v *Vault) Status() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.sealed
+	return v.checkLocked()
 }
 
 // load reads the master key and the stored records. The order matters: whether the
@@ -174,6 +323,20 @@ func (v *Vault) load() error {
 	}
 	if err := validateVaultFile(&file); err != nil {
 		return err
+	}
+	// Every stored ciphertext is authenticated here, before any of it is accepted
+	// into memory. Deferring this to the first Value would let list and put serve a
+	// file that is only half trusted: one record could be replaced or deleted before
+	// its corruption was ever noticed, and a different record would be handed out in
+	// plaintext while a bad one waited to be read. A wrong-but-well-formed key, or a
+	// single tampered record, refuses the whole file once, before anything is served.
+	for _, rec := range file.Entries {
+		if rec.Deleted {
+			continue
+		}
+		if _, err := v.openRecord(rec); err != nil {
+			return sealedCorruptf("vault entry %s/%s failed authentication at open (wrong key, moved record or tampered data)", rec.App, rec.Name)
+		}
 	}
 	v.file = file
 	return nil
@@ -257,7 +420,17 @@ func validateVaultFile(file *vaultFile) error {
 		if rec.Kind != model.VaultKindCredential && rec.Kind != model.VaultKindSetting {
 			return sealedCorruptf("vault entry %s/%s has unknown kind %q", rec.App, rec.Name, rec.Kind)
 		}
-		if len(rec.Nonce) != vaultNonceLen || len(rec.Ciphertext) == 0 || rec.Rev == 0 {
+		switch {
+		case rec.Deleted:
+			// A tombstone is a revoked value: it keeps the revision but holds no
+			// ciphertext, and a record that carries both is inconsistent.
+			if len(rec.Nonce) != 0 || len(rec.Ciphertext) != 0 {
+				return sealedCorruptf("vault entry %s/%s is a tombstone but carries ciphertext", rec.App, rec.Name)
+			}
+			if rec.Rev == 0 {
+				return sealedCorruptf("vault entry %s/%s is a tombstone without a revision", rec.App, rec.Name)
+			}
+		case len(rec.Nonce) != vaultNonceLen || len(rec.Ciphertext) == 0 || rec.Rev == 0:
 			return sealedCorruptf("vault entry %s/%s is incomplete", rec.App, rec.Name)
 		}
 		key := rec.App + "\x00" + rec.Name
@@ -275,13 +448,13 @@ func (v *Vault) Entries(_ context.Context, appID string) ([]model.VaultEntry, er
 		return nil, fmt.Errorf("%w: app is required", ErrInvalid)
 	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.sealed != nil {
-		return nil, v.sealed
+	defer v.finish()
+	if err := v.checkLocked(); err != nil {
+		return nil, err
 	}
 	out := make([]model.VaultEntry, 0, len(v.file.Entries))
 	for _, rec := range v.file.Entries {
-		if rec.App != appID {
+		if rec.App != appID || rec.Deleted {
 			continue
 		}
 		out = append(out, model.VaultEntry{App: rec.App, Name: rec.Name, Kind: rec.Kind, Rev: rec.Rev, UpdatedAt: rec.UpdatedAt})
@@ -305,14 +478,21 @@ func (v *Vault) Put(_ context.Context, appID, name, kind, value string, expected
 	}
 
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.sealed != nil {
-		return model.VaultEntry{}, v.sealed
+	defer v.finish()
+	if err := v.checkLocked(); err != nil {
+		return model.VaultEntry{}, err
 	}
 
 	idx, actual := v.find(appID, name)
 	if actual != expectedRev {
 		return model.VaultEntry{}, &model.VaultConflictError{App: appID, Name: name, Expected: expectedRev, Actual: actual}
+	}
+	// A live record keeps its stored kind: re-declaring the same name as another
+	// kind (a credential becoming a setting, or the reverse) is refused explicitly
+	// instead of silently re-encrypting the value under the other identity. After a
+	// revoke the tombstone is free to be recreated under the declared kind.
+	if idx >= 0 && !v.file.Entries[idx].Deleted && v.file.Entries[idx].Kind != kind {
+		return model.VaultEntry{}, fmt.Errorf("%w: %s/%s is stored as %s but declared as %s; revoke the stored record before storing it under another kind", ErrInvalid, appID, name, v.file.Entries[idx].Kind, kind)
 	}
 
 	updatedAt := time.Now().UTC()
@@ -352,27 +532,38 @@ func (v *Vault) Remove(_ context.Context, appID, name string, expectedRev uint64
 	}
 
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.sealed != nil {
-		return model.VaultEntry{}, v.sealed
+	defer v.finish()
+	if err := v.checkLocked(); err != nil {
+		return model.VaultEntry{}, err
 	}
 
 	idx, actual := v.find(appID, name)
 	if idx < 0 {
 		return model.VaultEntry{}, fmt.Errorf("%w: %s/%s has no stored value", model.ErrVaultUnknown, appID, name)
 	}
+	// A stale caller learns the record moved before it learns the value is gone: the
+	// tombstone's revision is the compare-and-set boundary, exactly like a live one.
 	if actual != expectedRev {
 		return model.VaultEntry{}, &model.VaultConflictError{App: appID, Name: name, Expected: expectedRev, Actual: actual}
 	}
+	if v.file.Entries[idx].Deleted {
+		return model.VaultEntry{}, fmt.Errorf("%w: %s/%s has no stored value", model.ErrVaultUnknown, appID, name)
+	}
 
 	kind := v.file.Entries[idx].Kind
+	updatedAt := time.Now().UTC()
+	// The record stays as a tombstone under the next revision. Dropping it would
+	// restart a recreated value at revision 1, and a stale client holding the old
+	// revision would then operate on the new value (ABA). The tombstone keeps the
+	// revision monotonic and is never served as a value.
+	tombstone := vaultRecord{App: appID, Name: name, Kind: kind, Rev: actual + 1, UpdatedAt: updatedAt, Deleted: true}
 	next := v.snapshot()
-	next = append(next[:idx], next[idx+1:]...)
+	next[idx] = tombstone
 	if err := v.commit(next); err != nil {
 		return model.VaultEntry{}, err
 	}
 	v.file.Entries = next
-	return model.VaultEntry{App: appID, Name: name, Kind: kind, Rev: actual + 1, UpdatedAt: time.Now().UTC()}, nil
+	return model.VaultEntry{App: appID, Name: name, Kind: kind, Rev: tombstone.Rev, UpdatedAt: updatedAt}, nil
 }
 
 // Value returns one stored value. The management reveal and an App's own credential
@@ -385,15 +576,21 @@ func (v *Vault) Value(_ context.Context, appID, name string) (string, error) {
 	}
 
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.sealed != nil {
-		return "", v.sealed
+	defer v.finish()
+	if err := v.checkLocked(); err != nil {
+		return "", err
 	}
 	idx, _ := v.find(appID, name)
-	if idx < 0 {
+	if idx < 0 || v.file.Entries[idx].Deleted {
 		return "", fmt.Errorf("%w: %s/%s has no stored value", model.ErrVaultUnknown, appID, name)
 	}
-	return v.decryptLocked(v.file.Entries[idx])
+	value, err := v.openRecord(v.file.Entries[idx])
+	if err != nil {
+		cause := sealedCorruptf("vault entry %s/%s failed authentication (wrong key, moved record or tampered data)", appID, name)
+		v.sealLocked(vaultSealed, cause)
+		return "", cause
+	}
+	return value, nil
 }
 
 // ResolveSpawnValues decrypts exactly the declared names a plugin process asked for.
@@ -414,19 +611,21 @@ func (v *Vault) ResolveSpawnValues(_ context.Context, refs []model.VaultRef) (ma
 	}
 
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.sealed != nil {
-		return nil, nil, v.sealed
+	defer v.finish()
+	if err := v.checkLocked(); err != nil {
+		return nil, nil, err
 	}
 	for _, ref := range refs {
 		idx, _ := v.find(ref.App, ref.Name)
-		if idx < 0 {
+		if idx < 0 || v.file.Entries[idx].Deleted {
 			absent = append(absent, ref)
 			continue
 		}
-		value, err := v.decryptLocked(v.file.Entries[idx])
+		value, err := v.openRecord(v.file.Entries[idx])
 		if err != nil {
-			return nil, nil, err
+			cause := sealedCorruptf("vault entry %s/%s failed authentication (wrong key, moved record or tampered data)", ref.App, ref.Name)
+			v.sealLocked(vaultSealed, cause)
+			return nil, nil, cause
 		}
 		values[ref.Env] = value
 	}
@@ -434,7 +633,9 @@ func (v *Vault) ResolveSpawnValues(_ context.Context, refs []model.VaultRef) (ma
 }
 
 // find returns the index and revision of one record. RevisionAbsent (0) means the
-// record does not exist.
+// record does not exist. A tombstone is found too, so its revision keeps gating a
+// compare-and-set; callers that serve values check Deleted themselves.
+
 func (v *Vault) find(appID, name string) (int, uint64) {
 	for i := range v.file.Entries {
 		if v.file.Entries[i].App == appID && v.file.Entries[i].Name == name {
@@ -443,16 +644,16 @@ func (v *Vault) find(appID, name string) (int, uint64) {
 	}
 	return -1, model.VaultRevisionAbsent
 }
-
 func (v *Vault) snapshot() []vaultRecord {
 	out := make([]vaultRecord, len(v.file.Entries))
 	copy(out, v.file.Entries)
 	return out
 }
 
-// commit writes one complete envelope through the shared atomic commit sequence. The
-// in-memory state is only replaced after the file is in place, so a failed write
-// leaves the vault describing exactly what is on disk.
+// commit writes one complete envelope through the shared atomic commit sequence
+// (internal/storage.CommitFile — the same implementation the App-state engine writes
+// through). The in-memory state is only replaced after the file is in place, so a
+// failed write leaves the vault describing exactly what is on disk.
 func (v *Vault) commit(entries []vaultRecord) error {
 	file := vaultFile{
 		Version: v.file.Version,
@@ -467,65 +668,31 @@ func (v *Vault) commit(entries []vaultRecord) error {
 	if err != nil {
 		return fmt.Errorf("encode vault: %w", err)
 	}
-	installed, err := commitFile(v.dir, vaultDataName, raw, vaultFilePerm)
-	if err != nil {
-		if !installed {
-			return fmt.Errorf("commit vault: %w", err)
-		}
-		// The new content is visible but its durability was not confirmed. The vault
-		// keeps the previous in-memory view and reports the unknown outcome; it never
-		// immediately rewrites over a commit whose fate it does not know.
-		return fmt.Errorf("commit vault: new content installed but durability unconfirmed: %w", err)
+	commitFn := v.commitFn
+	if commitFn == nil {
+		commitFn = storage.CommitFile
 	}
-	return nil
+	installed, err := commitFn(v.dir, vaultDataName, raw, vaultFilePerm)
+	if err == nil {
+		return nil
+	}
+	if !installed {
+		// The old file is untouched and the in-memory view still describes it: an
+		// ordinary failure the caller may retry, never a seal.
+		return fmt.Errorf("commit vault: %w", err)
+	}
+	// The new file is visible on disk but its durability was not confirmed. The
+	// in-memory view is no longer the authority, so the vault enters the unknown
+	// state: no read and no write may serve or overwrite a snapshot whose fate is
+	// unknown, and the seal listener stops any process still holding the previous
+	// values. Recovery is a restart, which reloads the installed file.
+	cause := fmt.Errorf("%w: new vault content is installed on disk but its durability could not be confirmed (%v); restart the gateway to reload the installed file", model.ErrVaultOutcomeUnknown, err)
+	v.sealLocked(vaultUnknown, cause)
+	return cause
 }
 
-// commitFile installs one file in dir through temp -> write -> fsync -> rename ->
-// parent-dir fsync. It has the same signature and stage order as the App-state
-// engine's shared helper (internal/storage CommitFile, FAC-56): when that package
-// lands, this function body becomes a call to it and every vault writer inherits the
-// single persistence implementation. No .bak is written and no stage is retried; a
-// failure reports whether the new content became visible so a caller can treat it as
-// unknown instead of overwriting blindly.
-func commitFile(dir, name string, data []byte, perm os.FileMode) (bool, error) {
-	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
-		return false, fmt.Errorf("invalid file name %q", name)
-	}
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
-	if err != nil {
-		return false, err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
-		return false, err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return false, err
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return false, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return false, err
-	}
-	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
-		_ = os.Remove(tmpName)
-		return false, err
-	}
-	if err := syncDir(dir); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
+// syncDir flushes a directory entry through the directory's own descriptor, so the
+// mkdir that created the vault directory is durable once this returns.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -596,10 +763,11 @@ func (v *Vault) encrypt(appID, name, kind, value string) ([]byte, []byte, error)
 	return gcm.Seal(nil, nonce, []byte(value), vaultAAD(appID, name, kind)), nonce, nil
 }
 
-// decryptLocked authenticates and decrypts one record. Any failure seals the whole
-// vault: a store with one record that does not authenticate is not a store whose
-// other records may still be served.
-func (v *Vault) decryptLocked(rec vaultRecord) (string, error) {
+// openRecord authenticates and decrypts one record. It never touches the vault
+// state: the caller decides whether a failure is a seal (an operation over a live
+// vault) or an open-time refusal (load authenticates the whole file before it
+// accepts any of it).
+func (v *Vault) openRecord(rec vaultRecord) (string, error) {
 	key, err := v.deriveKey(rec.App)
 	if err != nil {
 		return "", err
@@ -614,9 +782,7 @@ func (v *Vault) decryptLocked(rec vaultRecord) (string, error) {
 	}
 	plain, err := gcm.Open(nil, rec.Nonce, rec.Ciphertext, vaultAAD(rec.App, rec.Name, rec.Kind))
 	if err != nil {
-		sealed := sealedCorruptf("vault entry %s/%s failed authentication (wrong key, moved record or tampered data)", rec.App, rec.Name)
-		v.sealed = sealed
-		return "", sealed
+		return "", fmt.Errorf("vault entry %s/%s failed authentication: %w", rec.App, rec.Name, err)
 	}
 	return string(plain), nil
 }

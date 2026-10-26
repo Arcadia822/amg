@@ -163,6 +163,18 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 		vault = opened
 	}
+	// Ownership transfers here the same way it does for the document engine: a
+	// failed New closes the vault too, exactly once on every failure path, so a
+	// capability is never left usable by a Service that was never published.
+	vaultOwned := false
+	defer func() {
+		if vaultOwned {
+			return
+		}
+		if closer, ok := vault.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}()
 
 	retention := opts.Retention
 	if retention <= 0 {
@@ -297,6 +309,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
+	vaultOwned = true
 	engineOwned = true
 
 	go svc.cleanupLoop()
@@ -362,6 +375,11 @@ func (s *Service) Close() error {
 		s.ns.WaitForShutdown()
 	}
 	var errs []error
+	if closer, ok := s.vault.(interface{ Close() error }); ok {
+		// Core owns the vault capability: closing the service seals it, so a handle
+		// that outlives the service can no longer read a secret or write one.
+		errs = append(errs, closer.Close())
+	}
 	if s.engine != nil {
 		errs = append(errs, s.engine.Close())
 	}

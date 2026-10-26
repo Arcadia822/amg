@@ -39,6 +39,14 @@ var (
 	// Every read and write refuses afterwards, because a partially trusted store is
 	// worse than a closed one.
 	ErrVaultCorrupt = errors.New("vault data unusable")
+	// ErrVaultOutcomeUnknown reports a write whose new file is installed on disk
+	// but whose durability could not be confirmed. The in-memory view is no longer
+	// the authority, so every read and write refuses until the vault is reloaded
+	// from the installed file.
+	ErrVaultOutcomeUnknown = errors.New("vault commit outcome unknown")
+	// ErrVaultClosed reports a capability its owner closed at shutdown. Closing is
+	// terminal for the process: no operation reopens it.
+	ErrVaultClosed = errors.New("vault closed")
 	// ErrVaultForbidden reports a reveal outside the management boundary.
 	ErrVaultForbidden = errors.New("vault action is management only")
 )
@@ -67,7 +75,9 @@ type VaultEntry struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
 	// Rev is the stored record revision. RevisionAbsent in a declaration view means
-	// no value is stored; a stored record always starts at 1.
+	// no value is stored; a stored record always starts at 1. A revoked record
+	// keeps its revision as a tombstone and a recreated value continues above it,
+	// so a stale compare-and-set can never operate on a later value.
 	Rev       uint64    `json:"rev"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
@@ -94,6 +104,11 @@ type VaultDeclaration struct {
 	Present   bool      `json:"present"`
 	Rev       uint64    `json:"rev"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	// KindConflict marks a stored record whose kind no longer matches the manifest
+	// declaration (a credential re-declared as a setting, or the reverse). The
+	// stored record keeps its stored kind; rewriting it under the other kind is
+	// refused until it is revoked.
+	KindConflict bool `json:"kind_conflict,omitempty"`
 }
 
 // VaultAccess is the Core-owned vault capability. It is deliberately not part of
@@ -107,6 +122,11 @@ type VaultDeclaration struct {
 // App. ResolveSpawnValues is the path a plugin process uses: it decrypts only the
 // names asked for and reports the ones with no stored value so the caller can apply
 // its own manifest defaults and required checks.
+//
+// Fail-closed is part of the contract, not a per-implementation detail: a store
+// whose key or data cannot be trusted serves nothing, and a store whose last write
+// has an unconfirmed on-disk outcome serves nothing either, so no caller ever acts
+// on a revision the store itself does not vouch for.
 type VaultAccess interface {
 	Entries(ctx context.Context, appID string) ([]VaultEntry, error)
 	Put(ctx context.Context, appID, name, kind, value string, expectedRev uint64) (VaultEntry, error)

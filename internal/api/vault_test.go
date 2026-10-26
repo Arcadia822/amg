@@ -357,8 +357,9 @@ func TestVaultCredentialDrivesRealPluginThenRevokeStopsIt(t *testing.T) {
 	}
 
 	// 7. Reveal is the one explicit human action that returns the value, and it does so only
-	// for a stored record.
-	if _, err := registry.PutVaultValue(ctx2mgmt(), "smokeapp", "api_token", smokeSecret, 0); err != nil {
+	// for a stored record. The revoke above left a tombstone at revision 2, so the
+	// re-created value continues at revision 3 instead of restarting at 1.
+	if _, err := registry.PutVaultValue(ctx2mgmt(), "smokeapp", "api_token", smokeSecret, 2); err != nil {
 		t.Fatalf("re-store value: %v", err)
 	}
 	rec = call(http.MethodGet, "/api/v1/apps/smokeapp/vault/api_token/reveal", nil)

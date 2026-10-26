@@ -520,3 +520,314 @@ func TestServiceCredentialReadsItsOwnScope(t *testing.T) {
 		t.Fatalf("cross-app credential read returned %v", err)
 	}
 }
+
+// TestVaultAuthenticatesEveryRecordAtOpen verifies the open contract: every stored
+// ciphertext is authenticated before any of it is accepted into memory, so a single
+// bad record refuses list, read and write — including records that would still
+// authenticate — instead of serving half the store until the bad one is reached.
+func TestVaultAuthenticatesEveryRecordAtOpen(t *testing.T) {
+	dataDir := t.TempDir()
+	v := openTestVault(t, dataDir)
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put slack: %v", err)
+	}
+	if _, err := v.Put(ctx, "feishu", "app_secret", model.VaultKindCredential, "{{OTHER_SECRET_9q}}", 0); err != nil {
+		t.Fatalf("put feishu: %v", err)
+	}
+
+	file := readVaultFile(t, dataDir)
+	// Tamper only the second record. A reader that authenticated lazily would still
+	// serve the first record's plaintext and would let an operator write over the
+	// corrupt one before ever noticing it.
+	file.Entries[1].Ciphertext[0] ^= 0xFF
+	writeVaultFile(t, dataDir, file)
+
+	reopened, err := OpenVault(dataDir)
+	if err != nil {
+		t.Fatalf("reopen vault: %v", err)
+	}
+	if status := reopened.Status(); !errors.Is(status, model.ErrVaultCorrupt) {
+		t.Fatalf("tampered vault status = %v, want corrupt at open", status)
+	}
+	if value, err := reopened.Value(ctx, "slack", "bot_token"); !errors.Is(err, model.ErrVaultCorrupt) || value != "" {
+		t.Fatalf("a good record was served next to a corrupt one: %q, %v", value, err)
+	}
+	if _, err := reopened.Entries(ctx, "slack"); !errors.Is(err, model.ErrVaultCorrupt) {
+		t.Fatalf("entries after open-time tamper returned %v", err)
+	}
+	if _, err := reopened.Put(ctx, "slack", "bot_token", model.VaultKindCredential, "replacement", 1); !errors.Is(err, model.ErrVaultCorrupt) {
+		t.Fatalf("write after open-time tamper returned %v", err)
+	}
+	if _, _, err := reopened.ResolveSpawnValues(ctx, []model.VaultRef{{App: "slack", Name: "bot_token", Env: "SLACK_TOKEN"}}); !errors.Is(err, model.ErrVaultCorrupt) {
+		t.Fatalf("spawn resolution after open-time tamper returned %v", err)
+	}
+}
+
+// TestVaultWrongKeyRefusedAtOpen verifies the other half of the open contract: a
+// wrong key of the right length seals the vault before it serves metadata, and a
+// replacement key is never minted over existing records.
+func TestVaultWrongKeyRefusedAtOpen(t *testing.T) {
+	dataDir := t.TempDir()
+	v := openTestVault(t, dataDir)
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "feishu", "app_secret", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	keyPath := filepath.Join(dataDir, vaultKeyName)
+	original, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read key: %v", err)
+	}
+	wrong := bytes.Repeat([]byte{0x5a}, vaultKeyLen)
+	if err := os.WriteFile(keyPath, wrong, 0o600); err != nil {
+		t.Fatalf("install wrong key: %v", err)
+	}
+
+	reopened, err := OpenVault(dataDir)
+	if err != nil {
+		t.Fatalf("reopen vault: %v", err)
+	}
+	if status := reopened.Status(); !errors.Is(status, model.ErrVaultCorrupt) {
+		t.Fatalf("wrong-key vault status = %v, want corrupt at open", status)
+	}
+	if _, err := reopened.Entries(ctx, "feishu"); !errors.Is(err, model.ErrVaultCorrupt) {
+		t.Fatalf("metadata served under a wrong key: %v", err)
+	}
+	if _, err := reopened.Put(ctx, "feishu", "app_secret", model.VaultKindCredential, "replacement", 1); !errors.Is(err, model.ErrVaultCorrupt) {
+		t.Fatalf("write under a wrong key returned %v", err)
+	}
+	after, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read key again: %v", err)
+	}
+	if !bytes.Equal(after, wrong) || bytes.Equal(after, original) {
+		t.Fatalf("the vault rewrote the master key instead of refusing it")
+	}
+}
+
+// TestVaultTombstoneKeepsRevisionsMonotonic verifies the revoke contract that makes a
+// stale compare-and-set harmless: revoking leaves a tombstone with the next revision,
+// a recreated value continues above it, and a client still holding the old revision
+// can neither replace nor revoke the new value. The tombstone is never listed or
+// served as a value.
+func TestVaultTombstoneKeepsRevisionsMonotonic(t *testing.T) {
+	dataDir := t.TempDir()
+	v := openTestVault(t, dataDir)
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	removed, err := v.Remove(ctx, "slack", "bot_token", 1)
+	if err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if removed.Rev != 2 {
+		t.Fatalf("revoke returned revision %d, want the tombstone revision 2", removed.Rev)
+	}
+
+	file := readVaultFile(t, dataDir)
+	if len(file.Entries) != 1 || !file.Entries[0].Deleted || file.Entries[0].Rev != 2 {
+		t.Fatalf("revoked record was dropped instead of kept as a tombstone: %+v", file.Entries)
+	}
+	if len(file.Entries[0].Ciphertext) != 0 || len(file.Entries[0].Nonce) != 0 {
+		t.Fatalf("the tombstone still carries ciphertext")
+	}
+
+	// A tombstone is not a value: nothing lists it, reveals it or injects it.
+	if entries, err := v.Entries(ctx, "slack"); err != nil || len(entries) != 0 {
+		t.Fatalf("entries after revoke = %+v, %v", entries, err)
+	}
+	if value, err := v.Value(ctx, "slack", "bot_token"); !errors.Is(err, model.ErrVaultUnknown) || value != "" {
+		t.Fatalf("tombstone served as a value: %q, %v", value, err)
+	}
+	if values, absent, err := v.ResolveSpawnValues(ctx, []model.VaultRef{{App: "slack", Name: "bot_token", Env: "SLACK_TOKEN"}}); err != nil || len(values) != 0 || len(absent) != 1 {
+		t.Fatalf("tombstone resolved for spawn: %+v, %+v, %v", values, absent, err)
+	}
+
+	// The client that saw revision 1 can no longer operate on anything.
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, "stale", 1); !errors.Is(err, model.ErrVaultConflict) {
+		t.Fatalf("stale replace after revoke returned %v", err)
+	}
+	if _, err := v.Remove(ctx, "slack", "bot_token", 1); !errors.Is(err, model.ErrVaultConflict) {
+		t.Fatalf("stale revoke after revoke returned %v", err)
+	}
+
+	// Recreating continues above the tombstone instead of restarting at 1.
+	recreated, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, "{{NEW_SECRET_2x}}", 2)
+	if err != nil {
+		t.Fatalf("recreate: %v", err)
+	}
+	if recreated.Rev != 3 {
+		t.Fatalf("recreated revision = %d, want 3", recreated.Rev)
+	}
+	if value, err := v.Value(ctx, "slack", "bot_token"); err != nil || value != "{{NEW_SECRET_2x}}" {
+		t.Fatalf("recreated value = %q, %v", value, err)
+	}
+	if _, err := v.Remove(ctx, "slack", "bot_token", 1); !errors.Is(err, model.ErrVaultConflict) {
+		t.Fatalf("stale revoke reached the recreated value: %v", err)
+	}
+}
+
+// TestVaultUnknownCommitOutcomePoisonsAllOperations verifies the unknown state: when
+// the new file is installed but its durability is unconfirmed, the in-memory view is
+// no longer the authority and every operation refuses with that cause; a failure
+// before the rename stays an ordinary error and never poisons the vault.
+func TestVaultUnknownCommitOutcomePoisonsAllOperations(t *testing.T) {
+	dataDir := t.TempDir()
+	v := openTestVault(t, dataDir)
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	sealed := 0
+	v.OnSeal(func() { sealed++ })
+	v.commitFn = func(string, string, []byte, os.FileMode) (bool, error) {
+		return true, errors.New("parent directory sync: injected failure")
+	}
+
+	if _, err := v.Put(ctx, "slack", "second", model.VaultKindCredential, "{{SECOND_8z}}", 0); !errors.Is(err, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("commit with unconfirmed durability returned %v", err)
+	}
+	if sealed != 1 {
+		t.Fatalf("seal listener fired %d times, want once", sealed)
+	}
+	if status := v.Status(); !errors.Is(status, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("status after unknown commit = %v", status)
+	}
+	// The record written before the poison is refused too: the old memory view is no
+	// longer allowed to serve anything while the disk may already hold the new file.
+	if value, err := v.Value(ctx, "slack", "bot_token"); !errors.Is(err, model.ErrVaultOutcomeUnknown) || value != "" {
+		t.Fatalf("read after unknown commit = %q, %v", value, err)
+	}
+	if _, err := v.Entries(ctx, "slack"); !errors.Is(err, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("entries after unknown commit = %v", err)
+	}
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, "overwrite", 1); !errors.Is(err, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("write after unknown commit = %v", err)
+	}
+	if _, _, err := v.ResolveSpawnValues(ctx, []model.VaultRef{{App: "slack", Name: "bot_token", Env: "SLACK_TOKEN"}}); !errors.Is(err, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("spawn resolution after unknown commit = %v", err)
+	}
+
+	// A failure that never renamed the file leaves the previous file and the memory
+	// view in agreement: an ordinary error, and no seal.
+	other := openTestVault(t, t.TempDir())
+	if _, err := other.Put(ctx, "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	other.commitFn = func(string, string, []byte, os.FileMode) (bool, error) {
+		return false, errors.New("write temp: injected failure")
+	}
+	if _, err := other.Put(ctx, "slack", "second", model.VaultKindCredential, "{{SECOND_8z}}", 0); err == nil || errors.Is(err, model.ErrVaultOutcomeUnknown) {
+		t.Fatalf("pre-rename failure returned %v, want an ordinary error", err)
+	}
+	if value, err := other.Value(ctx, "slack", "bot_token"); err != nil || value != vaultTestSecret {
+		t.Fatalf("pre-rename failure disturbed the live vault: %q, %v", value, err)
+	}
+}
+
+// TestVaultCloseIsTerminal verifies that closing the capability releases the key and
+// refuses every later operation, idempotently.
+func TestVaultCloseIsTerminal(t *testing.T) {
+	v := openTestVault(t, t.TempDir())
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if value, err := v.Value(ctx, "slack", "bot_token"); !errors.Is(err, model.ErrVaultClosed) || value != "" {
+		t.Fatalf("read after close = %q, %v", value, err)
+	}
+	if _, err := v.Entries(ctx, "slack"); !errors.Is(err, model.ErrVaultClosed) {
+		t.Fatalf("entries after close = %v", err)
+	}
+	if _, err := v.Put(ctx, "slack", "bot_token", model.VaultKindCredential, "x", 1); !errors.Is(err, model.ErrVaultClosed) {
+		t.Fatalf("write after close = %v", err)
+	}
+	if status := v.Status(); !errors.Is(status, model.ErrVaultClosed) {
+		t.Fatalf("status after close = %v", status)
+	}
+	v.mu.Lock()
+	keyLen, state := len(v.key), v.state
+	v.mu.Unlock()
+	if keyLen != 0 || state != vaultClosed {
+		t.Fatalf("close left state %v with %d key bytes", state, keyLen)
+	}
+}
+
+// TestVaultKindChangeIsRefusedExplicitly verifies that a stored record keeps its kind:
+// the same name declared as another kind is refused instead of silently re-encrypted
+// under another identity, and a revoke frees the name for the new declaration.
+func TestVaultKindChangeIsRefusedExplicitly(t *testing.T) {
+	v := openTestVault(t, t.TempDir())
+	ctx := context.Background()
+	if _, err := v.Put(ctx, "slack", "endpoint", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put credential: %v", err)
+	}
+	if _, err := v.Put(ctx, "slack", "endpoint", model.VaultKindSetting, "https://example.test", 1); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "credential") || !strings.Contains(err.Error(), "setting") {
+		t.Fatalf("kind change returned %v", err)
+	}
+	if _, err := v.Remove(ctx, "slack", "endpoint", 1); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	entry, err := v.Put(ctx, "slack", "endpoint", model.VaultKindSetting, "https://example.test", 2)
+	if err != nil {
+		t.Fatalf("recreate as setting: %v", err)
+	}
+	if entry.Kind != model.VaultKindSetting || entry.Rev != 3 {
+		t.Fatalf("recreated entry = %+v", entry)
+	}
+}
+
+// TestServiceCloseSealsVaultCapability verifies that Core owns the capability it was
+// given: closing the service seals it, so a handle that outlives the service refuses
+// reads and writes instead of staying usable.
+func TestServiceCloseSealsVaultCapability(t *testing.T) {
+	dataDir := t.TempDir()
+	vault, err := OpenVault(dataDir)
+	if err != nil {
+		t.Fatalf("open vault: %v", err)
+	}
+	svc, err := New(context.Background(), Options{DataDir: dataDir, Vault: vault})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	if _, err := svc.Vault().Put(context.Background(), "slack", "bot_token", model.VaultKindCredential, vaultTestSecret, 0); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("close service: %v", err)
+	}
+	if _, err := vault.Value(context.Background(), "slack", "bot_token"); !errors.Is(err, model.ErrVaultClosed) {
+		t.Fatalf("vault stayed usable after Service.Close: %v", err)
+	}
+}
+
+// TestFailedNewClosesTheVaultItWasGiven verifies the failed-startup ownership rule: a
+// Service that never publishes closes the capability it was handed, so a failed start
+// never leaves a usable store behind.
+func TestFailedNewClosesTheVaultItWasGiven(t *testing.T) {
+	dataDir := t.TempDir()
+	// A regular file where the App-state engine directory belongs makes New fail after
+	// the vault was resolved.
+	if err := os.WriteFile(filepath.Join(dataDir, "appstate"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("seed blocker: %v", err)
+	}
+	vault, err := OpenVault(dataDir)
+	if err != nil {
+		t.Fatalf("open vault: %v", err)
+	}
+	if _, err := New(context.Background(), Options{DataDir: dataDir, Vault: vault}); err == nil {
+		t.Fatalf("New accepted a data directory whose App-state engine cannot open")
+	}
+	if status := vault.Status(); !errors.Is(status, model.ErrVaultClosed) {
+		t.Fatalf("failed New left the vault %v, want closed", status)
+	}
+}

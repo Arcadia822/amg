@@ -146,9 +146,13 @@ const S = {
   mgmtRevealed: {},
   mgmtBusy: false,
   mgmtError: null,
+  // 接收资源凭据缓存（仅本页内存）：受保护应用的读取用它换取一次接收 token。
+  // 不写 localStorage/sessionStorage、不进 DOM 属性、也不随页面加载恢复。
+  receiverCreds: {},
   // 凭据与设置（App vault）：只保存从管理面读到的元数据，以及人显式揭示后短暂留在本页内存的值。
   // 值不写 localStorage/sessionStorage、不进 DOM 属性、不进 URL，也不随页面加载恢复。
-  vault: { app: '', items: [], error: null, busy: false, revealed: {} },
+  // gen 是揭示请求的代次：响应回来时只有代次与 App 都匹配才写入，切页/切 App 一律丢弃。
+  vault: { app: '', items: [], error: null, busy: false, revealed: {}, gen: 0 },
   // 当前事件列表/通知里每个事件来自哪个接收资源（仅页面内存）：事件详情据此选择该资源的凭据。
   eventResource: {},
   // 新创建的收件箱结果展示（仅在内存中保留一次性 token）
@@ -506,7 +510,8 @@ async function managementPost(path, body = {}) {
 async function fetchVault(appId) {
   const id = appId || '';
   if (S.vault.app !== id) {
-    S.vault = { app: id, items: [], error: null, busy: false, revealed: {} };
+    // 换 App 时连代次一起重置：在途的 reveal 响应回来时代次/App 都对不上，会被丢弃。
+    S.vault = { app: id, items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
   }
   if (!id) return;
   try {
@@ -517,6 +522,12 @@ async function fetchVault(appId) {
     S.vault.items = [];
     S.vault.error = err.message;
   }
+}
+
+// 离开当前页面前的凭据清理：已揭示的值不跨页保留，在途 reveal 随之过期。
+function leaveVaultPage(nextPage) {
+  if (nextPage === S.page) return;
+  S.vault = { app: '', items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
 }
 
 function vaultItemsFor(appId) {
@@ -2192,13 +2203,29 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (d.vaultReveal) {
+    // 揭示按“点击时的 App + 本次请求代次”绑定：响应回来时如果已经切到别的 App、
+    // 别的页面，或被更新的揭示请求取代，整个响应丢弃。A 的值绝不写进 B 的同名条目，
+    // 也不能把 B 自己的 busy 误清掉。
     const appId = S.page;
+    const name = d.vaultReveal;
+    const myGen = (S.vault.gen || 0) + 1;
+    S.vault.gen = myGen;
     S.vault.busy = true;
+    render();
+    let res = null;
+    let failure = null;
     try {
-      const res = await managementGet(`/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultReveal)}/reveal`);
-      S.vault.revealed = { ...(S.vault.revealed || {}), [d.vaultReveal]: (res && res.value) || '' };
+      res = await managementGet(`/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(name)}/reveal`);
     } catch (err) {
-      alert(`查看失败: ${err.message}`);
+      failure = err;
+    }
+    if (S.vault.app !== appId || (S.vault.gen || 0) !== myGen || S.page !== appId) {
+      return;
+    }
+    if (failure) {
+      alert(`查看失败: ${failure.message}`);
+    } else {
+      S.vault.revealed = { ...(S.vault.revealed || {}), [name]: (res && res.value) || '' };
     }
     S.vault.busy = false;
     render();
@@ -2242,6 +2269,9 @@ document.addEventListener('click', async (e) => {
   }
 
   if (d.sourcePage) {
+    // 离开当前应用页时丢弃已揭示的值：它们只对本页内存有意义，换页即失效；
+    // 同时推进代次，让尚未回来的 reveal 响应全部过期。
+    leaveVaultPage(d.sourcePage);
     S.page = d.sourcePage;
     if (d.sourcePage === 'runtimes') {
       await fetchRuntimes();
@@ -2253,6 +2283,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (d.goSource) {
+    leaveVaultPage(d.goSource);
     S.view = 'sources';
     S.page = d.goSource;
     render();

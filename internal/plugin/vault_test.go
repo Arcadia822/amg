@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 )
 
@@ -470,8 +471,14 @@ func TestVaultChangeStopsOnlyTheDeclaringProcess(t *testing.T) {
 		reg.mu.RLock()
 		defer reg.mu.RUnlock()
 		for _, id := range []string{"probe_feishu", "probe_buildkite"} {
-			if h := reg.hosts[id]; h != nil && h.declaresApp(appID) {
-				return h
+			h := reg.hosts[id]
+			if h == nil {
+				continue
+			}
+			for _, ref := range h.manifest.vaultRefs() {
+				if ref.App == appID {
+					return h
+				}
 			}
 		}
 		t.Fatalf("no host for %s", appID)
@@ -508,5 +515,258 @@ func TestVaultChangeStopsOnlyTheDeclaringProcess(t *testing.T) {
 	feishuHost.mu.Unlock()
 	if stale {
 		t.Fatalf("the re-spawned host is still marked stale")
+	}
+}
+
+// vaultDynamicFixtureSource is a real stdio plugin whose handshake can report a
+// dynamic App list. A non-empty answer replaces the manifest list, which is exactly
+// the shape the revoke path must survive: the child was started from the manifest's
+// declared refs, so a catalog that no longer names the App must not hide the values
+// it is holding.
+const vaultDynamicFixtureSource = `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+type req struct {
+	JSONRPC string
+	ID      int64
+	Method  string
+}
+
+func main() {
+	if pidFile := os.Getenv("VAULT_FIXTURE_PID_FILE"); pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o644)
+	}
+	out := bufio.NewWriter(os.Stdout)
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	for in.Scan() {
+		var r req
+		if err := json.Unmarshal(in.Bytes(), &r); err != nil {
+			continue
+		}
+		var result any
+		switch r.Method {
+		case "initialize":
+			result = map[string]any{"protocol_version": 1, "plugin_id": "vault_dynamic"}
+		case "apps":
+			apps := []any{}
+			if path := os.Getenv("VAULT_FIXTURE_DYNAMIC_APP_FILE"); path != "" {
+				if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
+					id := string(raw)
+					apps = []any{map[string]any{"id": id, "name": id, "schema": map[string]any{"type": "object"}}}
+				}
+			}
+			result = apps
+		default:
+			result = map[string]any{}
+		}
+		line, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": r.ID, "result": result})
+		out.Write(line)
+		out.WriteByte('\n')
+		out.Flush()
+	}
+}
+`
+
+// writeVaultDynamicFixture materialises the fixture in a temp module. The manifest
+// declares App feishu with a required credential, so the child only starts when a
+// value is stored and its environment then holds that value.
+func writeVaultDynamicFixture(t *testing.T, pidFile, dynamicFile string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module vaultfixture\n\ngo 1.27.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(vaultDynamicFixtureSource), 0o644); err != nil {
+		t.Fatalf("write fixture main.go: %v", err)
+	}
+	manifest := map[string]any{
+		"id":               "vault_dynamic",
+		"name":             "vault_dynamic",
+		"version":          "1.0.0",
+		"protocol_version": 1,
+		"command":          "go",
+		"args":             []any{"run", "."},
+		"env": map[string]any{
+			"VAULT_FIXTURE_PID_FILE":         pidFile,
+			"VAULT_FIXTURE_DYNAMIC_APP_FILE": dynamicFile,
+		},
+		"apps": []any{map[string]any{
+			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
+			"credentials": []any{map[string]any{"name": "token", "env": "FEISHU_TOKEN", "required": true}},
+		}},
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal fixture manifest: %v", err)
+	}
+	path := filepath.Join(dir, "plugin.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write fixture manifest: %v", err)
+	}
+	return path
+}
+
+// awaitPID waits until the pid file holds a value other than previous and returns it.
+func awaitPID(t *testing.T, pidFile, previous string) string {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil && len(raw) > 0 && string(raw) != previous {
+			return string(raw)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no new process appeared in %s (previous %q)", pidFile, previous)
+	return ""
+}
+
+// TestVaultRevokeStopsProcessWhoseDynamicAppListDroppedApp is the revoke-boundary
+// regression: the child is spawned from the manifest's declared refs, then its
+// handshake replaces the catalog with a dynamic App list that does not name the App
+// it holds. Revoking that App must still stop the process, because the stop decision
+// is judged against what the generation actually injected, not against the catalog.
+// The next spawn refuses loudly once the required value is gone.
+func TestVaultRevokeStopsProcessWhoseDynamicAppListDroppedApp(t *testing.T) {
+	ctx := context.Background()
+	mgmt := model.WithAccessContext(ctx, model.AccessContext{Management: true})
+	vault := newFakeVault()
+	if _, err := vault.Put(mgmt, "feishu", "token", model.VaultKindCredential, testVaultSecret, 0); err != nil {
+		t.Fatalf("seed value: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	dynamicFile := filepath.Join(t.TempDir(), "dynamic")
+	manifestPath := writeVaultDynamicFixture(t, pidFile, dynamicFile)
+
+	reg, err := New(ctx, Options{DataDir: t.TempDir(), Vault: vault})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	if err := reg.Install(ctx, manifestPath); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	first := awaitPID(t, pidFile, "")
+
+	reg.mu.RLock()
+	host := reg.hosts["vault_dynamic"]
+	reg.mu.RUnlock()
+	if host == nil {
+		t.Fatalf("installed host missing")
+	}
+	if !host.vaultStopTarget("feishu") {
+		t.Fatalf("the first generation is not recognized as holding feishu")
+	}
+
+	// The next handshake reports a dynamic App list that does not name feishu.
+	if err := os.WriteFile(dynamicFile, []byte("dynamic_only"), 0o644); err != nil {
+		t.Fatalf("write dynamic app file: %v", err)
+	}
+	if err := host.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	// Start is the explicit path here: ensureFresh would no-op because this host is not
+	// marked stale, and the step needs a second generation with a replaced catalog.
+	if err := host.Start(ctx); err != nil {
+		t.Fatalf("re-spawn: %v", err)
+	}
+	second := awaitPID(t, pidFile, first)
+
+	// Precondition of the defect: the cached catalog no longer names the App, while
+	// the running process still holds its value.
+	host.mu.Lock()
+	namesFeishu := false
+	for _, app := range host.cachedApps {
+		if app.ID == "feishu" {
+			namesFeishu = true
+		}
+	}
+	injected := len(host.injectedRefs)
+	host.mu.Unlock()
+	if namesFeishu {
+		t.Fatalf("the dynamic handshake did not replace the app list; the test premise is not established")
+	}
+	if injected == 0 {
+		t.Fatalf("the process generation records no injected refs")
+	}
+
+	if _, err := reg.RemoveVaultValue(mgmt, "feishu", "token", 1); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	host.mu.Lock()
+	state, refs := host.state, len(host.injectedRefs)
+	host.mu.Unlock()
+	if state != hostStopped || refs != 0 {
+		t.Fatalf("process holding the revoked value was not stopped: state %v, %d injected refs", state, refs)
+	}
+
+	// The next call cannot re-spawn: the required credential is gone, and no new
+	// process appears holding the old value.
+	err = host.ensureFresh(ctx)
+	if err == nil || !strings.Contains(err.Error(), "feishu/token") || !strings.Contains(err.Error(), "FEISHU_TOKEN") {
+		t.Fatalf("spawn after revoke returned %v", err)
+	}
+	if raw, readErr := os.ReadFile(pidFile); readErr != nil || string(raw) != second {
+		t.Fatalf("a replacement process started without the revoked credential")
+	}
+}
+
+// TestVaultCloseStopsProcessHoldingValues verifies the seal listener with the real
+// vault: once the capability leaves the ready state, every child whose environment
+// was resolved from it is stopped instead of continuing to use values the store no
+// longer vouches for, and the next spawn reports the sealed cause.
+func TestVaultCloseStopsProcessHoldingValues(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	vault, err := core.OpenVault(dataDir)
+	if err != nil {
+		t.Fatalf("open vault: %v", err)
+	}
+	mgmt := model.WithAccessContext(ctx, model.AccessContext{Management: true})
+	if _, err := vault.Put(mgmt, "feishu", "token", model.VaultKindCredential, testVaultSecret, 0); err != nil {
+		t.Fatalf("seed value: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	dynamicFile := filepath.Join(t.TempDir(), "dynamic")
+	manifestPath := writeVaultDynamicFixture(t, pidFile, dynamicFile)
+
+	reg, err := New(ctx, Options{DataDir: dataDir, Vault: vault})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	t.Cleanup(func() { _ = vault.Close() })
+	if err := reg.Install(ctx, manifestPath); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	awaitPID(t, pidFile, "")
+
+	reg.mu.RLock()
+	host := reg.hosts["vault_dynamic"]
+	reg.mu.RUnlock()
+	if host == nil {
+		t.Fatalf("installed host missing")
+	}
+
+	// The owner closes the capability, exactly like Core does at shutdown or like the
+	// vault sealing itself after an unconfirmed commit.
+	if err := vault.Close(); err != nil {
+		t.Fatalf("close vault: %v", err)
+	}
+	host.mu.Lock()
+	state, refs := host.state, len(host.injectedRefs)
+	host.mu.Unlock()
+	if state != hostStopped || refs != 0 {
+		t.Fatalf("sealing the vault did not stop the process holding its values: state %v, %d refs", state, refs)
+	}
+	if err := host.ensureFresh(ctx); err == nil || !strings.Contains(err.Error(), "vault closed") {
+		t.Fatalf("spawn from a closed vault returned %v", err)
 	}
 }

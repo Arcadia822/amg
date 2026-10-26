@@ -81,10 +81,10 @@ func runVault(args []string) error {
 		return out, nil
 	}
 
-	if len(pos) < 2 {
-		return fmt.Errorf("vault %s requires APP NAME\n%s", sub, vaultUsage)
+	if len(pos) == 0 {
+		return fmt.Errorf("vault %s requires APP\n%s", sub, vaultUsage)
 	}
-	app, name := pos[0], pos[1]
+	app := pos[0]
 	base := "/api/v1/apps/" + pathEscape(app) + "/vault"
 
 	switch sub {
@@ -102,6 +102,7 @@ func runVault(args []string) error {
 		if len(pos) != 2 {
 			return errors.New("vault put requires APP NAME")
 		}
+		name := pos[1]
 		value, err := readVaultValue(*valueFile, os.Stdin)
 		if err != nil {
 			return err
@@ -121,6 +122,7 @@ func runVault(args []string) error {
 		if len(pos) != 2 {
 			return errors.New("vault revoke requires APP NAME")
 		}
+		name := pos[1]
 		body, err := json.Marshal(map[string]any{"rev": *rev})
 		if err != nil {
 			return err
@@ -135,6 +137,7 @@ func runVault(args []string) error {
 		if len(pos) != 2 {
 			return errors.New("vault reveal requires APP NAME")
 		}
+		name := pos[1]
 		out, err := call(http.MethodGet, base+"/"+pathEscape(name)+"/reveal", nil)
 		if err != nil {
 			return err

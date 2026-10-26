@@ -196,6 +196,8 @@ func (h *ExternalPluginHost) spawnEnv(ctx context.Context) ([]string, error) {
 		env = append(env, k+"="+h.manifest.Env[k])
 	}
 
+	// A process generation about to be built has not resolved anything yet.
+	h.injectedRefs = nil
 	refs := h.manifest.vaultRefs()
 	if len(refs) == 0 {
 		return env, nil
@@ -234,6 +236,10 @@ func (h *ExternalPluginHost) spawnEnv(ctx context.Context) ([]string, error) {
 	for _, k := range valueKeys {
 		env = append(env, k+"="+values[k])
 	}
+	// The refs this generation actually resolved are what a later revoke is judged
+	// against: the child holds these values for as long as this generation lives,
+	// whatever a dynamic apps handshake reports afterwards.
+	h.injectedRefs = refs
 	return env, nil
 }
 
@@ -272,17 +278,45 @@ func (h *ExternalPluginHost) ensureFresh(ctx context.Context) error {
 	return h.Start(ctx)
 }
 
-// declaresApp reports whether this plugin declares the App. A process is only ever
-// stopped for a value of an App it declares.
-func (h *ExternalPluginHost) declaresApp(appID string) bool {
+// vaultStopTarget reports whether a change to appID's stored values must stop this
+// host. A process is judged by the refs its own generation actually resolved at
+// spawn time — never by the current catalog: a dynamic apps handshake may replace
+// the app list, but the child it already started still holds those values. A
+// declarative host has no child at all, so its current catalog entry is the only
+// fact.
+func (h *ExternalPluginHost) vaultStopTarget(appID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, app := range h.cachedApps {
-		if app.ID == appID {
+	if h.manifest.Command == "" {
+		for _, app := range h.cachedApps {
+			if app.ID == appID {
+				return true
+			}
+		}
+		return false
+	}
+	if h.state != hostRunning && h.state != hostStarting {
+		return false
+	}
+	for _, ref := range h.injectedRefs {
+		if ref.App == appID {
 			return true
 		}
 	}
 	return false
+}
+
+// holdsVaultValues reports whether a live child of this host was started with
+// values resolved from the vault. A vault that can no longer be trusted must stop
+// exactly these processes: their environment still holds values the store no
+// longer vouches for.
+func (h *ExternalPluginHost) holdsVaultValues() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.manifest.Command == "" || len(h.injectedRefs) == 0 {
+		return false
+	}
+	return h.state == hostRunning || h.state == hostStarting
 }
 
 // declarations lists every vault name this plugin's Apps declare.
@@ -330,6 +364,10 @@ func (r *Registry) VaultDeclarations(ctx context.Context, appID string) ([]model
 			out[i].Present = true
 			out[i].Rev = e.Rev
 			out[i].UpdatedAt = e.UpdatedAt
+			// A stored record whose kind the manifest no longer declares under the
+			// same name is surfaced explicitly: the operator sees the mismatch
+			// instead of a declaration view that silently disagrees with the file.
+			out[i].KindConflict = e.Kind != out[i].Kind
 		}
 	}
 	orphans := make([]model.VaultDeclaration, 0, len(entries))
@@ -445,7 +483,26 @@ func (r *Registry) invalidateVaultApp(appID string) {
 	r.mu.RUnlock()
 
 	for _, h := range hosts {
-		if h.declaresApp(appID) {
+		if h.vaultStopTarget(appID) {
+			h.invalidateVault()
+		}
+	}
+}
+
+// stopProcessesHoldingVaultValues stops every child whose environment was resolved
+// from the vault. It is the seal listener: once the store can no longer be trusted
+// (sealed, unknown commit outcome or closed), a running process keeps using values
+// nobody can vouch for, so it is stopped exactly like a revoke stops its declaring
+// process. Sessions, triggers and stored events are untouched.
+func (r *Registry) stopProcessesHoldingVaultValues() {
+	r.mu.RLock()
+	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
+	for _, h := range r.hosts {
+		hosts = append(hosts, h)
+	}
+	r.mu.RUnlock()
+	for _, h := range hosts {
+		if h.holdsVaultValues() {
 			h.invalidateVault()
 		}
 	}

@@ -464,10 +464,21 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The vault capability is closed on every exit path below, so a failed startup
+	// never leaves a usable store or its key material behind. Close is idempotent;
+	// Service.Close seals it again on the orderly path.
+	defer func() { _ = vault.Close() }()
 	if status := vault.Status(); status != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: App vault unavailable (%v). Credentials and settings are not served until the master key in the data directory is restored.\n", status)
 	}
 	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data, Vault: vault})
+	if err != nil {
+		// A plugins.json this build cannot read or parse is a startup refusal with its
+		// own message. The nil registry must never reach Core, the App authorizer
+		// wiring or the deferred Close: that path is a nil-receiver panic that hides
+		// the configuration error an operator has to fix.
+		return fmt.Errorf("init plugin registry: %w", err)
+	}
 	defer registry.Close()
 	service, err := core.New(ctx, core.Options{
 		DataDir:    *data,

@@ -81,6 +81,13 @@ func New(ctx context.Context, opts Options) (*Registry, error) {
 		hosts:       make(map[string]*ExternalPluginHost),
 		unavailable: make(map[string]bool),
 	}
+	// A vault that leaves the ready state must stop every child that still holds
+	// values resolved from it. Registering here covers the restore path below,
+	// which starts hosts during startup: a vault that was already sealed runs the
+	// listener immediately, so nothing ever spawns from an untrusted store.
+	if notifier, ok := opts.Vault.(interface{ OnSeal(func()) }); ok {
+		notifier.OnSeal(func() { reg.stopProcessesHoldingVaultValues() })
+	}
 
 	builtins, err := BuildBuiltinApps()
 	if err != nil {
