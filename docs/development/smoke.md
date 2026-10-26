@@ -250,18 +250,19 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 ## 本轮 FAC-23 切面聚焦真实执行（2026-10-26）
 
-在提交 `5a3ec65` 的独立工作树干净构建（`go version -m bin/amg` 报 `vcs.revision=5a3ec65e46284023e88fb9732430917d06d34a9a`、`vcs.modified=false`）后，按切面聚焦执行，不重跑需要 Runtime/OMP 的既有基线。证据目录 `.amg/logs/fac-23-final/`（gitignored，下表目录均相对该目录）：
+在提交 `ee45065` 的独立工作树干净构建（`go version -m bin/amg` 报 `vcs.revision=ee45065672e8a6b0d50fe8d6bf8c59795864226f`、`vcs.modified=false`）后，按切面聚焦执行，不重跑需要 Runtime/OMP 的既有基线。证据目录 `.amg/logs/fac-23-p2/`（gitignored，下表目录均相对该目录）：
 
 | 运行 | 命令要点 | 结果 | 证据 |
 | --- | --- | --- | --- |
-| FAC-23 相关组 | `--scenario message,inbox,webhook.ingest,catalog.schema,historical.archive` | **47 pass / 1 fail / 0 skip** | `focused/smoke-results.json`、`focused/gateway.log` |
-| 相邻回归组 | `--scenario message,webhook.ingest,session,notification,clear,dedup,detail,filter,stream,mcp,plugin.external` | **37 pass / 0 fail / 0 skip**（`ok=true`） | `extended/smoke-results.json`、`extended/gateway.log` |
+| FAC-23 相关组 | `--scenario message,inbox,webhook.ingest,catalog.schema,historical.archive` | **49 pass / 0 fail / 0 skip** | `focused/smoke-results.json`、`focused/gateway.log` |
+| 相邻回归组 | `--scenario message,webhook.ingest,session,notification,clear,dedup,detail,filter,stream,mcp,plugin.external` | **39 pass / 0 fail / 0 skip**（`ok=true`） | `extended/smoke-results.json`、`extended/gateway.log` |
 | 归档可发现性（单组） | `--scenario historical.archive` | **5 pass / 0 fail / 0 skip**：`historical.archive_retained_reads`、`historical.archive_original_envelope`、`historical.archive_cli_retained`、`historical.archive_badge_and_restart` 全 pass | `archive/smoke-results.json`、`archive/gateway.log` |
 | 统一订阅 | `--scenario subscription.unified` | **4 pass / 4 fail**：`subscription.defaults_in_session_silent`、`subscription.invalid_setup_rejected`、`subscription.ended_caller_cannot_manage` pass；其余 4 项仅因本环境未注册 Runtime（new-session 启动前置缺失）而 unconfirmed，记为 fail 并带原因 | `unified/smoke-results.json`、`unified/gateway.log` |
 
-`go build ./...` 通过；`go test ./internal/core ./internal/api ./internal/plugin` 全绿，其中 `TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream）、`TestHistoricalMigrationResumesAfterCrash`（迁移中途崩溃续跑：复用同 `Nats-Msg-Id` 的已发布消息、行复用该序列、流不重复计数）与 `TestRetiredDirectRuleMovesToInboxDefaultAddress`（in-session `channel=direct` 规则迁到 `app=inbox`/`channel=session.<owner>`，保留 mode/filters/notify 并追加 revision，原 revision 保留，二次启动不再追加）均由本分支回归固定。
+`go build ./...`、`go vet ./...` 通过；`go test -count=1 ./internal/core ./internal/api ./internal/plugin` 全绿。迁移矩阵（均 PASS）：`TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream：原 ID、channel/`data.original`/载荷、未看徽标、通知改归属、`event_states`/triggers 不变、二次启动不重复）、`TestHistoricalMigrationResumesAfterCrash`（去重窗口内崩溃续跑复用已发布消息）、`TestHistoricalMigrationReclaimsAfterDedupWindow`（**超出去重窗口**后重启仍认领原序列：注入 1s 去重窗口、发布后等待 1.2s，断言流消息仍 4 条且复用序列；红检为 5 条）、`TestRetiredDirectRuleMovesToInboxDefaultAddress`（direct 规则改写；**停用规则迁移后行与最新 revision 均为 `enabled=0` 且不再投递**，启用规则仍投递、二次启动不追加 revision；红检显示停用规则被复活）、`TestLegacySubscriptionStorageMigration`、`TestMigrateSubscriptionMessagePaths`。
 
-唯一失败项 `inbox.history_cursor_pages_with_key` 不是 FAC-23 引入：同一断言在 FAC-22 头 `4edd92d` 上以相同文本复现（`--scenario inbox` 15 pass / 1 fail），原因是该断言仍要求「无 token 的 retained 读必须 401」，而 FAC-22 的 owner 关系与默认地址读取已让已登记会话免 token 读取自己地址范围内的历史。该断言已由 FAC-22 归属方在 `94c152f` 按契约拆分修正（见下），并已合并进本分支；合并后以新 head 复跑见其回执。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
+上一版回执中唯一的继承失败项 `inbox.history_cursor_pages_with_key` 已由 FAC-22 归属方在 `94c152f` 按契约拆分修正并合并进本分支，本轮新 head 复跑为 0 fail；细节见下节。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
+
 ### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
 
 该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。
