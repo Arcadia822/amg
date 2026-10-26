@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
@@ -582,5 +583,116 @@ func TestSessionAddressTargetRequiresSessionKind(t *testing.T) {
 	}
 	if _, err := svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress(ended.ID), Content: "waits for a replacement", Data: json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("an ended session's address must still accept delivery: %v", err)
+	}
+}
+
+// TestSameOwnerNotificationReadCoversOwnerRelation covers a same-owner read of a
+// predecessor's notifications: it returns the authorized entries without waiting
+// on the connection the listing itself holds, and it never widens what the caller
+// may read - another owner sees nothing, and a cancelled own address stays
+// unread.
+func TestSameOwnerNotificationReadCoversOwnerRelation(t *testing.T) {
+	svc := newInboxCore(t)
+	ctx := context.Background()
+
+	const ownerID = "agent_notify_team"
+	predecessor, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_old", Title: "Predecessor", Harness: "omp", Workspace: "/tmp/notify-team", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the predecessor: %v", err)
+	}
+	sender, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/notify-sender", OwnerID: "agent_notify_sender"})
+	if err != nil {
+		t.Fatalf("failed to register the sender: %v", err)
+	}
+	replacement, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_replacement", Title: "Replacement", Harness: "omp", Workspace: "/tmp/notify-team", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the replacement: %v", err)
+	}
+
+	// The default rule is the delivery rule, so enabling notify on it is what
+	// makes the delivered message a notification the listing has to authorize.
+	rule := inboxRuleChannels(t, svc, predecessor.ID)[model.SessionAddress(predecessor.ID)]
+	rule.EnableNotify = true
+	if _, err := svc.CreateSubscription(inboxCaller(predecessor.ID), rule); err != nil {
+		t.Fatalf("failed to enable notify on the default rule: %v", err)
+	}
+	sent, err := svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress(predecessor.ID), Content: "notify me", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatalf("failed to send to the predecessor: %v", err)
+	}
+
+	own, err := svc.Notifications(inboxCaller(predecessor.ID), predecessor.ID)
+	if err != nil || len(own) != 1 || own[0].EventID != sent.ID {
+		t.Fatalf("own notifications = %+v (err %v), want one for %s", own, err, sent.ID)
+	}
+
+	// The same owner reads the predecessor's notification through the owner
+	// relation; the read must not wait on a connection it already holds.
+	readCtx, cancelRead := context.WithTimeout(inboxCaller(replacement.ID), 5*time.Second)
+	defer cancelRead()
+	shared, err := svc.Notifications(readCtx, predecessor.ID)
+	if err != nil || len(shared) != 1 || shared[0].EventID != sent.ID {
+		t.Fatalf("same-owner notification read = %+v (err %v, context %v), want the predecessor's notification %s", shared, err, readCtx.Err(), sent.ID)
+	}
+
+	outsider, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_outsider", Title: "Outsider", Harness: "omp", Workspace: "/tmp/notify-outsider", OwnerID: "agent_notify_outsider"})
+	if err != nil {
+		t.Fatalf("failed to register the outsider: %v", err)
+	}
+	if foreign, err := svc.Notifications(inboxCaller(outsider.ID), predecessor.ID); err != nil || len(foreign) != 0 {
+		t.Fatalf("another owner's notification read = %+v (err %v), want nothing", foreign, err)
+	}
+
+	// A listing must not block unrelated core work behind the connection it holds.
+	done := make(chan error, 2)
+	go func() {
+		_, err := svc.Notifications(inboxCaller(replacement.ID), predecessor.ID)
+		done <- err
+	}()
+	go func() {
+		_, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_concurrent", Title: "Concurrent", Harness: "omp", Workspace: "/tmp/notify-concurrent", OwnerID: "agent_notify_concurrent"})
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a concurrent notification read and registration must both succeed: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a notification read and an unrelated registration must not block each other")
+		}
+	}
+
+	// Cancelling the address the message arrived on narrows reads back: the
+	// session no longer reads it, retained history excludes it, and a clear over
+	// the remaining scope leaves its delivered state untouched.
+	if err := svc.Unsubscribe(inboxCaller(predecessor.ID), predecessor.ID, rule.ID); err != nil {
+		t.Fatalf("failed to cancel the predecessor's own address rule: %v", err)
+	}
+	if _, err := svc.Detail(inboxCaller(predecessor.ID), predecessor.ID, sent.ID, false); !errors.Is(err, model.ErrUnauthorized) {
+		t.Fatalf("a cancelled own address must stay unreadable, got %v", err)
+	}
+	if foreign, err := svc.Notifications(inboxCaller(predecessor.ID), predecessor.ID); err != nil || len(foreign) != 0 {
+		t.Fatalf("a cancelled own address must not serve its notifications, got %+v (err %v)", foreign, err)
+	}
+	retained, err := svc.EventsRetained(inboxCaller(predecessor.ID), predecessor.ID, "inbox", "", 100)
+	if err != nil {
+		t.Fatalf("failed to read retained history after the cancellation: %v", err)
+	}
+	if eventIDs(retained)[sent.ID] {
+		t.Fatal("retained history must not include a cancelled own address")
+	}
+	if err := svc.Clear(inboxCaller(predecessor.ID), predecessor.ID, model.ClearRequest{Target: "badges", AppID: "inbox"}); err != nil {
+		t.Fatalf("clearing badges over the remaining scope failed: %v", err)
+	}
+	var seen int
+	if err := svc.db.QueryRowContext(ctx, `
+		SELECT seen FROM event_states WHERE subscriber_id = ? AND event_id = ?
+	`, predecessor.ID, sent.ID).Scan(&seen); err != nil {
+		t.Fatalf("failed to read the delivered state: %v", err)
+	}
+	if seen != 0 {
+		t.Fatal("a clear must not mark an event from a cancelled own address seen")
 	}
 }
