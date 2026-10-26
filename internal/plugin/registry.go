@@ -17,14 +17,18 @@ import (
 // Options configuration for Plugin Registry.
 type Options struct {
 	DataDir string
+	// Vault is Core's credential store. It is optional so a registry can be composed
+	// without one, but a plugin that declares credentials then refuses to start
+	// instead of running without its secrets.
+	Vault model.VaultAccess
 }
 
 // Registry manages builtin and external plugins, implementing model.Catalog.
 // It caches compiled schemas so directory and validation queries never recompile
 // or issue plugin RPCs.
 type Registry struct {
-	dataDir string
-
+	dataDir        string
+	vault          model.VaultAccess
 	mu             sync.RWMutex
 	compiled       map[string]*CompiledApp // authoritative, pre-compiled catalog
 	hosts          map[string]*ExternalPluginHost
@@ -72,9 +76,17 @@ type StateFile struct {
 func New(ctx context.Context, opts Options) (*Registry, error) {
 	reg := &Registry{
 		dataDir:     opts.DataDir,
+		vault:       opts.Vault,
 		compiled:    make(map[string]*CompiledApp),
 		hosts:       make(map[string]*ExternalPluginHost),
 		unavailable: make(map[string]bool),
+	}
+	// A vault that leaves the ready state must stop every child that still holds
+	// values resolved from it. Registering here covers the restore path below,
+	// which starts hosts during startup: a vault that was already sealed runs the
+	// listener immediately, so nothing ever spawns from an untrusted store.
+	if notifier, ok := opts.Vault.(interface{ OnSeal(func()) }); ok {
+		notifier.OnSeal(func() { reg.stopProcessesHoldingVaultValues() })
 	}
 
 	builtins, err := BuildBuiltinApps()
@@ -612,6 +624,13 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 
 	switch req.Operation {
 	case "subscribe":
+		// An implicit address is subscribed by its registered owner without a token:
+		// the registration fact is the credential, and the subscription this call
+		// creates is the rule that keeps the read scope tied to it.
+		if address, ok := defaultSubscribeAddress(req); ok {
+			return authorizeDefaultAddress(req, address)
+		}
+
 		token := strings.TrimSpace(access.Token)
 		if token == "" {
 			return model.AppAccessScope{}, model.ErrUnauthorized
@@ -656,34 +675,77 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 		}, nil
 
 	case "read":
-
 		token := strings.TrimSpace(access.Token)
-		if token == "" {
-			return model.AppAccessScope{}, model.ErrUnauthorized
-		}
-		instance, ok := r.inbox.ResourceByToken(token)
-		if !ok {
-			return model.AppAccessScope{}, model.ErrForbidden
-		}
-		if req.Channel != "" && req.Channel != instance.Channel {
-			return model.AppAccessScope{}, model.ErrForbidden
-		}
-		for _, cond := range req.Filters {
-			id, found, err := inboxIDConditionValue(cond)
-			if err != nil {
-				return model.AppAccessScope{}, err
-			}
-			if found && id != instance.ID {
+		var tokenChannels []string
+		if token != "" {
+			instance, ok := r.inbox.ResourceByToken(token)
+			if !ok {
 				return model.AppAccessScope{}, model.ErrForbidden
 			}
+			if req.Channel != "" && req.Channel != instance.Channel && !model.IsDefaultAddress(req.Channel) {
+				return model.AppAccessScope{}, model.ErrForbidden
+			}
+			for _, cond := range req.Filters {
+				id, found, err := inboxIDConditionValue(cond)
+				if err != nil {
+					return model.AppAccessScope{}, err
+				}
+				if found && id != instance.ID {
+					return model.AppAccessScope{}, model.ErrForbidden
+				}
+			}
+			tokenChannels = []string{instance.Channel}
+		}
+
+		// An implicit address needs no token, but it is only read by a live session
+		// that holds it: the addresses its own rules cover, plus the owner relation
+		// every same-owner session address belongs to, so a replacement can
+		// explicitly catch up what the session it replaces left unread - however
+		// many siblings came after it.
+		defaultChannels := inboxDefaultReadChannels(req)
+		relation := model.SameOwnerSessions{}
+		if caller := req.Caller; caller.Registered && caller.SessionID != "" && caller.OwnerID != "" {
+			relation = model.SameOwnerSessions{Owner: caller.OwnerID, Caller: caller.SessionID}
+		}
+		if model.IsDefaultAddress(req.Channel) {
+			// One addressed read is granted by the rule coverage above or by the
+			// owner relation Core resolved for that address as a fact; the scope
+			// this App returns names exactly the address it read.
+			if !containsString(defaultChannels, req.Channel) && !req.SameOwnerSessionChannel {
+				if token == "" {
+					return model.AppAccessScope{}, model.ErrUnauthorized
+				}
+				return model.AppAccessScope{}, model.ErrForbidden
+			}
+			return model.AppAccessScope{
+				App:      InboxAppID,
+				Channels: []string{req.Channel},
+				Retained: true,
+			}, nil
+		}
+		if req.Channel != "" && len(tokenChannels) == 0 {
+			return model.AppAccessScope{}, model.ErrUnauthorized
+		}
+		channels := append(tokenChannels, defaultChannels...)
+		if len(channels) == 0 && relation.Owner == "" {
+			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
 		return model.AppAccessScope{
-			App:      InboxAppID,
-			Channels: []string{instance.Channel},
-			Retained: true,
+			App:               InboxAppID,
+			Channels:          channels,
+			Retained:          true,
+			SameOwnerSessions: relation,
 		}, nil
 
 	case "publish":
+		// Anyone on the trusted network may deliver to an implicit address: the
+		// address names the destination, it is not a credential.
+		if model.IsDefaultAddress(req.Channel) {
+			return model.AppAccessScope{
+				App:      InboxAppID,
+				Channels: []string{req.Channel},
+			}, nil
+		}
 		if req.Channel != "" {
 			inst, ok := r.inbox.ResourceByChannel(req.Channel)
 			if !ok {
@@ -725,6 +787,101 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 	default:
 		return model.AppAccessScope{}, fmt.Errorf("unsupported app operation %q: %w", req.Operation, model.ErrForbidden)
 	}
+}
+
+// defaultSubscribeAddress resolves an implicit Inbox address a subscription is
+// asking for, from either the canonical channel or a data.inbox_id value that
+// names one. Named instances answer false and keep their token path.
+func defaultSubscribeAddress(req model.AppAccessRequest) (string, bool) {
+	if model.IsDefaultAddress(req.Channel) {
+		return req.Channel, true
+	}
+	for _, cond := range req.Filters {
+		id, found, err := inboxIDConditionValue(cond)
+		if err != nil || !found {
+			continue
+		}
+		if model.IsDefaultAddress(id) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// authorizeDefaultAddress admits one implicit address to the registered session
+// behind the request. A session subscribes its own address, and a session
+// subscribes its owner's address; neither form ever consults a token, and an
+// unregistered caller is refused because nothing ties the address to it.
+func authorizeDefaultAddress(req model.AppAccessRequest, address string) (model.AppAccessScope, error) {
+	caller := req.Caller
+	if !caller.Registered || caller.SessionID == "" {
+		return model.AppAccessScope{}, fmt.Errorf("default address %q requires a registered caller: %w", address, model.ErrForbidden)
+	}
+	kind, id, ok := model.DefaultAddressParts(address)
+	if !ok {
+		return model.AppAccessScope{}, fmt.Errorf("not a default address %q: %w", address, model.ErrForbidden)
+	}
+	for _, cond := range req.Filters {
+		filterID, found, err := inboxIDConditionValue(cond)
+		if err != nil {
+			return model.AppAccessScope{}, err
+		}
+		if found && filterID != address {
+			return model.AppAccessScope{}, fmt.Errorf("subscription channel %q does not match filter inbox_id %q: %w", address, filterID, model.ErrForbidden)
+		}
+	}
+	switch kind {
+	case "session":
+		if id != caller.SessionID {
+			return model.AppAccessScope{}, fmt.Errorf("default address %q is not the caller's own session: %w", address, model.ErrForbidden)
+		}
+	case "agent":
+		if caller.OwnerID == "" || id != caller.OwnerID {
+			return model.AppAccessScope{}, fmt.Errorf("default address %q does not match the caller's owner: %w", address, model.ErrForbidden)
+		}
+	}
+	return model.AppAccessScope{
+		App:      InboxAppID,
+		Channels: []string{address},
+		Retained: true,
+	}, nil
+}
+
+// inboxDefaultReadChannels lists the implicit addresses one registered caller's
+// own active rules cover: its session address and its owner's. The session
+// addresses of the owner's other sessions are not materialized here - the read
+// scope carries the owner relation instead, and Core resolves it against that
+// same registration fact. An address nobody registered answers nothing, so
+// retained history of a departed identity stays put until a session of that
+// owner comes back for it.
+func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
+	caller := req.Caller
+	if !caller.Registered || caller.SessionID == "" {
+		return nil
+	}
+	covered := make(map[string]bool, len(caller.RuleChannels))
+	for _, channel := range caller.RuleChannels {
+		covered[channel] = true
+	}
+	var channels []string
+	if address := model.SessionAddress(caller.SessionID); covered[address] {
+		channels = append(channels, address)
+	}
+	if caller.OwnerID != "" {
+		if address := model.AgentAddress(caller.OwnerID); covered[address] {
+			channels = append(channels, address)
+		}
+	}
+	return channels
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 // AppTools returns discoverable tools provided by registered apps.
@@ -820,6 +977,13 @@ func (r *Registry) ResolveTargetApp(target string) string {
 	t := strings.TrimSpace(target)
 	if strings.HasPrefix(t, "channel:") {
 		return "agent_message"
+	}
+	// The Inbox App owns its implicit session and agent addresses next to its named
+	// instances. A bare session id deliberately keeps resolving to the direct path:
+	// migrating those callers is the agent_message removal's cutover, not a second
+	// permanent spelling of one target.
+	if model.IsDefaultAddress(t) {
+		return InboxAppID
 	}
 	if strings.HasPrefix(t, InboxChannelPrefix) {
 		return InboxAppID
@@ -1077,13 +1241,21 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		return err
 	}
 
-	if err := host.Start(ctx); err != nil {
-		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, err)
+	startErr := host.Start(ctx)
+	if startErr != nil && !isVaultEnvError(startErr) {
+		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, startErr)
 	}
 
 	if err := r.commitInstallLocked(host, pending, path); err != nil {
 		_ = host.Stop()
 		return err
+	}
+	if startErr != nil {
+		// The plugin is installed and its declarations are published, which is what lets
+		// an operator store the missing value; the process is not running and the reason
+		// stays on the plugin record. The install still reports the failure, because
+		// "installed but unable to start" must never read as success.
+		return fmt.Errorf("plugin %s installed, but its process did not start: %w", host.manifest.ID, startErr)
 	}
 	return nil
 }
@@ -1120,7 +1292,10 @@ func (r *Registry) ApplyConfigured(ctx context.Context, path string, enabled *bo
 		return fmt.Errorf("plugin %q is already installed from %s; configured path %s claims the same id from a different manifest", fresh.manifest.ID, installedPath, path)
 	}
 	if installed == nil {
-		if err := r.installHost(ctx, fresh, path); err != nil {
+		// A plugin that only lacks a stored value is installed with its error recorded.
+		// Declarative startup must still come up, because the gateway is where the value
+		// gets stored; anything else is a real configuration failure.
+		if err := r.installHost(ctx, fresh, path); err != nil && !isVaultEnvError(err) {
 			return err
 		}
 	}
@@ -1163,6 +1338,10 @@ func samePluginSource(configuredPath, installedPath string) bool {
 // prepareAppsLocked validates ids and compiles schemas without touching children.
 func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*CompiledApp, error) {
 	pending := make(map[string]*CompiledApp)
+	// Every host gets the vault before it can start, whichever path created it
+	// (install, configured apply or restore), so a child environment is always
+	// resolved from the same store.
+	host.setVault(r.vault)
 	for _, app := range host.CachedApps() {
 		if _, exists := pending[app.ID]; exists {
 			return nil, fmt.Errorf("plugin %q declares app %q twice", host.manifest.ID, app.ID)

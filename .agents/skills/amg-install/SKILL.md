@@ -65,7 +65,7 @@ Rules in both branches:
 - Default binding is loopback. A non-loopback listener has no authentication by design: `hello.trusted_network` says so and `serve` prints a startup warning, so the trusted private network is the whole boundary and the address must be one the user chose.
 - Single node only: no HA, no clustering, no second broker; embedded JetStream does not replicate. Back up the whole data directory as one group with the service stopped: `vault.key`, `apps/` including `apps/inbox.json`, `plugins.json`, `jetstream/`, `amg.db` with its `-wal`/`-shm` files, and the `--config` file. `vault.key` and `apps/inbox.json` are 0600 secrets and so is the archive; `amg.db` alone loses every event body.
 
-When the user picks a server, work from the FAC-37 packaging page ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after that PR merges, `docs/development/server-packaging.md`): `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz` with `systemd/amg.service`, `Dockerfile`, `compose.yaml`, and the [packaging script](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/scripts/package-server.sh).
+When the user picks a server, work from the packaging page [server-packaging.md](docs/development/server-packaging.md), the unit `packaging/systemd/amg.service`, `compose.yaml`, and the packaging script `$REPO/scripts/package-server.sh`: `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz`.
 
 The review copy of the host steps lives in [references/server-deployment.md](references/server-deployment.md): package layout, systemd and compose install, whole-group cold backup for both branches, and restore. Show it, review it line by line, and let the user run it; do not run it yourself.
 
@@ -92,7 +92,7 @@ AMG_BIN="$REPO/bin/amg"
 "$AMG_BIN" help                  # must exit 0
 ```
 
-Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources from `$REPO/extensions`, and the gateway serves the UI from `$REPO/web`. If the binary lives elsewhere, pass `--extension-source "$REPO/extensions"` and `--web-dir "$REPO/web"`. If the binary later moves, rerun setup so the recorded entry points at the new path.
+Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources from the first `extensions` directory found: `--extension-source`, then `AMG_EXTENSION_SOURCE`, then beside the binary (`<dir of amg>/extensions`, `<dir of amg>/../extensions`), then `$PWD/extensions`. A binary at `$REPO/bin/amg` therefore resolves `$REPO/extensions`; when it lives elsewhere, pass `--extension-source "$REPO/extensions"`. Missing sources fail with exit 1 naming the prerequisite, never a partial install. The gateway serves the UI from `$REPO/web`, so pass `--web-dir "$REPO/web"` when serving from elsewhere. If the binary later moves, rerun setup so the recorded entry points at the new path.
 
 ## 2. Probe capabilities
 
@@ -108,7 +108,7 @@ Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources fro
 | `status` | identity snapshot for the report | omit it and say so |
 | `config mcp show` | print the MCP fragment without writing | omit it and say so |
 
-The optional commands arrive with the harness-registry, setup/unsetup, and doctor milestones. Report the missing capability instead of presenting it as working. A fallback yields a working connection only for a harness that can consume its output; today that is `claude-code` alone, so for every other harness a missing `setup` command keeps step 5's fallback branch blocked.
+The optional commands belong to the harness-registry, setup/unsetup and doctor capabilities; an older checkout may lack them. Report the missing capability instead of presenting it as working. A fallback yields a working connection only for a harness that can consume its output; today that is `claude-code` alone, so for every other harness a missing `setup` command keeps step 5's fallback branch blocked.
 
 ## 3. Start the gateway in local mode
 
@@ -127,7 +127,7 @@ curl -fsS http://127.0.0.1:17890/api/v1/hello
 
 Require `name=amg`, `mode=local`, `protocol=1`, and the loopback sentence in `trusted_network`. If hello already answers with `name=amg`, reuse that gateway and do not start a second one. If the log announces a non-loopback address, stop: that is a Hub decision, not this install.
 
-`nohup` survives the shell you launch from. It is not a managed service, so a reboot or session cleanup can still end it. Tell the user which applies, and use the OS service manager or the server packaging milestone when they want it permanent.
+`nohup` survives the shell you launch from. It is not a managed service, so a reboot or session cleanup can still end it. Tell the user which applies, and use the OS service manager when they want it permanent: the repository ships a systemd unit at `packaging/systemd/amg.service` (dedicated `amg` user, `/var/lib/amg`, `/usr/local/bin/amg`). Durable operation, upgrade, backup and restore belong to `.agents/skills/amg-ops/SKILL.md`.
 
 ## 4. Detect the harness
 
@@ -158,20 +158,20 @@ Preferred, and taught only when step 2 shows `setup` in `help`: preview first, t
 "$AMG_BIN" setup <harness> --json --url "http://127.0.0.1:17890"
 ```
 
-What setup writes, verified against the setup milestone (integrated before you rely on it).
+What setup writes, as implemented in this checkout:
 
 | Harness | Entry | Shape |
 |---|---|---|
 | `claude-code` | `<config-root>/.claude.json`, pointer `mcpServers.amg` | stdio MCP running `amg mcp --url ... --harness claude-code --session-env CLAUDE_CODE_SESSION_ID` |
-| `omp`, `pi` | `<config-root>/.omp/agent/extensions/amg/`, `<config-root>/.pi/agent/extensions/amg/` | extension package with manifest, entry, and shared hints |
+| `omp`, `pi` | `<config-root>/.omp/agent/extensions/amg/`, `<config-root>/.pi/agent/extensions/amg/` | extension package holding `package.json`, `index.ts`, `lib/<host>/index.ts` and `lib/shared/hints.ts`; no host JSON is edited |
 | `codex` | none | prints the exact `codex mcp add amg ...` command for the user to run |
 | `dsh`, `cursor`, `hermes`, `openclaw` | none | `manual` steps from the registry |
 
-`<config-root>` defaults to `$HOME`, or `CLAUDE_CONFIG_DIR` for `claude-code`. Pass `--config-root` and `--state-dir` only in tests. `--token-file <path>` records the path, never the secret.
+`<config-root>` defaults to `$HOME`, or `CLAUDE_CONFIG_DIR` for `claude-code`. `<state-dir>` defaults to `$HOME/.amg/setup`, or `AMG_SETUP_STATE_DIR`; it holds the ownership records and backups, so `amg unsetup` needs the same one the install used. Pass `--config-root` and `--state-dir` only in tests. `--token-file <path>` records the path, never the secret.
 
-Exit codes: `0` installed or unchanged, `2` usage, `3` conflict with a preserved foreign entry, `4` manual-only harness, `1` error. `changes[]` names every path and pointer written. `backups[]` lists the copies.
+Exit codes: `0` installed, unchanged, or nothing to do; `2` usage; `3` conflict with a preserved foreign entry; `4` manual-only harness; `1` error. `status` is one of `installed`, `unchanged`, `dry-run`, `removed`, `noop`, `conflict`, `manual`. `changes[]` names every path and pointer written; `backups[]` lists the copies kept under the state dir.
 
-Inspect without writing.
+Inspect without writing. `claude-code`, `omp` and `codex` have a fragment; a host without an MCP client prints `supported: false` with `reason` and `alternative` and exits 4.
 
 ```sh
 "$AMG_BIN" config mcp show --host <harness> --json --url "http://127.0.0.1:17890"

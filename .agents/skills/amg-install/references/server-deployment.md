@@ -1,6 +1,6 @@
 # Server deployment handoff (FAC-37 package)
 
-Review copy of the host steps for a confirmed server deployment. The installing agent reviews these with the user; the user runs them. FAC-37 owns the canonical page ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after merge it lives at `docs/development/server-packaging.md`), the unit `packaging/systemd/amg.service`, `compose.yaml`, `Dockerfile`, and the packaging script.
+Review copy of the host steps for a confirmed server deployment. The installing agent reviews these with the user; the user runs them. FAC-37 owns the canonical page [server-packaging.md](../../../../docs/development/server-packaging.md), the unit `packaging/systemd/amg.service`, `compose.yaml`, `Dockerfile`, and the packaging script `scripts/package-server.sh`.
 
 ## Package layout
 

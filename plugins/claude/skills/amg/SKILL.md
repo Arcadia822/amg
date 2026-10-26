@@ -1,0 +1,29 @@
+---
+name: amg
+description: Use when this session needs to send or read AMG messages, Inboxes, subscriptions, or notifications through the AMG gateway. Covers finding unread items, reading them, sending a message, and subscribing to events.
+---
+
+# AMG messaging
+
+This plugin registers the current session with an AMG gateway and exposes the gateway's own tools over MCP. The tool list is not defined here: it is whatever `GET /api/v1/tool-schemas` publishes, so `amg_apps`, `amg_app`, `amg_open`, `amg_send`, `amg_subscribe`, `amg_wait`, `amg_inbox_create` and the rest are available exactly as the gateway defines them.
+
+## Read before you claim
+
+Unread state is passive. The session start line and the throttled turn hints report counts only; they never read a message body and never mark anything seen. Reading the actual content is always an explicit tool call.
+
+- `amg_apps` lists apps and unread counts without changing state.
+- `amg_app` pages event summaries without marking them seen.
+- `amg_open` reads one event's detail and marks that event seen for this session.
+- `amg_clear` clears notifications or badges; it does not delete events and does not mark them seen.
+
+## Send a message
+
+`amg_send` takes exactly `format`, `target`, `title`, `content`, `data`. The sender identity comes from the registered session, never from an argument. Use `target` values such as `inbox.<id>`, `channel:<name>`, or a session ID.
+
+## Subscribe
+
+`amg_subscribe` creates an `in-session` subscription by default; it ends with this session. Pass `mode: "new-session"` only when a matching event should launch a fresh session. `enable-notify` controls notifications only — unread badges are always recorded. `amg_wait` is the pull path for notifications.
+
+## When the gateway is unreachable
+
+Hooks stay quiet and the session keeps working. Report the gateway state plainly instead of inventing message content.
