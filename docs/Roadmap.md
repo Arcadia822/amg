@@ -131,7 +131,7 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 验收需覆盖：
 
 - **App 资源与发现隔离**：Inbox 是内置应用（`inbox`）的公开资源（`AppResource`），Core 不引入专用 Inbox 绑定表。创建通过专属工具 `amg_inbox_create`，直接返回资源元数据及密码学随机 Bearer token；`amg_catalog` 资源发现结果包含 ID、名称、状态与投递目标，绝不包含 token。
-- **标准请求鉴权与独立管理凭据**：接收会话必须在每次 `amg_subscribe`（`in-session`，通过 `data.inbox_id eq` 过滤）请求中携带 Bearer token 授权；服务端动态验证，不将凭据缓存为持久 Session 身份权限。人在管理界面查看 token 需使用独立管理凭据（`management.key`，0600 权限），管理鉴权绝不成为 Agent 创建或接收的前置条件。
+- **标准请求鉴权与可信网络边界**：接收会话必须在每次 `amg_subscribe`（`in-session`，通过 `data.inbox_id eq` 过滤）请求中携带 Bearer token 授权；服务端动态验证，不将凭据缓存为持久 Session 身份权限。人在管理界面查看 token 通过受信任网络边界下的管理面（`GET /api/v1/apps/{app}/resources/{id}/credential`，无全局管理密钥门禁，2026-10-25 FAC-18 撤除 `management.key`）执行，该查看行为绝不成为 Agent 创建或接收的前置条件。
 - **主动补取与已读独立**：新 Session 重新订阅后不扫描回放历史红点或通知，而是通过 `amg_app(scope: "retained")` 主动补取保留期内升序排列的历史事件；超出保留期返回明确的历史缺口（`ErrHistoryGap`）。清红点统一置 `seen=true`（标已读），不再维护独立 `badge_cleared`；清通知与已读独立；清红点或读取绝不代替业务完成。
 
 ## 已批准实施：通用 Runtime 创建与管理（2026-10-16 当轮验收通过，通用协议）
@@ -155,7 +155,7 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 | 接口及消息 Schema | 已实现：HTTP `/api/v1`、`/webhook`、`/mcp`、SSE 与 CLI；权威定义为 Go 类型与插件 JSON Schema；`GET /api/v1/tool-schemas` 为工具定义唯一来源 | 上一轮端到端行为测试通过；统一订阅协议迁移后的证据已于 2026-10-16 补齐并通过；不另建 `schemas/`、`contracts/` 副本，对外线协议冻结与错误码仍待定 |
 | Agent 设定与启动适配器 | 2026-10-15 批准，2026-10-16 当轮（Herdr 适配）完成并通过验收：网关绝不直接启动 Harness，新会话统一由注册的 Runtime 承载 | setup 必须指定 Runtime，创建通过插件 stdio JSON-RPC 下发，并返回真实 `session_ref` 与 `entry`（`kind` 为 `url` 或 `command` 的对象）；创建回执与 Harness 登记相互独立；缺少 Runtime 的旧快照产生明确可见失败；Runtime 提供方为独立可选插件，Core 无具体 Runtime 依赖，新增 Tern 提供方待真实 E2E 验收 |
 | Session 标识 | 显式 X-AMG-Session-ID、CLI 参数或环境变量，与 MCP 传输 session 分离 | OMP/pi 与 Codex ID 来源的 2026-10-13 实测保留为历史；2026-10-16 当轮 OMP 在本机、`host-c1`、`box-c1` 的原生权威登记经 Herdr 适配验证，新增 Tern 提供方的原生登记待真实 E2E 验收 |
-| Session 结束判定与状态 | active / ended；idle 未持久化 | 通过显式 end 上报结束会话；断连与单轮空闲不结束，ended 再登记拒绝；`new-session` 订阅不受影响 |
+| Session 结束判定与状态 | active / ended；idle 未持久化；`registered` / `ended` 为已提交事实 | 通过显式 end 上报结束会话；断连与单轮空闲不结束，ended 再登记拒绝；`new-session` 订阅不受影响；App 观察者只接收已提交事实，重连与重启不产生结束事实（FAC-32） |
 | 通知长度上限 | 已实现：标题 40、正文 120 个 Unicode 字符（`plugin.MaxTitleRunes` / `MaxBodyRunes`） | 由插件模板统一截断，具体数值可按实机效果调整 |
 | 管理视图 | 三页已获授权并实现；Session 状态只读 | 订阅由 Agent 工具创建、持久配置经 JSON 文件与 CLI 维护；触发记录与行为结果已可通过只读接口查询，界面呈现方式与显示偏好保存待定 |
 | 平台 OAuth | **未实现**（仓库内无相关代码），Webhook 来源标记未验证 | GitHub、Linear 的注册与回调限制；接入前不得声明已支持 |

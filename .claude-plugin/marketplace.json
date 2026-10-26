@@ -1,0 +1,24 @@
+{
+  "name": "amg",
+  "owner": {
+    "name": "AMG",
+    "url": "https://github.com/Arcadia822/amg"
+  },
+  "metadata": {
+    "description": "AMG Agent Message Gateway plugins for Claude Code",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "amg",
+      "source": "./plugins/claude",
+      "description": "Registers the Claude Code session with an AMG gateway, shows one unread status line at session start, attaches throttled unread hints on normal turns, and exposes the gateway's own MCP tool surface.",
+      "version": "0.1.0",
+      "author": {
+        "name": "AMG"
+      },
+      "homepage": "https://github.com/Arcadia822/amg",
+      "tags": ["messaging", "inbox", "gateway"]
+    }
+  ]
+}

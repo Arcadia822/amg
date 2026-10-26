@@ -29,6 +29,23 @@ func newRegistry(t *testing.T) *Registry {
 	return reg
 }
 
+// testDelivery is the delivery declaration every test-compiled app carries so
+// tests exercise the schema path, not the declaration gate.
+func testDelivery() model.AppDelivery {
+	return model.AppDelivery{
+		Modes:       []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+		DefaultMode: model.SubscriptionModeInSession,
+	}
+}
+
+func testDeliveryMap() map[string]any {
+	return map[string]any{
+		"modes":          []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+		"default_mode":   model.SubscriptionModeInSession,
+		"default_notify": false,
+	}
+}
+
 func TestBuiltinAppsCompileWithDerivedCatalog(t *testing.T) {
 	reg := newRegistry(t)
 
@@ -65,24 +82,92 @@ func TestBuiltinAppsCompileWithDerivedCatalog(t *testing.T) {
 
 func TestSchemaMustDeclareDraftExplicitly(t *testing.T) {
 	noDialect := model.App{
-		ID:     "no-dialect",
-		Schema: json.RawMessage(`{"type":"object","properties":{"type":{"type":"string"}}}`),
+		ID:       "no-dialect",
+		Delivery: testDelivery(),
+		Schema:   json.RawMessage(`{"type":"object","properties":{"type":{"type":"string"}}}`),
 	}
 	if _, err := CompileApp(noDialect); err == nil {
 		t.Error("expected missing $schema to be rejected")
 	}
 
 	wrongDialect := model.App{
-		ID:     "wrong-dialect",
-		Schema: json.RawMessage(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"type":{"type":"string"}}}`),
+		ID:       "wrong-dialect",
+		Delivery: testDelivery(),
+		Schema:   json.RawMessage(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"type":{"type":"string"}}}`),
 	}
 	if _, err := CompileApp(wrongDialect); err == nil {
 		t.Error("expected non-2020-12 dialect to be rejected")
 	}
 
-	nullSchema := model.App{ID: "null-schema", Schema: json.RawMessage(`null`)}
+	nullSchema := model.App{ID: "null-schema", Delivery: testDelivery(), Schema: json.RawMessage(`null`)}
 	if _, err := CompileApp(nullSchema); err == nil {
 		t.Error("expected null schema to be rejected")
+	}
+}
+
+func TestCompileAppRequiresDeliveryDeclaration(t *testing.T) {
+	schema := json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"type":{"type":"string","enum":["x.y"]}}}`)
+	valid := model.AppDelivery{Modes: []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, DefaultMode: model.SubscriptionModeInSession}
+	if _, err := CompileApp(model.App{ID: "gate", Delivery: valid, Schema: schema}); err != nil {
+		t.Fatalf("a valid delivery declaration must compile, got %v", err)
+	}
+
+	cases := map[string]model.AppDelivery{
+		"missing":                           {},
+		"unsupported mode":                  {Modes: []string{model.SubscriptionModeInSession, "sms"}, DefaultMode: model.SubscriptionModeInSession},
+		"duplicate mode":                    {Modes: []string{model.SubscriptionModeInSession, model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+		"missing default":                   {Modes: []string{model.SubscriptionModeInSession}},
+		"default outside declared modes":    {Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeNewSession},
+		"event type mode outside app modes": {Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession, ByEventType: map[string][]string{"x.y": {model.SubscriptionModeNewSession}}},
+	}
+	for name, delivery := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := CompileApp(model.App{ID: "gate", Delivery: delivery, Schema: schema})
+			if err == nil {
+				t.Fatal("expected the delivery declaration to be refused")
+			}
+			if !strings.Contains(err.Error(), "delivery") && !strings.Contains(err.Error(), "mode") && !strings.Contains(err.Error(), "default_mode") {
+				t.Fatalf("the refusal must name the declaration problem, got %v", err)
+			}
+		})
+	}
+
+	unknownType := model.AppDelivery{
+		Modes:       []string{model.SubscriptionModeInSession},
+		DefaultMode: model.SubscriptionModeInSession,
+		ByEventType: map[string][]string{"undeclared.type": {model.SubscriptionModeInSession}},
+	}
+	_, err := CompileApp(model.App{ID: "gate", Delivery: unknownType, Schema: schema})
+	if err == nil || !strings.Contains(err.Error(), "unknown event type") {
+		t.Fatalf("a by_event_type key outside the schema's event types must be refused, got %v", err)
+	}
+}
+
+func TestInstallRejectsAppWithoutDelivery(t *testing.T) {
+	reg := newRegistry(t)
+	manifest := map[string]any{
+		"id":               "nodecl",
+		"name":             "NoDecl",
+		"version":          "1.0.0",
+		"protocol_version": 1,
+		"apps": []any{map[string]any{
+			"id":   "nodecl_app",
+			"name": "NoDecl App",
+			"schema": map[string]any{
+				"$schema":    Draft202012,
+				"type":       "object",
+				"properties": map[string]any{"type": map[string]any{"type": "string", "enum": []string{"nodecl.ping"}}},
+			},
+		}},
+	}
+	path := filepath.Join(t.TempDir(), "plugin.json")
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	err := reg.Install(context.Background(), path)
+	if err == nil || !strings.Contains(err.Error(), "delivery") {
+		t.Fatalf("an undeclared external app must fail install with a delivery error, got %v", err)
 	}
 }
 
@@ -96,8 +181,9 @@ func TestExternalAppSchemaDerivesCatalog(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   "probe_app",
-			"name": "Probe App",
+			"id":       "probe_app",
+			"name":     "Probe App",
+			"delivery": testDeliveryMap(),
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",
@@ -151,7 +237,7 @@ func TestInstallRejectsAppWithoutSchema(t *testing.T) {
 		"name":             "Bad",
 		"version":          "1.0.0",
 		"protocol_version": 1,
-		"apps":             []any{map[string]any{"id": "bad_app", "name": "Bad App"}},
+		"apps":             []any{map[string]any{"id": "bad_app", "name": "Bad App", "delivery": testDeliveryMap()}},
 	}
 	path := filepath.Join(t.TempDir(), "plugin.json")
 	raw, _ := json.Marshal(manifest)
@@ -173,8 +259,9 @@ func TestAppIDCollisionRejected(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   "github",
-			"name": "Impostor",
+			"id":       "github",
+			"name":     "Impostor",
+			"delivery": testDeliveryMap(),
 			"schema": map[string]any{
 				"$schema":    Draft202012,
 				"type":       "object",
@@ -246,6 +333,76 @@ func TestConditionOperatorAndTypeStrictness(t *testing.T) {
 		{Path: "data.action", Op: "eq", Value: json.RawMessage(`7`)},
 	}); err == nil {
 		t.Error("expected number for a string field to be rejected")
+	}
+}
+
+// TestActorIDUnionAndLargeExponentOrder pins two Sentry-shaped edge cases at the
+// plugin boundary: an actor id that is an integer for a user and a string for an
+// application, and an ordered comparison over a legal exponent past any
+// fixed-size rational.
+func TestActorIDUnionAndLargeExponentOrder(t *testing.T) {
+	compiled := mustCompileApp(t, `{
+	  "$schema": "https://json-schema.org/draft/2020-12/schema",
+	  "type": "object",
+	  "properties": {
+	    "type": { "type": "string", "enum": ["issue.resolved"] },
+	    "data": {
+	      "type": "object",
+	      "properties": {
+	        "actor": {
+	          "type": "object",
+	          "properties": { "id": { "type": ["string", "integer"] } }
+	        },
+	        "data": {
+	          "type": "object",
+	          "properties": {
+	            "issue": {
+	              "type": "object",
+	              "properties": { "userCount": { "type": "number" } }
+	            }
+	          }
+	        }
+	      }
+	    }
+	  }
+	}`)
+
+	actor := compiled.Fields["data.actor.id"]
+	if err := actor.Validate(json.Number("42")); err != nil {
+		t.Errorf("expected a numeric Sentry user actor id to validate, got %v", err)
+	}
+	if err := actor.Validate("app-actor"); err != nil {
+		t.Errorf("expected a string Sentry application actor id to validate, got %v", err)
+	}
+	if err := actor.Validate(true); err == nil {
+		t.Error("expected a boolean actor id to be rejected by the union")
+	}
+
+	// A numeric actor id is a valid subscription condition that matches the
+	// numeric id and never the string id rendering the same digits.
+	numericID := model.Condition{Path: "data.actor.id", Op: "eq", Value: json.RawMessage(`42`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{numericID}); err != nil {
+		t.Fatalf("numeric actor condition rejected: %v", err)
+	}
+	if !MatchCondition(numericID, model.Event{ID: "e1", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":42}}`)}) {
+		t.Error("expected the numeric actor condition to match a numeric actor id")
+	}
+	if MatchCondition(numericID, model.Event{ID: "e2", AppID: "inline", Data: json.RawMessage(`{"actor":{"id":"42"}}`)}) {
+		t.Error("expected the numeric actor condition not to match the string actor id")
+	}
+
+	// An exponent past a fixed-size rational's limit still compares exactly.
+	huge := model.Event{ID: "e3", AppID: "inline", Data: json.RawMessage(`{"data":{"issue":{"userCount":1e1000001}}}`)}
+	atLeastZero := model.Condition{Path: "data.data.issue.userCount", Op: "gte", Value: json.RawMessage(`0`)}
+	if err := ValidateCompiledConditions(compiled, []model.Condition{atLeastZero}); err != nil {
+		t.Fatalf("gte 0 condition rejected: %v", err)
+	}
+	if !MatchCondition(atLeastZero, huge) {
+		t.Error("expected gte 0 to match 1e1000001 instead of failing the comparison")
+	}
+	belowHuge := model.Condition{Path: "data.data.issue.userCount", Op: "lte", Value: json.RawMessage(`1e1000000`)}
+	if MatchCondition(belowHuge, huge) {
+		t.Error("expected lte 1e1000000 not to match 1e1000001")
 	}
 }
 
@@ -480,7 +637,7 @@ func TestDispatchIsolatesUnknownBehavior(t *testing.T) {
 
 func mustCompileApp(t *testing.T, schema string) *CompiledApp {
 	t.Helper()
-	compiled, err := CompileApp(model.App{ID: "inline", Schema: json.RawMessage(schema)})
+	compiled, err := CompileApp(model.App{ID: "inline", Delivery: testDelivery(), Schema: json.RawMessage(schema)})
 	if err != nil {
 		t.Fatalf("CompileApp: %v", err)
 	}
@@ -625,7 +782,7 @@ func TestSchemaRejectsUnsupportedConstructs(t *testing.T) {
 	}
 	for name, schema := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := CompileApp(model.App{ID: "bad", Schema: json.RawMessage(schema)}); err == nil {
+			if _, err := CompileApp(model.App{ID: "bad", Delivery: testDelivery(), Schema: json.RawMessage(schema)}); err == nil {
 				t.Errorf("expected %s to be explicitly rejected", name)
 			}
 		})
@@ -750,7 +907,7 @@ func TestSchemaRejectsUnionWithoutDiscriminator(t *testing.T) {
 	    { "properties": { "b": { "type": "number" } } }
 	  ]
 	}`
-	if _, err := CompileApp(model.App{ID: "nodisc", Schema: json.RawMessage(schema)}); err == nil {
+	if _, err := CompileApp(model.App{ID: "nodisc", Delivery: testDelivery(), Schema: json.RawMessage(schema)}); err == nil {
 		t.Error("expected a union without a type discriminator to be rejected")
 	}
 }
@@ -806,8 +963,9 @@ func writeDeclarativePlugin(t *testing.T, pluginID, appID string) string {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   appID,
-			"name": appID,
+			"id":       appID,
+			"name":     appID,
+			"delivery": testDeliveryMap(),
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",
@@ -993,7 +1151,7 @@ func writeProbePlugin(t *testing.T, initDelayMS int) string {
 		t.Fatalf("write probe main.go: %v", err)
 	}
 	manifest := fmt.Sprintf(
-		`{"id":"probe","name":"Probe","version":"1.0.0","protocol_version":1,"command":"go","args":["run","."],"env":{"PROBE_INIT_DELAY_MS":"%d"},"apps":[{"id":"probe_app","name":"Probe App","schema":%s}]}`,
+		`{"id":"probe","name":"Probe","version":"1.0.0","protocol_version":1,"command":"go","args":["run","."],"env":{"PROBE_INIT_DELAY_MS":"%d"},"apps":[{"id":"probe_app","name":"Probe App","delivery":{"modes":["in-session","new-session"],"default_mode":"in-session","default_notify":false},"schema":%s}]}`,
 		initDelayMS, probeSchemaJSON)
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
 		t.Fatalf("write probe manifest: %v", err)

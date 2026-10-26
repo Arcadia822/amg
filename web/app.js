@@ -23,7 +23,7 @@ const TOOLS = [
   ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
   ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；发送身份由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id>、channel:<name> 或注册会话 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -141,14 +141,13 @@ const S = {
   appCursor: '',
   appNextCursor: '',
   appHistoryGap: false,
-  // 管理作用域（Inbox 凭据查看与关闭）：操作者密钥与已揭示的 token 只活在本页内存，不写
-  // localStorage/sessionStorage，也不随页面加载恢复。
-  mgmtKey: '',
+  // 管理作用域（Inbox 凭据查看与关闭）：在受信任的本地/可信网络边界下直接执行。已揭示的 token
+  // 只活在本页内存，不写 localStorage/sessionStorage，也不随页面加载恢复。
   mgmtRevealed: {},
   mgmtBusy: false,
   mgmtError: null,
   // 由资源凭据派生出的接收方读凭据（资源 ID → token）：只用于以接收方 Bearer 读取该资源的
-  // 内容，绝不替代管理密钥，也不写入任何存储、日志或 DOM；锁定管理凭据时一并丢弃。
+  // 内容，不写入任何存储、日志或 DOM；受保护内容读取时派生。
   receiverCreds: {},
   // 当前事件列表/通知里每个事件来自哪个接收资源（仅页面内存）：事件详情据此选择该资源的凭据。
   eventResource: {},
@@ -455,9 +454,8 @@ function inboxResources() {
   return appResources('inbox');
 }
 
-// 管理作用域读取：只用于资源凭据查看与关闭资源，绝不用于读取受保护应用的业务内容（网关会拒绝
-// 把管理密钥当作接收授权）。原生宿主（Mac 壳）内置管理密钥时经桥接转发，密钥不进入页面；普通
-// 浏览器由人显式解锁并只在内存里保存密钥。两条路径都用标准 Authorization 头。
+// 管理作用域读取：在受信任的本地/可信网络边界下直接执行。
+// 原生宿主（Mac 壳）经桥接转发，桥接校验来源；普通浏览器直接调用 API。
 async function managementGet(path) {
   if (window.amgNative && typeof window.amgNative.managementRequest === 'function') {
     const res = await window.amgNative.managementRequest({ method: 'GET', path });
@@ -470,10 +468,7 @@ async function managementGet(path) {
       return res.body;
     }
   }
-  if (S.mgmtKey) {
-    return await api(path, { headers: { Authorization: `Bearer ${S.mgmtKey}` } });
-  }
-  throw new Error('管理凭据未解锁');
+  return await api(path);
 }
 
 async function managementPost(path, body = {}) {
@@ -492,26 +487,17 @@ async function managementPost(path, body = {}) {
       return res.body;
     }
   }
-  if (S.mgmtKey) {
-    return await api(path, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${S.mgmtKey}` },
-      body: JSON.stringify(body),
-    });
-  }
-  throw new Error('管理凭据未解锁');
+  return await api(path, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 // ── 受保护应用（App.Protected，例如 Inbox）的接收方读取 ─────────────────────────────
-// 内容读取由服务端按“本次请求实际携带的接收凭据”裁定：管理密钥只能授权资源凭据与关闭操作，
-// 用它直接读内容会被网关拒绝。人在这里查看时必须先经管理作用域的资源凭据接口取到该资源的接收
-// token，再用该 token 作为接收方 Bearer 发起读取。token 只留在本页内存（S.receiverCreds），
-// 不写入任何存储、日志或 DOM；只有人点击「查看接收凭据」时才展示。没有任何管理凭据来源
-// （普通浏览器未解锁）时不派生凭据：公开应用照常读取，受保护应用保持服务端拒绝（fail closed）。
-
-function hasManagementAccess() {
-  return !!(S.mgmtKey || (window.amgNative && typeof window.amgNative.managementRequest === 'function'));
-}
+// 内容读取由服务端按"本次请求实际携带的接收凭据"裁定。人在这里查看时先经资源凭据接口取到
+// 该资源的接收 token，再用该 token 作为接收方 Bearer 发起读取。token 只留在本页内存
+//（S.receiverCreds），不写入任何存储、日志或 DOM；只有人点击「查看接收凭据」时才展示。
+// 受保护应用保持服务端按接收 token 严格验证。
 
 function isProtectedApp(appId) {
   const app = S.apps.find(a => a.id === appId);
@@ -568,7 +554,7 @@ async function receiverCredential(appId, resourceId) {
   return token;
 }
 
-// 一次接收方读取：Authorization 只携带该资源的接收 token，绝不携带管理密钥。
+// 一次接收方读取：Authorization 只携带该资源的接收 token。
 async function readWithReceiver(path, appId, resourceId) {
   const token = await receiverCredential(appId, resourceId);
   return await api(path, { headers: { Authorization: `Bearer ${token}` } });
@@ -650,7 +636,7 @@ async function fetchProtectedAppEvents(subId, appId, cursorMap) {
 // 错误记进管理作用域错误，不静默丢弃受保护内容。
 async function readDeskApps(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/apps`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -681,7 +667,7 @@ async function readDeskApps(subId) {
 // 某个接收资源上）。
 async function readNotifications(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/notifications`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -700,7 +686,7 @@ async function readNotifications(subId) {
   }
 }
 
-// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定，管理密钥不是清除授权：受保护应用
+// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定：受保护应用
 // 的事件只有用该资源的接收凭据才会被标记。先做一次无凭据调用（只能触及公开作用域），再按资源
 // 各自的接收凭据逐资源调用；单事件清除只用该事件来源资源的凭据，绝不放宽到其他资源。
 async function clearRequest(body, resource) {
@@ -724,7 +710,7 @@ async function clearScoped(body) {
   if (!protectedApp) await clearRequest(body, null);
   const resources = appId
     ? (protectedApp ? readerResources(appId) : [])
-    : (hasManagementAccess() ? protectedReaderResources() : []);
+    : protectedReaderResources();
   for (const r of resources) {
     await clearRequest(body, r);
   }
@@ -748,7 +734,7 @@ function dataSnapshot() {
     S.view, S.pad, S.papp, S.pev, S.sheet, S.nc, S.page,
     S.appScope, S.appCursor,
     byId(S.runtimes), S.runtimesError,
-    S.mgmtKey ? 'unlocked' : 'locked', Object.keys(S.mgmtRevealed).sort(),
+    Object.keys(S.mgmtRevealed).sort(),
     Object.keys(S.receiverCreds).sort(), S.mgmtError,
     statusBannerText(),
   ]);
@@ -1426,43 +1412,19 @@ function renderSourcesList() {
   `;
 }
 
-// Inbox 页：内置应用的资源列表 + 人只读的凭据查看与关闭。发现本身不含 token；凭据只在人显式
-// 解锁后的管理作用域读取，读出后仍只留在这页内存里。
+// Inbox 页：内置应用的资源列表 + 人只读的凭据查看与关闭。发现本身不含 token；凭据在受信任的
+// 本地/可信网络边界下直接读取，读出后仍只留在这页内存里。
 function renderInboxPage() {
   const resources = inboxResources();
-  const nativeManaged = !!(window.amgNative && typeof window.amgNative.managementRequest === 'function');
 
-  const lockPanel = nativeManaged
-    ? `
+  const lockPanel = `
       <div class="rows" style="padding:14px;">
         <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          原生宿主已内置网关管理密钥：凭据查看与资源管理由本机壳带标准 <code>Authorization</code> 头完成，受保护应用的内容读取也由本机壳经同一资源凭据接口取得该资源的接收 token 后以接收方身份完成，密钥不进入本页面，也不写入浏览器存储。
+          查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行。
+          读取受保护应用内容时，页面先经资源凭据接口取到对应资源的接收 token，再用该 token 以接收方身份读取，绝不把管理操作当作内容读取授权。
         </div>
       </div>
-    `
-    : S.mgmtKey
-      ? `
-      <div class="rows" style="padding:14px;">
-        <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          管理凭据已解锁：密钥只保存在当前页面内存中，「锁定」或刷新后即丢弃，不写入浏览器存储。读取受保护应用内容时，页面用它经资源凭据接口取到对应资源的接收 token，再以接收方身份读取。
-        </div>
-        <div class="actbar" style="justify-content:flex-end;margin-top:10px;">
-          <button class="btn" data-mgmt-lock>锁定管理凭据</button>
-        </div>
-      </div>
-    `
-      : `
-      <div class="rows" style="padding:14px;">
-        <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          查看接收凭据与关闭资源需要网关管理密钥（<code>&lt;data-dir&gt;/management.key</code>，可用 <code>amg management key</code> 打印）。
-          密钥只保存在当前页面内存中；它只用于管理操作（查看接收凭据 / 关闭资源），不能替代任何 Inbox 的接收 token。读取受保护应用内容时，页面先用它经资源凭据接口取到对应资源的接收 token，再用该 token 以接收方身份读取，绝不把管理密钥当作内容读取授权。
-        </div>
-        <div style="display:flex;gap:10px;align-items:center;margin-top:10px;">
-          <input id="mgmt-key-inp" class="finp mono" type="passw&#111;rd" placeholder="网关管理密钥" autocomplete="off">
-          <button class="btn pri" data-mgmt-unlock>解锁管理凭据</button>
-        </div>
-      </div>
-    `;
+  `;
 
   const resourceRows = resources.map(inb => {
     const revealed = S.mgmtRevealed[inb.id] || '';
@@ -1527,7 +1489,7 @@ function renderInboxPage() {
       <h4>管理操作（人只读查看凭据 / 关闭）</h4>
       ${lockPanel}
       ${S.mgmtError ? `<p class="cap" style="color:var(--dot);">管理作用域错误：${escapeHtml(S.mgmtError)}</p>` : ''}
-      <p class="cap">受保护应用（如 Inbox）的内容读取按“本次请求实际携带的接收凭据”裁定：解锁管理凭据后，Pad 会用该凭据经资源凭据接口取到对应资源的接收 token，再以接收方 Bearer 读取该资源的事件列表、保留历史与事件详情；未解锁时不派生任何凭据，受保护内容照实被网关拒绝（401/403）。查看凭据与关闭资源需管理凭据，接收 token 只在人显式点击时展示；已消费消息不承诺还能回读，此处的只读查看不会改变 Agent 的已读状态。</p>
+      <p class="cap">受保护应用（如 Inbox）的内容读取按"本次请求实际携带的接收凭据"裁定：Pad 会经资源凭据接口取到对应资源的接收 token，再以接收方 Bearer 读取该资源的事件列表、保留历史与事件详情；取不到凭据时受保护内容照实被网关拒绝（401/403）。查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行，接收 token 只在人显式点击时展示；已消费消息不承诺还能回读，此处的只读查看不会改变 Agent 的已读状态。</p>
     </section>
   `;
 }
@@ -1642,6 +1604,26 @@ GET /api/v1/runtimes</pre>
       <div class="chipline">
         ${(app.event_types || []).map(t => `<span class="tag mono">${escapeHtml(t)}</span>`).join('') || '<span class="tag">全量事件</span>'}
       </div>
+      ${app.delivery && (app.delivery.modes || []).length ? `
+        <h4>交付模式声明 (App.delivery · Core 按此校验订阅)</h4>
+        <div class="rows">
+          <div class="row">
+            <div class="flbl">支持模式</div>
+            <div class="chipline">${app.delivery.modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join('')}</div>
+          </div>
+          <div class="row">
+            <div class="flbl">默认模式</div>
+            <div class="grow d"><code>${escapeHtml(app.delivery.default_mode || '-')}</code> · 默认通知: <code>${app.delivery.default_notify ? 'on' : 'off'}</code></div>
+          </div>
+          ${Object.entries(app.delivery.by_event_type || {}).map(([et, modes]) => `
+            <div class="row">
+              <div style="width:240px;flex:none;"><span class="tag mono">${escapeHtml(et)}</span></div>
+              <div class="grow d">${modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join(' ')}</div>
+            </div>
+          `).join('')}
+        </div>
+        <p class="cap">订阅按 App 声明校验：请求未给 mode 时取默认模式，未给 enable-notify 时取默认通知；按事件类型声明的子集逐类校验。</p>
+      ` : ''}
       ${(app.resources || []).length ? `
         <h4>公开资源 (App.resources · 不含 token)</h4>
         <div class="rows">
@@ -1654,7 +1636,7 @@ GET /api/v1/runtimes</pre>
             </div>
           `).join('')}
         </div>
-        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或经管理凭据查看。</p>
+        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或在受信任的网络边界内经管理作用域接口查看。</p>
       ` : ''}
 
       ${app.schema ? `
@@ -1785,7 +1767,7 @@ amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
             <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；跨会话通信使用 <code>amg_send</code>。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
             <pre class="snip">amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'
 amg tool amg_notifications --session 4f2a --json '{}'
-amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session_b","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session.<目标会话ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
             <p><code>amg_wait</code> 被唤醒或超时返回后，用 <code>amg_notifications</code> 读取通知概要；等待与读取都不会标记已看。</p>
           </div>
         </div>
@@ -2080,29 +2062,6 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // 管理作用域（Inbox 凭据查看 / 关闭资源）：解锁只在内存里保留管理密钥；锁定即连同已揭示的
-  // token 与由它派生的接收读凭据一起丢弃。
-  if ('mgmtUnlock' in d) {
-    const key = document.getElementById('mgmt-key-inp')?.value?.trim() || '';
-    if (!key) return alert('请输入网关管理密钥');
-    S.mgmtKey = key;
-    // 换了管理凭据：此前派生的接收读凭据与事件来源映射全部作废，按新凭据重新派生。
-    S.receiverCreds = {};
-    S.eventResource = {};
-    S.mgmtError = null;
-    render();
-    return;
-  }
-  if ('mgmtLock' in d) {
-    S.mgmtKey = '';
-    S.mgmtRevealed = {};
-    // 锁定即丢弃由该凭据派生的全部接收凭据与事件来源映射，受保护内容随之回到 fail closed。
-    S.receiverCreds = {};
-    S.eventResource = {};
-    S.mgmtError = null;
-    render();
-    return;
-  }
   if (d.revealCredential) {
     const appId = d.resourceApp || 'inbox';
     S.mgmtBusy = true;
