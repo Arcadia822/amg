@@ -50,9 +50,19 @@ with one:
   wait status. The report carries `reason=process-exited` and the exit status,
   names only the session the `SessionStart` hook registered, retries a transient
   failure within a small bound, writes a 0600 marker so the same run reports
-  once, and treats the gateway's "already ended" as the same settled fact. A
-  hard kill of the pane's whole process group is the one exit with no report:
-  the session then stays `active` instead of being invented as ended.
+  once, and treats the gateway's "already ended" as the same settled fact.
+- Two exits leave the session `active` on purpose, never `ended`: a hard kill of
+  the pane's whole process group produces no report at all, and a gateway that
+  stays unreachable (connection refused, or a 5xx repeated) across every retry
+  exhausts the report without a success marker. In both cases the launch still
+  exits with the Codex process's own status, and a later query finds the session
+  `active` instead of a fabricated end.
+- `ended` is this managed AMG session's terminal state, not a statement about
+  Codex's own history. The Codex thread stays on disk and `codex resume <id>`
+  can reopen it outside AMG, exactly as OMP and pi keep their transcripts; an
+  AMG session that ended is never revived, so resuming the harness thread does
+  not bring the AMG session back, and a new managed run registers a fresh
+  authoritative session id.
 - The initial instruction is typed into the pane this provider just created:
   the provider waits for Codex's composer to be visible (or refuses to type into
   a blocking dialog), pastes, confirms the paste is in the composer, then presses
