@@ -823,13 +823,15 @@ func notesContain(report *Report, want string) bool {
 	return false
 }
 
-// intentPause stops a running command at its next write-intent read by putting
-// a FIFO where the intent file belongs. It is how a test lands a foreign write
+// intentPause stops a running command at its first write-intent read with a
+// FIFO where the intent file belongs. It is how a test lands a foreign write
 // exactly between AMG's read of the target and its commit.
 type intentPause struct {
 	stop     chan struct{}
 	release  chan struct{}
 	attached chan struct{}
+	path     string
+	harness  string
 }
 
 // newIntentPause arms the pause; it must be created before the command starts.
@@ -842,69 +844,68 @@ func newIntentPause(t *testing.T, state, harness string) *intentPause {
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pause := &intentPause{stop: make(chan struct{}), release: make(chan struct{}), attached: make(chan struct{})}
+	pause := &intentPause{
+		stop:     make(chan struct{}),
+		release:  make(chan struct{}),
+		attached: make(chan struct{}),
+		path:     path,
+		harness:  harness,
+	}
 	var once sync.Once
 	attach := func() { once.Do(func() { close(pause.attached) }) }
 	go func() {
-		// The command may read the intent more than once (the pre-write check
-		// and the commit's own stage), so every read is answered until the FIFO
-		// is replaced by the real intent file or the test ends.
-		paused := false
-		for {
-			// One answer at a time: a reader still draining the previous answer
-			// must be gone before the next payload is written, or both land in
-			// the same read.
-			if !waitReaderGone(path, pause.stop) {
-				attach()
-				return
-			}
-			f, err := openFIFOWriter(path, pause.stop)
-			if err != nil {
-				attach()
-				return
-			}
-			if info, statErr := f.Stat(); statErr != nil || info.Mode()&os.ModeNamedPipe == 0 {
-				// The command replaced the FIFO with the real intent file.
-				_ = f.Close()
-				return
-			}
+		f, err := openFIFOWriter(path, pause.stop)
+		if err != nil {
 			attach()
-			if !paused {
-				paused = true
-				select {
-				case <-pause.release:
-				case <-pause.stop:
-					_ = f.Close()
-					return
-				}
-			}
-			// Answer with an empty intent: no pending evidence.
-			empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: harness})
-			if err == nil {
-				_, _ = f.Write(empty)
-			}
-			_ = f.Close()
+			return
+		}
+		defer f.Close()
+		attach()
+		select {
+		case <-pause.release:
+		case <-pause.stop:
+			return
+		}
+		// The parked read ends only when this writer closes, so it receives
+		// exactly one intent: one that names no write.
+		if empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: harness}); err == nil {
+			_, _ = f.Write(empty)
 		}
 	}()
 	t.Cleanup(func() { close(pause.stop) })
 	return pause
 }
 
-// waitAndRun waits until the paused command is blocked on the intent read, runs
-// prepare while it stays blocked, then lets the command continue.
+// waitAndRun waits until the paused command is blocked on its intent read, runs
+// prepare while it stays blocked, then answers that one read. Before answering,
+// the FIFO is replaced by a real intent file that names no write, so the
+// command's later reads open a plain file instead of stalling on a FIFO with no
+// writer — and no read ever collects two payloads.
 func (p *intentPause) waitAndRun(t *testing.T, prepare func()) {
 	t.Helper()
 	select {
 	case <-p.attached:
-	case <-time.After(30 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the command never read the write intent")
 	}
 	prepare()
+	empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: p.harness})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p.path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.path, empty, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	close(p.release)
 }
 
 // openFIFOWriter waits for a reader to attach without blocking the caller's
-// only goroutine, and gives up once the test is torn down.
+// only goroutine, and gives up once the test is torn down. It never opens
+// unless a reader is already waiting, so it cannot hand a waiting read an empty
+// EOF.
 func openFIFOWriter(path string, stop <-chan struct{}) (*os.File, error) {
 	for {
 		select {
@@ -920,28 +921,6 @@ func openFIFOWriter(path string, stop <-chan struct{}) (*os.File, error) {
 			return nil, err
 		}
 		time.Sleep(2 * time.Millisecond)
-	}
-}
-
-// waitReaderGone polls until no reader holds the FIFO, and reports false once
-// the path is no longer a FIFO (the command replaced it) or the test ends.
-func waitReaderGone(path string, stop <-chan struct{}) bool {
-	for {
-		select {
-		case <-stop:
-			return false
-		default:
-		}
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
-			return false
-		}
-		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return errors.Is(err, syscall.ENXIO)
-		}
-		_ = f.Close()
-		time.Sleep(time.Millisecond)
 	}
 }
 
