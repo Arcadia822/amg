@@ -32,6 +32,12 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - **尚未接线**：ctx（FAC-20）与插件 SDK（FAC-21）尚未暴露该能力，SDK 不得宣称已支持；不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
 
+### 2026-10-26 客户端离线发件箱（FAC-50）
+
+- `amg tool amg_send --offline --outbox-dir DIR` 把一次显式选择的发送持久入队并回报 `delivery: "local-queued"`（不是 Hub 发送成功）；在线发送行为不变，失败不静默排队。`amg outbox status` 只读队列，`amg outbox flush` 是唯一投递入口，没有后台常驻进程。
+- 队列复用 FAC-56 的文档引擎（自有目录与跨进程锁、1 MiB 文档上限、损坏与异版本 fail closed），保存格式版本、一次生成的 operation identity、caller session、payload 原文与 sha256、`pending`/`unknown`/`confirmed`/`failure` 状态；排队 payload 与报告不含 bearer token，flush 时从 `--token-file` 现读。
+- Core 新增通用只读回执 `GET /api/v1/operations/receipt`：按 session + operation 身份返回 retention 内的准入元数据（不含 payload），沿用发布准入的可读判定；flush 先查回执再以同一身份重放 `amg_send`，因此响应丢失或客户端崩溃不会产生第二条事件；已尝试且超 retention 报 gap 不盲重发，Core 明确拒绝保留可见 failure 且不自动重试。说明见 [离线发件箱](docs/development/offline-outbox.md) 与 [接口语义](docs/interfaces.md#传输操作身份操作回执与离线发件箱fac-50)。
+
 ## 实现与验收状态（2026-10-16）
 
 **已定稿的选型**：Go 1.27 单模块 `github.com/arcadia/amg`；**进程内嵌 NATS JetStream**（`nats-server/v2`，`DontListen` + in-process 连接）作为事件正文的唯一权威存储，默认有限保留；**SQLite 只存索引、订阅与其修订、事件状态与流检查点**，不复制事件正文；传输用 Go 标准库 `net/http`（`/api/v1`、`/webhook`、`/mcp` Streamable HTTP、SSE `/api/v1/stream` 与静态页面）；桌面为 **cgo AppKit/WebKit 原生壳**（`cmd/amg-mac`），不使用 Wails/Tauri。

@@ -26,7 +26,7 @@ const appReadOperation = "read"
 // keeps it too; Core rejects an event for an App it cannot normalize, so the only
 // successful admission of an undeclared App is a built-in public event type.
 func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Event) any {
-	if !appProtected(catalog, event.AppID) || canReadApp(catalog, ctx, event) {
+	if appReadable(catalog, ctx, event.AppID, event.Channel) {
 		return event
 	}
 	return map[string]any{
@@ -39,6 +39,14 @@ func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Ev
 		"occurred_at": event.OccurredAt,
 		"received_at": event.ReceivedAt,
 	}
+}
+
+// appReadable reports whether the request may read an event of one App and
+// channel. Publish admission, the operation receipt and the read path all ask
+// this one question, so no entry point can disclose more about a stored event
+// than the caller may read.
+func appReadable(catalog model.Catalog, ctx context.Context, appID, channel string) bool {
+	return !appProtected(catalog, appID) || canReadApp(catalog, ctx, model.Event{AppID: appID, Channel: channel})
 }
 
 // appProtected reports whether the catalog declares one App as credential-protected.

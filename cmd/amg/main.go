@@ -37,7 +37,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID] [--offline] [--outbox-dir DIR]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  outbox status [--outbox-dir DIR] | outbox flush [--outbox-dir DIR] [--url URL] [--token-file PATH] [--limit N]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\n--offline queues `tool amg_send` durably instead of sending it; amg outbox flush is the only delivery path.\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE, AMG_OUTBOX_DIR supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -54,6 +54,9 @@ func run(args []string) error {
 	}
 	if args[0] == "status" {
 		return runStatus(args[1:])
+	}
+	if args[0] == "outbox" {
+		return runOutbox(args[1:])
 	}
 	url := os.Getenv("AMG_URL")
 	if url == "" {
@@ -72,6 +75,8 @@ func run(args []string) error {
 	f.StringVar(&harness, "harness", harness, "Harness name (e.g. claude-code)")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
 	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
+	offline := f.Bool("offline", false, "Queue an amg_send durably instead of sending it")
+	outboxDir := f.String("outbox-dir", os.Getenv("AMG_OUTBOX_DIR"), "Outbox queue directory (default ~/.amg/outbox)")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -95,6 +100,20 @@ func run(args []string) error {
 	}
 	if !json.Valid([]byte(*raw)) {
 		return errors.New("--json/--file must contain valid JSON")
+	}
+	if !*offline {
+		explicitDir := false
+		f.Visit(func(fl *flag.Flag) {
+			if fl.Name == "outbox-dir" {
+				explicitDir = true
+			}
+		})
+		if explicitDir {
+			return errors.New("--outbox-dir applies to --offline enqueue or `amg outbox`; the outbox is opt-in")
+		}
+	}
+	if *offline {
+		return enqueueOffline(pos, *raw, session, operationID, *outboxDir)
 	}
 	var token string
 	if tokenFile != "" {

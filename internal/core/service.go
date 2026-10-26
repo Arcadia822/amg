@@ -3235,14 +3235,86 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	}
 
 	accessCtx := model.AccessContextFrom(ctx)
-	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
-		tuple, _ := json.Marshal([]string{sessionID, opID})
-		hash := sha256.Sum256(tuple)
-		dedupKey := fmt.Sprintf("op_%x", hash)
-		if composed.DedupKey == "" {
-			composed.DedupKey = dedupKey
-		}
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
+		composed.DedupKey = operationDedupKey(sessionID, opID)
 	}
 
 	return s.Ingest(ctx, composed)
+}
+
+// operationDedupKey is the one derivation of a transport operation's persistent
+// identity. It is scoped to the calling session, so two sessions may use the same
+// operation ID without colliding, and one session + one ID always names the same
+// admitted event for the whole retention window.
+func operationDedupKey(sessionID, operationID string) string {
+	tuple, _ := json.Marshal([]string{sessionID, operationID})
+	hash := sha256.Sum256(tuple)
+	return fmt.Sprintf("op_%x", hash)
+}
+
+// OperationReceipt reports whether Core already admitted an event for this
+// caller's transport operation identity, inside the retention window that makes
+// the answer authoritative. It is the read-only counterpart of admission
+// deduplication: a publisher that lost its response can ask instead of guessing,
+// so a retry is never blind.
+//
+// The receipt never returns the stored payload and never requires the session to
+// still be active, so a crashed or ended caller can still learn what Core
+// committed. It cannot answer for an operation older than retention: where Core
+// no longer holds the fact it reports not-found rather than a stale guess, and
+// the caller must treat that outcome as unknown.
+func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID string) (model.OperationReceipt, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	operationID = strings.TrimSpace(operationID)
+	if sessionID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
+	}
+	if operationID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: operation ID is required", ErrInvalid)
+	}
+	receipt := model.OperationReceipt{
+		RetentionSeconds: int64(s.retention / time.Second),
+	}
+	if receipt.RetentionSeconds < 1 {
+		receipt.RetentionSeconds = 1
+	}
+	cutoff := time.Now().UTC().Add(-s.retention)
+	// An App that owns its dedup namespace keeps the transport key as the last
+	// segment of the stored key (for example the Inbox app scopes it to the
+	// instance), so the receipt matches the operation key itself and the same key
+	// carried as one App's final segment. A key the App replaced outright is not
+	// an admission fact this query can prove, and it reports not-found.
+	operationKey := operationDedupKey(sessionID, operationID)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, app_id, type, channel, received_at
+		FROM events
+		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?
+		ORDER BY received_at ASC, seq ASC
+		LIMIT 2
+	`, operationKey, "%:"+operationKey, cutoff)
+	if err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID, appID, typeName, channel string
+		var receivedAt time.Time
+		if err := rows.Scan(&eventID, &appID, &typeName, &channel, &receivedAt); err != nil {
+			return model.OperationReceipt{}, fmt.Errorf("failed to scan operation receipt: %w", err)
+		}
+		receipt.Matches++
+		if receipt.Found {
+			continue
+		}
+		receipt.Found = true
+		receipt.EventID = eventID
+		receipt.AppID = appID
+		receipt.Type = typeName
+		receipt.Channel = channel
+		receipt.ReceivedAt = receivedAt
+	}
+	if err := rows.Err(); err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	return receipt, nil
 }

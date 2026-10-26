@@ -20,14 +20,14 @@ import (
 )
 
 type Server struct {
-	Core      *core.Service
-	Plugins   *plugin.Registry
-	Tools     *Tools
-	Mode      string
-	Loopback  bool
-	Version   string
-	Protocol  string
-	mux       *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	mux      *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
@@ -254,6 +254,25 @@ func (s *Server) routes() error {
 			return
 		}
 		reply(w, publishAdmission(s.Plugins, r.Context(), admitted), nil)
+	})
+	// The operation receipt answers one transport question for a publisher that
+	// lost its response: did Core already admit an event under this session's
+	// operation identity? Knowing an operation ID is not read authority - the
+	// admission facts are disclosed only when the request may read the matched
+	// event, the same check the publish response makes - so a receipt never
+	// becomes a cross-Inbox read path. An unauthorized caller cannot tell an
+	// admitted operation from an unadmitted one, and the receipt never carries
+	// the stored payload.
+	s.mux.HandleFunc("GET /api/v1/operations/receipt", func(w http.ResponseWriter, r *http.Request) {
+		receipt, err := s.Core.OperationReceipt(r.Context(), r.Header.Get("X-AMG-Session-ID"), r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if receipt.Found && !appReadable(s.Plugins, r.Context(), receipt.AppID, receipt.Channel) {
+			receipt = model.OperationReceipt{RetentionSeconds: receipt.RetentionSeconds}
+		}
+		reply(w, receipt, nil)
 	})
 	s.mux.HandleFunc("GET /api/v1/subscribers", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Core.Subscribers(r.Context())
