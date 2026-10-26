@@ -318,3 +318,4 @@ type RuntimeDirectory interface {
 
 - `examples/plugins/sentry_app/`：提供 App 与 2020-12 schema，含 nullable 字段与枚举，无平行 `fields`。
 - `examples/plugins/slack_forwarder/`：无 App（`apps: []`）、`behaviors: ["slack_forward"]`，真实 HTTP POST，缺端点显式报错。
+- `examples/plugins/vercel_app/`：Vercel 部署信号 App（`deployment.created` / `ready` / `error` / `canceled` / `promoted`，按项目与环境合并当前状态）。`plugin.json` 是 App 声明的唯一来源（`apps` RPC 原样返回 manifest 字节）；normalizer 确定性生成概要，去重键取官方 delivery id，迟到旧 deployment 的事件只进历史并在概要标注 `(stale)`，不覆盖更新的当前状态。签名校验属于网关入站边界（FAC-35，尚未开始），plugin 始终不把 source 标记为 verified。安装与验证说明见该目录 README。
