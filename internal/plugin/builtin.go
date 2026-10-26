@@ -116,11 +116,16 @@ var webhookSchema = json.RawMessage(`{
 // BuildAgentMessageApp constructs and compiles the agent_message app.
 func BuildAgentMessageApp() (*CompiledApp, error) {
 	return CompileApp(model.App{
-		ID:            "agent_message",
-		Name:          "Agent Message",
-		Icon:          "omp.png",
-		PluginID:      "builtin",
-		Enabled:       true,
+		ID:       "agent_message",
+		Name:     "Agent Message",
+		Icon:     "omp.png",
+		PluginID: "builtin",
+		Enabled:  true,
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
 		Schema:        agentMessageSchema,
 		TitleTemplate: "Agent Message",
 		BodyTemplate:  "{{data.message.content}}",
@@ -130,11 +135,16 @@ func BuildAgentMessageApp() (*CompiledApp, error) {
 // BuildWebhookApp constructs and compiles the webhook app.
 func BuildWebhookApp() (*CompiledApp, error) {
 	return CompileApp(model.App{
-		ID:            "webhook",
-		Name:          "Webhook",
-		Icon:          "webhook.png",
-		PluginID:      "builtin",
-		Enabled:       true,
+		ID:       "webhook",
+		Name:     "Webhook",
+		Icon:     "webhook.png",
+		PluginID: "builtin",
+		Enabled:  true,
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
 		Schema:        webhookSchema,
 		TitleTemplate: "Webhook",
 		BodyTemplate:  "{{data.path}}",

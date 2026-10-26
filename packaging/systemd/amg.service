@@ -1,0 +1,31 @@
+[Unit]
+Description=AMG Agent Message Gateway
+Documentation=https://github.com/Arcadia822/amg
+After=network.target
+
+[Service]
+Type=simple
+User=amg
+Group=amg
+
+# Directory paths:
+#   Binary:     /usr/local/bin/amg
+#   Data dir:   /var/lib/amg
+#   Config:     /etc/amg/amg.json
+#   Web assets: /usr/local/share/amg/web
+WorkingDirectory=/var/lib/amg
+ExecStart=/usr/local/bin/amg serve --data-dir /var/lib/amg --config /etc/amg/amg.json --web-dir /usr/local/share/amg/web --listen 127.0.0.1:17890
+
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/amg
+ReadOnlyPaths=/etc/amg /usr/local/share/amg/web
+
+[Install]
+WantedBy=multi-user.target
