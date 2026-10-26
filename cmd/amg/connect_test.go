@@ -28,7 +28,7 @@ func TestConnectGeneratesStandaloneConfigAndStructuredReport(t *testing.T) {
 	var sessionRegistered bool
 	var probeCalled bool
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -62,7 +62,7 @@ func TestConnectGeneratesStandaloneConfigAndStructuredReport(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	out := captureStdout(t, func() {
@@ -154,7 +154,7 @@ func TestConnectVerifiesExistingActiveSessionReadOnly(t *testing.T) {
 	workDir := t.TempDir()
 	outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -178,7 +178,7 @@ func TestConnectVerifiesExistingActiveSessionReadOnly(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	out := captureStdout(t, func() {
@@ -209,7 +209,7 @@ func TestConnectRefusesEndedSession(t *testing.T) {
 	workDir := t.TempDir()
 	outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "GET" && r.URL.Path == "/api/v1/subscribers" {
 			_ = json.NewEncoder(w).Encode([]model.Subscriber{
@@ -224,7 +224,7 @@ func TestConnectRefusesEndedSession(t *testing.T) {
 			return
 		}
 		http.NotFound(w, r)
-	}))
+	})))
 	defer server.Close()
 
 	err := run([]string{
@@ -249,7 +249,7 @@ func TestConnectRefusesToOverwriteDifferentConfig(t *testing.T) {
 		t.Fatalf("failed to write dummy config: %v", err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -263,7 +263,7 @@ func TestConnectRefusesToOverwriteDifferentConfig(t *testing.T) {
 		case r.Method == "POST" && r.URL.Path == "/api/v1/tools/amg_apps":
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	err := run([]string{
@@ -290,7 +290,7 @@ func TestConnectPreservesIdenticalConfig(t *testing.T) {
 	workDir := t.TempDir()
 	outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -304,7 +304,7 @@ func TestConnectPreservesIdenticalConfig(t *testing.T) {
 		case r.Method == "POST" && r.URL.Path == "/api/v1/tools/amg_apps":
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	// First connect
@@ -337,7 +337,7 @@ func TestConnectFailsWhenAmgAppsProbeFails(t *testing.T) {
 	workDir := t.TempDir()
 	outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -353,7 +353,7 @@ func TestConnectFailsWhenAmgAppsProbeFails(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	var report ConnectReport
@@ -403,7 +403,7 @@ func TestConnectRejectsEmptyOrMissingAmgAppsToolSchemas(t *testing.T) {
 	workDir := t.TempDir()
 
 	// 1. Empty tool definitions
-	serverEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serverEmpty := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -413,7 +413,7 @@ func TestConnectRejectsEmptyOrMissingAmgAppsToolSchemas(t *testing.T) {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/tool-schemas":
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
 		}
-	}))
+	})))
 	defer serverEmpty.Close()
 
 	err := run([]string{
@@ -429,7 +429,7 @@ func TestConnectRejectsEmptyOrMissingAmgAppsToolSchemas(t *testing.T) {
 	}
 
 	// 2. Missing amg_apps
-	serverNoApps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serverNoApps := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -441,7 +441,7 @@ func TestConnectRejectsEmptyOrMissingAmgAppsToolSchemas(t *testing.T) {
 				{"name": "amg_open", "inputSchema": map[string]any{"type": "object"}},
 			})
 		}
-	}))
+	})))
 	defer serverNoApps.Close()
 
 	err = run([]string{
@@ -463,7 +463,7 @@ func TestConnectNextStepsShellQuoting(t *testing.T) {
 	_ = os.MkdirAll(workDir, 0755)
 	outFile := filepath.Join(t.TempDir(), "my output", "amg mcp.json")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/subscribers":
@@ -477,7 +477,7 @@ func TestConnectNextStepsShellQuoting(t *testing.T) {
 		case r.Method == "POST" && r.URL.Path == "/api/v1/tools/amg_apps":
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}
-	}))
+	})))
 	defer server.Close()
 
 	out := captureStdout(t, func() {
@@ -541,11 +541,11 @@ func TestConnectRejectsMissingFlags(t *testing.T) {
 
 func TestToolCommandPropagatesOperationID(t *testing.T) {
 	var gotIdempotencyKey string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotIdempotencyKey = r.Header.Get("Idempotency-Key")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
-	}))
+	})))
 	defer server.Close()
 
 	// 1. With --operation-id: Idempotency-Key header must be set
@@ -586,7 +586,7 @@ func TestMCPBridgeClientServerBehavior(t *testing.T) {
 	const rawPayload = `{"big_id":9007199254740993,"nested":{"active":true,"value":null}}`
 
 	var gotIdempotencyKey string
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	gateway := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/tools/amg_open":
@@ -595,7 +595,7 @@ func TestMCPBridgeClientServerBehavior(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	defer gateway.Close()
 
 	definitions := []map[string]any{
@@ -765,7 +765,7 @@ func TestMCPStartupRejectsOperationIDFlag(t *testing.T) {
 
 func TestMCPStartupRejectsEndedSession(t *testing.T) {
 	const sessionID = "sess_ended_mcp"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "GET" && r.URL.Path == "/api/v1/subscribers" {
 			_ = json.NewEncoder(w).Encode([]model.Subscriber{
@@ -774,7 +774,7 @@ func TestMCPStartupRejectsEndedSession(t *testing.T) {
 			return
 		}
 		http.NotFound(w, r)
-	}))
+	})))
 	defer server.Close()
 
 	err := run([]string{"mcp", "--session", sessionID, "--url", server.URL})
@@ -785,14 +785,14 @@ func TestMCPStartupRejectsEndedSession(t *testing.T) {
 
 func TestMCPStartupRejectsUnregisteredSessionWithoutHarness(t *testing.T) {
 	const sessionID = "sess_unregistered_mcp"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "GET" && r.URL.Path == "/api/v1/subscribers" {
 			_ = json.NewEncoder(w).Encode([]model.Subscriber{})
 			return
 		}
 		http.NotFound(w, r)
-	}))
+	})))
 	defer server.Close()
 
 	err := run([]string{"mcp", "--session", sessionID, "--url", server.URL})
