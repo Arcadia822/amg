@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1541,6 +1542,12 @@ func eqCondition(path string, value any) map[string]any {
 	return map[string]any{"path": path, "op": "eq", "value": value}
 }
 
+// opCondition builds a filter with an explicit operator; the value is encoded as
+// JSON exactly as given, so exists keeps a boolean and gte/lte keep a number.
+func opCondition(path, op string, value any) map[string]any {
+	return map[string]any{"path": path, "op": op, "value": value}
+}
+
 // conditionsToFilters rewrites declared or expanded conditions into the unified
 // filter input shape, preserving path, operator and value exactly. It returns
 // nil when any value cannot be re-encoded, so a partial rewrite is never sent.
@@ -2367,7 +2374,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	}
 	return path, nil
 }
-
 
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
@@ -5672,22 +5678,53 @@ func (e *env) pluginByID(id string) (wirePlugin, error) {
 	return wirePlugin{}, fmt.Errorf("plugin %q is not installed", id)
 }
 
-func sentryPayload(id, title, level string) map[string]any {
-	return map[string]any{
-		"action": "created",
-		"issue": map[string]any{
-			"id":      id,
-			"title":   title,
-			"level":   level,
-			"project": map[string]any{"slug": "amg-smoke"},
-		},
+// sentryIssuePayload builds the documented Sentry issue webhook body
+// (Sentry-Hook-Resource: issue): action, data.issue and installation, with the
+// issue fields the app declares.
+func sentryIssuePayload(issueID, action, substatus, lastSeen, title, level string, userCount int) map[string]any {
+	status := "unresolved"
+	if action == "resolved" {
+		status = "resolved"
 	}
+	return map[string]any{
+		"action": action,
+		"data": map[string]any{
+			"issue": map[string]any{
+				"id":            issueID,
+				"shortId":       "AMG-SMOKE-1",
+				"title":         title,
+				"culprit":       "?(smoke)",
+				"level":         level,
+				"status":        status,
+				"substatus":     substatus,
+				"url":           "https://sentry.io/api/0/organizations/amg-smoke/issues/" + issueID + "/",
+				"web_url":       "https://amg-smoke.sentry.io/issues/" + issueID + "/",
+				"project_url":   "https://amg-smoke.sentry.io/issues/?project=1",
+				"platform":      "go",
+				"type":          "error",
+				"issueType":     "error",
+				"issueCategory": "error",
+				"count":         "3",
+				"userCount":     userCount,
+				"firstSeen":     "2026-10-25T09:00:00Z",
+				"lastSeen":      lastSeen,
+				"metadata":      map[string]any{"title": title, "type": "error", "value": title},
+				"project":       map[string]any{"id": "1", "name": "amg-smoke", "slug": "amg-smoke", "platform": "go"},
+			},
+		},
+		"installation": map[string]any{"uuid": "smoke-installation"},
+	}
+}
+
+func sentryPayload(id, title, level string) map[string]any {
+	return sentryIssuePayload(id, "created", "new", "2026-10-25T09:00:00Z", title, level, 3)
 }
 
 func sentryHeaders() map[string]string {
 	return map[string]string{
 		"Sentry-Hook-Resource":  "issue",
 		"Sentry-Hook-Timestamp": "1700000000",
+		"Request-ID":            "smoke-sentry-request",
 	}
 }
 
@@ -5704,7 +5741,7 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			"the repository must ship examples/plugins/sentry_app", nil)
 	} else if _, err := e.cli("plugin", "install", e.sentryDir, "--url", e.gw.url); err != nil {
 		r.failPrereq("plugin.sentry_install_and_recognize", "amg plugin install failed: "+err.Error(),
-			"the example plugin must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
+			"the plugin package must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
 	} else {
 		plugin, err := e.pluginByID("sentry")
 		if err != nil {
@@ -5724,20 +5761,35 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 				} else {
 					f.sentryEvent = event.ID
 					evidence := map[string]any{
-						"plugin_id": plugin.ID,
-						"apps":      len(plugin.Apps),
-						"event_id":  event.ID,
-						"app_id":    event.AppID,
-						"type":      event.Type,
-						"summary":   event.Summary,
-						"merge_key": event.MergeKey,
+						"plugin_id":         plugin.ID,
+						"apps":              len(plugin.Apps),
+						"event_id":          event.ID,
+						"app_id":            event.AppID,
+						"type":              event.Type,
+						"summary":           event.Summary,
+						"merge_key":         event.MergeKey,
+						"source_verified":   event.Source.Verified,
+						"source_platform":   event.Source.Platform,
+						"source_request_id": event.Source.Headers["Request-ID"],
 					}
-					if event.AppID == "sentry" && event.Type != "" && event.Summary.Title != "" {
-						r.pass("plugin.sentry_install_and_recognize",
-							"the sentry plugin was installed through the CLI and recognized a real webhook through its declared app", evidence)
-					} else {
+					switch {
+					case event.AppID != "sentry":
 						r.fail("plugin.sentry_install_and_recognize",
-							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q type=%q", event.AppID, event.Type), evidence)
+							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q", event.AppID), evidence)
+					case event.Type != "issue.created":
+						r.fail("plugin.sentry_install_and_recognize",
+							fmt.Sprintf("the documented created action mapped to %q, want issue.created", event.Type), evidence)
+					case event.MergeKey != "sentry:issue:sentry-issue-1":
+						r.fail("plugin.sentry_install_and_recognize",
+							"the merge key is not anchored on the Sentry issue identity: "+event.MergeKey, evidence)
+					case event.Source.Verified:
+						r.fail("plugin.sentry_install_and_recognize",
+							"the event claims source verification although no signature was verified (FAC-35 is not implemented)", evidence)
+					case event.Summary.Title == "" || event.Summary.Body == "":
+						r.fail("plugin.sentry_install_and_recognize", "the normalized summary is empty", evidence)
+					default:
+						r.pass("plugin.sentry_install_and_recognize",
+							"the sentry plugin was installed through the CLI and translated a documented issue webhook through its declared app", evidence)
 					}
 				}
 			}
@@ -5745,19 +5797,34 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 	}
 
 	if sentryInstalled && f.sessB != "" {
-		valid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "fatal")},
-		})
-		invalid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "bogus")},
-		})
-		unknown := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.missing", "x")},
-		})
-		evidence := map[string]any{"valid_error": valid, "invalid_enum_error": invalid, "unknown_field_error": unknown}
+		validate := func(conditions []any) string {
+			return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+				"app_id":     "sentry",
+				"conditions": conditions,
+			})
+		}
+		valid := validate([]any{eqCondition("data.data.issue.level", "fatal")})
+		invalid := validate([]any{eqCondition("data.data.issue.level", "bogus")})
+		unknown := validate([]any{eqCondition("data.data.issue.missing", "x")})
+		existsValid := validate([]any{opCondition("data.data.issue.id", "exists", true)})
+		existsInvalid := validate([]any{opCondition("data.data.issue.id", "exists", "yes")})
+		gteValid := validate([]any{opCondition("data.data.issue.userCount", "gte", 2)})
+		lteValid := validate([]any{opCondition("data.data.issue.userCount", "lte", 10)})
+		gteStringBound := validate([]any{opCondition("data.data.issue.userCount", "gte", "2")})
+		prefixValid := validate([]any{opCondition("data.data.issue.title", "prefix", "Smoke")})
+		prefixNumber := validate([]any{opCondition("data.data.issue.title", "prefix", 5)})
+		evidence := map[string]any{
+			"valid_error":         valid,
+			"invalid_enum_error":  invalid,
+			"unknown_field_error": unknown,
+			"exists_error":        existsValid,
+			"exists_type_error":   existsInvalid,
+			"gte_error":           gteValid,
+			"lte_error":           lteValid,
+			"gte_type_error":      gteStringBound,
+			"prefix_error":        prefixValid,
+			"prefix_type_error":   prefixNumber,
+		}
 		switch {
 		case valid != "":
 			r.fail("plugin.sentry_schema_governs_conditions", "a declared sentry enum value was rejected: "+valid, evidence)
@@ -5765,12 +5832,32 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.fail("plugin.sentry_schema_governs_conditions", "an out-of-enum sentry condition was accepted", evidence)
 		case unknown == "":
 			r.fail("plugin.sentry_schema_governs_conditions", "an undeclared sentry field path was accepted", evidence)
+		case existsValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a boolean exists condition was rejected: "+existsValid, evidence)
+		case existsInvalid == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a non-boolean exists value was accepted", evidence)
+		case gteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric gte bound was rejected: "+gteValid, evidence)
+		case lteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric lte bound was rejected: "+lteValid, evidence)
+		case gteStringBound == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string gte bound was accepted", evidence)
+		case prefixValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string prefix condition was rejected: "+prefixValid, evidence)
+		case prefixNumber == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric prefix was accepted", evidence)
 		default:
 			r.pass("plugin.sentry_schema_governs_conditions",
-				"external app declarations govern condition validation exactly like built-in apps", evidence)
+				"external app declarations govern eq, exists, gte, lte and prefix validation exactly like built-in apps", evidence)
 		}
 	} else {
 		r.unconfirmed("plugin.sentry_schema_governs_conditions", "the sentry plugin is not available")
+	}
+
+	if sentryInstalled && f.sessB != "" {
+		r.checkSentryIssueLifecycle(e, f)
+	} else {
+		r.unconfirmed("plugin.sentry_issue_lifecycle", "the sentry plugin is not available")
 	}
 
 	// ---- downstream forwarder plugin ---------------------------------------
@@ -5990,6 +6077,113 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.pass("plugin.lifecycle_uninstall_history_preserved",
 				"uninstall removed both external plugins while every historical event stayed readable, and a re-install (upgrade) succeeded", evidence)
 		}
+	}
+}
+
+// checkSentryIssueLifecycle drives one Sentry issue through its real lifecycle
+// over the gateway. The subscription's exists/gte/prefix filters must gate
+// delivery, a regression must be a distinct event under the same merge identity,
+// a replayed delivery must dedup to the same event, and the resolution must
+// replace the raised notification while both events stay readable.
+func (r *runner) checkSentryIssueLifecycle(e *env, f *fixture) {
+	const issueID = "sentry-issue-1"
+	const mergeKey = "sentry:issue:" + issueID
+
+	filters := []any{
+		opCondition("type", "in", []string{"issue.created", "issue.regressed", "issue.resolved"}),
+		opCondition("data.data.issue.title", "prefix", "Smoke"),
+		opCondition("data.data.issue.userCount", "gte", 2),
+	}
+	if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", true, filters)); err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "subscribe with exists/gte/prefix filters: "+err.Error(), nil)
+		return
+	}
+
+	filtered, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "created", "new", "2026-10-25T13:00:00Z", "Smoke: excluded by userCount", "info", 1),
+		sentryHeaders())
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the filter-excluded sentry event: "+err.Error(), nil)
+		return
+	}
+	regressionBody := sentryIssuePayload(issueID, "unresolved", "regressed", "2026-10-25T14:00:00Z", "Smoke: checkout panic regressed", "fatal", 4)
+	regressed, _, _, err := e.postWebhook(regressionBody, sentryHeaders())
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry regression: "+err.Error(), nil)
+		return
+	}
+	replay, _, _, err := e.postWebhook(regressionBody, sentryHeaders())
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "replay the sentry regression: "+err.Error(), nil)
+		return
+	}
+	resolved, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "resolved", "ongoing", "2026-10-25T15:00:00Z", "Smoke: checkout panic resolved", "fatal", 4),
+		sentryHeaders())
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry resolution: "+err.Error(), nil)
+		return
+	}
+
+	page, err := e.uiEvents(f.sessB, "sentry", 100)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read sentry events: "+err.Error(), nil)
+		return
+	}
+	notifications, err := e.uiNotifications(f.sessB)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read notifications: "+err.Error(), nil)
+		return
+	}
+
+	regressedRow, regressedListed := findEvent(page, regressed.ID)
+	_, resolvedListed := findEvent(page, resolved.ID)
+	_, filteredNotified := notificationFor(notifications, filtered.ID)
+	_, regressedNotified := notificationFor(notifications, regressed.ID)
+	_, resolvedNotified := notificationFor(notifications, resolved.ID)
+
+	evidence := map[string]any{
+		"filtered_event":            filtered.ID,
+		"filtered_type":             filtered.Type,
+		"regression_event":          regressed.ID,
+		"regression_type":           regressed.Type,
+		"replay_event":              replay.ID,
+		"resolution_event":          resolved.ID,
+		"resolution_type":           resolved.Type,
+		"merge_keys":                []string{filtered.MergeKey, regressed.MergeKey, resolved.MergeKey},
+		"expected_merge_key":        mergeKey,
+		"filtered_notified":         filteredNotified,
+		"regression_notified":       regressedNotified,
+		"resolution_notified":       resolvedNotified,
+		"regression_state_replaced": regressedRow.State.NotificationReplaced,
+		"events_readable":           []bool{regressedListed, resolvedListed},
+		"verified_flags":            []bool{filtered.Source.Verified, regressed.Source.Verified, resolved.Source.Verified},
+	}
+
+	switch {
+	case filtered.Type != "issue.created" || regressed.Type != "issue.regressed" || resolved.Type != "issue.resolved":
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("actions mapped to %q/%q/%q, want issue.created/issue.regressed/issue.resolved", filtered.Type, regressed.Type, resolved.Type), evidence)
+	case replay.ID != regressed.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("a replayed delivery produced %s instead of the original %s", replay.ID, regressed.ID), evidence)
+	case filtered.MergeKey != mergeKey || regressed.MergeKey != mergeKey || resolved.MergeKey != mergeKey:
+		r.fail("plugin.sentry_issue_lifecycle", "the issue lifecycle did not share one merge identity", evidence)
+	case filtered.Source.Verified || regressed.Source.Verified || resolved.Source.Verified:
+		r.fail("plugin.sentry_issue_lifecycle", "a sentry event claimed verification although no signature was verified (FAC-35)", evidence)
+	case !regressedListed || !resolvedListed:
+		r.fail("plugin.sentry_issue_lifecycle", "not every sentry lifecycle event stayed readable", evidence)
+	case filteredNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "a filter-excluded sentry event raised a notification", evidence)
+	case !resolvedNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "the resolution did not raise the surviving notification", evidence)
+	case regressedNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "the regression notification was not replaced by the resolution", evidence)
+	case !regressedRow.State.NotificationReplaced:
+		r.fail("plugin.sentry_issue_lifecycle", "the replaced regression state is not marked notification_replaced", evidence)
+	default:
+		r.pass("plugin.sentry_issue_lifecycle",
+			"filters gated delivery, a regression was a distinct event under the issue identity, a replay deduplicated, and the resolution replaced the notification", evidence)
 	}
 }
 
@@ -9315,21 +9509,35 @@ func eventFieldValue(envelopeType string, payload map[string]any, path string) (
 	return current, true
 }
 
-// conditionsSatisfied evaluates eq/in conditions locally, so the exact-match
-// check only runs when the payload really satisfies the expanded declaration.
+// conditionsSatisfied evaluates the documented condition operators locally, so
+// the exact-match check only runs when the payload really satisfies the expanded
+// declaration. It mirrors Core semantics: exists reports presence, gte/lte
+// compare numbers exactly, and prefix is string-only.
 func conditionsSatisfied(conditions []wireCondition, envelopeType string, payload map[string]any) bool {
 	for _, cond := range conditions {
-		actual, ok := eventFieldValue(envelopeType, payload, cond.Path)
-		if !ok {
-			return false
-		}
+		actual, present := eventFieldValue(envelopeType, payload, cond.Path)
+
+		dec := json.NewDecoder(bytes.NewReader(cond.Value))
+		dec.UseNumber()
 		var expected any
-		if err := json.Unmarshal(cond.Value, &expected); err != nil {
+		if err := dec.Decode(&expected); err != nil {
 			return false
 		}
+
+		if cond.Op == "exists" {
+			want, ok := expected.(bool)
+			if !ok || present != want {
+				return false
+			}
+			continue
+		}
+		if !present {
+			return false
+		}
+
 		switch cond.Op {
 		case "eq":
-			if !sameJSON(actual, expected) {
+			if !conditionValuesEqual(actual, expected) {
 				return false
 			}
 		case "in":
@@ -9339,11 +9547,30 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 			}
 			found := false
 			for _, item := range list {
-				if sameJSON(actual, item) {
+				if conditionValuesEqual(actual, item) {
 					found = true
 				}
 			}
 			if !found {
+				return false
+			}
+		case "gte", "lte":
+			actualNumber, actualOK := conditionNumber(actual)
+			boundNumber, boundOK := conditionNumber(expected)
+			if !actualOK || !boundOK {
+				return false
+			}
+			cmp := actualNumber.Cmp(boundNumber)
+			if (cond.Op == "gte" && cmp < 0) || (cond.Op == "lte" && cmp > 0) {
+				return false
+			}
+		case "prefix":
+			prefix, ok := expected.(string)
+			if !ok {
+				return false
+			}
+			text, ok := actual.(string)
+			if !ok || !strings.HasPrefix(text, prefix) {
 				return false
 			}
 		default:
@@ -9351,4 +9578,32 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 		}
 	}
 	return true
+}
+
+// conditionValuesEqual compares two JSON values, treating numbers numerically and
+// everything else structurally. Numbers go through exact rationals, so a large
+// integer never compares equal to its float64 neighbour.
+func conditionValuesEqual(actual, expected any) bool {
+	actualNumber, actualOK := conditionNumber(actual)
+	expectedNumber, expectedOK := conditionNumber(expected)
+	if actualOK || expectedOK {
+		return actualOK && expectedOK && actualNumber.Cmp(expectedNumber) == 0
+	}
+	return sameJSON(actual, expected)
+}
+
+// conditionNumber renders a decoded JSON number as an exact rational; other JSON
+// types report false.
+func conditionNumber(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(n.String())
+		return r, ok
+	case float64:
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
+		return r, ok
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	}
+	return nil, false
 }

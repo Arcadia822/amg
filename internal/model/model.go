@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"strings"
 	"time"
 )
@@ -204,6 +205,20 @@ type Condition struct {
 	Path  string          `json:"path"`
 	Op    string          `json:"op"`
 	Value json.RawMessage `json:"value"`
+}
+
+// CompareJSONNumbers orders two JSON numbers exactly, without any float64
+// conversion, so integers beyond 2^53 and long decimals compare correctly.
+// It reports false when either literal is not a JSON number. Both the Core
+// matcher and the plugin matcher use it, so an ordered condition never loses
+// precision on either delivery path.
+func CompareJSONNumbers(a, b json.Number) (int, bool) {
+	left, leftOK := new(big.Rat).SetString(a.String())
+	right, rightOK := new(big.Rat).SetString(b.String())
+	if !leftOK || !rightOK {
+		return 0, false
+	}
+	return left.Cmp(right), true
 }
 
 // Subscription modes. An in-session subscription belongs to the session that
