@@ -13,7 +13,7 @@ OMP 实际二进制和 pi 实际 SDK 的弱提示验证分别通过五项检查�
 | make 目标（已存在）           | `make smoke` → `go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --runtime-plugin examples/plugins/tern_runtime` |
 | JSON 证据与日志（gitignored） | `.amg/logs/smoke-results.json`、`.amg/logs/gateway.log`、`.amg/logs/omp-sessions/` |
 
-网络依赖：仅标准库 + 已在 `go.mod` 的 `github.com/modelcontextprotocol/go-sdk v1.8.0`（用于 stdio/remote MCP 客户端），不引入新依赖，不 import `internal/`。
+网络依赖：仅标准库 + 已在 `go.mod` 的 `github.com/modelcontextprotocol/go-sdk v1.8.0`（用于 stdio/remote MCP 客户端）与 `github.com/santhosh-tekuri/jsonschema/v6`（用真实 JSON Schema 校验器验证对外发布的工具 schema）；不引入新模块依赖。脚本只读 `internal/model` 的操作符表，把「发布的 filters schema 与运行时接受同一组操作符」写成断言，不再复制第二份操作符清单。
 
 ## 运行方式
 
@@ -85,9 +85,11 @@ CLI：`cli.session_register_end`、`cli.agent_set`、`cli.subscription_put_delet
 
 传输（M1）：`sse.data_frames`、`mcp.remote_initialize_tools_list_call`、`mcp.stdio_initialize_tools_list_call`。
 
-外部插件（M4）：`plugin.sentry_install_and_recognize`、`plugin.sentry_schema_governs_conditions`、`plugin.slack_forward_captures_summary`、`plugin.slack_failure_preserves_core_state`、`plugin.slack_failure_visible_in_detail`、`plugin.lifecycle_disable_history_preserved`、`plugin.lifecycle_uninstall_history_preserved`。
+外部插件（M4）：`plugin.sentry_install_and_recognize`、`plugin.sentry_schema_governs_conditions`、`plugin.sentry_issue_lifecycle`、`plugin.sentry_actor_identity_filter`、`plugin.slack_forward_captures_summary`、`plugin.slack_failure_preserves_core_state`、`plugin.slack_failure_visible_in_detail`、`plugin.lifecycle_disable_history_preserved`、`plugin.lifecycle_uninstall_history_preserved`。
 
-`plugin.slack_failure_visible_in_detail` 只验证「真实失败可见」：读取只读事件详情中的 `behavior_results`，要求存在该失败行为（非空 error 或非成功 status）；无失败时不 pin（不断言结果为空）。卸载后重新安装若出现 app/plugin id 冲突，属于 plugin 实现问题：脚本只如实记录冲突文本并失败，不做任何绕过。
+Sentry 四项都用官方 issue Webhook 形状（`action` + `data.issue` + `installation`，`Sentry-Hook-Resource: issue`，并带 `Sentry-Delivery` 投递标识）驱动，payload 是脚本手写的请求，不代表真实 Sentry 投递：`plugin.sentry_install_and_recognize` 校验 CLI 安装、`issue.created` 映射、merge key 锚定 issue id 且 `source.verified` 未声称验证；`plugin.sentry_schema_governs_conditions` 用 `amg_validate` 校验 eq/in/exists/gte/lte/prefix 的接受与类型拒绝，并校验 `data.actor.id` 的 `string|integer` 联合（数字用户 id 与字符串应用 id 都接受，布尔拒绝）；`plugin.sentry_issue_lifecycle` 用带 `prefix`/`gte` 过滤的 notify 订阅跑完 created→regressed→resolved→重开→再解决：被 `gte` 排除的事件不产生通知，同一投递重放（同一 `Sentry-Delivery`）得到同一事件 id，回归、重开与第二次解决（与第一次解决 payload 完全相同）是三个独立事件并依次替换通知；`plugin.sentry_actor_identity_filter` 证明数字 actor id 的 `eq 42` 只命中数字 actor 事件、字符串 `"42"` 不命中，且 `data.actor.id` 上 `gte 42`（整数）与 `gte 42.5`（小数）在发布 schema 与运行期得到一致结论。
+
+`plugin.slack_failure_visible_in_detail` 只验证「真实失败可见」：读取只读事件详情中的 `behavior_results`，要求存在该失败行为（非空 error 或非成功 status）；无失败时不 pin（不断言结果为空）。卸载后重新安装若出现 app/plugin id 冲突，属于 plugin 实现问题：脚本只如实记录冲突文本并失败，不做任何绕过。`plugin.slack_failure_preserves_core_state` 断言会话 A 上有 notify 通知，因此 `plugin.external` 单独跑时还需带上 `session.register,subscription.setup` 两个建立会话与 notify 订阅的组。
 
 统一订阅与 Runtime（触发侧）：`subscription.unified_wire_shape`、`subscription.defaults_in_session_silent`、`subscription.new_session_notify_true_notified`、`subscription.new_session_notify_false_silent`、`subscription.discovery_by_owner`、`subscription.invalid_setup_rejected`、`subscription.plugin_binding_bounds_setup`、`subscription.setup_snapshot_immutable`、`subscription.ended_caller_cannot_manage`、`subscription.cancel_owner_checks`、`subscription.cancel_does_not_stop_started_session`、`subscription.tool_new_session_survives_creator_end`、`subscription.unregistered_runtime_rejected_at_creation`、`runtime.registered_target`、`runtime.directory_matches_tool`、`trigger.unavailable_runtime_explicit_failure`、`trigger.runtime_real_session_launch`、`trigger.runtime_initial_prompt_evidence`、`trigger.runtime_entry_local_display`、`trigger.runtime_amg_open_receipt`、`trigger.runtime_agent_reply`、`trigger.runtime_no_repeat_same_event`。
 
@@ -110,7 +112,7 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 - 通知替换：同 `merge_key` 的旧通知被替换（旧事件保留且 `notification_replaced=true`），只有最新一条通知。
 - 去重：同投递重复入站返回原事件、`received_at` 不变、订阅端状态不变。
 - 保留：独立短保留网关（8s）内可读，读取与重复投递都不延长时间，窗口后事件与红点消失。
-- Schema：enum 值、类型、未知字段、`in` 数组混合类型、非法 op 全部拒绝，`eq/in` 之外不放开；模板展开的 `{{...}}` 参数被真实替换并做精确匹配；`template_id` 与 `conditions` 互斥；缺参拒绝；`>2^53` 数字严格不塌缩（`9007199254740993` 不匹配事件中的 `9007199254740992`，精确值匹配）。
+- Schema：enum 值、类型、未知字段、`in` 数组混合类型、未登记 op 全部拒绝；`exists`/`gte`/`lte`/`prefix` 的接受与类型拒绝由插件 schema 与发布 schema 检查覆盖；`schema.filter_operator_contract` 用真实校验器证明对外发布的 `amg_subscribe` filters 接受运行时全部操作符（数字字段 gte/lte、字符串字段 prefix）、拒绝该字段类型不可满足的操作符与错误 value 形状，并证明发布的 value 是与字段自身类型/枚举求交的结果（`type` 的 prefix 只接受枚举成员，`issue.` 这类非成员被拒）；模板展开的 `{{...}}` 参数被真实替换并做精确匹配；`template_id` 与 `conditions` 互斥；缺参拒绝；`>2^53` 数字严格不塌缩（`9007199254740993` 不匹配事件中的 `9007199254740992`，精确值匹配）。
 - 无 App 下游插件：真实 HTTP 转发被本地 httptest 端点捕获并包含事件概要；转发失败（500）不影响入站、红点、通知，且该失败在只读详情的 `behavior_results` 中可见；停用后不再派发；卸载后主机移除、历史事件仍可读，并可重新安装（升级路径）。
 - 缺失 Runtime：创建新订阅时拒绝未注册目标；已注册但不可用的目标在匹配时记录可见失败并保留事件，缺 Runtime 的旧快照也不回退网关 runner。
 - 审计：`X-AMG-Session-ID` 缺失的工具调用被拒绝；同一事件不重复触发同一规则。
@@ -259,4 +261,7 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 `go build ./...` 通过；`go test ./internal/core ./internal/api ./internal/plugin` 全绿，其中 `TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream）、`TestHistoricalMigrationResumesAfterCrash`（迁移中途崩溃续跑：复用同 `Nats-Msg-Id` 的已发布消息、行复用该序列、流不重复计数）与 `TestRetiredDirectRuleMovesToInboxDefaultAddress`（in-session `channel=direct` 规则迁到 `app=inbox`/`channel=session.<owner>`，保留 mode/filters/notify 并追加 revision，原 revision 保留，二次启动不再追加）均由本分支回归固定。
 
-唯一失败项 `inbox.history_cursor_pages_with_key` 不是 FAC-23 引入：同一断言在 FAC-22 头 `4edd92d` 上以相同文本复现（`--scenario inbox` 15 pass / 1 fail），原因是该断言仍要求「无 token 的 retained 读必须 401」，而 FAC-22 的 owner 关系与默认地址读取已让已登记会话免 token 读取自己地址范围内的历史；本轮不改写该 FAC-22 安全断言，留待 FAC-22 归属方按其语义修正。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
+唯一失败项 `inbox.history_cursor_pages_with_key` 不是 FAC-23 引入：同一断言在 FAC-22 头 `4edd92d` 上以相同文本复现（`--scenario inbox` 15 pass / 1 fail），原因是该断言仍要求「无 token 的 retained 读必须 401」，而 FAC-22 的 owner 关系与默认地址读取已让已登记会话免 token 读取自己地址范围内的历史。该断言已由 FAC-22 归属方在 `94c152f` 按契约拆分修正（见下），并已合并进本分支；合并后以新 head 复跑见其回执。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
+### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
+
+该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。

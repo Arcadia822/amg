@@ -34,7 +34,8 @@ const schemaTables = `
 		launch_bound INTEGER NOT NULL DEFAULT 0,
 		settings_json TEXT,
 		trigger_id TEXT,
-		inbox_defaults_done INTEGER NOT NULL DEFAULT 0
+		inbox_defaults_done INTEGER NOT NULL DEFAULT 0,
+		ended_at TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS subscriptions (
@@ -172,6 +173,7 @@ func initSchema(db *sql.DB) error {
 		{"subscribers", "launch_settings_json", "TEXT"},
 		{"subscribers", "launch_bound", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscribers", "inbox_defaults_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscribers", "ended_at", "TIMESTAMP"},
 		{"triggers", "notify", "INTEGER NOT NULL DEFAULT 0"},
 		{"triggers", "runtime", "TEXT"},
 		{"triggers", "runtime_request_id", "TEXT"},

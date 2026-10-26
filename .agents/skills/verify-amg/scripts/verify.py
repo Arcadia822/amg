@@ -292,31 +292,19 @@ def inbox_create(run, state, session, name):
     return result
 
 
-def management_key(run, state):
-    """Read the operator management credential through the production CLI."""
-    data_dir = state.get('data_dir') or str(Path(state['scratch']) / 'data')
-    cmd = [state['binary'], 'management', 'key', '--data-dir', data_dir]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    record(run, {'kind': 'cli', 'command': cmd, 'exit_code': result.returncode, 'stdout_hash': redact(result.stdout.strip()), 'stderr': result.stderr})
-    if result.returncode:
-        raise RuntimeError(result.stderr or result.stdout)
-    return result.stdout.strip()
-
 
 def inbox_credential(run, state, inbox_id):
-    """Reveal an Inbox receiver token through the management credential."""
-    mgmt_key = management_key(run, state)
+    """Reveal an Inbox receiver token through the trusted-network management surface."""
     route = f'/api/v1/apps/inbox/resources/{inbox_id}/credential'
     try:
-        res = http(run, state, 'GET', route, bearer=mgmt_key)
+        res = http(run, state, 'GET', route)
     except RuntimeError:
         route = f'/api/v1/apps/inbox/instances/{inbox_id}/credential'
-        res = http(run, state, 'GET', route, bearer=mgmt_key)
+        res = http(run, state, 'GET', route)
     result = {
         'inbox_id': res.get('inbox_id') or res.get('id'),
         'token_fingerprint': redact(res.get('token', '')),
         'route_used': route,
-        'management_key': redact(mgmt_key),
     }
     save(run / 'inbox-credential.json', result)
     return result
@@ -509,7 +497,7 @@ def main():
     parser.add_argument('action', choices=[
         'launch', 'doctor', 'seed', 'check', 'open', 'cli', 'http', 'cleanup',
         'subscribe', 'subscribe-new-session', 'subscriptions', 'unsubscribe',
-        'inbox-create', 'inbox-credential', 'management-key', 'program-send', 'retained-history',
+        'inbox-create', 'inbox-credential', 'program-send', 'retained-history',
         'runtimes', 'journey-preflight', 'clear', 'connect',
     ])
     parser.add_argument('--run', required=True, help='unique evidence directory name')
@@ -586,8 +574,6 @@ def main():
                 if not args.inbox_id:
                     parser.error('inbox-credential requires --inbox-id')
                 result = inbox_credential(run, state, args.inbox_id)
-            elif args.action == 'management-key':
-                result = {'management_key': redact(management_key(run, state)), 'source': 'amg management key'}
             elif args.action == 'program-send':
                 if not args.inbox_id:
                     parser.error('program-send requires --inbox-id')

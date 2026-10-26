@@ -99,6 +99,13 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// factsMu guards the per-App session fact subscriptions. Each App owns one
+	// bounded channel that Core alone creates and closes; Core never executes
+	// App code, so a stalled subscriber can neither delay a registration, an
+	// end, nor Close.
+	factsMu        sync.Mutex
+	factSubs       map[string]*factSubscription
+	factSubsClosed bool
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -243,6 +250,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		stopCleanup: make(chan struct{}),
 		ctx:         svcCtx,
 		cancel:      cancel,
+		factSubs:    make(map[string]*factSubscription),
 	}
 
 	// Completing a previously published-but-unindexed admission must not re-run
@@ -305,6 +313,12 @@ func (s *Service) Close() error {
 	}
 	close(s.stopCleanup)
 	s.mu.Unlock()
+
+	// Closing the fact subscriptions ends delivery for good: Core closes every
+	// App channel here, so a subscriber observes the close and no fact is
+	// delivered anywhere afterwards. Facts already enqueued stay drainable and
+	// everything remains readable through SessionFact/SessionFacts.
+	s.closeSessionFactSubs()
 
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    delivery can be registered.

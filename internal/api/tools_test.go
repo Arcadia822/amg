@@ -151,24 +151,21 @@ func TestCallDispatchesAppTools(t *testing.T) {
 }
 
 // TestAccessContextFromHeaders verifies the HTTP surface derives one request's
-// session, bearer credential and verified management flag from the headers alone.
+// session and bearer credential from the headers alone.
 func TestAccessContextFromHeaders(t *testing.T) {
-	const key = "management-key-value"
-	s := &Server{ManagementKey: key}
+	s := &Server{}
 
 	cases := []struct {
-		name       string
-		session    string
-		auth       string
-		wantToken  string
-		management bool
+		name      string
+		session   string
+		auth      string
+		wantToken string
 	}{
-		{"no headers", "", "", "", false},
-		{"session only", "sess_1", "", "", false},
-		{"receiver token", "sess_1", "Bearer inbox-token", "inbox-token", false},
-		{"management key", "", "Bearer " + key, key, true},
-		{"wrong key", "", "Bearer other", "other", false},
-		{"non-bearer", "", key, "", false},
+		{"no headers", "", "", ""},
+		{"session only", "sess_1", "", ""},
+		{"receiver token", "sess_1", "Bearer inbox-token", "inbox-token"},
+		{"arbitrary bearer", "", "Bearer other", "other"},
+		{"non-bearer", "", "other-value", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,7 +180,7 @@ func TestAccessContextFromHeaders(t *testing.T) {
 				req.Header.Set("Authorization", tc.auth)
 			}
 			got := s.accessContext(req)
-			if got.SessionID != tc.session || got.Token != tc.wantToken || got.Management != tc.management {
+			if got.SessionID != tc.session || got.Token != tc.wantToken || !got.Management {
 				t.Fatalf("unexpected access context %+v for %s", got, tc.name)
 			}
 		})
@@ -307,8 +304,8 @@ func (c *compiledToolSchema) rejects(t *testing.T, request string) {
 // TestSubscribeSchemaValidatesRequests holds the subscribe schema to the contract a
 // model is given: filters may only name the paths the chosen app declares and the
 // values those paths declare, an untyped path still takes custom values, a disabled app
-// is not subscribable, the setup is required and non-empty for new-session, and
-// channel/behaviors belong to in-session.
+// is not subscribable, the setup is required and non-empty for new-session, channel
+// and behaviors belong to in-session, and a null enable-notify stays accepted.
 func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 	schema := compileTool(t, Definitions(catalogFixture()), "amg_subscribe")
 
@@ -325,8 +322,18 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":["bug","feature"]}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":[["bug"],["feature"]]}]}`,
 		`{"app":"linear","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":10.5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"exists","value":false}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"prefix","value":"x"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","enable-notify":null}`,
+		`{"app":"github","enable-notify":false}`,
 	} {
 		schema.accepts(t, request)
 	}
@@ -362,9 +369,119 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":"bug"}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":["bug"]}]}`,
 		`{"app":"github","filters":[{"path":"data.payload","op":"in","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"lte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"prefix","value":"4"}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"gte","value":1}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":"yes"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":"2"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"op"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":[1]}]}`,
+		`{"app":"github","enable-notify":"sometimes"}`,
 	} {
 		schema.rejects(t, request)
 	}
+}
+
+// TestSubscribeSchemaPublishesRuntimeOperators holds the published filter schema
+// to model.ConditionOperators: every registry operator is expressible with the
+// value shape the runtime validator requires, a field only offers the operators
+// its declared type can satisfy, and an app that declares no fields still offers
+// the complete set.
+func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
+	catalog := &stubCatalog{apps: []model.App{
+		{
+			ID: "github", Name: "GitHub", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+			Fields: []model.Field{
+				{Path: "data.action", Type: "string"},
+				{Path: "data.number", Type: "number"},
+				{Path: "data.payload"},
+				{Path: "data.actor", Type: "string", Types: []string{"string", "integer"}},
+				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"open"`), json.RawMessage(`"closed"`)}},
+			},
+		},
+		{
+			ID: "webhook", Name: "Webhook", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+		},
+	}}
+	schema := compileTool(t, Definitions(catalog), "amg_subscribe")
+
+	// fieldValue renders a value the operator accepts for the field, so a
+	// rejection can only come from the operator itself.
+	fieldValue := func(path, op string) string {
+		switch op {
+		case "eq":
+			switch path {
+			case "data.number":
+				return `2`
+			case "data.payload":
+				return `{"custom":true}`
+			case "data.state":
+				return `"open"`
+			}
+			return `"x"`
+		case "in":
+			switch path {
+			case "data.number":
+				return `[2]`
+			case "data.state":
+				return `["open"]`
+			}
+			return `["x"]`
+		case "exists":
+			return `true`
+		case "prefix":
+			if path == "data.state" {
+				return `"open"`
+			}
+			return `"x"`
+		default: // gte, lte
+			return `2`
+		}
+	}
+
+	allowed := map[string]map[string]bool{
+		"data.action":  {"eq": true, "in": true, "exists": true, "prefix": true},
+		"data.number":  {"eq": true, "in": true, "exists": true, "gte": true, "lte": true},
+		"data.payload": {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.actor":   {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.state":   {"eq": true, "in": true, "exists": true, "prefix": true},
+	}
+	for path, operators := range allowed {
+		for _, op := range model.ConditionOperatorNames() {
+			request := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, path, op, fieldValue(path, op))
+			if operators[op] {
+				schema.accepts(t, request)
+			} else {
+				schema.rejects(t, request)
+			}
+		}
+	}
+
+	// The published value schema is the intersection with the field's own schema,
+	// never the bare operator shape: the runtime refuses a fractional bound on the
+	// string|integer actor id and a prefix outside the declared enum, so the served
+	// schema must refuse them too while keeping the valid forms available.
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42.5}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"lte","value":"42"}]}`)
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"open"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"op"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"gte","value":1}]}`)
+
+	// An app without declared fields publishes the whole registry.
+	for _, op := range model.ConditionOperatorNames() {
+		request := fmt.Sprintf(`{"app":"webhook","filters":[{"path":"data.anything","op":%q,"value":%s}]}`, op, fieldValue("data.anything", op))
+		schema.accepts(t, request)
+	}
+	// The value shape follows the operator even when the path is untyped.
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"gte","value":"2"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"prefix","value":2}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"exists","value":"yes"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"unknown","value":1}]}`)
 }
 
 // TestToolSchemasValidateArguments keeps every other tool's arguments honest in
@@ -856,6 +973,70 @@ func TestCallSubscribeAdoptsAppDeliveryDefaults(t *testing.T) {
 	}
 	if record := silent.(model.Subscription); record.EnableNotify {
 		t.Fatalf("expected an explicit false to stay off, got %+v", record)
+	}
+}
+
+// TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults holds the published schema to
+// the call path: an omitted mode follows the App's declared default in both, so a
+// new-session default accepts the setup an in-session default refuses, an explicit
+// mode overrides the default, and a null enable-notify is a value both accept. Each
+// row states one expectation and both surfaces are checked against it, so the schema
+// cannot drift from the call again.
+func TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogFixture()
+	catalog.apps = append(catalog.apps, model.App{
+		ID: "alerts", Name: "Alerts", Enabled: true, EventTypes: []string{"alert.created"},
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeNewSession,
+			DefaultNotify: true,
+		},
+		Fields: []model.Field{
+			{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"alert.created"`)}},
+		},
+	})
+	schema := compileTool(t, Definitions(catalog), "amg_subscribe")
+	tools, _, session := newToolEnvWith(t, catalog)
+
+	for _, tc := range []struct {
+		name   string
+		args   string
+		accept bool
+	}{
+		{"new-session default takes an omitted mode with setup", `{"app":"alerts","new-session-setup":{"instruction":"watch it"}}`, true},
+		{"new-session default refuses an omitted mode without setup", `{"app":"alerts"}`, false},
+		{"new-session default refuses channel with the omitted mode", `{"app":"alerts","new-session-setup":{"instruction":"watch it"},"channel":"ci"}`, false},
+		{"in-session default refuses an omitted mode with setup", `{"app":"github","new-session-setup":{"instruction":"x"}}`, false},
+		{"in-session default takes an omitted mode without setup", `{"app":"github"}`, true},
+		{"explicit in-session overrides the new-session default", `{"app":"alerts","mode":"in-session"}`, true},
+		{"explicit in-session still refuses setup", `{"app":"alerts","mode":"in-session","new-session-setup":{"instruction":"x"}}`, false},
+		{"explicit new-session overrides the in-session default", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"}}`, true},
+		{"explicit new-session still demands its setup", `{"app":"alerts","mode":"new-session"}`, false},
+		{"a mode outside the App declaration is refused", `{"app":"linear","mode":"new-session","new-session-setup":{"instruction":"x"}}`, false},
+		{"null enable-notify is accepted", `{"app":"alerts","mode":"in-session","enable-notify":null}`, true},
+		{"false enable-notify is accepted", `{"app":"alerts","mode":"in-session","enable-notify":false}`, true},
+		{"a non-boolean enable-notify is refused", `{"app":"alerts","mode":"in-session","enable-notify":"yes"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schemaErr := schema.validate(t, tc.args)
+			created, callErr := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
+			if tc.accept {
+				if schemaErr != nil {
+					t.Fatalf("the published schema must accept %s, got %v", tc.args, schemaErr)
+				}
+				if callErr != nil {
+					t.Fatalf("the call must accept %s, got %v", tc.args, callErr)
+				}
+				return
+			}
+			if schemaErr == nil {
+				t.Fatalf("the published schema must reject %s, but it accepted it", tc.args)
+			}
+			if callErr == nil {
+				t.Fatalf("the call must reject %s, but it returned %+v", tc.args, created)
+			}
+		})
 	}
 }
 
