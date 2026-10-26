@@ -545,7 +545,7 @@ func bindBackgroundApps(ctx context.Context, service *core.Service, catalog back
 		}
 		if handler != nil {
 			bound := core.WithAppScope(ctx, app.AppID())
-			if err := service.SetScheduleHandler(bound, modelScheduleHandler(handler)); err != nil {
+			if err := service.SetScheduleHandler(bound, core.ModelScheduleHandler(handler)); err != nil {
 				return fmt.Errorf("app %s: %w", app.AppID(), err)
 			}
 		}
@@ -556,15 +556,3 @@ func bindBackgroundApps(ctx context.Context, service *core.Service, catalog back
 	return nil
 }
 
-// modelScheduleHandler carries one due claim into the App-facing type, so an App
-// never sees the scheduler's internal records.
-func modelScheduleHandler(handler model.ScheduleHandler) core.ScheduleHandler {
-	return func(ctx context.Context, fire core.ScheduleFire) {
-		handler(ctx, model.ScheduleFire{
-			ScheduleID: fire.ScheduleID,
-			DueAt:      fire.DueAt,
-			Late:       fire.Late,
-			Payload:    fire.Payload,
-		})
-	}
-}

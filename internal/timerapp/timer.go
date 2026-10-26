@@ -182,9 +182,14 @@ type Response struct {
 	PrepareStep    string `json:"prepare_step"`
 	ScheduleID     string `json:"schedule_id,omitempty"`
 	SubscriptionID string `json:"subscription_id,omitempty"`
-	NextFireAt     string `json:"next_fire_at,omitempty"`
-	Fire           string `json:"fire,omitempty"`
-	TerminalAt     string `json:"terminal_at,omitempty"`
+	// SubscriptionRetained reports that cancelling stopped the schedule but left
+	// the subscription row in place: Core exposes no App-scoped way to retire a
+	// caller-owned subscription, so the row stays listed and simply receives
+	// nothing more for this timer.
+	SubscriptionRetained bool   `json:"subscription_retained,omitempty"`
+	NextFireAt           string `json:"next_fire_at,omitempty"`
+	Fire                 string `json:"fire,omitempty"`
+	TerminalAt           string `json:"terminal_at,omitempty"`
 }
 
 // App is the Timer App. It binds its long-lived scope once at startup and reads

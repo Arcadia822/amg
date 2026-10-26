@@ -490,7 +490,9 @@ func (a *App) cancel(ctx context.Context, call model.AppToolCall, args json.RawM
 	}); err != nil {
 		return nil, err
 	}
-	return responseFor(updated), nil
+	result := responseFor(updated)
+	result.SubscriptionRetained = updated.Prepare.SubscriptionID != ""
+	return result, nil
 }
 
 func isScheduleAbsent(err error) bool {
