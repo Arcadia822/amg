@@ -1008,6 +1008,15 @@ type App struct {
 	TitleTemplate   string          `json:"title_template,omitempty"`
 	BodyTemplate    string          `json:"body_template,omitempty"`
 	Resources       []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {

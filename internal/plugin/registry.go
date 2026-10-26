@@ -17,14 +17,18 @@ import (
 // Options configuration for Plugin Registry.
 type Options struct {
 	DataDir string
+	// Vault is Core's credential store. It is optional so a registry can be composed
+	// without one, but a plugin that declares credentials then refuses to start
+	// instead of running without its secrets.
+	Vault model.VaultAccess
 }
 
 // Registry manages builtin and external plugins, implementing model.Catalog.
 // It caches compiled schemas so directory and validation queries never recompile
 // or issue plugin RPCs.
 type Registry struct {
-	dataDir string
-
+	dataDir        string
+	vault          model.VaultAccess
 	mu             sync.RWMutex
 	compiled       map[string]*CompiledApp // authoritative, pre-compiled catalog
 	hosts          map[string]*ExternalPluginHost
@@ -72,9 +76,17 @@ type StateFile struct {
 func New(ctx context.Context, opts Options) (*Registry, error) {
 	reg := &Registry{
 		dataDir:     opts.DataDir,
+		vault:       opts.Vault,
 		compiled:    make(map[string]*CompiledApp),
 		hosts:       make(map[string]*ExternalPluginHost),
 		unavailable: make(map[string]bool),
+	}
+	// A vault that leaves the ready state must stop every child that still holds
+	// values resolved from it. Registering here covers the restore path below,
+	// which starts hosts during startup: a vault that was already sealed runs the
+	// listener immediately, so nothing ever spawns from an untrusted store.
+	if notifier, ok := opts.Vault.(interface{ OnSeal(func()) }); ok {
+		notifier.OnSeal(func() { reg.stopProcessesHoldingVaultValues() })
 	}
 
 	builtins, err := BuildBuiltinApps()
@@ -1229,13 +1241,21 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		return err
 	}
 
-	if err := host.Start(ctx); err != nil {
-		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, err)
+	startErr := host.Start(ctx)
+	if startErr != nil && !isVaultEnvError(startErr) {
+		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, startErr)
 	}
 
 	if err := r.commitInstallLocked(host, pending, path); err != nil {
 		_ = host.Stop()
 		return err
+	}
+	if startErr != nil {
+		// The plugin is installed and its declarations are published, which is what lets
+		// an operator store the missing value; the process is not running and the reason
+		// stays on the plugin record. The install still reports the failure, because
+		// "installed but unable to start" must never read as success.
+		return fmt.Errorf("plugin %s installed, but its process did not start: %w", host.manifest.ID, startErr)
 	}
 	return nil
 }
@@ -1272,7 +1292,10 @@ func (r *Registry) ApplyConfigured(ctx context.Context, path string, enabled *bo
 		return fmt.Errorf("plugin %q is already installed from %s; configured path %s claims the same id from a different manifest", fresh.manifest.ID, installedPath, path)
 	}
 	if installed == nil {
-		if err := r.installHost(ctx, fresh, path); err != nil {
+		// A plugin that only lacks a stored value is installed with its error recorded.
+		// Declarative startup must still come up, because the gateway is where the value
+		// gets stored; anything else is a real configuration failure.
+		if err := r.installHost(ctx, fresh, path); err != nil && !isVaultEnvError(err) {
 			return err
 		}
 	}
@@ -1315,6 +1338,10 @@ func samePluginSource(configuredPath, installedPath string) bool {
 // prepareAppsLocked validates ids and compiles schemas without touching children.
 func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*CompiledApp, error) {
 	pending := make(map[string]*CompiledApp)
+	// Every host gets the vault before it can start, whichever path created it
+	// (install, configured apply or restore), so a child environment is always
+	// resolved from the same store.
+	host.setVault(r.vault)
 	for _, app := range host.CachedApps() {
 		if _, exists := pending[app.ID]; exists {
 			return nil, fmt.Errorf("plugin %q declares app %q twice", host.manifest.ID, app.ID)
