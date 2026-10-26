@@ -37,7 +37,7 @@ func inboundDeliveryIdentity(headers map[string]string) string {
 				continue
 			}
 			if trimmed := strings.TrimSpace(value); trimmed != "" {
-				return "del:" + trimmed
+				return "del:" + name + ":" + trimmed
 			}
 		}
 	}
