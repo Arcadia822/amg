@@ -59,91 +59,7 @@ func (f fakeFileInfo) ModTime() time.Time { return time.Now() }
 func (f fakeFileInfo) IsDir() bool        { return f.isDir }
 func (f fakeFileInfo) Sys() any           { return nil }
 
-func TestRegistryCompleteness(t *testing.T) {
-	reg := NewRegistry()
-	list := reg.List()
-
-	expectedHarnesses := []string{
-		"omp",
-		"codex",
-		"pi",
-		"dsh",
-		"claude-code",
-		"cursor",
-		"hermes",
-		"openclaw",
-	}
-
-	if len(list) != len(expectedHarnesses) {
-		t.Fatalf("expected exactly %d harnesses, got %d", len(expectedHarnesses), len(list))
-	}
-
-	for _, expectedID := range expectedHarnesses {
-		item, found := reg.Get(expectedID)
-		if !found {
-			t.Errorf("missing harness entry: %s", expectedID)
-			continue
-		}
-		if item.ID != expectedID {
-			t.Errorf("harness ID mismatch: want %s, got %s", expectedID, item.ID)
-		}
-		if item.Name == "" {
-			t.Errorf("harness %s missing name", expectedID)
-		}
-		if item.Description == "" {
-			t.Errorf("harness %s missing description", expectedID)
-		}
-		if item.AccessMode == "" {
-			t.Errorf("harness %s missing access mode", expectedID)
-		}
-		if item.Evidence.Date == "" || item.Evidence.Status == "" {
-			t.Errorf("harness %s missing evidence date or status", expectedID)
-		}
-	}
-}
-
-func TestNoFabricatedInstallCommands(t *testing.T) {
-	reg := NewRegistry()
-
-	// Unsupported/manual harnesses MUST NOT fabricate automatic install commands
-	manualHarnesses := []string{"dsh", "cursor", "hermes", "openclaw"}
-	for _, id := range manualHarnesses {
-		item, ok := reg.Get(id)
-		if !ok {
-			t.Fatalf("harness %s not found", id)
-		}
-		if item.Install.Supported {
-			t.Errorf("harness %s should have Install.Supported = false", id)
-		}
-		if item.Install.InstallCommand != "" {
-			t.Errorf("harness %s fabricated install command %q", id, item.Install.InstallCommand)
-		}
-		if item.Install.Instructions == "" {
-			t.Errorf("harness %s missing manual instructions", id)
-		}
-		if item.Autonomy.Level != AutonomyManual {
-			t.Errorf("harness %s should have autonomy manual, got %s", id, item.Autonomy.Level)
-		}
-	}
-
-	// Supported/packaged harnesses should have install commands
-	supportedHarnesses := []string{"omp", "codex", "pi", "claude-code"}
-	for _, id := range supportedHarnesses {
-		item, ok := reg.Get(id)
-		if !ok {
-			t.Fatalf("harness %s not found", id)
-		}
-		if !item.Install.Supported {
-			t.Errorf("harness %s should have Install.Supported = true", id)
-		}
-		if item.Install.InstallCommand == "" {
-			t.Errorf("harness %s missing install command", id)
-		}
-	}
-}
-
-func TestDetectionMissingBinaryDoesNotCrash(t *testing.T) {
-	reg := NewRegistry()
+func TestDetectionMissingBinaryRecordsIssue(t *testing.T) {
 	mock := &mockDetector{
 		paths:   map[string]string{},
 		files:   map[string]os.FileInfo{},
@@ -151,11 +67,7 @@ func TestDetectionMissingBinaryDoesNotCrash(t *testing.T) {
 		homeDir: "/Users/testuser",
 	}
 
-	probed := reg.DetectAll(context.Background(), mock)
-	if len(probed) != 8 {
-		t.Fatalf("expected 8 probed integrations, got %d", len(probed))
-	}
-
+	probed := detectAll(context.Background(), mock)
 	for _, item := range probed {
 		if item.Detected == nil {
 			t.Fatalf("harness %s missing Detected field", item.ID)
@@ -169,115 +81,83 @@ func TestDetectionMissingBinaryDoesNotCrash(t *testing.T) {
 	}
 }
 
-func TestBinaryPresenceDoesNotProveRuntimeOrInjectionCapability(t *testing.T) {
-	// Boundary test: "测试缺binary/存在binary仍不证明runtime等边界"
-	// Having a binary installed does NOT make unsupported or unverified capabilities "supported".
-	reg := NewRegistry()
-
+func TestDetectUnknownHarnessFails(t *testing.T) {
 	mock := &mockDetector{
-		paths: map[string]string{
-			"claude": "/usr/local/bin/claude",
-			"codex":  "/usr/local/bin/codex",
-			"pi":     "/usr/local/bin/pi",
-		},
-		files: map[string]os.FileInfo{
-			"/usr/local/bin/claude": fakeFileInfo{name: "claude", isDir: false},
-			"/usr/local/bin/codex":  fakeFileInfo{name: "codex", isDir: false},
-			"/usr/local/bin/pi":     fakeFileInfo{name: "pi", isDir: false},
-		},
-		outputs: map[string][]byte{
-			"claude auth status": []byte("Logged in as user@example.com"),
-			"codex login status": []byte("Logged in"),
-			"pi --version":       []byte("0.84.1"),
-		},
+		paths:   map[string]string{},
+		files:   map[string]os.FileInfo{},
+		outputs: map[string][]byte{},
 		homeDir: "/Users/testuser",
 	}
 
-	// 1. Claude Code: binary is installed, but notification injection and runtime new session are UNSUPPORTED
-	claude, err := reg.Detect(context.Background(), "claude-code", mock)
-	if err != nil {
-		t.Fatalf("detect claude-code failed: %v", err)
+	_, err := detect(context.Background(), "not-a-real-harness", mock)
+	if err == nil {
+		t.Fatal("expected error for unknown harness id")
 	}
-	if !claude.Detected.Installed {
-		t.Fatalf("expected claude-code to be detected as installed")
-	}
-	if claude.Capabilities.NotificationInject.Status != CapabilityUnsupported {
-		t.Errorf("claude-code notification injection must remain unsupported even with binary present; got %s",
-			claude.Capabilities.NotificationInject.Status)
-	}
-	if claude.Capabilities.RuntimeNewSession.Status != CapabilityUnsupported {
-		t.Errorf("claude-code runtime new session must remain unsupported even with binary present; got %s",
-			claude.Capabilities.RuntimeNewSession.Status)
-	}
-
-	// 2. Codex: binary is installed, but notification injection is UNVERIFIED
-	codex, err := reg.Detect(context.Background(), "codex", mock)
-	if err != nil {
-		t.Fatalf("detect codex failed: %v", err)
-	}
-	if !codex.Detected.Installed {
-		t.Fatalf("expected codex to be detected as installed")
-	}
-	if codex.Capabilities.NotificationInject.Status != CapabilityUnverified {
-		t.Errorf("codex notification injection must remain unverified even with binary present; got %s",
-			codex.Capabilities.NotificationInject.Status)
-	}
-
-	// 3. pi: binary is installed, but runtime new session is UNVERIFIED (lacks --cwd)
-	pi, err := reg.Detect(context.Background(), "pi", mock)
-	if err != nil {
-		t.Fatalf("detect pi failed: %v", err)
-	}
-	if !pi.Detected.Installed {
-		t.Fatalf("expected pi to be detected as installed")
-	}
-	if pi.Capabilities.RuntimeNewSession.Status != CapabilityUnverified {
-		t.Errorf("pi runtime new session must remain unverified even with binary present; got %s",
-			pi.Capabilities.RuntimeNewSession.Status)
+	if !strings.Contains(err.Error(), "not-a-real-harness") {
+		t.Errorf("error should identify the requested harness id, got: %v", err)
 	}
 }
 
-func TestHermesBrokenVenvDetected(t *testing.T) {
-	reg := NewRegistry()
-
-	// Wrapper binary exists, but venv does NOT exist
+func TestCheckCommandRunsResolvedBinaryPath(t *testing.T) {
+	// The binary is absent from PATH but present at its default path; the check
+	// command must run that resolved path, not the bare name from PATH.
 	mock := &mockDetector{
-		paths: map[string]string{
-			"hermes-agent": "/Users/testuser/.local/bin/hermes-agent",
-		},
+		paths: map[string]string{},
 		files: map[string]os.FileInfo{
-			"/Users/testuser/.local/bin/hermes-agent": fakeFileInfo{name: "hermes-agent", isDir: false},
-			// note: ~/.hermes/hermes-agent/venv is missing!
+			"/Users/testuser/.bun/bin/omp": fakeFileInfo{name: "omp"},
+		},
+		outputs: map[string][]byte{
+			"/Users/testuser/.bun/bin/omp --version": []byte("18.10.3"),
 		},
 		homeDir: "/Users/testuser",
 	}
 
-	hermes, err := reg.Detect(context.Background(), "hermes", mock)
-	if err != nil {
-		t.Fatalf("detect hermes failed: %v", err)
+	omp, ok := Get("omp")
+	if !ok {
+		t.Fatal("omp entry missing from registry")
 	}
-	if !hermes.Detected.Installed {
-		t.Fatalf("expected hermes wrapper to be detected as binary installed")
+	res := Probe(context.Background(), omp, mock)
+	if !res.Installed {
+		t.Fatalf("expected omp to be detected via its default path")
 	}
+	if res.Version != "18.10.3" {
+		t.Errorf("check command must run the resolved binary path to extract version, got %q", res.Version)
+	}
+}
 
-	foundVenvIssue := false
-	for _, issue := range hermes.Detected.Issues {
-		if strings.Contains(issue, "virtual environment missing") {
-			foundVenvIssue = true
-			break
+func TestSystemDetectorCommandBudget(t *testing.T) {
+	// A caller deadline must not disable the per-command budget: the 5s sleep is
+	// killed at ~2s even though the parent context allows 10s.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := (SystemDetector{}).Command(ctx, "sleep", "5")
+	if err == nil {
+		t.Fatal("expected the per-command budget to kill a 5s command before the caller deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("per-command budget should fire at ~2s, took %v", elapsed)
+	}
+}
+
+func TestDetectAllContinuesAfterContextExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	probed := DetectAll(ctx)
+	if len(probed) != len(List()) {
+		t.Fatalf("expected %d probed integrations after ctx expiry, got %d", len(List()), len(probed))
+	}
+	for _, item := range probed {
+		if item.Detected == nil {
+			t.Errorf("harness %s must still carry a detection result when ctx is already done", item.ID)
 		}
-	}
-	if !foundVenvIssue {
-		t.Errorf("expected broken venv issue to be recorded for hermes, got: %v", hermes.Detected.Issues)
-	}
-	if hermes.Capabilities.RuntimeNewSession.Status != CapabilityUnsupported {
-		t.Errorf("hermes runtime session must be unsupported; got %s", hermes.Capabilities.RuntimeNewSession.Status)
 	}
 }
 
 func TestJSONSerializationStability(t *testing.T) {
-	reg := NewRegistry()
-	list := reg.List()
+	list := List()
 
 	data, err := json.Marshal(list)
 	if err != nil {

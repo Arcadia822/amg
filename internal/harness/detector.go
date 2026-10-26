@@ -31,11 +31,8 @@ func (SystemDetector) Stat(path string) (os.FileInfo, error) {
 }
 
 func (SystemDetector) Command(ctx context.Context, name string, args ...string) ([]byte, error) {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	return cmd.CombinedOutput()
 }
@@ -116,9 +113,7 @@ func Probe(ctx context.Context, integration Integration, env Detector) Detection
 	if result.Installed && integration.Detection.CheckCommand != "" {
 		parts := strings.Fields(integration.Detection.CheckCommand)
 		if len(parts) > 0 {
-			cmdName := parts[0]
-			cmdArgs := parts[1:]
-			out, err := env.Command(ctx, cmdName, cmdArgs...)
+			out, err := env.Command(ctx, result.BinaryPath, parts[1:]...)
 			if err == nil {
 				result.Version = ExtractVersion(string(out))
 			} else {
