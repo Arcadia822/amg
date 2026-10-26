@@ -201,12 +201,12 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 ## FAC-41 投递汇总与免打扰网关回执（2026-10-26）
 
-本轮用真实网关二进制验证 FAC-41，不把包级测试当平台验收。运行 HEAD 为 `b852ea4dd9b68ea4f745f5dd626ed45c6e65860e`（本回执提交前）；同一源码上的 `make check` 退出 0（build、vet、全部 Go 包与 `amg-mac` 构建）。
+本轮用真实网关二进制验证 FAC-41，不把包级测试当平台验收。运行 HEAD 为 `0fd405acf6a0d4a4a0873a294ede3e76840316eb`（本回执提交前）。该 HEAD 已合并最新 main 与 FAC-31 `56bbe0f`；复验修复了停用终结窗口、重建窗口世代、全部订阅唤醒判定、严格时刻/时区与整值数字解码，并在同一源码上取得 core/api 测试（含 `-race`）通过以及下方真实网关回执。
 
 - 命令：`make build && go run ./scripts/deliverysmoke --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/delivery-smoke`
 - 网关：每个阶段都是真实 `bin/amg serve --data-dir <临时目录> --listen 127.0.0.1:0 --config <临时配置>`；配置只安装一个可观测 Runtime 插件。插件进程是同一程序的 `--provider` 模式，按插件 stdio JSON-RPC 应答 `initialize` / `apps` / `runtimes` / `runtime.status` / `runtime.create_session` / `runtime.request_status` / `shutdown`，并把每个创建请求追加到 `runtime-creations.jsonl`。
 - 事件与操作：全部事件经 `POST /api/v1/events` 真实入站；订阅、`amg_wait`、`amg_open`、通知/触发/订阅列表、取消与结束都走公开 HTTP 工具与管理路由，不直接改数据库。
-- 结果：**20 pass / 0 fail**，退出码 0，68.58 秒。证据目录 `.amg/logs/delivery-smoke/`（`final-output.log`、`gateway-phase{1,2,3}.log`、`runtime-creations.jsonl`、`delivery-smoke.json`，均为 gitignored 本机证据）。
+- 结果：**20 pass / 0 fail**，退出码 0，67.41 秒（输出与上一轮逐字一致，本轮只更新 HEAD 与耗时）。证据目录 `.amg/logs/delivery-smoke/`（`final-output-0fd405a.log`、`gateway-phase{1,2,3}.log`、`runtime-creations.jsonl`、`delivery-smoke.json`，均为 gitignored 本机证据）。
 
 完整输出：
 
@@ -243,4 +243,4 @@ fac-41 delivery proof: 20 pass / 0 fail
 - 重启：窗口在网关停止期间到期，第二次启动只投递一次并包含全部原 event id；第三次启动不再投递。
 - 取消/结束：窗口到期前取消订阅或结束会话，之后均无通知。
 
-本回执只覆盖 FAC-41 的上述真实网关场景；包级单元测试与 `make check` 是补充，不写作平台验收。其他历史章节的通过数属于各自轮次。
+本回执只覆盖 FAC-41 的上述真实网关场景；受影响包的单元测试与 `-race` 检查是补充，不写作平台验收。其他历史章节的通过数属于各自轮次。
