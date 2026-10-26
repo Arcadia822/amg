@@ -262,7 +262,6 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 `go build ./...`、`go vet ./...` 通过；`go test -count=1 ./internal/core ./internal/api ./internal/plugin` 全绿。迁移矩阵（均 PASS）：`TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream：原 ID、channel/`data.original`/载荷、未看徽标、通知改归属、`event_states`/triggers 不变、二次启动不重复）、`TestHistoricalMigrationResumesAfterCrash`（去重窗口内崩溃续跑复用已发布消息）、`TestHistoricalMigrationReclaimsAfterDedupWindow`（**超出去重窗口**后重启仍认领原序列：注入 1s 去重窗口、发布后等待 1.2s，断言流消息仍 4 条且复用序列；红检为 5 条）、`TestRetiredDirectRuleMovesToInboxDefaultAddress`（direct 规则改写；**停用规则迁移后行与最新 revision 均为 `enabled=0` 且不再投递**，启用规则仍投递、二次启动不追加 revision；红检显示停用规则被复活）、`TestLegacySubscriptionStorageMigration`、`TestMigrateSubscriptionMessagePaths`。
 
 上一版回执中唯一的继承失败项 `inbox.history_cursor_pages_with_key` 已由 FAC-22 归属方在 `94c152f` 按契约拆分修正并合并进本分支，本轮新 head 复跑为 0 fail；细节见下节。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
-
 ### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
 
 该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。

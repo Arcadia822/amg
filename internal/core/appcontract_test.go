@@ -34,6 +34,13 @@ func (c *stubCatalog) RecognizeInbound(context.Context, map[string]string, []byt
 }
 func (c *stubCatalog) Dispatch(context.Context, model.BehaviorEvent) error { return nil }
 
+// ValidateEvent is the same optional root-schema capability the real catalog
+// provides. These tests exercise authorization and lifecycle, not schema branches,
+// and a protected App requires this capability to admit anything at all, so the
+// stub answers the way an unconstrained real schema would: every envelope passes.
+// A test that needs the fail-closed path uses a catalog without this method.
+func (c *stubCatalog) ValidateEvent(string, model.Event) error { return nil }
+
 var errStubUnsupported = errors.New("stub does not support this operation")
 
 // stubResourceAuthorizer stands in for an App that protects its own resources with

@@ -60,6 +60,10 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 - `enable-notify` 只控制通知，不控制是否启动：`false`（默认）仍然启动新会话，只是不为该触发事件建立通知；`true` 会额外为触发事件在新会话中建立一条通知。已作为初始输入传入的触发事件不会被 Harness 再注入一次。
 - Runtime 不可达、快照无效或创建被明确拒绝时，保留原事件与可见失败；发出请求后回执丢失记结果未知，不伪报成功，也不自动重试创建。
 
+- 每个 `new-session` 订阅带一个启动预算：默认每 1 小时（按时钟对齐的固定翻滚窗口）最多 10 次启动，可用 `launch-budget` 的 `limit` 与 `window` 覆盖，缺省字段取默认值。显式 `0`、显式 `null`（整个预算对象、`limit` 或 `window`）、未知字段与不可解析的窗口在 HTTP、CLI、MCP 与配置文件入口一律拒绝，不会静默夹到默认值或忽略拼错的字段；省略的字段在序列化往返中保持省略，合法的缺省请求不会被重新编码成非法请求。
+- 预算随订阅修订冻结：修改只影响之后收到的事件，已记录的触发保留自己的判断。预占发生在派发事务内、与创建请求的记录同生共死，因此重启不会凭空多出额度；只有确定未发出时（Runtime 在任何发送前就答复不可用）才把这一次退回它被预占的原窗口，发送后结果未知或发送后被拒绝都保留预占，因为那些请求可能已经创建了会话。退回按原窗口识别，窗口已结束或计数器已被替换时不会落到新窗口。升级前留下（尚无窗口期限）的旧计数器按订阅修订历史恢复计费窗口的期限并持久保存，缩短窗口永远不能刷新仍在运行的旧窗口；历史无法说明窗口时按默认窗口保守收束，不会永久锁死。
+- 超额事件保留原事件与可见失败且不补跑：窗口重置只接纳新事件，被拒事件不会在之后启动。取消订阅只停止未来匹配；尚未结束的窗口连同其用量继续保留，同一 ID 重建订阅不会刷新已经花掉的预算。
+
 ### 会话内的静默红点与通知
 
 会话内的事件交付借用手机的两种机制，支持从 `amg_apps`（未看计数）→ `amg_app` / `amg_notifications`（模板概要列表）→ `amg_open`（字段与分页原始详情）逐级披露：
@@ -85,7 +89,7 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 | `amg_notifications` | 下拉通知中心 | 当前通知的概要列表 | 无 |
 | `amg_clear` | 清除 | 按事件、应用或全部清除通知或红点 | 清通知不标已看；清红点将对应授权范围的事件标已看 |
 | `amg_wait` | 亮屏 | 有界等待下一条通知，返回通知概要和事件标识 | 无 |
-| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）；`new-session-setup` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
+| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）；`new-session-setup` 与可选的 `launch-budget` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
 | `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为 Inbox 默认地址（`session.<id>` / `agent.<owner>`）、具名 Inbox 资源、频道广播或注册会话 ID。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task、`amg_ask` 等工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
@@ -170,7 +174,6 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 - **不唤醒、可只读排障**：Unrecognized 只声明 `in-session` 交付且默认不通知，因此暂存请求永远不会启动新会话；显式订阅它的会话可在 `amg_app` / `amg_open` 中看到原因、头部白名单与原始载荷。凭据类请求头（Authorization、Cookie、签名、API key 等）从不落库，普通业务字段不因名称类似密钥而被删。
 - **去重只按真实投递身份**：同一次 provider 重试（`X-GitHub-Delivery` / `X-Linear-Delivery` / `X-Delivery-Id` / `X-Hook-Delivery`）按该身份去重；没有投递身份的同内容请求是彼此独立的记录，不做内容哈希去重。
 - **历史归档**：一次性迁移把退役 App（`agent_message`、`webhook`）仍可见的事件与通知重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、summary、source 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息、在同一事务内切换索引行与流检查点，使详情读取（SQLite 身份 + 流正文）始终一致；`event_states` 与 triggers 不动，未取到的原消息保持原样。归档没有 catalog 条目，只授予读权限：可发现为未看徽标、可按原事件 ID `amg_open`、可 `scope=retained` 分页，但不可发布、订阅或规范化。旧订阅不静默丢弃：`in-session` 且 channel 为 `direct` 的 agent_message 规则迁到 Inbox 的 `session.<owner>` 默认地址，其余（new-session 快照、具名/通配频道）保留原行与快照并追加停用 revision，启动时输出迁移计数供排查。
-
 ## 平台接入契约
 
 三方应用可以通过账户连接接入，也可以识别 Webhook 入口收到的请求，一个插件可以两者都支持。

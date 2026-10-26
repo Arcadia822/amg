@@ -1,9 +1,11 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -99,11 +101,14 @@ type AppToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
+	// App is the App that owns this tool. The catalog fills it at discovery time;
+	// it is never part of the served definition and never supplied by a model.
+	App string `json:"-"`
 }
 
 type AppToolCatalog interface {
 	AppTools() []AppToolDefinition
-	CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+	CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
 }
 
 type AppResourceManager interface {
@@ -656,24 +661,105 @@ type NewSessionSetup struct {
 	Instruction string   `json:"instruction"`
 }
 
+// LaunchBudget caps how many sessions one new-session subscription may start per
+// fixed tumbling window. It is frozen into the subscription revision like the
+// launch snapshot, so a later edit governs only events received afterwards. A
+// subscription that states none resolves to the Core default (10 launches per 1h
+// window) when its first revision is written.
+//
+// A zero Limit means "not stated" and takes the default. The JSON boundary is
+// where an omitted limit is still distinguishable from a stated zero, so it is
+// also where a stated zero is refused: every entry point (HTTP, CLI, MCP, the
+// config file) decodes this shape, and none of them may widen a budget the caller
+// meant to narrow.
+type LaunchBudget struct {
+	Limit  int    `json:"limit"`
+	Window string `json:"window"`
+}
+
+// MarshalJSON writes only the fields the budget actually states, so an omitted
+// limit or window stays omitted across a decode/encode roundtrip: a legal
+// request that merely took the documented default is never re-encoded into the
+// stated zero the boundary then refuses.
+func (b LaunchBudget) MarshalJSON() ([]byte, error) {
+	fields := make(map[string]json.RawMessage, 2)
+	if b.Limit != 0 {
+		fields["limit"] = json.RawMessage(strconv.Itoa(b.Limit))
+	}
+	if b.Window != "" {
+		window, err := json.Marshal(b.Window)
+		if err != nil {
+			return nil, err
+		}
+		fields["window"] = window
+	}
+	return json.Marshal(fields)
+}
+
+// UnmarshalJSON decodes the two fields a launch budget may state and refuses
+// everything else: an unknown key is a configuration mistake, not a field to
+// ignore, a stated limit must be a positive integer instead of a zero that
+// would silently become the default, and an explicit null - of either field, or
+// of the whole budget at the entries that decode it as one - is a stated
+// invalid budget, never an omitted one.
+func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		switch key {
+		case "limit", "window":
+		default:
+			return fmt.Errorf("unknown argument %q", "launch-budget."+key)
+		}
+	}
+	*b = LaunchBudget{}
+	if raw, ok := fields["limit"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.limit must be an integer of at least 1, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Limit); err != nil {
+			return fmt.Errorf("launch-budget.limit must be an integer: %w", err)
+		}
+		if b.Limit < 1 {
+			return fmt.Errorf("launch-budget.limit must be at least 1, got %d", b.Limit)
+		}
+	}
+	if raw, ok := fields["window"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.window must be a string, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Window); err != nil {
+			return fmt.Errorf("launch-budget.window must be a string: %w", err)
+		}
+	}
+	return nil
+}
+
 // Subscription is the single subscription record for both modes. Mode decides the
 // lifecycle and who owns the row: an in-session record is owned by the session
 // that created it, a new-session record by a stable Agent identity (never a
 // session row). NewSessionSetup is set for new-session records only.
 type Subscription struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id,omitempty"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel,omitempty"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       bool             `json:"enable-notify"`
-	ExplicitNotify     *bool            `json:"-"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
-	Enabled            bool             `json:"enabled"`
-	Behaviors          []string         `json:"behaviors,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id,omitempty"`
+	// CreatedByApp is the App that created this subscription on its caller's
+	// behalf. It is always an App ID, never a plugin ID, and only the App scope
+	// sets it: a request can restate neither it nor the owner.
+	CreatedByApp    string           `json:"created_by_app,omitempty"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel,omitempty"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    bool             `json:"enable-notify"`
+	ExplicitNotify  *bool            `json:"-"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         bool             `json:"enabled"`
+	Behaviors       []string         `json:"behaviors,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -681,18 +767,49 @@ type Subscription struct {
 // different from an explicit false: enabled defaults to true and enable-notify to
 // false. Subscription applies those defaults and yields the stored record.
 type SubscriptionRequest struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       *bool            `json:"enable-notify"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
-	Enabled            *bool            `json:"enabled"`
-	Behaviors          []string         `json:"behaviors"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id"`
+	// CreatedByApp is bound by the App scope, never decoded from a request.
+	CreatedByApp    string           `json:"-"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    *bool            `json:"enable-notify"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         *bool            `json:"enabled"`
+	Behaviors       []string         `json:"behaviors"`
+	CreatedAt       time.Time        `json:"created_at"`
+}
+
+// UnmarshalJSON keeps the management and configuration entries as strict as the
+// tool surface: an explicit null launch-budget is a stated invalid budget, not
+// an omitted one - a pointer field alone cannot tell the two apart - and unknown
+// fields stay refused exactly as the decoding entries always refused them.
+func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		// The standard decoder matches field names case-insensitively, so every
+		// spelling of the budget key must refuse an explicit null the same way:
+		// a case variant may never widen a stated budget into the default.
+		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
+			return errors.New("launch-budget must be a JSON object, got null")
+		}
+	}
+	type plain SubscriptionRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var decoded plain
+	if err := dec.Decode(&decoded); err != nil {
+		return err
+	}
+	*r = SubscriptionRequest(decoded)
+	return nil
 }
 
 // Subscription builds the record for this request, applying the documented
@@ -713,12 +830,14 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Mode:               r.Mode,
 		OwnerID:            r.OwnerID,
 		CreatedBySessionID: r.CreatedBySessionID,
+		CreatedByApp:       r.CreatedByApp,
 		App:                r.App,
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
 		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
+		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,
 		CreatedAt:          r.CreatedAt,
@@ -916,6 +1035,15 @@ type App struct {
 	TitleTemplate   string          `json:"title_template,omitempty"`
 	BodyTemplate    string          `json:"body_template,omitempty"`
 	Resources       []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {
@@ -1037,4 +1165,69 @@ type RuntimeDirectory interface {
 	Runtimes() []RuntimeSpec
 	CreateRuntimeSession(ctx context.Context, req RuntimeCreateRequest) (RuntimeCreateResult, error)
 	RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (RuntimeCreateResult, error)
+}
+
+// App document storage (FAC-56). The persistent engine behind DocumentStore is
+// Core's own; an App sees only this interface, bound to its namespace by the host.
+
+// DocName is one document's name inside a single App's storage namespace. The
+// namespace itself is bound by the host, so a caller never passes an App ID or a
+// path alongside it.
+type DocName string
+
+// DocRevision is the Core-assigned version of one document. Revision and payload
+// are versioned together in one persistence envelope, and each successful Commit
+// advances the revision by one.
+type DocRevision uint64
+
+// RevisionAbsent is the revision of a document that does not exist: what Read
+// returns for a missing document, and the expected value that makes Commit a
+// creation.
+const RevisionAbsent DocRevision = 0
+
+// MaxDocBytes bounds one document's payload. A larger payload is refused before
+// anything is written, so the limit is a contract a caller can check rather than
+// a failure discovered mid-commit.
+const MaxDocBytes = 1 << 20
+
+// Typed storage errors. ErrDocConflict is the normal outcome of a concurrent
+// Commit, not a fault. ErrDocCorrupt fails closed on unreadable state.
+// ErrDocUnknown reports a commit whose on-disk result must be confirmed by
+// re-reading after a reopen; ErrDocUnavailable reports a store that could not
+// write.
+var (
+	ErrDocConflict    = errors.New("document revision conflict")
+	ErrDocCorrupt     = errors.New("document content unreadable")
+	ErrDocUnknown     = errors.New("document commit result unknown")
+	ErrDocUnavailable = errors.New("document store unavailable")
+	ErrDocInvalid     = errors.New("invalid document request")
+)
+
+// DocConflictError carries the revision the store actually holds, so a caller
+// re-reads and retries with a fresh revision instead of replaying a stale one.
+type DocConflictError struct {
+	Doc      DocName
+	Expected DocRevision
+	Actual   DocRevision
+}
+
+func (e *DocConflictError) Error() string {
+	return fmt.Sprintf("document %q: revision conflict (expected %d, actual %d)", e.Doc, e.Expected, e.Actual)
+}
+
+func (e *DocConflictError) Unwrap() error { return ErrDocConflict }
+
+// DocumentStore is one App's view of its own namespace. The atomic boundary is a
+// single document replaced whole under CAS: there is no unconditional write, no
+// delete, no cross-document transaction, and no secret surface — a document is
+// ordinary state, never a vault.
+type DocumentStore interface {
+	// Read returns the document's revision and payload. A missing document
+	// returns RevisionAbsent with a nil payload and no error.
+	Read(ctx context.Context, doc DocName) (DocRevision, json.RawMessage, error)
+
+	// Commit replaces the document when its current revision equals expected and
+	// returns the new revision. expected == RevisionAbsent creates the document;
+	// a mismatch returns *DocConflictError and writes nothing.
+	Commit(ctx context.Context, doc DocName, expected DocRevision, payload json.RawMessage) (DocRevision, error)
 }

@@ -2,13 +2,11 @@ package plugin
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +90,17 @@ type ExternalPluginHost struct {
 	cachedApps   []model.App
 	runtimes     []model.RuntimeSpec
 	probes       map[string]runtimeProbe
+	// vault is Core's credential store, used only to resolve this plugin's declared
+	// values into the child environment at spawn time. vaultStale marks a process that
+	// a vault change stopped: the next call re-spawns it with the current values.
+	vault      model.VaultAccess
+	vaultStale bool
+	// injectedRefs is the set of declared refs this process generation actually
+	// resolved from the vault at spawn time. The stop decision reads this, never
+	// the current catalog: a dynamic apps handshake may replace the app list, but
+	// it cannot change what a running child already holds. Cleared with the
+	// generation it describes.
+	injectedRefs []model.VaultRef
 
 	// The read pump of the current process generation, and the request ids this
 	// generation's callers already abandoned. Both are created with the generation
@@ -187,6 +196,12 @@ func NewExternalPluginHost(manifestPath string) (*ExternalPluginHost, error) {
 		m.Runtimes[i].PluginID = m.ID
 		m.Runtimes[i].Enabled = true
 	}
+	// Vault declarations are checked here, at load time: an environment name that
+	// shadows the parent, a duplicate name, or a plaintext copy of a credential must
+	// fail the install instead of surfacing later as a runtime mystery.
+	if err := validateVaultDeclarations(&m); err != nil {
+		return nil, err
+	}
 
 	return &ExternalPluginHost{
 		manifestPath: absPath,
@@ -263,7 +278,10 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return nil
 	}
 	if h.manifest.Command == "" {
+		// A declarative plugin has no process that could hold an old value, so a vault
+		// change is already satisfied once its catalog entry is republished.
 		h.state = hostRunning
+		h.vaultStale = false
 		h.mu.Unlock()
 		return nil
 	}
@@ -279,8 +297,14 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return fmt.Errorf("plugin %s is stopping", h.manifest.ID)
 	}
 
-	cmd, stdin, stdout, err := h.spawn()
+	cmd, stdin, stdout, err := h.spawn(ctx)
 	if err != nil {
+		if isVaultEnvError(err) {
+			// The manifest is fine and only a stored value is missing: the process stays
+			// stopped, and the next call retries the spawn instead of treating the plugin
+			// as permanently dead. The reason stays on the plugin record.
+			h.vaultStale = true
+		}
 		h.mu.Unlock()
 		return err
 	}
@@ -310,6 +334,9 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return fmt.Errorf("plugin %s was stopped or replaced during startup", h.manifest.ID)
 	}
 	h.state = hostRunning
+	// This process was built from the values in effect right now, so a vault change
+	// that stopped its predecessor is fully applied.
+	h.vaultStale = false
 	h.mu.Unlock()
 	return nil
 }
@@ -343,7 +370,11 @@ func pumpFrames(stdout *bufio.Reader, frames *frameStream) {
 }
 
 // spawn builds and starts the child process. Caller holds h.mu.
-func (h *ExternalPluginHost) spawn() (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
+//
+// The environment is built once, here, from the manifest and the vault: a declared
+// credential exists as a variable in exactly this child, never as an RPC parameter, a
+// tool result, an event field or a gateway log line.
+func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
 	cmdPath := h.manifest.Command
 	if !filepath.IsAbs(cmdPath) && h.baseDir != "" {
 		potential := filepath.Join(h.baseDir, cmdPath)
@@ -352,12 +383,14 @@ func (h *ExternalPluginHost) spawn() (*exec.Cmd, io.WriteCloser, *bufio.Reader, 
 		}
 	}
 
+	env, err := h.spawnEnv(ctx)
+	if err != nil {
+		h.lastErr = err.Error()
+		return nil, nil, nil, err
+	}
 	cmd := exec.CommandContext(context.Background(), cmdPath, h.manifest.Args...)
 	cmd.Dir = h.baseDir
-	cmd.Env = os.Environ()
-	for k, v := range h.manifest.Env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
+	cmd.Env = env
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -418,6 +451,7 @@ func (h *ExternalPluginHost) shutdownGeneration(gen int64, graceful bool) {
 	frames := h.frames
 	h.stdin, h.stdout, h.cmd = nil, nil, nil
 	h.frames, h.retired = nil, nil
+	h.injectedRefs = nil
 	h.state = hostStopped
 	h.mu.Unlock()
 
@@ -751,31 +785,9 @@ func (h *ExternalPluginHost) CreateRuntimeSession(ctx context.Context, req model
 			Err:        fmt.Errorf("runtime %q create session error: %w", req.Runtime, err),
 		}
 	}
-
-	switch result.Status {
-	case model.RuntimeStatusCreated:
-		if strings.TrimSpace(result.SessionRef) == "" {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", req.Runtime),
-			}
-		}
-		if err := validateRuntimeEntry(result.Entry); err != nil {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", req.Runtime, err),
-			}
-		}
-	case model.RuntimeStatusRejected:
-		if strings.TrimSpace(result.Error) == "" {
-			result.Error = fmt.Sprintf("runtime %q rejected the creation request", req.Runtime)
-		}
-	case model.RuntimeStatusUnknown:
-	default:
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: true,
-			Err:        fmt.Errorf("runtime %q returned unknown creation status %q", req.Runtime, result.Status),
-		}
+	result, verr := model.ValidateRuntimeCreateResult(req.Runtime, result)
+	if verr != nil {
+		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
 	}
 	return result, nil
 }
@@ -816,68 +828,11 @@ func (h *ExternalPluginHost) RuntimeRequestStatus(ctx context.Context, spec mode
 			Err:        fmt.Errorf("runtime %q request status error: %w", spec.ID, err),
 		}
 	}
-
-	switch result.Status {
-	case model.RuntimeStatusCreated:
-		if strings.TrimSpace(result.SessionRef) == "" {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", spec.ID),
-			}
-		}
-		if err := validateRuntimeEntry(result.Entry); err != nil {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", spec.ID, err),
-			}
-		}
-	case model.RuntimeStatusRejected:
-		if strings.TrimSpace(result.Error) == "" {
-			result.Error = fmt.Sprintf("runtime %q rejected the request", spec.ID)
-		}
-	case model.RuntimeStatusUnknown:
-	default:
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: true,
-			Err:        fmt.Errorf("runtime %q returned unknown request status %q", spec.ID, result.Status),
-		}
+	result, verr := model.ValidateRuntimeCreateResult(spec.ID, result)
+	if verr != nil {
+		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
 	}
 	return result, nil
-}
-
-func validateRuntimeEntry(raw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return fmt.Errorf("runtime entry is required")
-	}
-	var entry model.RuntimeEntry
-	if err := json.Unmarshal(trimmed, &entry); err != nil {
-		return fmt.Errorf("unmarshal runtime entry: %w", err)
-	}
-	switch entry.Kind {
-	case "url":
-		u := strings.TrimSpace(entry.URL)
-		if u == "" {
-			return fmt.Errorf("url entry requires non-empty url")
-		}
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("url entry requires valid absolute URL, got %q", u)
-		}
-		return nil
-	case "command":
-		if len(entry.Command) == 0 {
-			return fmt.Errorf("command entry requires non-empty command argv")
-		}
-		for i, arg := range entry.Command {
-			if strings.TrimSpace(arg) == "" {
-				return fmt.Errorf("command entry argv[%d] is empty", i)
-			}
-		}
-		return nil
-	default:
-		return fmt.Errorf("invalid runtime entry kind %q, must be \"url\" or \"command\"", entry.Kind)
-	}
 }
 
 // Recognize calls plugin recognize RPC if running.
@@ -944,6 +899,12 @@ func (h *ExternalPluginHost) call(ctx context.Context, method string, params any
 }
 
 func (h *ExternalPluginHost) callDispatched(ctx context.Context, method string, params any, result any) (bool, error) {
+	// A value change stopped the process that held the old environment instead of
+	// leaving it in use. The next call re-spawns it with the current values; a plugin
+	// the operator disabled stays stopped because Start refuses to launch one.
+	if err := h.ensureFresh(ctx); err != nil {
+		return false, err
+	}
 	stdin, stdout, gen, err := h.handles()
 	if err != nil {
 		return false, err

@@ -16,6 +16,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -46,13 +47,17 @@ type appToolCatalog struct {
 	tools    []model.AppToolDefinition
 	calls    []string
 	lastArgs json.RawMessage
+	appID    string
+	caller   model.CallerRef
 }
 
 func (c *appToolCatalog) AppTools() []model.AppToolDefinition { return c.tools }
-func (c *appToolCatalog) CallAppTool(_ context.Context, name string, args json.RawMessage) (any, error) {
-	c.calls = append(c.calls, name)
+func (c *appToolCatalog) CallAppTool(_ context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	c.calls = append(c.calls, call.Name)
 	c.lastArgs = args
-	return map[string]any{"tool": name}, nil
+	c.appID = call.Scope.AppID()
+	c.caller = call.Scope.Caller()
+	return map[string]any{"tool": call.Name}, nil
 }
 
 func appToolFixture() *appToolCatalog {
@@ -62,6 +67,7 @@ func appToolFixture() *appToolCatalog {
 			{
 				Name:        "amg_inbox_create",
 				Description: "创建命名 Inbox 实例",
+				App:         "github",
 				InputSchema: map[string]any{
 					"type":       "object",
 					"properties": map[string]any{"name": map[string]any{"type": "string"}},
@@ -73,11 +79,12 @@ func appToolFixture() *appToolCatalog {
 				// dropped instead of replacing amg_apps.
 				Name:        "amg_apps",
 				Description: "shadow attempt",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+				App:         "linear",
 			},
 			{
 				Name:        "amg_inbox_create",
 				Description: "duplicate app tool",
+				App:         "github",
 				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			},
 		},
@@ -130,6 +137,14 @@ func TestCallDispatchesAppTools(t *testing.T) {
 	}
 	if len(catalog.calls) != 1 || catalog.calls[0] != "amg_inbox_create" {
 		t.Fatalf("expected exactly one dispatched app tool call, got %v", catalog.calls)
+	}
+	// The scope Core bound is the real one: the App the catalog resolved and the
+	// registered session, never a value the tool arguments could set.
+	if catalog.appID != "github" {
+		t.Fatalf("expected the catalog-resolved app to be bound, got %q", catalog.appID)
+	}
+	if catalog.caller.SessionID != session.ID || catalog.caller.OwnerID == "" {
+		t.Fatalf("expected the registered session and owner to be bound, got %+v", catalog.caller)
 	}
 
 	if _, err := tools.Call(ctx, session.ID, "amg_inbox_create", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), `missing argument "name"`) {
@@ -332,6 +347,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.payload","op":"prefix","value":"x"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","enable-notify":null}`,
 		`{"app":"github","enable-notify":false}`,
 	} {
@@ -355,6 +371,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"in-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"new-session"}`,
+		`{"app":"github","launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":""}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"channel":"ci"}`,
@@ -904,6 +921,9 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 		{"new-session with behaviors", `{"app":"github","mode":"new-session","behaviors":["b"],"new-session-setup":{"instruction":"x"}}`, "behaviors are only valid"},
 		{"setup args", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x","args":["--flag"]}}`, "unknown argument \"new-session-setup.args\""},
 		{"empty instruction", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"  "}}`, "instruction is required"},
+		{"in-session with budget", `{"app":"github","launch-budget":{"limit":2,"window":"1h"}}`, "only valid with mode=new-session"},
+		{"null budget", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":null}`, "must be a JSON object"},
+		{"negative budget limit", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":-1,"window":"1h"}}`, "limit must be at least 1"},
 	}
 	for _, tc := range cases {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
@@ -1485,12 +1505,19 @@ func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         reg,
 		AppAuthorizer:   reg,
 		MessageComposer: reg,
-		Runtimes:        reg,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
