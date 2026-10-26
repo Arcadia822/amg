@@ -230,7 +230,7 @@ amg vault list APP                               # 元数据：名称/种类/env
 printf '%s' "$VALUE" | amg vault put APP NAME    # 值只从 stdin 或 --value-file 读入
 amg vault put APP NAME --value-file PATH --rev N # 替换（rev 必须匹配）
 amg vault reveal APP NAME                        # 单值显式查看，stdout 只输出该值
-amg vault revoke APP NAME --rev N                # 吊销：删记录 + 停进程
+amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停持有进程
 ```
 
 值**从不**作为参数、环境变量或 URL 传递：参数会出现在进程列表与 shell 历史里。等价的 HTTP 管理面是 `GET /api/v1/apps/{app}/vault`（元数据）、`PUT /api/v1/apps/{app}/vault/{name}`（body `{value, rev}`）、`DELETE …/{name}`（body `{rev}`）、`GET …/{name}/reveal`（单值）。
