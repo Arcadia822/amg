@@ -15,6 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/storage"
 	"github.com/nats-io/nats-server/v2/server"
 	nats "github.com/nats-io/nats.go"
 )
@@ -67,6 +68,10 @@ type Options struct {
 	// process environment) opens it once and passes the same value here; Core opens
 	// its own below DataDir when this is nil.
 	Vault model.VaultAccess
+	// DocumentEngine replaces the default App document engine. It must already be
+	// open; ownership passes to New, so a failed New closes it too. A nil engine
+	// opens the file snapshot engine under <DataDir>/appstate.
+	DocumentEngine storage.Engine
 }
 
 type Service struct {
@@ -86,6 +91,7 @@ type Service struct {
 	apps       model.AppAuthorizer
 	composer   model.AppMessageComposer
 	runtimes   model.RuntimeDirectory
+	engine     storage.Engine
 	retention  time.Duration
 	vault      model.VaultAccess
 	dataDir    string
@@ -163,6 +169,23 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		retention = 30 * 24 * time.Hour
 	}
 
+	// The App document engine is opened before anything else: its exclusive lock
+	// on the engine directory is what refuses a second Core on the same data dir,
+	// and it must refuse before this process writes any state.
+	stateEngine := opts.DocumentEngine
+	if stateEngine == nil {
+		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"))
+		if err != nil {
+			return nil, fmt.Errorf("failed to open app state engine: %w", err)
+		}
+		stateEngine = opened
+	}
+	engineOwned := false
+	defer func() {
+		if !engineOwned {
+			_ = stateEngine.Close()
+		}
+	}()
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -258,6 +281,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		stopCleanup: make(chan struct{}),
 		ctx:         svcCtx,
 		cancel:      cancel,
+		engine:      stateEngine,
 	}
 
 	// Completing a previously published-but-unindexed admission must not re-run
@@ -272,6 +296,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// exactly as recorded, no new creation request is issued, and an outcome the
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
+
+	engineOwned = true
 
 	go svc.cleanupLoop()
 
@@ -335,10 +361,14 @@ func (s *Service) Close() error {
 		s.ns.Shutdown()
 		s.ns.WaitForShutdown()
 	}
-	if s.db != nil {
-		return s.db.Close()
+	var errs []error
+	if s.engine != nil {
+		errs = append(errs, s.engine.Close())
 	}
-	return nil
+	if s.db != nil {
+		errs = append(errs, s.db.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) {
