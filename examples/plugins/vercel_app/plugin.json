@@ -1,0 +1,180 @@
+{
+  "id": "vercel",
+  "name": "Vercel Deployments",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "."],
+  "apps": [
+    {
+      "id": "vercel",
+      "name": "Vercel",
+      "icon": "vercel.png",
+      "delivery": {
+        "modes": ["in-session", "new-session"],
+        "default_mode": "in-session",
+        "default_notify": false
+      },
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "VercelDeploymentEvent",
+        "description": "Official Vercel webhook envelope for deployment lifecycle events. Source shape: https://vercel.com/docs/webhooks/webhooks-api#payload and https://vercel.com/docs/webhooks/webhooks-api#supported-event-types",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "deployment.created",
+              "deployment.ready",
+              "deployment.error",
+              "deployment.canceled",
+              "deployment.promoted"
+            ],
+            "description": "Official Vercel deployment event type"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "deployment.created",
+                  "deployment.ready",
+                  "deployment.error",
+                  "deployment.canceled",
+                  "deployment.promoted"
+                ],
+                "description": "Event type carried by the official webhook body"
+              },
+              "id": {
+                "type": ["string", "number"],
+                "description": "Official webhook delivery id; the dedup key of this App"
+              },
+              "createdAt": {
+                "type": ["number", "string"],
+                "description": "Webhook event time: epoch milliseconds or an ISO 8601 date; absent means the time is unknown"
+              },
+              "region": {
+                "type": ["string", "null"],
+                "description": "Region the event occurred in, when the platform reports one"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "team": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": ["string", "null"], "description": "Team id (possibly null)" }
+                    }
+                  },
+                  "user": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": ["string", "null"], "description": "User id who triggered the event" }
+                    }
+                  },
+                  "project": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "string", "description": "Project id; the project half of the merge scope" }
+                    }
+                  },
+                  "target": {
+                    "type": ["string", "null"],
+                    "description": "Deployment environment: production, staging, or null for preview; the environment half of the merge scope"
+                  },
+                  "plan": {
+                    "type": ["string", "null"],
+                    "description": "Plan type of the deployment"
+                  },
+                  "links": {
+                    "type": "object",
+                    "properties": {
+                      "deployment": { "type": ["string", "null"], "description": "Dashboard URL of the deployment" },
+                      "project": { "type": ["string", "null"], "description": "Dashboard URL of the project" }
+                    }
+                  },
+                  "regions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Regions the deployment runs in"
+                  },
+                  "deployment": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "string", "description": "Deployment id" },
+                      "name": { "type": "string", "description": "Project name used in the deployment URL" },
+                      "url": { "type": "string", "description": "Deployment URL" },
+                      "meta": {
+                        "type": "object",
+                        "description": "Deployment metadata map; Git deployments carry their commit under a platform-prefixed key",
+                        "properties": {
+                          "githubCommitSha": { "type": ["string", "null"], "description": "GitHub commit SHA of the deployment" },
+                          "gitlabCommitSha": { "type": ["string", "null"], "description": "GitLab commit SHA of the deployment" },
+                          "bitbucketCommitSha": { "type": ["string", "null"], "description": "Bitbucket commit SHA of the deployment" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "templates": [
+        {
+          "id": "production_deployment_failed",
+          "title": "Production deployment failed in project",
+          "parameters": [
+            { "path": "data.payload.project.id", "type": "string", "description": "Project id" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "deployment.error" },
+            { "path": "data.payload.target", "op": "eq", "value": "production" },
+            { "path": "data.payload.project.id", "op": "eq", "value": "{{data.payload.project.id}}" }
+          ]
+        },
+        {
+          "id": "production_deployment_ready",
+          "title": "Production deployment ready in project",
+          "parameters": [
+            { "path": "data.payload.project.id", "type": "string", "description": "Project id" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "deployment.ready" },
+            { "path": "data.payload.target", "op": "eq", "value": "production" },
+            { "path": "data.payload.project.id", "op": "eq", "value": "{{data.payload.project.id}}" }
+          ]
+        },
+        {
+          "id": "preview_deployment_failed",
+          "title": "Preview deployment failed in project",
+          "parameters": [
+            { "path": "data.payload.project.id", "type": "string", "description": "Project id" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "deployment.error" },
+            { "path": "data.payload.target", "op": "eq", "value": null },
+            { "path": "data.payload.project.id", "op": "eq", "value": "{{data.payload.project.id}}" }
+          ]
+        },
+        {
+          "id": "preview_deployment_ready",
+          "title": "Preview deployment ready in project",
+          "parameters": [
+            { "path": "data.payload.project.id", "type": "string", "description": "Project id" }
+          ],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "deployment.ready" },
+            { "path": "data.payload.target", "op": "eq", "value": null },
+            { "path": "data.payload.project.id", "op": "eq", "value": "{{data.payload.project.id}}" }
+          ]
+        }
+      ],
+      "title_template": "[Vercel] {{type}} {{data.payload.deployment.name}}",
+      "body_template": "{{data.payload.deployment.url}}"
+    }
+  ],
+  "behaviors": []
+}

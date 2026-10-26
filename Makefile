@@ -1,4 +1,4 @@
-.PHONY: build check smoke mac
+.PHONY: build check smoke mac package-server
 
 build:
 	mkdir -p bin
@@ -15,3 +15,6 @@ smoke: build
 mac: build
 	go build -o bin/amg-mac ./cmd/amg-mac
 	bash scripts/package-mac.sh
+
+package-server:
+	bash scripts/package-server.sh

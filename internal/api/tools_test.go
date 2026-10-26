@@ -322,8 +322,17 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":["bug","feature"]}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":[["bug"],["feature"]]}]}`,
 		`{"app":"linear","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":10.5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"exists","value":false}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"prefix","value":"x"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","enable-notify":null}`,
 		`{"app":"github","enable-notify":false}`,
 	} {
@@ -347,6 +356,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"in-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"new-session"}`,
+		`{"app":"github","launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":""}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"channel":"ci"}`,
@@ -361,10 +371,119 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":"bug"}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":["bug"]}]}`,
 		`{"app":"github","filters":[{"path":"data.payload","op":"in","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"lte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"prefix","value":"4"}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"gte","value":1}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":"yes"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":"2"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"op"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":[1]}]}`,
 		`{"app":"github","enable-notify":"sometimes"}`,
 	} {
 		schema.rejects(t, request)
 	}
+}
+
+// TestSubscribeSchemaPublishesRuntimeOperators holds the published filter schema
+// to model.ConditionOperators: every registry operator is expressible with the
+// value shape the runtime validator requires, a field only offers the operators
+// its declared type can satisfy, and an app that declares no fields still offers
+// the complete set.
+func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
+	catalog := &stubCatalog{apps: []model.App{
+		{
+			ID: "github", Name: "GitHub", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+			Fields: []model.Field{
+				{Path: "data.action", Type: "string"},
+				{Path: "data.number", Type: "number"},
+				{Path: "data.payload"},
+				{Path: "data.actor", Type: "string", Types: []string{"string", "integer"}},
+				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"open"`), json.RawMessage(`"closed"`)}},
+			},
+		},
+		{
+			ID: "webhook", Name: "Webhook", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+		},
+	}}
+	schema := compileTool(t, Definitions(catalog), "amg_subscribe")
+
+	// fieldValue renders a value the operator accepts for the field, so a
+	// rejection can only come from the operator itself.
+	fieldValue := func(path, op string) string {
+		switch op {
+		case "eq":
+			switch path {
+			case "data.number":
+				return `2`
+			case "data.payload":
+				return `{"custom":true}`
+			case "data.state":
+				return `"open"`
+			}
+			return `"x"`
+		case "in":
+			switch path {
+			case "data.number":
+				return `[2]`
+			case "data.state":
+				return `["open"]`
+			}
+			return `["x"]`
+		case "exists":
+			return `true`
+		case "prefix":
+			if path == "data.state" {
+				return `"open"`
+			}
+			return `"x"`
+		default: // gte, lte
+			return `2`
+		}
+	}
+
+	allowed := map[string]map[string]bool{
+		"data.action":  {"eq": true, "in": true, "exists": true, "prefix": true},
+		"data.number":  {"eq": true, "in": true, "exists": true, "gte": true, "lte": true},
+		"data.payload": {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.actor":   {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.state":   {"eq": true, "in": true, "exists": true, "prefix": true},
+	}
+	for path, operators := range allowed {
+		for _, op := range model.ConditionOperatorNames() {
+			request := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, path, op, fieldValue(path, op))
+			if operators[op] {
+				schema.accepts(t, request)
+			} else {
+				schema.rejects(t, request)
+			}
+		}
+	}
+
+	// The published value schema is the intersection with the field's own schema,
+	// never the bare operator shape: the runtime refuses a fractional bound on the
+	// string|integer actor id and a prefix outside the declared enum, so the served
+	// schema must refuse them too while keeping the valid forms available.
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42.5}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"lte","value":"42"}]}`)
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"open"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"op"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"gte","value":1}]}`)
+
+	// An app without declared fields publishes the whole registry.
+	for _, op := range model.ConditionOperatorNames() {
+		request := fmt.Sprintf(`{"app":"webhook","filters":[{"path":"data.anything","op":%q,"value":%s}]}`, op, fieldValue("data.anything", op))
+		schema.accepts(t, request)
+	}
+	// The value shape follows the operator even when the path is untyped.
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"gte","value":"2"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"prefix","value":2}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"exists","value":"yes"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"unknown","value":1}]}`)
 }
 
 // TestToolSchemasValidateArguments keeps every other tool's arguments honest in
@@ -787,6 +906,9 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 		{"new-session with behaviors", `{"app":"github","mode":"new-session","behaviors":["b"],"new-session-setup":{"instruction":"x"}}`, "behaviors are only valid"},
 		{"setup args", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x","args":["--flag"]}}`, "unknown argument \"new-session-setup.args\""},
 		{"empty instruction", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"  "}}`, "instruction is required"},
+		{"in-session with budget", `{"app":"github","launch-budget":{"limit":2,"window":"1h"}}`, "only valid with mode=new-session"},
+		{"null budget", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":null}`, "must be a JSON object"},
+		{"negative budget limit", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":-1,"window":"1h"}}`, "limit must be at least 1"},
 	}
 	for _, tc := range cases {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
@@ -922,7 +1044,6 @@ func TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults(t *testing.T) {
 		})
 	}
 }
-
 // TestAMGOpenFieldProjectionPreservesExactNumbers verifies the fields projection of
 // amg_open keeps opaque business identifiers in their exact lexical form: decoding
 // to float64 would round anything past 2^53, so a top-level and a nested numeric
