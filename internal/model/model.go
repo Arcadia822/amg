@@ -287,19 +287,21 @@ func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
 // that created it, a new-session record by a stable Agent identity (never a
 // session row). NewSessionSetup is set for new-session records only.
 type Subscription struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id,omitempty"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel,omitempty"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       bool             `json:"enable-notify"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            bool             `json:"enabled"`
-	Behaviors          []string         `json:"behaviors,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string                `json:"id"`
+	Mode               string                `json:"mode"`
+	OwnerID            string                `json:"owner_id"`
+	CreatedBySessionID string                `json:"created_by_session_id,omitempty"`
+	App                string                `json:"app"`
+	Channel            string                `json:"channel,omitempty"`
+	Filters            []Condition           `json:"filters"`
+	EnableNotify       bool                  `json:"enable-notify"`
+	NewSessionSetup    *NewSessionSetup      `json:"new-session-setup,omitempty"`
+	LaunchBudget       *LaunchBudget         `json:"launch-budget,omitempty"`
+	Enabled            bool                  `json:"enabled"`
+	Behaviors          []string              `json:"behaviors,omitempty"`
+	CreatedAt          time.Time             `json:"created_at"`
+	DeliveryPolicy     *DeliveryPolicy       `json:"delivery-policy,omitempty"`
+	Delivery           *DeliveryBatchSummary `json:"delivery,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -320,6 +322,7 @@ type SubscriptionRequest struct {
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
+	DeliveryPolicy     *DeliveryPolicy  `json:"delivery-policy"`
 }
 
 // Subscription builds the record for this request, applying the documented
@@ -342,6 +345,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		DeliveryPolicy:     r.DeliveryPolicy,
 		NewSessionSetup:    r.NewSessionSetup,
 		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
@@ -389,8 +393,11 @@ type Trigger struct {
 	Instruction       string          `json:"instruction"`
 	Status            string          `json:"status"`
 	SessionID         string          `json:"session_id,omitempty"`
-	Error             string          `json:"error,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
+	// BatchID names the aggregation window this trigger stands for; it is empty
+	// for a trigger an event started on its own.
+	BatchID   string    `json:"batch_id,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type AppBadge struct {

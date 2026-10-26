@@ -1334,6 +1334,19 @@ function renderPad(subId) {
       const ownerText = r.owner_id
         ? `归属: ${escapeHtml(r.owner_id)}${r.created_by_session_id ? ` · 创建会话: ${escapeHtml(r.created_by_session_id)}` : ''}`
         : '';
+      // 投递保护只影响唤醒：汇总窗口与免打扰时段随修订冻结，delivery 是最近一个窗口的只读状态。
+      const policy = r['delivery-policy'] || null;
+      const dnd = policy && policy.dnd ? policy.dnd : null;
+      const policyText = policy
+        ? `投递保护: ${policy['window-seconds'] ? `汇总窗口 ${policy['window-seconds']} 秒` : '不汇总'}${dnd ? ` · 免打扰 ${escapeHtml(dnd.start)}-${escapeHtml(dnd.end)} (${escapeHtml(dnd.tz)})` : ''}`
+        : '';
+      const delivery = r.delivery || null;
+      const deliveryStateText = delivery
+        ? `${delivery.state === 'blocked' ? '未唤醒' : delivery.state === 'dispatched' ? '已投递' : delivery.state === 'due' ? '待投递' : delivery.state === 'dispatching' ? '投递中' : '汇总中'} · ${delivery.event_count} 条事件`
+        : '';
+      const deliveryNode = delivery
+        ? `<div style="font-size:11.5px;color:${delivery.state === 'blocked' ? 'var(--danger, #c0392b)' : 'var(--muted)'};margin-top:4px;">最近窗口: <code>${escapeHtml(delivery.id)}</code> · ${deliveryStateText} · 到期 ${formatTime(delivery.window_ends_at)}${delivery.blocked_reason ? ` · 原因: ${escapeHtml(delivery.blocked_reason)}` : ''}</div>`
+        : '';
 
       return `
         <div class="srule">
@@ -1344,10 +1357,14 @@ function renderPad(subId) {
               ${r.channel ? `<span class="tag">频道 ${escapeHtml(r.channel)}</span>` : ''}
               ${chips || (!r.channel ? '<span class="tag">全量匹配</span>' : '')}
               ${r['enable-notify'] ? '<span class="tag ok">通知</span>' : '<span class="tag dot">静默红点</span>'}
+              ${policy && policy['window-seconds'] ? `<span class="tag">汇总 ${policy['window-seconds']}s</span>` : ''}
+              ${dnd ? '<span class="tag">免打扰</span>' : ''}
               ${isPersistent ? (r.enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag">已停用</span>') : ''}
             </div>
             ${ownerText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${ownerText}</div>` : ''}
             ${setupText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${setupText}</div>` : ''}
+            ${policyText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${policyText}</div>` : ''}
+            ${deliveryNode}
           </div>
         </div>
       `;

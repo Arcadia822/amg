@@ -52,7 +52,8 @@ const schemaTables = `
 		revision INTEGER NOT NULL DEFAULT 1,
 		setup_json TEXT,
 		instruction TEXT NOT NULL DEFAULT '',
-		budget_json TEXT
+		budget_json TEXT,
+		delivery_json TEXT
 	);
 
 	CREATE TABLE IF NOT EXISTS subscription_revisions (
@@ -68,6 +69,7 @@ const schemaTables = `
 		enabled INTEGER NOT NULL,
 		setup_json TEXT,
 		budget_json TEXT,
+		delivery_json TEXT,
 		effective_at TIMESTAMP NOT NULL,
 		PRIMARY KEY (subscription_id, revision)
 	);
@@ -107,6 +109,24 @@ const schemaTables = `
 		merge_key TEXT
 	);
 
+	CREATE TABLE IF NOT EXISTS delivery_batches (
+		id TEXT PRIMARY KEY,
+		subscription_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		mode TEXT NOT NULL,
+		window_key TEXT NOT NULL,
+		state TEXT NOT NULL,
+		event_ids_json TEXT NOT NULL,
+		policy_json TEXT NOT NULL,
+		window_starts_at TIMESTAMP NOT NULL,
+		window_ends_at TIMESTAMP NOT NULL,
+		trigger_id TEXT,
+		notification_id TEXT,
+		blocked_reason TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS triggers (
 		id TEXT PRIMARY KEY,
 		event_id TEXT NOT NULL,
@@ -119,6 +139,7 @@ const schemaTables = `
 		notify INTEGER NOT NULL DEFAULT 0,
 		session_id TEXT,
 		error TEXT,
+		batch_id TEXT,
 		created_at TIMESTAMP NOT NULL
 	);
 
@@ -179,6 +200,10 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_app_schedules_due ON app_schedules(enabled, next_fire_at);
 	CREATE INDEX IF NOT EXISTS idx_app_schedules_owner ON app_schedules(owner_id, enabled);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_app_schedules_operation ON app_schedules(owner_id, operation_id) WHERE operation_id != '';
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_batches_window ON delivery_batches(subscription_id, revision, window_key);
+	CREATE INDEX IF NOT EXISTS idx_delivery_batches_due ON delivery_batches(state, window_ends_at);
+	CREATE INDEX IF NOT EXISTS idx_delivery_batches_subscription ON delivery_batches(subscription_id, state);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_batch ON triggers(batch_id) WHERE batch_id IS NOT NULL AND batch_id != '';
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
@@ -206,6 +231,9 @@ func initSchema(db *sql.DB) error {
 		{"subscriptions", "budget_json", "TEXT"},
 		{"subscription_revisions", "budget_json", "TEXT"},
 		{"launch_budget_counters", "expires_at", "TIMESTAMP"},
+		{"subscriptions", "delivery_json", "TEXT"},
+		{"subscription_revisions", "delivery_json", "TEXT"},
+		{"triggers", "batch_id", "TEXT"},
 		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"app_schedules", "canceled_at", "TIMESTAMP"},
 	} {

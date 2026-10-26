@@ -286,6 +286,14 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
+	// Delivery windows ride on the same persistent scheduler: one interval sweep
+	// claims due windows at most once, and the batch facts reconcile whatever a
+	// crash left owed before any new event is accepted.
+	if err := svc.registerDeliverySweep(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to register the delivery sweep: %w", err)
+	}
+	svc.reconcileDeliveryBatches(ctx)
 	svc.schedulerWG.Add(1)
 	go svc.schedulerLoop()
 	go svc.cleanupLoop()
@@ -472,6 +480,16 @@ func (s *Service) purgeExpiredEvents() {
 	_, err = tx.Exec(`
 		DELETE FROM app_schedules WHERE enabled = 0 AND updated_at < ?;
 	`, cutoff)
+	if err != nil {
+		return
+	}
+
+	// A terminal batch is inspection history once its window is past retention:
+	// an open window is never purged, because it still owes a decision.
+	_, err = tx.Exec(`
+		DELETE FROM delivery_batches
+		WHERE state IN (?, ?, ?) AND window_ends_at < ?;
+	`, model.DeliveryBatchDispatched, model.DeliveryBatchBlocked, model.DeliveryBatchDispatching, cutoff)
 	if err != nil {
 		return
 	}
