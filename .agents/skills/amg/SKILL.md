@@ -37,14 +37,14 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 
 - `amg_wait` blocks up to `timeout_ms` (1 to 300000, default 30000) and returns the next notify-enabled notification that arrives while it waits, or `null` on timeout. It does not return a backlog: check `amg_notifications` for anything already delivered before you decide to wait.
 - Do not loop `amg_apps` or `amg_app` to poll. Do not chain `amg_wait` calls to fake polling. When the AMG extension is running it already long-polls and starts a turn, so do not call `amg_wait` yourself; every waiter on a session receives the same notification, and two waiters duplicate it.
-- A silent subscription (no `enable-notify`) only raises unread counts. It never wakes the session and never starts a model turn. Check badges when you next run.
+- An omitted `enable-notify` takes the App's declared `default_notify`; `amg_catalog` shows it beside `default_mode`. A subscription is silent only when notifications are off for it: `enable-notify: false`, or an App whose `default_notify` is false. A silent subscription only raises unread counts. It never wakes the session and never starts a model turn. Check badges when you next run.
 - Missed notifications are not replayed after a disconnect. Query retained history yourself with `amg_app(scope: "retained")` and paginate.
 
 ## Subscribe
 
-- `in-session` (default) belongs to this session and dies with it. Use it for "tell me about this PR, issue or CI while I work".
-- `new-session` launches a fresh session from the subscription's creation-time snapshot when an event matches. Use it only when the work must continue outside this session; it needs `new-session-setup` with a non-empty `instruction`, and `amg_runtimes` shows valid targets.
-- `enable-notify` controls notifications only; badges are always recorded. `channel` and `behaviors` are in-session only.
+- `in-session` belongs to this session and dies with it. Use it for "tell me about this PR, issue or CI while I work", but only when the App declares `in-session` in its `delivery`. An omitted `mode` takes the App's declared `default_mode`, so pass `mode: "in-session"` explicitly when the watch must follow this session.
+- `new-session` launches a fresh session from the subscription's creation-time snapshot when an event matches. Use it only when the App declares `new-session` and the work must continue outside this session; it needs `new-session-setup` with a non-empty `instruction`, and `amg_runtimes` shows valid targets.
+- `enable-notify` controls notifications only; badges are always recorded. Omitted or `null` takes the App's declared `default_notify`, and an explicit `false` stays off. `channel` and `behaviors` are in-session only.
 - Discover filters with `amg_catalog` (app schemas and strict `eq`/`in` fields) and check them with `amg_validate`. There is no second rule language.
 - List and cancel with `amg_subscriptions` then `amg_unsubscribe`. Cancelling stops future deliveries; it does not end a running session.
 
@@ -57,7 +57,8 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 | Wrong | Right |
 |---|---|
 | Spinning on `amg_apps` or `amg_app` to wait | One bounded `amg_wait`, or rely on the extension's long poll |
-| Expecting a silent subscription to wake you | Silent means badges only; check when you run |
+| Expecting a silent subscription to wake you | Silent means `enable-notify: false` (or an App default of false): badges only; check when you run |
+| Relying on an omitted `mode` or `enable-notify` to pick your lifecycle | Read the App's `delivery` in `amg_catalog`; pass `mode` and `enable-notify` explicitly |
 | Treating `amg_open`, a cleared badge, or a delivered notification as task completion | State the business result yourself |
 | Assuming missed notifications arrive after reconnect | `amg_app(scope: "retained")` |
 | Calling tools named by a future milestone (for example Task or completion tools) | Use only tools in the served catalog; report missing ones as unavailable |
@@ -69,7 +70,7 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 amg tool amg_apps --session "$AMG_SESSION_ID" --json '{}'
 amg tool amg_app --session "$AMG_SESSION_ID" --json '{"app_id":"github"}'
 amg tool amg_open --session "$AMG_SESSION_ID" --json '{"event_id":"<id>","limit":20000}'
-amg tool amg_subscribe --session "$AMG_SESSION_ID" --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":true}'
+amg tool amg_subscribe --session "$AMG_SESSION_ID" --json '{"app":"github","mode":"in-session","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":true}'
 amg tool amg_wait --session "$AMG_SESSION_ID" --json '{"timeout_ms":300000}'
 amg tool amg_send --session "$AMG_SESSION_ID" --json '{"format":"amg.message.v1","target":"inbox.<id>","title":"result","content":"...","data":{}}'
 ```

@@ -26,7 +26,7 @@ Progressive disclosure is therefore behavioral and discoverable, not a destructi
 | `amg_apps` | none | none | Start a turn that may depend on external events. Returns per-app unread counts. |
 | `amg_app` | `app_id` (required), `cursor`, `limit` 1-100, `scope` `received`/`retained` | none | Read summaries. `retained` is the authenticated history path after missed notifications. |
 | `amg_open` | `event_id` (required), `fields`, `offset`, `limit` 1-20000 | marks that event seen | Read the body you will act on. `fields` projects dot paths; `offset`/`limit` page by Unicode characters. |
-| `amg_subscribe` | `app` (required), `mode` `in-session`/`new-session`, `filters`, `enable-notify`, `new-session-setup`, `channel`, `behaviors` | adds a subscription | Register interest. `new-session-setup` needs a non-empty `instruction`; `channel`/`behaviors` are in-session only. |
+| `amg_subscribe` | `app` (required), `mode`, `filters`, `enable-notify`, `new-session-setup`, `channel`, `behaviors` | adds a subscription | Register interest. An omitted `mode`/`enable-notify` takes the App's declared `default_mode`/`default_notify` shown by `amg_catalog`; an App's declared `modes` narrow the accepted `mode`, and `new-session-setup` needs a non-empty `instruction`; `channel`/`behaviors` are in-session only. |
 | `amg_wait` | `timeout_ms` 1-300000, default 30000 | none | Block once for the next notify-enabled notification that arrives while waiting. Returns `null` on timeout; it does not drain a backlog. |
 | `amg_send` | `format`, `target`, `content` (required); `title`, `data` optional | publishes an event | Send a message. Exactly five arguments; sender identity is derived from the session. |
 

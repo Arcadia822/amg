@@ -44,6 +44,8 @@ Opening the event is not the result. The result is what you actually did.
 amg tool amg_catalog --session <session> --json '{"app_id":"github"}'
 ```
 
+The response includes the App's `delivery`: `modes`, `default_mode` and `default_notify`. Read it before choosing a mode or relying on an omitted field.
+
 2. Check the condition before subscribing.
 
 ```sh
@@ -53,10 +55,10 @@ amg tool amg_validate --session <session> --json '{"app_id":"github","conditions
 3. Subscribe in-session with notifications.
 
 ```sh
-amg tool amg_subscribe --session <session> --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":true}'
+amg tool amg_subscribe --session <session> --json '{"app":"github","mode":"in-session","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":true}'
 ```
 
-`mode` defaults to `in-session`; the subscription ends with this session. Without `enable-notify` the same subscription is silent and only raises badges.
+`mode` and `enable-notify` are explicit here. Omitted values are not fixed: `mode` takes the App's declared `default_mode` (an App whose default is `new-session` also requires `new-session-setup`), and `enable-notify` takes `default_notify`, so an omitted notify on a default-notify App still wakes the session. Pass `mode: "in-session"` when the watch must end with this session, and use it only when the App declares that mode. For a silent watch, pass `enable-notify: false`; it then only raises badges. Check `amg_catalog` for the App's declaration.
 
 4. Wait once when idle, or let the host extension's long poll start a turn. Do one or the other, not both: every waiter on the same session receives the same notification, so a manual wait alongside the extension duplicates it.
 
@@ -94,7 +96,7 @@ curl -sS -X POST http://127.0.0.1:17890/api/v1/events \
 3. The receiver session subscribes with the Inbox filter and its token as a Bearer credential.
 
 ```sh
-AMG_TOKEN_FILE=./inbox.token amg tool amg_subscribe --session <receiver> --json '{"app":"inbox","filters":[{"path":"data.inbox_id","op":"eq","value":"<inbox>"}],"enable-notify":true}'
+AMG_TOKEN_FILE=./inbox.token amg tool amg_subscribe --session <receiver> --json '{"app":"inbox","mode":"in-session","filters":[{"path":"data.inbox_id","op":"eq","value":"<inbox>"}],"enable-notify":true}'
 ```
 
 A program does not need a model session to send. The receiver reads through `amg_app` and `amg_open` like any other app.
