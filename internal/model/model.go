@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -500,6 +501,15 @@ type App struct {
 	TitleTemplate   string          `json:"title_template,omitempty"`
 	BodyTemplate    string          `json:"body_template,omitempty"`
 	Resources       []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {
@@ -608,4 +618,69 @@ type RuntimeDirectory interface {
 	Runtimes() []RuntimeSpec
 	CreateRuntimeSession(ctx context.Context, req RuntimeCreateRequest) (RuntimeCreateResult, error)
 	RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (RuntimeCreateResult, error)
+}
+
+// App document storage (FAC-56). The persistent engine behind DocumentStore is
+// Core's own; an App sees only this interface, bound to its namespace by the host.
+
+// DocName is one document's name inside a single App's storage namespace. The
+// namespace itself is bound by the host, so a caller never passes an App ID or a
+// path alongside it.
+type DocName string
+
+// DocRevision is the Core-assigned version of one document. Revision and payload
+// are versioned together in one persistence envelope, and each successful Commit
+// advances the revision by one.
+type DocRevision uint64
+
+// RevisionAbsent is the revision of a document that does not exist: what Read
+// returns for a missing document, and the expected value that makes Commit a
+// creation.
+const RevisionAbsent DocRevision = 0
+
+// MaxDocBytes bounds one document's payload. A larger payload is refused before
+// anything is written, so the limit is a contract a caller can check rather than
+// a failure discovered mid-commit.
+const MaxDocBytes = 1 << 20
+
+// Typed storage errors. ErrDocConflict is the normal outcome of a concurrent
+// Commit, not a fault. ErrDocCorrupt fails closed on unreadable state.
+// ErrDocUnknown reports a commit whose on-disk result must be confirmed by
+// re-reading after a reopen; ErrDocUnavailable reports a store that could not
+// write.
+var (
+	ErrDocConflict    = errors.New("document revision conflict")
+	ErrDocCorrupt     = errors.New("document content unreadable")
+	ErrDocUnknown     = errors.New("document commit result unknown")
+	ErrDocUnavailable = errors.New("document store unavailable")
+	ErrDocInvalid     = errors.New("invalid document request")
+)
+
+// DocConflictError carries the revision the store actually holds, so a caller
+// re-reads and retries with a fresh revision instead of replaying a stale one.
+type DocConflictError struct {
+	Doc      DocName
+	Expected DocRevision
+	Actual   DocRevision
+}
+
+func (e *DocConflictError) Error() string {
+	return fmt.Sprintf("document %q: revision conflict (expected %d, actual %d)", e.Doc, e.Expected, e.Actual)
+}
+
+func (e *DocConflictError) Unwrap() error { return ErrDocConflict }
+
+// DocumentStore is one App's view of its own namespace. The atomic boundary is a
+// single document replaced whole under CAS: there is no unconditional write, no
+// delete, no cross-document transaction, and no secret surface — a document is
+// ordinary state, never a vault.
+type DocumentStore interface {
+	// Read returns the document's revision and payload. A missing document
+	// returns RevisionAbsent with a nil payload and no error.
+	Read(ctx context.Context, doc DocName) (DocRevision, json.RawMessage, error)
+
+	// Commit replaces the document when its current revision equals expected and
+	// returns the new revision. expected == RevisionAbsent creates the document;
+	// a mismatch returns *DocConflictError and writes nothing.
+	Commit(ctx context.Context, doc DocName, expected DocRevision, payload json.RawMessage) (DocRevision, error)
 }

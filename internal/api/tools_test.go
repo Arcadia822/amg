@@ -151,24 +151,21 @@ func TestCallDispatchesAppTools(t *testing.T) {
 }
 
 // TestAccessContextFromHeaders verifies the HTTP surface derives one request's
-// session, bearer credential and verified management flag from the headers alone.
+// session and bearer credential from the headers alone.
 func TestAccessContextFromHeaders(t *testing.T) {
-	const key = "management-key-value"
-	s := &Server{ManagementKey: key}
+	s := &Server{}
 
 	cases := []struct {
-		name       string
-		session    string
-		auth       string
-		wantToken  string
-		management bool
+		name      string
+		session   string
+		auth      string
+		wantToken string
 	}{
-		{"no headers", "", "", "", false},
-		{"session only", "sess_1", "", "", false},
-		{"receiver token", "sess_1", "Bearer inbox-token", "inbox-token", false},
-		{"management key", "", "Bearer " + key, key, true},
-		{"wrong key", "", "Bearer other", "other", false},
-		{"non-bearer", "", key, "", false},
+		{"no headers", "", "", ""},
+		{"session only", "sess_1", "", ""},
+		{"receiver token", "sess_1", "Bearer inbox-token", "inbox-token"},
+		{"arbitrary bearer", "", "Bearer other", "other"},
+		{"non-bearer", "", "other-value", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,7 +180,7 @@ func TestAccessContextFromHeaders(t *testing.T) {
 				req.Header.Set("Authorization", tc.auth)
 			}
 			got := s.accessContext(req)
-			if got.SessionID != tc.session || got.Token != tc.wantToken || got.Management != tc.management {
+			if got.SessionID != tc.session || got.Token != tc.wantToken || !got.Management {
 				t.Fatalf("unexpected access context %+v for %s", got, tc.name)
 			}
 		})

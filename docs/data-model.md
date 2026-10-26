@@ -77,9 +77,9 @@ Webhook 入口收到的请求先交给已安装插件识别：识别成功的归
 
 Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
 
-Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session、Bearer token 与经独立凭据验证的管理身份；token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
+Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 
-Inbox 实例文件由 App 在私有目录内原子保存为 0600。创建返回 token 且不自动订阅；名称可重复，ID 和地址稳定。关闭拒绝新发布与新订阅，但合法 token 仍可补取保存期内历史。人的凭据查看与关闭使用独立 `management.key`；该管理身份不能替代 Inbox token 创建接收订阅。
+Inbox 实例文件由 App 在私有目录内原子保存为 0600。创建返回 token 且不自动订阅；名称可重复，ID 和地址稳定。关闭拒绝新发布与新订阅，但合法 token 仍可补取保存期内历史。人的凭据查看与关闭在受信任网络边界下的管理面直接执行（`GET .../credential`、`POST .../close`，无全局管理密钥门禁）；该管理面操作不能替代 Inbox token 创建接收订阅。
 
 ## Schema 的维护方式
 
