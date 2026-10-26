@@ -97,6 +97,8 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>` 与裸 session ID 被拒、裸 ID 的拒绝信息给出 `session.<id>`。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
 
+归档可发现性由场景组 `historical.archive` 端到端证明（`--scenario historical.archive` 可单独执行，不依赖 Runtime/OMP）：独立网关先真实入站一条事件（其行索引真实 stream 消息，等价预切换库），停网关后把该行按 pre-cutover 身份改写为 `agent_message`/`direct`，再次启动让启动迁移归档，然后用**原始 event id** 走 HTTP `scope=retained` 列表、HTTP 详情路由与 CLI `amg tool amg_app` 读取；检查 `historical.archive_retained_reads`、`historical.archive_original_envelope`（`app_id=historical`、`data.format=amg.historical.v1`、`data.original` 保留原 app/type/channel、载荷逐字含 `>2^53` 整数）、`historical.archive_cli_retained` 与 `historical.archive_badge_and_restart`（未看事实跟随、退役 App 徽标与行不再存在、退役 id 只保留读授权且枚举为空、第三次启动不再搬动）。
+
 ## 状态口径
 
 报告只产生 `pass` 与 `fail`：任何「无法证实」的单项（缺前置、缺证据、窗口内未观测）一律记为 `fail` 并带上原因，`make smoke` 以非零退出；不存在把自己算作通过的 skip。

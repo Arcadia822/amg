@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -203,6 +206,7 @@ var knownScenarioGroups = []string{
 	"subscription.tool",
 	"config.subscriptions",
 	"retention.window",
+	"historical.archive",
 }
 
 func validateScenario(scenarioList string) error {
@@ -3695,6 +3699,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)
 	r.checkToolNewSessionLifecycle(e, f)
+	r.checkHistoricalArchive(e)
 	r.checkConfigSubscriptions(e, f)
 	r.checkRetention(e)
 
@@ -9480,6 +9485,316 @@ func (r *runner) checkRetention(e *env) {
 		r.pass("retention.read_does_not_extend",
 			"reading (and re-delivering) inside the window did not extend retention or change seen state", evidence)
 	}
+}
+
+// checkHistoricalArchive proves the FAC-23 fact move end to end on its own
+// isolated gateway pair: the first run ingests one real Inbox message (so the
+// stored row indexes a real stream message, exactly like a pre-cutover
+// database), its row is then relabelled to the removed agent_message identity
+// while the gateway is stopped, and the second run's startup migration has to
+// move that fact into the read-only "historical" archive. The archive is then
+// read by its ORIGINAL event id over HTTP (scope=retained and the detail route)
+// and over the CLI, and a third run must move nothing again.
+func (r *runner) checkHistoricalArchive(e *env) {
+	if !r.group("historical.archive") {
+		return
+	}
+	const httpCheck = "historical.archive_retained_reads"
+	const envelopeCheck = "historical.archive_original_envelope"
+	const cliCheck = "historical.archive_cli_retained"
+	const restartCheck = "historical.archive_badge_and_restart"
+	const session = "smoke-sess-archive"
+
+	dataDir := filepath.Join(e.root, "archive-data")
+	start := func() (*gateway, error) {
+		return startGateway(r, gwParams{
+			bin:       e.bin,
+			dir:       e.repo,
+			dataDir:   dataDir,
+			listen:    "127.0.0.1:0",
+			retention: 30 * 24 * time.Hour,
+			webDir:    e.webDir,
+			env:       append([]string{}, os.Environ()...),
+		})
+	}
+	stop := func(gw *gateway) {
+		if gw != nil {
+			gw.stop()
+		}
+	}
+
+	gw, err := start()
+	if err != nil {
+		r.fail(httpCheck, "the archive gateway did not start: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive gateway")
+		r.unconfirmed(cliCheck, "no archive gateway")
+		r.unconfirmed(restartCheck, "no archive gateway")
+		return
+	}
+	original := e.gw
+	e.gw = gw
+	defer func() {
+		stop(gw)
+		e.gw = original
+	}()
+
+	if _, err := e.registerOwnedSession(session, "Smoke archive session", "", "", "", false); err != nil {
+		r.fail(httpCheck, "register the archive session: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive session")
+		r.unconfirmed(cliCheck, "no archive session")
+		r.unconfirmed(restartCheck, "no archive session")
+		return
+	}
+	// The event is a real Inbox admission: its row indexes the stream message the
+	// gateway published, which is what the migration republishes.
+	sendRaw, err := e.tool(session, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "session." + session,
+		"title":   "Legacy archive proof",
+		"content": "legacy-archive-payload",
+		"data":    map[string]any{"order_id": int64(9007199254740993)},
+	})
+	if err != nil {
+		r.fail(httpCheck, "ingest the event to archive: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	var sent wireEvent
+	if err := json.Unmarshal(sendRaw, &sent); err != nil {
+		r.fail(httpCheck, "decode the ingested event: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	stop(gw)
+
+	// Relabel the stored row to the pre-cutover identity: the same row shape an
+	// old database holds, with its original stream message still in place.
+	relabelled := -1
+	db, dbErr := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "amg.db")+"?_pragma=busy_timeout(5000)")
+	if dbErr == nil {
+		res, execErr := db.Exec(`UPDATE events SET app_id = 'agent_message', type = 'direct', channel = 'direct' WHERE id = ?`, sent.ID)
+		if execErr != nil {
+			dbErr = execErr
+		} else if n, rowsErr := res.RowsAffected(); rowsErr != nil {
+			dbErr = rowsErr
+		} else {
+			relabelled = int(n)
+		}
+		_ = db.Close()
+	}
+	if dbErr != nil || relabelled != 1 {
+		detail := fmt.Sprintf("relabel %d stored rows: err=%v", relabelled, dbErr)
+		r.fail(httpCheck, "the pre-cutover row could not be prepared: "+detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+
+	// The second run migrates on startup.
+	gw, err = start()
+	if err != nil {
+		detail := "the cutover gateway did not start: " + err.Error()
+		r.fail(httpCheck, detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+	e.gw = gw
+	migrationLine := ""
+	for _, line := range strings.Split(gw.logAll(), "\n") {
+		if strings.Contains(line, "FAC-23 migration:") {
+			migrationLine = strings.TrimSpace(line)
+		}
+	}
+
+	status, body, readErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+	retained := wireEventPage{}
+	decodeErr := error(nil)
+	if readErr == nil && status < 300 {
+		decodeErr = json.Unmarshal(body, &retained)
+	}
+	evidence := map[string]any{
+		"event_id":       sent.ID,
+		"relabelled":     relabelled,
+		"migration_line": migrationLine,
+		"http_status":    status,
+		"retained_ids":   pageIDs(retained),
+		"read_error":     errText(readErr) + errText(decodeErr),
+	}
+	if readErr != nil || status >= 300 || decodeErr != nil {
+		r.fail(httpCheck, fmt.Sprintf("the HTTP retained read failed (status %d): %s", status, evidence["read_error"]), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	if migrationLine == "" {
+		r.fail(httpCheck, "the startup migration reported nothing; expected one archived event", evidence)
+		r.unconfirmed(envelopeCheck, "no migration receipt")
+		r.unconfirmed(cliCheck, "no migration receipt")
+		r.unconfirmed(restartCheck, "no migration receipt")
+		return
+	}
+	if !hasEvent(retained, sent.ID) {
+		r.fail(httpCheck, fmt.Sprintf("the original event id %s is missing from the retained archive: %v", sent.ID, pageIDs(retained)), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	r.pass(httpCheck, fmt.Sprintf("the startup migration archived the fact and the original id %s is readable through the HTTP retained read", sent.ID), evidence)
+
+	// The detail route by the original event id discloses the archive envelope.
+	detail, detailErr := e.uiDetail(session, sent.ID)
+	evidence = map[string]any{"event_id": sent.ID, "detail_error": errText(detailErr)}
+	if detailErr != nil {
+		r.fail(envelopeCheck, "reading the archived event by its original id failed: "+detailErr.Error(), evidence)
+	} else {
+		var envelope struct {
+			Format   string `json:"format"`
+			Original struct {
+				AppID   string `json:"app_id"`
+				Type    string `json:"type"`
+				Channel string `json:"channel"`
+			} `json:"original"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(detail.Event.Data))
+		decoder.UseNumber()
+		var payloadErr error
+		if err := json.Unmarshal(detail.Event.Data, &envelope); err != nil {
+			payloadErr = err
+		}
+		var payload map[string]any
+		if err := decoder.Decode(&payload); err != nil && payloadErr == nil {
+			payloadErr = err
+		}
+		evidence["app_id"] = detail.Event.AppID
+		evidence["format"] = envelope.Format
+		evidence["original"] = envelope.Original
+		evidence["payload_error"] = errText(payloadErr)
+		content := ""
+		order := ""
+		if message, ok := payload["payload"].(map[string]any); ok {
+			if body, ok := message["message"].(map[string]any); ok {
+				content, _ = body["content"].(string)
+				if data, ok := body["data"].(map[string]any); ok {
+					if number, ok := data["order_id"].(json.Number); ok {
+						order = number.String()
+					}
+				}
+			}
+		}
+		evidence["payload_content"] = content
+		evidence["payload_order_id"] = order
+		switch {
+		case payloadErr != nil:
+			r.fail(envelopeCheck, "the archived envelope could not be decoded: "+payloadErr.Error(), evidence)
+		case detail.Event.AppID != "historical":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived event reports app_id=%q, expected historical", detail.Event.AppID), evidence)
+		case envelope.Format != "amg.historical.v1":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope format is %q", envelope.Format), evidence)
+		case envelope.Original.AppID != "agent_message" || envelope.Original.Type != "direct" || envelope.Original.Channel != "direct":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope lost the original identity: %+v", envelope.Original), evidence)
+		case content != "legacy-archive-payload" || order != "9007199254740993":
+			r.fail(envelopeCheck, fmt.Sprintf("the original payload was not preserved verbatim: content=%q order=%q", content, order), evidence)
+		default:
+			r.pass(envelopeCheck, "the original event id now reads as the historical archive with its original identity and payload bytes preserved", evidence)
+		}
+	}
+
+	// The CLI reaches the same archive with the original event id.
+	cliOut, cliErr := e.cli("tool", "amg_app", "--session", session, "--json",
+		`{"app_id":"historical","scope":"retained","limit":10}`, "--url", e.gw.url)
+	cliPage := wireEventPage{}
+	cliDecodeErr := error(nil)
+	if cliErr == nil {
+		cliDecodeErr = json.Unmarshal(cliOut, &cliPage)
+	}
+	evidence = map[string]any{
+		"event_id":   sent.ID,
+		"cli_ids":    pageIDs(cliPage),
+		"cli_error":  errText(cliErr) + errText(cliDecodeErr),
+		"cli_output": tail(string(cliOut), 300),
+	}
+	switch {
+	case cliErr != nil || cliDecodeErr != nil:
+		r.fail(cliCheck, "the CLI retained read failed: "+evidence["cli_error"].(string), evidence)
+	case !hasEvent(cliPage, sent.ID):
+		r.fail(cliCheck, fmt.Sprintf("the CLI retained read does not list the original event id %s", sent.ID), evidence)
+	default:
+		r.pass(cliCheck, "the CLI reads the archive by the original event id with scope=retained", evidence)
+	}
+
+	// The unread fact follows its event, no retired App badge survives, the
+	// retired id no longer enumerates anything, and a third run moves nothing.
+	badges, badgeErr := e.uiBadges(session)
+	archiveUnread, archiveFound := badgeFor(badges, "historical")
+	_, retiredBadge := badgeFor(badges, "agent_message")
+	retiredStatus, retiredBody, retiredErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/agent_message/events?scope=retained&limit=10", nil)
+	retiredPage := wireEventPage{}
+	if retiredErr == nil && retiredStatus < 300 {
+		_ = json.Unmarshal(retiredBody, &retiredPage)
+	}
+	stop(gw)
+	gw, err = start()
+	restartIDs := []string{}
+	restartErr := err
+	if err == nil {
+		e.gw = gw
+		status, body, err := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+		if err != nil || status >= 300 {
+			restartErr = fmt.Errorf("HTTP %d: %v", status, err)
+		} else {
+			var page wireEventPage
+			if err := json.Unmarshal(body, &page); err != nil {
+				restartErr = err
+			} else {
+				restartIDs = pageIDs(page)
+			}
+		}
+	}
+	evidence = map[string]any{
+		"event_id":       sent.ID,
+		"archive_unread": archiveUnread,
+		"retired_badge":  retiredBadge,
+		"retired_status": retiredStatus,
+		"retired_ids":    pageIDs(retiredPage),
+		"restart_ids":    restartIDs,
+		"restart_error":  errText(restartErr) + errText(badgeErr),
+		"badge_error":    errText(badgeErr),
+		"first_page_ids": pageIDs(retained),
+	}
+	switch {
+	case restartErr != nil || badgeErr != nil:
+		r.fail(restartCheck, "the post-migration reads failed: "+evidence["restart_error"].(string), evidence)
+	case !archiveFound || archiveUnread != 1:
+		r.fail(restartCheck, fmt.Sprintf("expected the pre-existing unread fact to follow its event (found=%v unread=%d)", archiveFound, archiveUnread), evidence)
+	case retiredBadge:
+		r.fail(restartCheck, "a retired App badge survived the move", evidence)
+	case retiredErr != nil || retiredStatus >= 300 || len(retiredPage.Events) != 0:
+		r.fail(restartCheck, fmt.Sprintf("the retired id must keep a read grant that enumerates nothing, got status %d with %d events (%v)",
+			retiredStatus, len(retiredPage.Events), errText(retiredErr)), evidence)
+	case strings.Join(restartIDs, ",") != strings.Join(pageIDs(retained), ","):
+		r.fail(restartCheck, fmt.Sprintf("a third run changed the archive: %v -> %v", pageIDs(retained), restartIDs), evidence)
+	default:
+		r.pass(restartCheck, "the unread fact followed its event into the archive, no retired App badge or row survived, and a third run moved nothing", evidence)
+	}
+}
+
+// pageIDs lists one event page's ids for evidence and comparison.
+func pageIDs(page wireEventPage) []string {
+	ids := make([]string, 0, len(page.Events))
+	for _, row := range page.Events {
+		ids = append(ids, row.ID)
+	}
+	return ids
 }
 
 func readErr2(err error) bool {
