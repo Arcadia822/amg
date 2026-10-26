@@ -7,6 +7,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# macOS stamps resource forks and extended attributes (e.g. com.apple.provenance) onto files.
+# Left alone, cp emits ._* AppleDouble sidecars and tar writes pax xattr headers that Linux
+# GNU tar reports as unknown extended header keywords. Keep the delivered archives clean.
+export COPYFILE_DISABLE=1
+
+# Drop xattr pax headers. --no-mac-metadata alone still records them on bsdtar, so try
+# --no-xattrs first and fall back for older tar builds that do not know the flag.
+TAR_METADATA_FLAG=""
+for candidate in --no-xattrs --no-mac-metadata; do
+    if tar -cf /dev/null "$candidate" --files-from /dev/null 2>/dev/null; then
+        TAR_METADATA_FLAG="$candidate"
+        break
+    fi
+done
+
 OUTPUT_DIR=""
 ARCH_ARG="amd64,arm64"
 WEB_DIR=""
@@ -138,7 +153,7 @@ Agent Message Gateway standalone Linux server delivery package for linux/$ARCH.
 The server requires three primary locations:
 
 - **Data Directory** (\`--data-dir PATH\`, default in systemd/docker: \`/var/lib/amg\`, local: \`./data\`):
-  Stores SQLite database (\`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`), embedded NATS JetStream event storage (\`jetstream/\`), operator credential (\`management.key\`, 0600), plugin state (\`plugins.json\`), and App state (\`apps/inbox.json\`).
+  Stores SQLite database (\`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`), embedded NATS JetStream event storage (\`jetstream/\`), plugin state (\`plugins.json\`), App state (\`apps/inbox.json\`), and any legacy \`management.key\` left by an earlier release (no longer read).
 - **Configuration File** (\`--config FILE\`, default: \`/etc/amg/amg.json\`, local: \`./config/amg.json\`):
   Declarative JSON bootstrap for agents, subscriptions, and plugins.
 - **Web Assets Directory** (\`--web-dir PATH\`, default: \`/usr/local/share/amg/web\` or \`./web\`):
@@ -149,6 +164,10 @@ The server requires three primary locations:
 AMG listens on loopback (\`127.0.0.1:17890\`) by default on the host.
 It does not expose itself to public interfaces unless explicitly requested via \`--listen\`.
 The packaged container image listens on \`0.0.0.0:17890\`; host exposure is controlled solely by the compose port mapping \`127.0.0.1:17890:17890\`.
+
+### Authentication Boundary
+AMG runs without authentication. \`GET /api/v1/hello\` reports \`name\`, \`version\`, \`protocol\`, \`mode\`, and the trusted-network stance; \`mode\` defaults to \`local\` and can be set via \`--mode local|hub\`.
+Management and App operations rely on the trusted network boundary, so bind only on loopback or a private boundary (Tailscale, private LAN). A non-loopback \`--listen\` prints a startup warning.
 
 ## 3. High Availability (HA) Boundary
 
@@ -168,7 +187,7 @@ Event payloads reside exclusively in NATS JetStream (\`jetstream/\`). SQLite onl
 A valid backup MUST include the entire data directory:
 - \`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`
 - \`jetstream/\`
-- \`management.key\` (0600)
+- legacy \`management.key\` if present from an earlier release (no longer read by the server)
 - \`plugins.json\`
 - \`apps/\` (including \`apps/inbox.json\`)
 
@@ -195,7 +214,7 @@ tar -xzf amg-backup-*.tar.gz -C /var/lib/amg
 # 3. Ensure permissions
 chown -R amg:amg /var/lib/amg
 chmod 700 /var/lib/amg
-chmod 600 /var/lib/amg/management.key /var/lib/amg/apps/inbox.json 2>/dev/null || true
+chmod 600 /var/lib/amg/apps/inbox.json /var/lib/amg/management.key 2>/dev/null || true
 
 # 4. Start service
 systemctl start amg
@@ -233,8 +252,13 @@ EOF
         exit 1
     fi
 
+    if SIDECARS="$(find "$STAGING_DIR" -name '._*' -print -quit)" && [[ -n "$SIDECARS" ]]; then
+        echo "error: macOS resource-fork sidecar in staging: $SIDECARS" >&2
+        exit 1
+    fi
+
     echo "==> [$ARCH] Creating tarball: $TARBALL"
-    tar -czf "$TARBALL" -C "$OUTPUT_DIR" "$PKG_NAME"
+    tar ${TAR_METADATA_FLAG:+"$TAR_METADATA_FLAG"} -czf "$TARBALL" -C "$OUTPUT_DIR" "$PKG_NAME"
 
     # Checksum calculation (portable across macOS shasum and Linux sha256sum)
     if command -v sha256sum >/dev/null 2>&1; then

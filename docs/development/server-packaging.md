@@ -8,6 +8,7 @@ AMG（Agent Message Gateway）在服务器单节点场景下与 Mac App 共享�
 - **无第二 Server 实现**：完全基于统一的 `cmd/amg` CLI，利用既有的 `amg serve` 子命令拉起服务，参数 `--data-dir`、`--config`、`--web-dir` 统一管理。
 - **默认 Loopback 监听**：网关默认绑定 `127.0.0.1:17890`，不默认向公网或全网卡（0.0.0.0）暴露。容器部署通过 Compose 端口映射限制在宿主机回环口。
 - **不自动部署、不侵入系统**：交付包提供独立的自包含文件结构与配置文件模板，不含强制 `sudo` 命令，不擅自修改宿主机系统服务或内核参数。
+- **默认无鉴权、可信网络边界**：`GET /api/v1/hello` 返回 `name`、`version`、`protocol`、`mode`（`--mode local|hub`，缺省 `local`）与可信网络说明；服务不引入全局管理密钥门禁，管理面与 App 操作依赖回环或私有网络（Tailscale / 内网）边界。非回环监听会打印启动警告。
 
 ## 2. 目录模型与职责边界
 
@@ -15,7 +16,7 @@ AMG（Agent Message Gateway）在服务器单节点场景下与 Mac App 共享�
 
 | 目录类型 | 默认路径（Systemd / 容器） | CLI 参数 / 环境变量 | 职责与持久化说明 |
 |---|---|---|---|
-| **Data 状态目录** | `/var/lib/amg` | `--data-dir` | **核心状态**：包含 SQLite 数据库（`amg.db`、`amg.db-wal`、`amg.db-shm`）、内嵌 NATS JetStream 消息存储（`jetstream/`）、管理密钥（`management.key`，0600）、插件注册状态（`plugins.json`）以及内置应用数据（如 `apps/inbox.json`）。 |
+| **Data 状态目录** | `/var/lib/amg` | `--data-dir` | **核心状态**：包含 SQLite 数据库（`amg.db`、`amg.db-wal`、`amg.db-shm`）、内嵌 NATS JetStream 消息存储（`jetstream/`）、插件注册状态（`plugins.json`）以及内置应用数据（如 `apps/inbox.json`）。旧版本遗留的 `management.key` 若存在则原样保留，但当前版本不再生成或校验。 |
 | **Config 配置目录** | `/etc/amg/amg.json` | `--config` | **声明式配置**：只读挂载的 JSON 配置文件，声明开机预载的 agents、subscriptions 与 plugins。 |
 | **Web 资源目录** | `/usr/local/share/amg/web` 或 `/opt/amg/web` | `--web-dir` | **静态资源**：生产 Web Pad、管理视图与品牌静态资源（HTML/CSS/JS/brand）。 |
 
@@ -44,7 +45,7 @@ AMG 架构严格遵循“JetStream 是事件正文唯一权威存储，SQLite �
 备份必须包含 `--data-dir` 下的整组文件：
 1. `amg.db`、`amg.db-wal`、`amg.db-shm`
 2. `jetstream/` 完整目录
-3. `management.key`
+3. 旧版本遗留的 `management.key`（若存在；当前版本不再读取，仍随整组备份保留）
 4. `plugins.json`
 5. `apps/` 目录（含 `apps/inbox.json`）
 
@@ -80,11 +81,10 @@ rm -rf /var/lib/amg/*
 # 3. 将整组备份完整解压至数据目录
 tar -xzf amg-backup-<TIMESTAMP>.tar.gz -C /var/lib/amg
 
-# 4. 恢复并校准文件属主与权限（密钥必须维持 0600）
+# 4. 恢复并校准文件属主与权限（App 状态文件维持 0600；旧版 management.key 若在也一并收紧）
 chown -R amg:amg /var/lib/amg
 chmod 700 /var/lib/amg
-chmod 600 /var/lib/amg/management.key 2>/dev/null || true
-chmod 600 /var/lib/amg/apps/inbox.json 2>/dev/null || true
+chmod 600 /var/lib/amg/apps/inbox.json /var/lib/amg/management.key 2>/dev/null || true
 
 # 5. 恢复配置文件（若需要）
 cp amg-config-<TIMESTAMP>.json /etc/amg/amg.json
@@ -106,6 +106,7 @@ make package-server
 3. 打包 `bin/amg`、`web/` 资源、`config/amg.json`、`systemd/amg.service`、`compose.yaml`、`Dockerfile`、`.dockerignore` 与专属运维说明；
 4. 产出独立 tarball：`dist/server/amg-server-linux-amd64.tar.gz` 与 `dist/server/amg-server-linux-arm64.tar.gz`；
 5. 生成 `dist/server/SHA256SUMS` 校验清单。
+6. 打包前剥离 macOS 资源分叉与扩展属性（`COPYFILE_DISABLE=1`，tar 优先 `--no-xattrs`、旧版回退 `--no-mac-metadata`），并拒绝任何 `._*` sidecar 进入 staging，避免 Linux 端出现 provenance 扩展头告警。
 
 ### 5.2 部署方式
 
@@ -159,3 +160,5 @@ services:
 docker compose up -d
 ```
 网关只在宿主机 `127.0.0.1:17890` 暴露。
+
+启动后可用 `curl -s http://127.0.0.1:17890/api/v1/hello` 核对 `version`、`mode` 与 `trusted_network` 字段；`/health` 供容器 HEALTHCHECK 使用。容器内监听 `0.0.0.0:17890`，宿主机仍只经 Compose 映射暴露回环口，因此服务无鉴权也仅处于本机可信边界内。
