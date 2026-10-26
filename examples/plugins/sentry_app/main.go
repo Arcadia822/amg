@@ -1,3 +1,14 @@
+// Command sentry_app is the installable Sentry issue alert plugin.
+//
+// It speaks the AMG stdio JSON-RPC plugin protocol and derives every app
+// declaration (schema, templates, delivery) from plugin.json, which is embedded
+// at build time: the manifest is the single source of truth for the app.
+//
+// It only translates Sentry issue webhooks into AMG events; it never polls the
+// Sentry API, verifies signatures, or stores a Sentry credential. Signature
+// verification is the inbound layer's job (FAC-35), and the gateway strips
+// signature headers before a plugin ever sees them, so every event this plugin
+// produces carries source.verified=false.
 package main
 
 import (
@@ -67,8 +78,7 @@ func truncateRunes(s string, maxRunes int) string {
 	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	runes := []rune(s)
-	return string(runes[:maxRunes])
+	return string([]rune(s)[:maxRunes])
 }
 
 // recognizeSentry identifies a Sentry issue webhook and builds the initial

@@ -17,6 +17,7 @@ import (
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/plugin"
+	amgruntime "github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -113,6 +114,13 @@ func newSDKEnv(t *testing.T) *sdkEnv {
 		t.Fatalf("create registry: %v", err)
 	}
 	t.Cleanup(func() { _ = registry.Close() })
+	// The runtime directory, not the registry, owns runtime ids on this Hub.
+	runtimes, err := amgruntime.NewDirectory(amgruntime.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("open runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	if err := registry.Install(ctx, manifestDir); err != nil {
 		t.Fatalf("install probe plugin: %v", err)
 	}
@@ -121,7 +129,7 @@ func newSDKEnv(t *testing.T) *sdkEnv {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("create core: %v", err)
@@ -569,6 +577,12 @@ func main() {
 		t.Fatalf("create registry: %v", err)
 	}
 	t.Cleanup(func() { _ = registry.Close() })
+	runtimes, err := amgruntime.NewDirectory(amgruntime.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("open runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	thirdSchema := `{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"ThirdPartyEvent","type":"object","properties":{"type":{"type":"string","enum":["thirdparty.log"]}}}`
 	if err := registry.Install(context.Background(), writeManifest(t, "thirdparty", bin, thirdSchema, nil)); err != nil {
 		t.Fatalf("install external plugin: %v", err)
@@ -578,7 +592,7 @@ func main() {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("create core: %v", err)
@@ -719,11 +733,17 @@ func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
 	manifestDir := writeManifest(t, "sdkprobe", bin, probeSchemaJSON, nil)
 	dir := t.TempDir()
 	reserved := api.BuiltinToolNames()
+	runtimes, err := amgruntime.NewDirectory(amgruntime.Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("open runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
 
 	first, err := plugin.New(ctx, plugin.Options{DataDir: dir, ReservedToolNames: reserved})
 	if err != nil {
 		t.Fatalf("first registry: %v", err)
 	}
+	first.SetRuntimeOwner(runtimes)
 	if err := first.Install(ctx, manifestDir); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -736,12 +756,13 @@ func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
 		t.Fatalf("restore registry: %v", err)
 	}
 	t.Cleanup(func() { _ = restored.Close() })
+	restored.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         restored,
 		AppAuthorizer:   restored,
 		MessageComposer: restored,
-		Runtimes:        restored,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("restore core: %v", err)

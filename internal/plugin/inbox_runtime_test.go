@@ -772,31 +772,31 @@ func TestRuntimeProbeHeartbeatTracking(t *testing.T) {
 
 func TestValidateRuntimeEntry(t *testing.T) {
 	// Valid URL entry
-	err := validateRuntimeEntry(json.RawMessage(`{"kind":"url","url":"http://localhost:8080/session/1"}`))
+	err := model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"url","url":"http://localhost:8080/session/1"}`))
 	if err != nil {
 		t.Errorf("expected valid url entry, got: %v", err)
 	}
 
 	// Missing URL
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"url","url":""}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"url","url":""}`))
 	if err == nil {
 		t.Errorf("expected error for empty url")
 	}
 
 	// Valid Command entry
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"command","command":["omp","attach","sess_1"]}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"command","command":["omp","attach","sess_1"]}`))
 	if err != nil {
 		t.Errorf("expected valid command entry, got: %v", err)
 	}
 
 	// Empty Command argv
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"command","command":[]}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"command","command":[]}`))
 	if err == nil {
 		t.Errorf("expected error for empty command argv")
 	}
 
 	// Unknown kind
-	err = validateRuntimeEntry(json.RawMessage(`{"kind":"magic","url":"foo"}`))
+	err = model.ValidateRuntimeEntry(json.RawMessage(`{"kind":"magic","url":"foo"}`))
 	if err == nil {
 		t.Errorf("expected error for invalid kind")
 	}
@@ -847,14 +847,14 @@ func writeManifestFile(t *testing.T, manifest map[string]any) string {
 // plugin does not release a durable execution-target identity: a frozen snapshot
 // naming the runtime must never be answered by a second provider.
 func TestRuntimeIDStaysReservedWhileOwnerDisabled(t *testing.T) {
-	reg := newRegistry(t)
+	reg, runtimes := newRegistryWithRuntimes(t)
 	ctx := context.Background()
 
 	owner := declarativeRuntimeManifest(t, "runtime_owner", "owner_app", "shared_target")
 	if err := reg.Install(ctx, owner); err != nil {
 		t.Fatalf("install owner: %v", err)
 	}
-	if _, ok := reg.Runtime("shared_target"); !ok {
+	if _, ok := runtimes.Runtime("shared_target"); !ok {
 		t.Fatal("declared runtime missing from the directory")
 	}
 
@@ -875,7 +875,7 @@ func TestRuntimeIDStaysReservedWhileOwnerDisabled(t *testing.T) {
 		t.Fatalf("re-enable owner: %v", err)
 	}
 	found := 0
-	for _, spec := range reg.Runtimes() {
+	for _, spec := range runtimes.Runtimes() {
 		if spec.ID != "shared_target" {
 			continue
 		}
@@ -935,6 +935,7 @@ func TestRestoreAppliesOwnershipChecks(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
 	compiled, ok := reg.Compiled(InboxAppID)
 	if !ok {
@@ -971,7 +972,7 @@ func TestRestoreAppliesOwnershipChecks(t *testing.T) {
 		t.Errorf("the legitimate runtime owner must stay enabled: %+v", info)
 	}
 
-	for _, spec := range reg.Runtimes() {
+	for _, spec := range runtimes.Runtimes() {
 		if spec.ID == "restore_target" && spec.PluginID != "restore_owner" {
 			t.Errorf("runtime %q restored under the wrong owner %q", spec.ID, spec.PluginID)
 		}
@@ -1091,8 +1092,14 @@ func TestRuntimeCreateWriteIsBoundedWhenPluginStalls(t *testing.T) {
 	defer cancel()
 
 	done := make(chan error, 1)
+	// The write bound lives in the stdio host itself; the registry no longer
+	// routes, so the installed host is the surface this test exercises.
+	host := reg.hosts["stall"]
+	if host == nil {
+		t.Fatal("stall plugin was not installed")
+	}
 	go func() {
-		_, err := reg.CreateRuntimeSession(callCtx, req)
+		_, err := host.CreateRuntimeSession(callCtx, req)
 		done <- err
 	}()
 

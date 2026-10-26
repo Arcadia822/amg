@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,6 +11,11 @@ import (
 
 	"github.com/arcadia/amg/pkg/model"
 )
+
+// ErrToolCallEnded reports use of a tool call scope after it was released or its
+// call context was canceled. It is a Core-internal typed error: the SDK maps it
+// to its own wire error instead of exposing a data-path sentinel.
+var ErrToolCallEnded = errors.New("tool call scope ended")
 
 // appContext is Core's long-lived binding of one App identity. It exposes only the
 // App's own publication and its own named documents, so it can never act on behalf
@@ -139,7 +145,7 @@ func (t *toolCallScope) valid(ctx context.Context) error {
 	released := t.released
 	t.mu.Unlock()
 	if released || t.ctx.Err() != nil {
-		return model.ErrToolCallEnded
+		return ErrToolCallEnded
 	}
 	return ctx.Err()
 }
@@ -189,7 +195,7 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 		t.mu.Lock()
 		if t.released || t.ctx.Err() != nil {
 			t.mu.Unlock()
-			return nil, model.ErrToolCallEnded
+			return nil, ErrToolCallEnded
 		}
 		if err := ctx.Err(); err != nil {
 			t.mu.Unlock()
