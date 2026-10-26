@@ -1,9 +1,9 @@
 {
-  "description": "AMG session facts. SessionStart registers the session and prints one unread status line; UserPromptSubmit attaches a throttled unread hint; SessionEnd reports the end fact. Stop is deliberately not wired: it fires once per assistant turn, not at session end.",
+  "description": "AMG session facts. SessionStart registers the session and prints one unread status line; UserPromptSubmit attaches a throttled unread hint; SessionEnd reports the end fact for every exit reason (no matcher, so a newly added official reason is never dropped). Stop is deliberately not wired: it fires once per assistant turn, not at session end.",
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|resume|clear|fork",
+        "matcher": "startup|resume|clear|compact|fork",
         "hooks": [
           {
             "type": "command",
@@ -26,7 +26,6 @@
     ],
     "SessionEnd": [
       {
-        "matcher": "prompt_input_exit|logout|other",
         "hooks": [
           {
             "type": "command",

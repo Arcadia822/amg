@@ -44,6 +44,10 @@ class GatewayError(Exception):
         self.body = body
 
 
+class CredentialError(OSError):
+    """AMG_TOKEN_FILE is configured but cannot be read."""
+
+
 def gateway_url() -> str:
     return (os.environ.get("AMG_URL") or DEFAULT_URL).rstrip("/")
 
@@ -57,7 +61,10 @@ def bearer() -> str | None:
     path = os.environ.get("AMG_TOKEN_FILE")
     if not path:
         return None
-    return Path(path).read_text(encoding="utf-8").strip()
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise CredentialError(f"{path}: {err}") from err
 
 
 def request(method: str, path: str, body: dict | None = None, session: str | None = None) -> object:
@@ -176,6 +183,9 @@ def session_start() -> int:
     except GatewayError as err:
         print(f"AMG：网关 {gateway_url()} 拒绝登记会话（{err.status}）。{err.body.strip()}")
         return 0
+    except CredentialError as err:
+        print(f"AMG：凭据文件不可读（{err}），本次会话未登记。")
+        return 0
     except (OSError, ValueError):
         print(f"AMG：网关 {gateway_url()} 不可达，本次会话未登记。")
         return 0
@@ -254,6 +264,8 @@ def session_end() -> int:
         # 400 already-ended and 404 unknown are both a finished end fact.
         if err.status not in (400, 404):
             print(f"AMG：回传会话结束失败（{err.status}）。", file=sys.stderr)
+    except CredentialError as err:
+        print(f"AMG：凭据文件不可读（{err}），未能回传会话结束。", file=sys.stderr)
     except (OSError, ValueError):
         print(f"AMG：网关 {gateway_url()} 不可达，未能回传会话结束。", file=sys.stderr)
     try:
@@ -264,10 +276,8 @@ def session_end() -> int:
 
 
 def amg_binary() -> str | None:
-    configured = os.environ.get("AMG_BIN")
-    if configured:
-        return configured
-    return shutil.which("amg")
+    configured = os.environ.get("AMG_BIN") or "amg"
+    return shutil.which(configured)
 
 
 def wait_for_session(session_id: str) -> None:
@@ -304,7 +314,10 @@ def mcp() -> int:
     token_file = os.environ.get("AMG_TOKEN_FILE")
     if token_file:
         argv += ["--token-file", token_file]
-    os.execv(binary, argv)
+    try:
+        os.execv(binary, argv)
+    except OSError as err:
+        print(f"AMG：无法执行 {binary}：{err}", file=sys.stderr)
     return 1
 
 
@@ -331,4 +344,4 @@ if __name__ == "__main__":
         sys.exit(main(sys.argv))
     except Exception as err:  # a hook must never break the session it observes
         print(f"AMG plugin error: {err}", file=sys.stderr)
-        sys.exit(0)
+        sys.exit(1 if len(sys.argv) >= 2 and sys.argv[1] == "mcp" else 0)

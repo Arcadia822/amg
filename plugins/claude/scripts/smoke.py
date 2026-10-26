@@ -20,7 +20,8 @@ BASE = os.environ["AMG_URL"].rstrip("/")
 PLUGIN = os.path.abspath("plugins/claude")
 SCRIPT = os.path.join(PLUGIN, "scripts", "amg_plugin.py")
 AMG_BIN = os.path.abspath("bin/amg")
-SESSION = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+RUN_TAG = os.urandom(8).hex()
+SESSION = f"fac27smoke{RUN_TAG}start"
 
 failures: list[str] = []
 checks: list[str] = []
@@ -97,7 +98,7 @@ check("resume keeps the original workspace", same[0].get("workspace") == os.getc
 check("resume exit 0", code2 == 0)
 
 # --- 3. Runtime-launched sessions are not registered by the plugin ----------
-RUNTIME_SID = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0002"
+RUNTIME_SID = f"fac27smoke{RUN_TAG}runtime"
 code3, out3, _ = hook(
     "session-start",
     {"session_id": RUNTIME_SID, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"},
@@ -195,7 +196,7 @@ if token_file:
         pass
 
 # --- 7. SessionEnd posts the real end fact ----------------------------------
-code, out, err = hook("session-end", {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "prompt_input_exit"})
+code, out, err = hook("session-end", {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"})
 check("session-end exit 0", code == 0, f"exit={code} err={err.strip()[:120]}")
 sub = subscriber(SESSION)
 check("gateway marks the session ended", (sub or {}).get("status") == "ended", str((sub or {}).get("status")))
@@ -224,8 +225,18 @@ check("unreachable gateway keeps turn hints silent", code == 0 and out.strip() =
 code, _, _ = hook("session-end", {"session_id": "dead-gw", "hook_event_name": "SessionEnd"}, env={"AMG_URL": DEAD})
 check("unreachable gateway keeps session-end exit 0", code == 0)
 
+# A broken credential file is a token-file problem, not an unreachable gateway.
+missing_token = os.path.join(tempfile.gettempdir(), f"amg-missing-{RUN_TAG}.txt")
+CRED_SID = f"fac27smoke{RUN_TAG}cred"
+code, out, err = hook("session-start", {"session_id": CRED_SID, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"}, env={"AMG_TOKEN_FILE": missing_token})
+check("unreadable token file keeps session-start exit 0", code == 0, f"exit={code}")
+check("session-start blames the token file, not the gateway", "凭据文件" in out and missing_token in out and "不可达" not in out, out.strip()[:120])
+code, out, err = hook("session-end", {"session_id": CRED_SID, "hook_event_name": "SessionEnd", "reason": "other"}, env={"AMG_TOKEN_FILE": missing_token})
+check("unreadable token file keeps session-end exit 0", code == 0, f"exit={code}")
+check("session-end blames the token file, not the gateway", "凭据文件" in err and missing_token in err and "不可达" not in err, err.strip()[:120])
+
 # --- 11. The MCP launcher serves the gateway's own tool list ----------------
-LIVE_SID = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0003"
+LIVE_SID = f"fac27smoke{RUN_TAG}live"
 hook("session-start", {"session_id": LIVE_SID, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"})
 
 env = dict(os.environ)
@@ -255,8 +266,10 @@ proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initiali
 proc.stdin.flush()
 
 listed = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-tools = [t.get("name") for t in (listed.get("result") or {}).get("tools", [])]
-check("MCP serves the gateway's tool list", len(tools) == 14, f"count={len(tools)}")
+tools = sorted(t.get("name") for t in (listed.get("result") or {}).get("tools", []))
+_, schemas = http("GET", "/api/v1/tool-schemas")
+served = sorted(d.get("name") for d in schemas or [])
+check("MCP serves the gateway's tool list", bool(served) and tools == served, f"mcp={len(tools)} gw={len(served)}")
 check("MCP exposes amg_send", "amg_send" in tools, str(tools[:6]))
 check("MCP exposes amg_inbox_create", "amg_inbox_create" in tools)
 
@@ -269,14 +282,21 @@ check("MCP tools/call reaches the gateway", not called.get("error") and text.str
 send_rpc = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "amg_inbox_create", "arguments": {"name": "mcp smoke"}}})
 send_text = ((send_rpc.get("result") or {}).get("content") or [{}])[0].get("text", "")
 created_via_mcp = json.loads(send_text) if send_text.strip().startswith("{") else {}
-check("MCP-created inbox belongs to the live session", bool(created_via_mcp.get("inbox")), send_text[:120])
+owner = (created_via_mcp.get("inbox") or {}).get("owner_id")
+check("MCP-created inbox belongs to the live session", owner == LIVE_SID, f"owner={owner} {send_text[:80]}")
 
 proc.stdin.close()
 try:
     proc.wait(timeout=10)
+    exited = True
 except subprocess.TimeoutExpired:
     proc.kill()
-check("MCP server exits when stdin closes", True)
+    exited = False
+check("MCP server exits when stdin closes", exited and proc.returncode == 0, f"exited={exited} rc={proc.returncode}")
+
+# The SessionEnd reason the hook matcher used to drop must produce the end fact.
+code, _, _ = hook("session-end", {"session_id": LIVE_SID, "hook_event_name": "SessionEnd", "reason": "resume"})
+check("session-end with reason=resume posts the end fact", code == 0 and (subscriber(LIVE_SID) or {}).get("status") == "ended")
 
 # --- 12. The MCP launcher refuses to invent a session identity --------------
 env2 = dict(os.environ)
@@ -284,6 +304,24 @@ env2.pop("CLAUDE_CODE_SESSION_ID", None)
 env2.update({"AMG_URL": BASE, "AMG_BIN": AMG_BIN})
 proc2 = subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, text=True, env=env2, timeout=20)
 check("MCP refuses a missing session identity", proc2.returncode != 0 and "CLAUDE_CODE_SESSION_ID" in proc2.stderr, proc2.stderr.strip()[:100])
+
+# --- 13. AMG_BIN is resolved like an executable, not merely checked non-empty
+env3 = dict(os.environ)
+env3.update({"AMG_URL": BASE, "CLAUDE_CODE_SESSION_ID": LIVE_SID, "AMG_BIN": "/nonexistent/amg"})
+proc3 = subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, text=True, env=env3, timeout=20)
+check("MCP fails loudly on a missing AMG_BIN path", proc3.returncode != 0 and "AMG" in proc3.stderr, proc3.stderr.strip()[:100])
+
+shim_dir = tempfile.mkdtemp(prefix="amg-path-")
+shim = os.path.join(shim_dir, "amg")
+with open(shim, "w", encoding="utf-8") as handle:
+    handle.write("#!/bin/sh\necho amg-path-shim-executed\n")
+os.chmod(shim, 0o755)
+env4 = dict(os.environ)
+env4.update({"AMG_URL": BASE, "CLAUDE_CODE_SESSION_ID": LIVE_SID, "AMG_BIN": "amg", "PATH": shim_dir + os.pathsep + os.environ.get("PATH", "")})
+proc4 = subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, text=True, env=env4, timeout=20)
+os.unlink(shim)
+os.rmdir(shim_dir)
+check("MCP resolves a bare AMG_BIN through PATH", proc4.returncode == 0 and "amg-path-shim-executed" in proc4.stdout, f"rc={proc4.returncode} out={proc4.stdout.strip()[:80]} err={proc4.stderr.strip()[:80]}")
 
 print("\n".join(checks))
 print(f"\n{len(checks) - len(failures)} pass / {len(failures)} fail")
