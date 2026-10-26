@@ -122,7 +122,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_subscribe` | `app`*、`mode`（省略取 App 声明的默认模式，可选值按 App 交付声明收窄：`in-session` / `new-session`）、`filters[]`(eq/in)、`enable-notify`（省略取 App 声明的默认通知，显式 `false` 保持关闭）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；未知或未声明模式被拒并列出支持模式 |
 | `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
-| `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
+| `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 Inbox 默认地址 `session.<id>` / `agent.<owner>`、具名 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from` 与自动 `reply_to`，模型不能自报 `reply_to` / `correlation_id`；传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
 | `amg_catalog` | `app_id` | 发现事件类型、字段、模板及 App 公开资源（`resources`，如已公开的 Inbox 实例，不含 token） |
 | `amg_inbox_create` | `name`* | 申请创建命名 Inbox 实例；直接返回公开资源元数据与用于接收订阅的密码学随机 Bearer token |
 | `amg_validate` | `app_id`*、`conditions[]` 或 `template_id`+`parameters`（二选一） | 校验 eq/in 或展开模板，不创建订阅；返回 `{valid, conditions}` |

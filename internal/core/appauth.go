@@ -34,6 +34,9 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 		return model.AppAccessScope{}, fmt.Errorf("%w: app is required", ErrInvalid)
 	}
 	if s.apps != nil {
+		if access := model.AccessContextFrom(ctx); access.SessionID != "" && s.appUsesCallerFacts(req.App) {
+			req.Caller = s.appCallerFacts(ctx, access.SessionID, req.App)
+		}
 		scope, err := s.apps.AuthorizeApp(ctx, req)
 		if err != nil {
 			return model.AppAccessScope{}, err
@@ -58,6 +61,68 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 		}
 	}
 	return model.AppAccessScope{App: req.App, Unrestricted: true}, nil
+}
+
+// appCallerFacts resolves one access request's registration facts: the owner the
+// session is bound to, whether the gateway still holds it as a live session, and
+// the canonical channels of its active in-session rules for this App. An unknown
+// session answers with nothing but its own id, so an App that requires a
+// registered caller or a rule scope refuses instead of trusting a self-stated id.
+func (s *Service) appCallerFacts(ctx context.Context, sessionID, appID string) model.AppAccessCaller {
+	facts := model.AppAccessCaller{SessionID: sessionID}
+	var ownerID, status string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT owner_id, status FROM subscribers WHERE id = ? AND kind = 'session'
+	`, sessionID).Scan(&ownerID, &status)
+	if err != nil {
+		return facts
+	}
+	facts.OwnerID = ownerID
+	facts.Registered = status != "ended"
+	if ownerID != "" {
+		sibRows, sibErr := s.db.QueryContext(ctx, `
+			SELECT id FROM subscribers
+			WHERE kind = 'session' AND owner_id = ? AND id != ?
+			ORDER BY created_at DESC LIMIT 128
+		`, ownerID, sessionID)
+		if sibErr == nil {
+			for sibRows.Next() {
+				var sibling string
+				if err := sibRows.Scan(&sibling); err != nil {
+					break
+				}
+				facts.SameOwnerSessions = append(facts.SameOwnerSessions, sibling)
+			}
+			sibRows.Close()
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT channel FROM subscriptions
+		WHERE mode = ? AND owner_id = ? AND app_id = ? AND enabled = 1
+		  AND channel IS NOT NULL AND channel != ''
+	`, model.SubscriptionModeInSession, sessionID, appID)
+	if err != nil {
+		return facts
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var channel string
+		if err := rows.Scan(&channel); err != nil {
+			return facts
+		}
+		facts.RuleChannels = append(facts.RuleChannels, channel)
+	}
+	return facts
+}
+
+// appUsesCallerFacts reports whether one App's authorizer may act on the caller's
+// registration facts. A protected App decides its addresses and rules through
+// them; a public App answers without looking at the caller at all, and an App the
+// catalog does not declare keeps the facts because only its authorizer knows what
+// it needs.
+func (s *Service) appUsesCallerFacts(appID string) bool {
+	app, ok := s.catalogAppLocked(appID)
+	return !ok || app.Protected
 }
 
 // catalogAppLocked reports the catalog record of one App. The caller must hold s.mu.
@@ -229,7 +294,7 @@ func (s *Service) resolveReadGrants(ctx context.Context) readGrants {
 		return grants
 	}
 	for id := range declared {
-		scope, err := s.apps.AuthorizeApp(ctx, model.AppAccessRequest{App: id, Operation: appReadOperation})
+		scope, err := s.authorizeApp(ctx, model.AppAccessRequest{App: id, Operation: appReadOperation})
 		if err != nil || !scopeGrantsAccess(scope) {
 			continue
 		}
@@ -243,7 +308,7 @@ func (s *Service) resolveReadGrants(ctx context.Context) readGrants {
 			// Declared and still unauthorized: unreadable, never a fallback.
 			continue
 		}
-		scope, err := s.apps.AuthorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: appReadOperation})
+		scope, err := s.authorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: appReadOperation})
 		if err != nil || !scopeGrantsAccess(scope) {
 			continue
 		}

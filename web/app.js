@@ -23,7 +23,7 @@ const TOOLS = [
   ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
   ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；发送身份由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id>、channel:<name> 或注册会话 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -1805,7 +1805,7 @@ amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
             <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；跨会话通信使用 <code>amg_send</code>。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
             <pre class="snip">amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'
 amg tool amg_notifications --session 4f2a --json '{}'
-amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session_b","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session.<目标会话ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
             <p><code>amg_wait</code> 被唤醒或超时返回后，用 <code>amg_notifications</code> 读取通知概要；等待与读取都不会标记已看。</p>
           </div>
         </div>

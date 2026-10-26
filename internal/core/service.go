@@ -921,6 +921,8 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 				return event, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
 			}
 			existing.Data = fullEvt.Data
+			existing.CorrelationID = fullEvt.CorrelationID
+			existing.ReplyTo = fullEvt.ReplyTo
 			return existing, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return event, fmt.Errorf("failed to query dedup: %w", err)
@@ -1098,6 +1100,10 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
+	// Only a first registration establishes the session's implicit Inbox rules. A
+	// reconnect keeps whatever rules the session still holds: one its owner
+	// cancelled stays cancelled instead of being recreated under it.
+	fresh := errors.Is(err, sql.ErrNoRows)
 	switch {
 	case err == nil:
 		if storedKind != "session" {
@@ -1279,7 +1285,64 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		return sub, fmt.Errorf("failed to commit register session tx: %w", err)
 	}
 
+	// A first registration establishes the session's Inbox identity: its own
+	// default address and, when it has one, its owner's. Both rules are visible,
+	// cancellable in-session subscriptions owned by this session, so dispatch
+	// reaches the session through them and the end of the session removes them with
+	// everything else it owned. They are subscriptions into a protected App, which
+	// only an authorizer can admit, so a gateway wired without one has no implicit
+	// addresses rather than an unguarded Inbox.
+	if fresh && s.apps != nil {
+		if err := s.ensureDefaultInboxRulesLocked(ctx, sub); err != nil {
+			return sub, err
+		}
+	}
+
 	return sub, nil
+}
+
+// ensureDefaultInboxRulesLocked gives one newly registered session its implicit
+// Inbox rules. A rule is the whole authority for a default address: dispatch
+// matches events against it and Inbox checks read scope against it, so a session
+// whose owner cancelled one stays without it. It runs only for a first
+// registration, never for a reconnect. The caller must hold s.mu.
+func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.Subscriber) error {
+	addresses := []string{model.SessionAddress(sub.ID)}
+	if sub.OwnerID != "" {
+		addresses = append(addresses, model.AgentAddress(sub.OwnerID))
+	}
+	ruleCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: sub.ID})
+	for _, address := range addresses {
+		var existing string
+		err := s.db.QueryRowContext(ctx, `
+			SELECT id FROM subscriptions
+			WHERE mode = ? AND owner_id = ? AND app_id = ? AND channel = ? AND enabled = 1
+			LIMIT 1
+		`, model.SubscriptionModeInSession, sub.ID, "inbox", address).Scan(&existing)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("failed to read the default Inbox rule for %s: %w", address, err)
+		}
+		if _, err := s.createSubscriptionLocked(ruleCtx, model.Subscription{
+			Mode:               model.SubscriptionModeInSession,
+			OwnerID:            sub.ID,
+			CreatedBySessionID: sub.ID,
+			App:                "inbox",
+			Channel:            address,
+			Enabled:            true,
+		}); err != nil {
+			// The App's own answer is authoritative: a gateway whose Inbox is
+			// disabled, uninstalled or protected without an authorizer keeps the
+			// session and simply serves no implicit address here.
+			if errors.Is(err, model.ErrForbidden) || errors.Is(err, model.ErrUnauthorized) {
+				continue
+			}
+			return fmt.Errorf("failed to create the default Inbox rule for %s: %w", address, err)
+		}
+	}
+	return nil
 }
 
 // triggerLaunchLocked reads the launch configuration a trigger froze when it was
@@ -2774,6 +2837,8 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		return model.EventDetail{}, fmt.Errorf("failed to unmarshal jetstream event data: %w", err)
 	}
 	evt.Data = fullEvent.Data
+	evt.CorrelationID = fullEvent.CorrelationID
+	evt.ReplyTo = fullEvent.ReplyTo
 
 	var state model.EventState
 	var seen, notifClr, notifRep, notify int
@@ -3189,6 +3254,8 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		if app == "" {
 			if strings.HasPrefix(target, "channel:") {
 				app = "agent_message"
+			} else if model.IsDefaultAddress(target) {
+				app = "inbox"
 			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
 				app = "inbox"
 			} else {
@@ -3198,6 +3265,8 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	} else {
 		if strings.HasPrefix(target, "channel:") {
 			app = "agent_message"
+		} else if model.IsDefaultAddress(target) {
+			app = "inbox"
 		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
 			app = "inbox"
 		} else {
@@ -3218,6 +3287,17 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		}
 	}
 
+	// A session default address must name a session the gateway registered; an
+	// agent address needs no row, because an owner without a resident session is
+	// precisely the case that keeps its messages for later pickup. An ended
+	// session's address still accepts delivery: its rules died with it, so the
+	// message waits in retained history for a replacement of that owner.
+	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
+		if _, err := s.Subscriber(ctx, id); err != nil {
+			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
+		}
+	}
+
 	s.mu.Lock()
 	composer := s.composer
 	closed := s.closed
@@ -3233,6 +3313,13 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	if err != nil {
 		return model.Event{}, err
 	}
+
+	// The reply address is the registered sender's own default Inbox address. Core
+	// derives it from the session it already validated, so neither the model's
+	// arguments nor the composing App can aim a reply anywhere else. Correlation
+	// ids stay empty here: the tools that own a request-and-answer relationship
+	// (Task, amg_ask) fill them on the events they publish.
+	composed.ReplyTo = model.SessionAddress(sessionID)
 
 	accessCtx := model.AccessContextFrom(ctx)
 	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
