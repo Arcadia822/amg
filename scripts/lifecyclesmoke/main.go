@@ -498,7 +498,29 @@ func main() {
 		pass("downtime deadline reconciled", fmt.Sprintf("expired_at=%s terminated_at=%v", downDeadline, recovered["terminated_at"]))
 	}
 
-	// Phase 5: once and cancel racing one event converge on exactly one terminal
+	// Phase 5: a session that owns an armed deadline ends cleanly through the CLI:
+	// the end succeeds, its subscription disappears with the session, and the
+	// armed one-shot is cancelled instead of being left to fire into nothing.
+	endSession := "sess_end_armed"
+	if _, err := g.cli("session", "register", "--json", `{"id":"`+endSession+`","title":"End Armed"}`); err != nil {
+		fatal("failed to register the session that ends: %v", err)
+	}
+	endSub := subscribe(g, endSession, map[string]any{"app": "github", "deadline": mustDeadline(time.Now().Add(time.Hour))})
+	if endSub["status"] != "active" {
+		failDetail("end session armed active", fmt.Sprintf("record %v", endSub))
+	}
+	if _, err := g.cli("session", "end", endSession); err != nil {
+		failDetail("end session with armed deadline", err.Error())
+	} else {
+		pass("end session with armed deadline", "the session ended while a deadline subscription was armed")
+	}
+	if remaining := subscriptionsOf(g, endSession); len(remaining) != 0 {
+		failDetail("end session removes subscriptions", fmt.Sprintf("%v", remaining))
+	} else {
+		pass("end session removes subscriptions", "no subscription stayed readable")
+	}
+
+	// Phase 6: once and cancel racing one event converge on exactly one terminal
 	// state, and the surviving state matches the delivered facts.
 	raceSub := subscribe(g, session, map[string]any{"app": "github", "once": true, "enable-notify": true})
 	raceID := fmt.Sprint(raceSub["id"])

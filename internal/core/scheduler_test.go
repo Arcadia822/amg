@@ -1,9 +1,16 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -609,6 +616,16 @@ func TestScheduleOperationConflictOnDifferentRequest(t *testing.T) {
 		t.Fatalf("a changed time field must report a conflict, got %v", err)
 	}
 
+	// The same JSON with different spacing is a different request: the identity
+	// compares the submitted bytes, not their compacted form.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      time.Hour,
+		Payload: json.RawMessage(`{ "task": "A" }`),
+	}, "op-deadline"); !errors.Is(err, ErrScheduleConflict) {
+		t.Fatalf("a payload whose bytes differ must report a conflict, got %v", err)
+	}
+
 	// The identical request still recovers the original receipt: a relative
 	// one-shot keeps one identity even though the retry resolves a new instant.
 	again, err := svc.Schedule(ctx, ScheduleSpec{
@@ -775,5 +792,446 @@ func TestScheduleCancelledContextDoesNotRegister(t *testing.T) {
 	}
 	if rows != 0 {
 		t.Fatalf("a cancelled App context must not write a schedule, got %d rows", rows)
+	}
+}
+
+func TestScheduleCronFloorCoversRepeatedWallClockTime(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skipf("zone data for America/New_York is unavailable: %v", err)
+	}
+	const expr = "CRON_TZ=America/New_York 30 1 * * *"
+	sched, err := scheduleCronParser.Parse(expr)
+	if err != nil {
+		t.Fatalf("failed to parse the zoned cron expression: %v", err)
+	}
+
+	// The fall-back repeats 01:30 local time, so the schedule really fires an
+	// hour apart even though its fields state one firing a day.
+	first := sched.Next(time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC))
+	second := sched.Next(first)
+	if gap := second.Sub(first); gap != time.Hour {
+		t.Fatalf("the repeated wall-clock time must fire an hour apart, got %v (%v then %v)", gap, first, second)
+	}
+
+	svc := newTestService(t, Options{
+		DataDir:             t.TempDir(),
+		ScheduleMinInterval: 2 * time.Hour,
+		ScheduleMaxPerOwner: 8,
+	})
+	ctx := appOwner("app-cron-dst")
+	_, err = svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: expr}, "")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a cron whose real gap falls to 1h must be refused by a 2h floor, got %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "1h0m0s") {
+		t.Fatalf("the refusal must state the gap it measured, got %v", err)
+	}
+	// A daily schedule away from the repeated hour keeps at least 23h and passes.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "CRON_TZ=America/New_York 0 3 * * *"}, ""); err != nil {
+		t.Fatalf("a daily schedule away from the repeated hour must clear the floor: %v", err)
+	}
+	// The floor decides, not the zone: the same expression passes at a floor
+	// equal to the gap it really keeps.
+	hourly := newTestService(t, Options{
+		DataDir:             t.TempDir(),
+		ScheduleMinInterval: time.Hour,
+		ScheduleMaxPerOwner: 8,
+	})
+	if _, err := hourly.Schedule(appOwner("app-cron-dst"), ScheduleSpec{Kind: ScheduleKindCron, Cron: expr}, ""); err != nil {
+		t.Fatalf("the same expression must register at a floor equal to its real gap: %v", err)
+	}
+}
+
+func TestAdvanceCronFireSkipsTheRepeatedWallClockTime(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skipf("zone data for America/New_York is unavailable: %v", err)
+	}
+	sched, err := scheduleCronParser.Parse("CRON_TZ=America/New_York 30 1 * * *")
+	if err != nil {
+		t.Fatalf("failed to parse the zoned cron expression: %v", err)
+	}
+
+	// The fire being claimed is the 01:30 EDT occurrence; the next raw
+	// occurrence is the repeated 01:30 EST one, only an hour later.
+	previous := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
+	now := previous.Add(time.Minute)
+	if raw := sched.Next(now.In(time.Local)); raw.Sub(previous) != time.Hour {
+		t.Fatalf("the fixture must sit one hour before the repeated occurrence, got %v", raw.Sub(previous))
+	}
+	next := advanceCronFire(sched, previous, now, 2*time.Hour)
+	want := time.Date(2026, 11, 2, 6, 30, 0, 0, time.UTC)
+	if !next.Equal(want) {
+		t.Fatalf("the guard must skip the repeated occurrence, got %v", next)
+	}
+	if gap := next.Sub(previous); gap < 2*time.Hour {
+		t.Fatalf("the guard must keep at least the floor, got %v", gap)
+	}
+}
+
+const (
+	dualProcessHelperEnv = "AMG_SCHED_DUAL_HELPER"
+	dualProcessOwner     = "app-dual-claim"
+)
+
+// TestScheduleTwoProcessesClaimOnce runs two real scheduler processes against
+// one database. The parent holds a write transaction across both due times, so
+// each helper reads the due rows, then blocks inside its claim update; only
+// after the parent commits do those updates run, back to back. Exactly one may
+// still match the state it read: the other must affect no rows and must not
+// deliver a second callback for the same occurrence.
+func TestScheduleTwoProcessesClaimOnce(t *testing.T) {
+	dir := t.TempDir()
+	// The parent service owns no handler for this owner, so its own loop reads
+	// due rows but never claims them.
+	svc := newTestService(t, Options{DataDir: dir, ScheduleMinInterval: time.Second, ScheduleMaxPerOwner: 8})
+
+	type helper struct {
+		cmd    *exec.Cmd
+		waited bool
+		out    string
+		ready  string
+		stop   string
+		log    bytes.Buffer
+	}
+	helpers := make([]*helper, 2)
+	stopHelpers := func() {
+		for _, h := range helpers {
+			if h != nil {
+				_ = os.WriteFile(h.stop, []byte("stop"), 0o644)
+			}
+		}
+		for _, h := range helpers {
+			if h == nil || h.cmd == nil || h.waited {
+				continue
+			}
+			_ = h.cmd.Process.Kill()
+			_ = h.cmd.Wait()
+			h.waited = true
+		}
+	}
+	t.Cleanup(stopHelpers)
+
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "AMG_SCHED_DUAL_") {
+			env = append(env, kv)
+		}
+	}
+	for i := range helpers {
+		h := &helper{
+			out:   filepath.Join(dir, fmt.Sprintf("dual-fires-%d", i)),
+			ready: filepath.Join(dir, fmt.Sprintf("dual-ready-%d", i)),
+			stop:  filepath.Join(dir, fmt.Sprintf("dual-stop-%d", i)),
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestScheduleTwoProcessesClaimOnceHelper$")
+		cmd.Env = append(append([]string{}, env...),
+			dualProcessHelperEnv+"=1",
+			"AMG_SCHED_DUAL_DIR="+dir,
+			"AMG_SCHED_DUAL_OUT="+h.out,
+			"AMG_SCHED_DUAL_READY="+h.ready,
+			"AMG_SCHED_DUAL_STOP="+h.stop,
+		)
+		cmd.Stdout, cmd.Stderr = &h.log, &h.log
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("failed to start scheduler helper %d: %v", i, err)
+		}
+		h.cmd = cmd
+		helpers[i] = h
+	}
+	waitForPath := func(path string, within time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(within)
+		for {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("helper path %s never appeared", path)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	for _, h := range helpers {
+		waitForPath(h.ready, 20*time.Second)
+	}
+
+	atReceipt, err := svc.Schedule(appOwner(dualProcessOwner), ScheduleSpec{Kind: ScheduleKindAt, In: 3 * time.Second}, "op-dual-at")
+	if err != nil {
+		t.Fatalf("failed to register the one-shot: %v", err)
+	}
+	ivReceipt, err := svc.Schedule(appOwner(dualProcessOwner), ScheduleSpec{Kind: ScheduleKindInterval, Every: 4 * time.Second}, "op-dual-interval")
+	if err != nil {
+		t.Fatalf("failed to register the interval: %v", err)
+	}
+	registeredAt := time.Now()
+
+	// BEGIN IMMEDIATE takes the write lock now and holds it past both due
+	// times: reads still see the due rows, and writes queue behind this one.
+	holder, err := sql.Open("sqlite", filepath.Join(dir, "amg.db")+"?_txlock=immediate&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("failed to open the write-lock holder: %v", err)
+	}
+	holder.SetMaxOpenConns(1)
+	defer holder.Close()
+	tx, err := holder.Begin()
+	if err != nil {
+		t.Fatalf("failed to take the write lock: %v", err)
+	}
+	time.Sleep(time.Until(registeredAt.Add(5500 * time.Millisecond)))
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("failed to release the write lock: %v", err)
+	}
+	// Both helpers process their blocked claims now; the interval's second
+	// occurrence is four seconds off, well past the settle window.
+	time.Sleep(1200 * time.Millisecond)
+	stopHelpers()
+	for i, h := range helpers {
+		if h.waited {
+			continue
+		}
+		done := make(chan error, 1)
+		go func(cmd *exec.Cmd) { done <- cmd.Wait() }(h.cmd)
+		select {
+		case waitErr := <-done:
+			h.waited = true
+			if waitErr != nil {
+				t.Fatalf("scheduler helper %d exited with %v:\n%s", i, waitErr, h.log.String())
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("scheduler helper %d did not exit after its stop file appeared:\n%s", i, h.log.String())
+		}
+	}
+
+	countFires := func(kind string) int {
+		t.Helper()
+		total := 0
+		for _, h := range helpers {
+			raw, err := os.ReadFile(h.out)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				t.Fatalf("failed to read the helper's fire log: %v", err)
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				if line == kind {
+					total++
+				}
+			}
+		}
+		return total
+	}
+	if got := countFires(string(ScheduleKindAt)); got != 1 {
+		t.Fatalf("the one-shot occurrence reached the callbacks %d times across two processes, want 1", got)
+	}
+	if got := countFires(string(ScheduleKindInterval)); got != 1 {
+		t.Fatalf("the interval occurrence reached the callbacks %d times across two processes, want 1", got)
+	}
+	for _, want := range []struct {
+		name      string
+		id        ScheduleID
+		fireCount int
+		enabled   int
+	}{
+		{"one-shot", atReceipt.ID, 1, 0},
+		{"interval", ivReceipt.ID, 1, 1},
+	} {
+		var fireCount, enabled int
+		if err := svc.db.QueryRow(`SELECT fire_count, enabled FROM app_schedules WHERE id = ?`, want.id).Scan(&fireCount, &enabled); err != nil {
+			t.Fatalf("failed to read the %s schedule: %v", want.name, err)
+		}
+		if fireCount != want.fireCount || enabled != want.enabled {
+			t.Fatalf("the %s schedule must record %d claim and stay enabled=%d, got fire_count=%d enabled=%d",
+				want.name, want.fireCount, want.enabled, fireCount, enabled)
+		}
+	}
+}
+
+// TestScheduleTwoProcessesClaimOnceHelper is one of the two scheduler
+// processes: it binds the owner's handler, runs the due loop against the
+// shared database, and records every delivered fire until its stop file
+// appears. Only the parent's re-execution runs it with the helper environment.
+func TestScheduleTwoProcessesClaimOnceHelper(t *testing.T) {
+	if os.Getenv(dualProcessHelperEnv) != "1" {
+		t.Skip("subprocess helper for TestScheduleTwoProcessesClaimOnce")
+	}
+	dir := os.Getenv("AMG_SCHED_DUAL_DIR")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "amg.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("failed to open the shared database: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	// The event pipeline is not needed here, and a full Service would embed a
+	// second JetStream store over the same data directory.
+	svc := &Service{
+		db:                  db,
+		stopScheduler:       make(chan struct{}),
+		scheduleHandlers:    make(map[string]ScheduleHandler),
+		scheduleMaxPerOwner: DefaultScheduleMaxPerOwner,
+		scheduleMinInterval: DefaultScheduleMinInterval,
+		schedulerStartedAt:  time.Now().UTC(),
+		ctx:                 context.Background(),
+	}
+	out := os.Getenv("AMG_SCHED_DUAL_OUT")
+	if err := svc.SetScheduleHandler(appOwner(dualProcessOwner), func(_ context.Context, fire ScheduleFire) {
+		f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to record a fire: %v\n", err)
+			return
+		}
+		_, _ = f.WriteString(string(fire.Kind) + "\n")
+		_ = f.Close()
+	}); err != nil {
+		t.Fatalf("failed to bind the schedule handler: %v", err)
+	}
+	svc.schedulerWG.Add(1)
+	go svc.schedulerLoop()
+	if err := os.WriteFile(os.Getenv("AMG_SCHED_DUAL_READY"), []byte("ready"), 0o644); err != nil {
+		t.Fatalf("failed to announce readiness: %v", err)
+	}
+	stop := os.Getenv("AMG_SCHED_DUAL_STOP")
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Stat(stop); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the stop file never appeared")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(svc.stopScheduler)
+	svc.schedulerWG.Wait()
+	svc.deliveryWG.Wait()
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close the shared database: %v", err)
+	}
+}
+
+// TestScheduleCronLocalZoneRefusal proves registration walks a cron schedule
+// on the same clock the dispatcher reads. The helper process starts with
+// TZ=America/New_York, so its local wall clock is the schedule's zone for an
+// expression without CRON_TZ: the fall-back repeats 01:30 an hour after the
+// first 01:30, and a 2h floor must refuse that expression reporting the gap it
+// really keeps.
+func TestScheduleCronLocalZoneRefusal(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skipf("zone data for America/New_York is unavailable: %v", err)
+	}
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "TZ=") || strings.HasPrefix(kv, "AMG_CRON_LOCAL_HELPER=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestScheduleCronLocalZoneRefusalHelper$")
+	cmd.Env = append(env, "TZ=America/New_York", "AMG_CRON_LOCAL_HELPER=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the local-zone registration must be refused: %v\n%s", err, out)
+	}
+}
+
+// TestScheduleCronLocalZoneRefusalHelper runs the registration in a process
+// whose local zone differs from UTC. Mutating time.Local inside a test process
+// would race every goroutine that calls time.Now under -race, so the zone comes
+// from the environment instead.
+func TestScheduleCronLocalZoneRefusalHelper(t *testing.T) {
+	if os.Getenv("AMG_CRON_LOCAL_HELPER") != "1" {
+		t.Skip("subprocess helper for TestScheduleCronLocalZoneRefusal")
+	}
+	if got := time.Local.String(); got != "America/New_York" {
+		t.Fatalf("TZ must make America/New_York the local zone, got %q", got)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "amg.db"))
+	if err != nil {
+		t.Fatalf("failed to open the database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := initSchema(db); err != nil {
+		t.Fatalf("failed to initialize the schema: %v", err)
+	}
+	svc := &Service{db: db, scheduleMaxPerOwner: DefaultScheduleMaxPerOwner, scheduleMinInterval: 2 * time.Hour}
+	_, err = svc.Schedule(appOwner("app-cron-local"), ScheduleSpec{Kind: ScheduleKindCron, Cron: "30 1 * * *"}, "")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("the repeated local 01:30 makes the real gap 1h; a 2h floor must refuse the expression, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "1h0m0s") {
+		t.Fatalf("the refusal must report the measured 1h gap, got %v", err)
+	}
+}
+
+// TestScheduleCronRestrictedDaysKeepRealGap covers the date fields a wall-clock
+// field scan ignored. "0 0,23 * * 1" fires Monday 00:00 and 23:00, 23h apart;
+// the 1h between Monday 23:00 and a Tuesday that never fires is not an
+// occurrence pair, so it must not decide the floor and this must register
+// under a 2h floor.
+func TestScheduleCronRestrictedDaysKeepRealGap(t *testing.T) {
+	svc := newTestService(t, Options{DataDir: t.TempDir(), ScheduleMinInterval: 2 * time.Hour, ScheduleMaxPerOwner: 8})
+	receipt, err := svc.Schedule(appOwner("app-cron-dow"), ScheduleSpec{Kind: ScheduleKindCron, Cron: "CRON_TZ=UTC 0 0,23 * * 1"}, "")
+	if err != nil {
+		t.Fatalf("a Monday-only 00:00/23:00 schedule keeps 23h between fires and must clear a 2h floor, got %v", err)
+	}
+	if receipt.Kind != ScheduleKindCron || receipt.NextFireAt.IsZero() {
+		t.Fatalf("unexpected registration receipt %+v", receipt)
+	}
+}
+
+// TestScheduleInternalOwnersRefuseAppScope pins the reservation on Core's own
+// scheduler owners. An App scope that names one may neither register, bind its
+// callback nor cancel its schedules, so it cannot replace Core's callback,
+// consume the owner's quota or silence an internal deadline; Core's own
+// declaration still registers and receives the fire, and an ordinary App owner
+// is unaffected.
+func TestScheduleInternalOwnersRefuseAppScope(t *testing.T) {
+	svc := newTestService(t, fastScheduleOptions(t))
+	for _, owner := range []string{"amg.ask", "amg.core.delivery", "amg.subscription-deadline"} {
+		appCtx := appOwner(owner)
+		if _, err := svc.Schedule(appCtx, ScheduleSpec{Kind: ScheduleKindAt, In: time.Hour}, "op-internal"); !errors.Is(err, ErrForbidden) {
+			t.Errorf("an App scope must not register the internal owner %s, got %v", owner, err)
+		}
+		if err := svc.SetScheduleHandler(appCtx, func(context.Context, ScheduleFire) {}); !errors.Is(err, ErrForbidden) {
+			t.Errorf("an App scope must not bind a callback for the internal owner %s, got %v", owner, err)
+		}
+		if err := svc.CancelSchedule(appCtx, "sch_any"); !errors.Is(err, ErrForbidden) {
+			t.Errorf("an App scope must not cancel a schedule of the internal owner %s, got %v", owner, err)
+		}
+	}
+	var rows int
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM app_schedules`).Scan(&rows); err != nil {
+		t.Fatalf("failed to count the schedules: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("refused registrations must leave no row behind, got %d", rows)
+	}
+
+	coreCtx := withCoreScope(context.Background(), "amg.ask")
+	fires := make(chan ScheduleFire, 1)
+	if err := svc.SetScheduleHandler(coreCtx, func(_ context.Context, fire ScheduleFire) {
+		select {
+		case fires <- fire:
+		default:
+		}
+	}); err != nil {
+		t.Fatalf("Core's own scope must bind its callback: %v", err)
+	}
+	receipt, err := svc.Schedule(coreCtx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      80 * time.Millisecond,
+		Payload: json.RawMessage(`{"case":"core-owner"}`),
+	}, "op-core-owner")
+	if err != nil {
+		t.Fatalf("Core's own scope must register: %v", err)
+	}
+	if receipt.Owner != "amg.ask" {
+		t.Fatalf("the receipt must carry the internal owner, got %+v", receipt)
+	}
+	if fire := waitForFire(t, fires, 3*time.Second); fire.ScheduleID != receipt.ID {
+		t.Fatalf("Core's own callback must receive the fire, got %+v", fire)
+	}
+
+	// An ordinary App owner keeps the behaviour it had before the reservation.
+	if _, err := svc.Schedule(appOwner("app-normal"), ScheduleSpec{Kind: ScheduleKindAt, In: time.Hour}, ""); err != nil {
+		t.Fatalf("an ordinary App owner must still register: %v", err)
 	}
 }

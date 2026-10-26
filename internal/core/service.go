@@ -1474,7 +1474,7 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	// The deadline one-shots of the subscriptions this session owns are cancelled
 	// before the rows disappear, so an ended session leaves nothing armed behind.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, deadline_schedule_id FROM subscriptions
+		SELECT deadline_schedule_id FROM subscriptions
 		WHERE mode = ? AND owner_id = ? AND deadline_schedule_id IS NOT NULL
 	`, model.SubscriptionModeInSession, id)
 	if err != nil {
@@ -1514,7 +1514,7 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		// A leftover one-shot can only fire against a removed record and is a
 		// no-op, so its cancellation failure never turns the ended session into an
 		// error.
-		_ = s.cancelScheduleLocked(WithAppScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
+		_ = s.cancelScheduleLocked(withCoreScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
 	}
 	return nil
 }

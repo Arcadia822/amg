@@ -36,7 +36,9 @@ type ScheduleID = string
 // ScheduleSpec is one registration request. Exactly the fields the kind names
 // are meaningful: At and In are the absolute and relative forms of one kind and
 // are mutually exclusive; Every belongs to interval; Cron belongs to cron.
-// Payload is opaque business context the due callback receives unchanged.
+// Payload is opaque business context the due callback receives unchanged, and
+// the registration identity compares its submitted bytes, so two spellings of
+// the same JSON are two different requests.
 type ScheduleSpec struct {
 	Kind    ScheduleKind
 	At      time.Time
@@ -106,7 +108,9 @@ type appScopeKey struct{}
 // host binds this for a connected App, and in-process internal Apps declare
 // their own identity. A transport adds the caller via model.WithAccessContext
 // on top of this; the caller's presence is what separates a tool-call scope
-// from a background App scope.
+// from a background App scope. The owners Core reserves for itself never come
+// from here: withCoreScope names them, and the scheduler calls refuse an App
+// scope that claims one.
 func WithAppScope(ctx context.Context, appID string) context.Context {
 	return context.WithValue(ctx, appScopeKey{}, strings.TrimSpace(appID))
 }
@@ -116,6 +120,45 @@ func WithAppScope(ctx context.Context, appID string) context.Context {
 func AppScopeFrom(ctx context.Context) (string, bool) {
 	appID, _ := ctx.Value(appScopeKey{}).(string)
 	return appID, appID != ""
+}
+
+// coreScopeKey marks a context whose owner identity Core declared itself
+// rather than an App scope.
+type coreScopeKey struct{}
+
+// internalScheduleOwners are the Core subsystem identities no App scope may
+// claim. Core's ask, delivery and subscription-deadline subsystems register
+// and cancel their schedules through withCoreScope; Schedule, CancelSchedule
+// and SetScheduleHandler refuse a scope that names one of them without it.
+var internalScheduleOwners = map[string]bool{
+	"amg.ask":                   true,
+	"amg.core.delivery":         true,
+	"amg.subscription-deadline": true,
+}
+
+// withCoreScope declares one of the reserved internal owners for a scheduler
+// call from Core's own subsystems. It is unexported on purpose: only package
+// core can build such a context, so an App scope bound by a host or transport
+// can never impersonate an internal owner.
+func withCoreScope(ctx context.Context, owner string) context.Context {
+	return context.WithValue(WithAppScope(ctx, owner), coreScopeKey{}, true)
+}
+
+// scheduleOwnerFrom resolves the owner of one scheduler call from ctx. An
+// unscoped context is unauthorized, and a scope that names a reserved internal
+// owner without Core's own declaration is forbidden: those owners belong to
+// Core, so an App scope may neither register, cancel nor bind them.
+func scheduleOwnerFrom(ctx context.Context, what string) (string, error) {
+	appID, ok := AppScopeFrom(ctx)
+	if !ok {
+		return "", fmt.Errorf("%w: schedule %s requires App scope", ErrUnauthorized, what)
+	}
+	if _, core := ctx.Value(coreScopeKey{}).(bool); !core && internalScheduleOwners[appID] {
+		return "", fmt.Errorf(
+			"%w: schedule owner %s is an internal Core identity that an App scope may not claim",
+			ErrForbidden, appID)
+	}
+	return appID, nil
 }
 
 // scheduleSpecRecord is the persisted kind-specific spec. In resolves to At at
@@ -135,38 +178,44 @@ type fireHistoryEntry struct {
 
 // scheduleCronParser accepts standard five-field cron, an optional leading
 // seconds field, and @descriptor forms, which is the full standard range the
-// contract keeps. Cron evaluates against local wall-clock time, as a standard
-// crontab does.
+// contract keeps. An expression evaluates against wall-clock time as a standard
+// crontab does: the zone of a leading CRON_TZ=<zone> prefix, or the process's
+// local zone when the expression names none.
 var scheduleCronParser = cron.NewParser(
 	cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor,
 )
 
 // scheduleRequestIdentity is the canonical shape of one registration request.
 // In stays as submitted instead of resolved, so a retried relative one-shot
-// keeps one identity however much time passed between attempts.
+// keeps one identity however much time passed between attempts. The payload
+// enters as a digest: encoding a json.RawMessage would compact its whitespace
+// and make two different submissions look like one request.
 type scheduleRequestIdentity struct {
-	Kind    ScheduleKind    `json:"kind"`
-	At      *time.Time      `json:"at,omitempty"`
-	In      time.Duration   `json:"in,omitempty"`
-	Every   time.Duration   `json:"every,omitempty"`
-	Cron    string          `json:"cron,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	Kind          ScheduleKind  `json:"kind"`
+	At            *time.Time    `json:"at,omitempty"`
+	In            time.Duration `json:"in,omitempty"`
+	Every         time.Duration `json:"every,omitempty"`
+	Cron          string        `json:"cron,omitempty"`
+	PayloadDigest string        `json:"payload_sha256,omitempty"`
 }
 
 // scheduleRequestHash returns the identity an operation id may describe only
-// once. The payload is hashed as submitted bytes: a retry must resubmit the
-// identical request, not one that merely looks equal.
+// once. The payload is hashed as submitted bytes, so a retry must resubmit the
+// identical bytes and not one that merely looks equal.
 func scheduleRequestHash(spec ScheduleSpec) (string, error) {
 	identity := scheduleRequestIdentity{
-		Kind:    spec.Kind,
-		In:      spec.In,
-		Every:   spec.Every,
-		Cron:    spec.Cron,
-		Payload: spec.Payload,
+		Kind:  spec.Kind,
+		In:    spec.In,
+		Every: spec.Every,
+		Cron:  spec.Cron,
 	}
 	if !spec.At.IsZero() {
 		at := spec.At.UTC()
 		identity.At = &at
+	}
+	if len(spec.Payload) > 0 {
+		payload := sha256.Sum256(spec.Payload)
+		identity.PayloadDigest = hex.EncodeToString(payload[:])
 	}
 	encoded, err := json.Marshal(identity)
 	if err != nil {
@@ -176,67 +225,45 @@ func scheduleRequestHash(spec ScheduleSpec) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// scheduleCronMinGap returns a proven lower bound on the wall-clock gap between
-// any two consecutive firings, so the floor holds for every future interval
-// instead of only the first two occurrences. Firing times repeat inside one
-// wall-clock day and the fields repeat on every firing day, so the tightest
-// pair is either two firings of the same day or the last firing of a day
-// followed by the first firing of the next firing day; a schedule with one
-// firing a day therefore keeps at least 24h. proven is false for a schedule
-// type that states no bound, and the caller refuses those instead of guessing.
-func scheduleCronMinGap(sched cron.Schedule) (gap time.Duration, proven bool) {
-	switch parsed := sched.(type) {
-	case *cron.SpecSchedule:
-		hours := cronFieldValues(parsed.Hour, 0, 23)
-		minutes := cronFieldValues(parsed.Minute, 0, 59)
-		seconds := cronFieldValues(parsed.Second, 0, 59)
-		if len(hours) == 0 || len(minutes) == 0 || len(seconds) == 0 {
-			return 0, false
-		}
-		var (
-			first, last, previous time.Duration
-			fires                 int
-			sameDay               time.Duration
-		)
-		for _, hour := range hours {
-			for _, minute := range minutes {
-				for _, second := range seconds {
-					at := time.Duration(hour)*time.Hour +
-						time.Duration(minute)*time.Minute +
-						time.Duration(second)*time.Second
-					if fires == 0 {
-						first = at
-					} else if between := at - previous; sameDay == 0 || between < sameDay {
-						sameDay = between
-					}
-					previous, last = at, at
-					fires++
-				}
-			}
-		}
-		nextDay := 24*time.Hour - (last - first)
-		if sameDay == 0 || nextDay < sameDay {
-			return nextDay, true
-		}
-		return sameDay, true
-	case cron.ConstantDelaySchedule:
-		return parsed.Delay, true
-	default:
-		return 0, false
-	}
-}
+const (
+	// cronVerificationHorizon is how far ahead registration walks a cron
+	// schedule's own occurrences before it leaves the rest to the dispatch
+	// guard. It spans more than one offset cycle in either hemisphere.
+	cronVerificationHorizon = 2 * 365 * 24 * time.Hour
+	// cronVerificationSteps bounds that walk so a dense expression cannot turn
+	// registration into a long scan.
+	cronVerificationSteps = 10000
+)
 
-// cronFieldValues lists the values one parsed cron field allows. The parser
-// marks a star field with a bit outside the field's own range, so the scan
-// stays inside that range.
-func cronFieldValues(mask uint64, min, max int) []int {
-	values := make([]int, 0, max-min+1)
-	for value := min; value <= max; value++ {
-		if mask&(1<<uint(value)) != 0 {
-			values = append(values, value)
-		}
+// scheduleCronActualMinGap reports the tightest interval between consecutive
+// occurrences the schedule really produces from now, measured with the same
+// Next and the same reference time the dispatcher reads. The walk stops at the
+// first gap below floor: that pair is the violation the caller refuses, and no
+// later pair can undo it. Otherwise it runs to cronVerificationHorizon and
+// reports complete; complete is false when the step budget ran out first, and
+// the caller then leaves the floor to the dispatch guard, which re-checks the
+// interval on every real step instead of refusing the schedule for its density.
+func scheduleCronActualMinGap(sched cron.Schedule, now time.Time, floor time.Duration) (gap time.Duration, from time.Time, complete bool) {
+	previous := sched.Next(now)
+	if previous.IsZero() {
+		return 0, time.Time{}, true
 	}
-	return values
+	limit := now.Add(cronVerificationHorizon)
+	for range cronVerificationSteps {
+		next := sched.Next(previous)
+		if next.IsZero() || next.After(limit) {
+			return gap, from, true
+		}
+		between := next.Sub(previous)
+		if between < floor {
+			return between, previous, true
+		}
+		if gap == 0 || between < gap {
+			gap, from = between, previous
+		}
+		previous = next
+	}
+	return gap, from, false
 }
 
 // Schedule registers one durable schedule for the App bound to ctx and returns
@@ -246,17 +273,33 @@ func cronFieldValues(mask uint64, min, max int) []int {
 // App scope because every schedule is owned by an App, which is also the unit
 // the per-owner caps count. A tool-call scope (a caller session on ctx) may
 // register only one-shot at/in entries: interval and cron outlive the call that
-// created them, so only background App scope may register those.
+// created them, so only background App scope may register those. Core's own
+// internal owners are not open to an App scope at all: only withCoreScope
+// declares them, so an App cannot register, replace or cancel their schedules.
+//
+// A recurring schedule must keep the minimum interval between every two of its
+// fires, not only between the first two. Interval uses Every. A cron
+// expression is evaluated on the wall clock of its own zone, the process's
+// local zone when the expression names none, exactly as the dispatcher
+// evaluates it: its field set alone states no interval, because date fields can
+// make a pair of wall-clock times unreachable and a zone shift can repeat or
+// shorten the distance between two firings. Registration therefore walks the
+// occurrences the schedule really produces, with the dispatcher's own clock,
+// and refuses one whose measured gap is below the floor, reporting that gap;
+// the dispatcher re-checks the distance from the previous fire on every advance
+// and skips an occurrence that would come too soon, so a later zone-data change
+// cannot bring two fires closer than the floor either.
 //
 // operationID is the optional business operation identity, the same concept
 // transports carry as an idempotency key. Repeating a registration with the
 // same owner and operation id returns the original receipt instead of a second
 // schedule, so a retried or restarted registration stays one row. The replay
 // must be the identical request, meaning the same kind, the same submitted time
-// fields, and the same payload bytes; the same operation id with any difference
-// reports ErrScheduleConflict and leaves the original registration, including a
-// cancelled one, untouched. The identity is matched before the time validation,
-// so a retry that arrives after its absolute deadline recovers the original
+// fields, and the same payload bytes, compared as submitted: the same JSON with
+// other spacing is a different request. The same operation id with any
+// difference reports ErrScheduleConflict and leaves the original registration,
+// including a cancelled one, untouched. The identity is matched before the time
+// validation, so a retry that arrives after its absolute deadline recovers the
 // receipt instead of failing as an expired registration.
 // A cancelled schedule keeps its identity as a tombstone, so its replay
 // recovers the receipt and never arms a new timer. Either way the identity
@@ -276,9 +319,9 @@ func (s *Service) scheduleLocked(ctx context.Context, spec ScheduleSpec, operati
 	if err := ctx.Err(); err != nil {
 		return ScheduleReceipt{}, fmt.Errorf("schedule registration on a cancelled App context: %w", err)
 	}
-	appID, ok := AppScopeFrom(ctx)
-	if !ok {
-		return ScheduleReceipt{}, fmt.Errorf("%w: schedule registration requires App scope", ErrUnauthorized)
+	appID, err := scheduleOwnerFrom(ctx, "registration")
+	if err != nil {
+		return ScheduleReceipt{}, err
 	}
 	toolCallScope := model.AccessContextFrom(ctx).SessionID != ""
 	if toolCallScope && (spec.Kind == ScheduleKindInterval || spec.Kind == ScheduleKindCron) {
@@ -323,18 +366,24 @@ func (s *Service) scheduleLocked(ctx context.Context, spec ScheduleSpec, operati
 		if err != nil {
 			return ScheduleReceipt{}, fmt.Errorf("%w: invalid cron expression %q: %s", ErrInvalid, expr, err)
 		}
-		first := sched.Next(now.In(time.Local))
+		// Registration and dispatch must read one clock: an expression without
+		// CRON_TZ evaluates in the time it is given, so the walk below uses the
+		// process's local wall clock rather than the UTC form of the same
+		// instant.
+		reference := now.In(time.Local)
+		first := sched.Next(reference)
 		if first.IsZero() {
 			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q never fires", ErrInvalid, expr)
 		}
-		gap, proven := scheduleCronMinGap(sched)
-		if !proven {
-			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q states no minimum interval", ErrInvalid, expr)
-		}
-		if gap < s.scheduleMinInterval {
+		// The floor is decided by the occurrences the schedule really fires in
+		// that clock, not by its field set: date fields can leave a pair of
+		// wall-clock times unreachable, and a zone shift can repeat or shorten
+		// one. A walk that exhausts its step budget instead leaves the interval
+		// to the dispatch guard.
+		if actualGap, from, complete := scheduleCronActualMinGap(sched, reference, s.scheduleMinInterval); complete && actualGap > 0 && actualGap < s.scheduleMinInterval {
 			return ScheduleReceipt{}, fmt.Errorf(
-				"%w: cron %q fires at its tightest every %v, below the minimum %v",
-				ErrInvalid, expr, gap, s.scheduleMinInterval)
+				"%w: cron %q fires %v apart from %s, below the minimum %v",
+				ErrInvalid, expr, actualGap, from.Format(time.RFC3339), s.scheduleMinInterval)
 		}
 		spec.Cron = expr
 		record.Cron = expr
@@ -423,6 +472,8 @@ func (s *Service) scheduleLocked(ctx context.Context, spec ScheduleSpec, operati
 // already fired stay untouched: those were claimed in their own transaction. An
 // unknown id and an already-cancelled schedule report ErrNotFound, and another
 // owner's schedule reports ErrInvalid instead of silently ignoring the request.
+// A reserved internal owner is cancelled only through withCoreScope: an App
+// scope that names one reports ErrForbidden before any row is read.
 func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -433,11 +484,13 @@ func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) err
 }
 
 // cancelScheduleLocked is the cancellation itself, shared by the public entry
-// point and the service's own lifecycle writes, which already hold the service lock.
+// point and the service's own lifecycle writes, which already hold the service
+// lock. The owner check stays here, inside the body every caller goes through,
+// so a Core lifecycle write can never cancel another owner's schedule either.
 func (s *Service) cancelScheduleLocked(ctx context.Context, scheduleID ScheduleID) error {
-	appID, ok := AppScopeFrom(ctx)
-	if !ok {
-		return fmt.Errorf("%w: schedule cancellation requires App scope", ErrUnauthorized)
+	appID, err := scheduleOwnerFrom(ctx, "cancellation")
+	if err != nil {
+		return err
 	}
 	var owner string
 	var canceledAt sql.NullTime
@@ -465,15 +518,17 @@ func (s *Service) cancelScheduleLocked(ctx context.Context, scheduleID ScheduleI
 // and a later binding replaces the earlier one. Occurrences that come due with
 // no handler bound stay pending instead of being claimed, so an App that has
 // not re-attached after a restart still receives its missed fire once it does.
+// A reserved internal owner binds only through withCoreScope, so an App scope
+// cannot replace Core's own callback with one that reads the same fires.
 func (s *Service) SetScheduleHandler(ctx context.Context, handler ScheduleHandler) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	appID, ok := AppScopeFrom(ctx)
-	if !ok {
-		return fmt.Errorf("%w: schedule callbacks require App scope", ErrUnauthorized)
+	appID, err := scheduleOwnerFrom(ctx, "callbacks")
+	if err != nil {
+		return err
 	}
 	if handler == nil {
 		delete(s.scheduleHandlers, appID)
@@ -521,9 +576,14 @@ type dueScheduleRow struct {
 //
 // The claim and the schedule's advance happen in single statements while mu is
 // held, and the row set is fully read before any statement runs, because the
-// connection is shared. mu is never held across handler execution. A schedule
-// whose owner has no bound handler is skipped without claiming, so its
-// occurrence waits instead of being consumed by a callback that cannot run.
+// connection is shared. mu serialises one process only, so the claim update
+// also matches the enabled state and next fire it read: a second process that
+// read the same due row before this one claimed it finds its own match gone,
+// affects no rows and skips the delivery. At-most-once therefore holds across
+// processes sharing the database, not only across goroutines. mu is never held
+// across handler execution. A schedule whose owner has no bound handler is
+// skipped without claiming, so its occurrence waits instead of being consumed
+// by a callback that cannot run.
 func (s *Service) fireDueSchedules() {
 	s.mu.Lock()
 	if s.closed {
@@ -587,7 +647,7 @@ func (s *Service) fireDueSchedules() {
 				enabled = 0
 				break
 			}
-			nextFire = sched.Next(now.In(time.Local)).UTC()
+			nextFire = advanceCronFire(sched, row.nextFire, now, s.scheduleMinInterval)
 			if nextFire.IsZero() {
 				enabled = 0
 				break
@@ -614,11 +674,16 @@ func (s *Service) fireDueSchedules() {
 			Payload:    row.payload,
 		}
 		history := appendFireHistory(row.history, fireHistoryEntry{DueAt: row.nextFire, FiredAt: now, Late: fire.Late})
-		if _, err := s.db.Exec(`
+		result, err := s.db.Exec(`
 			UPDATE app_schedules
 			SET next_fire_at = ?, enabled = ?, fire_count = fire_count + 1, fire_history_json = ?, updated_at = ?
-			WHERE id = ?
-		`, nextFire, enabled, history, now, row.id); err != nil {
+			WHERE id = ? AND enabled = 1 AND next_fire_at = ?
+		`, nextFire, enabled, history, now, row.id, row.nextFire)
+		if err != nil {
+			continue
+		}
+		claimed, err := result.RowsAffected()
+		if err != nil || claimed != 1 {
 			continue
 		}
 		claims = append(claims, claim{fire: fire, handler: handler})
@@ -632,6 +697,26 @@ func (s *Service) fireDueSchedules() {
 			c.handler(s.ctx, c.fire)
 		}(c)
 	}
+}
+
+// advanceCronFire returns the earliest occurrence after now that also keeps the
+// minimum interval from the fire being claimed now. Occurrences that passed
+// while nothing was running collapse instead of replaying, and a zone that
+// falls back and repeats a wall-clock time never produces two fires closer than
+// the floor: the repeated occurrence is skipped instead of fired again.
+func advanceCronFire(sched cron.Schedule, previous time.Time, now time.Time, minInterval time.Duration) time.Time {
+	next := sched.Next(now.In(time.Local))
+	if next.IsZero() {
+		return next
+	}
+	floor := previous.Add(minInterval)
+	for next.Before(floor) {
+		next = sched.Next(next)
+		if next.IsZero() {
+			return next
+		}
+	}
+	return next.UTC()
 }
 
 // advanceIntervalFire returns the first occurrence strictly after now.

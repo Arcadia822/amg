@@ -76,7 +76,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"filters":           filters(),
 			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，默认 false"},
 			"once":              map[string]any{"type": "boolean", "description": "单次订阅：首个匹配事件落地即终止，默认 false；终止的订阅不会因再次修改而复活，续订须新订阅"},
-			"deadline":          map[string]any{"type": "string", "format": "date-time", "description": "RFC3339 截止时间，必须在未来；到期即终止，事件只在到达早于截止时匹配"},
+			"deadline":          map[string]any{"type": "string", "format": "date-time", "description": "RFC3339 截止时间，必须在未来；到期即终止，事件只在到达早于截止时匹配；无截止请省略字段（空串与 null 一律拒绝）"},
 			"new-session-setup": newSessionSetup,
 			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
 			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
@@ -646,8 +646,14 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	if raw, ok := fields["once"]; ok && string(raw) == "null" {
 		return errors.New("once must be a boolean, got null")
 	}
-	if raw, ok := fields["deadline"]; ok && string(raw) == "null" {
-		return errors.New("deadline must be an RFC3339 timestamp, got null")
+	if raw, ok := fields["deadline"]; ok {
+		if string(raw) == "null" {
+			return errors.New("deadline must be an RFC3339 timestamp, got null")
+		}
+		var literal string
+		if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+			return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+		}
 	}
 	_, hasSetup := fields["new-session-setup"]
 	if hasSetup && p.NewSessionSetup == nil {

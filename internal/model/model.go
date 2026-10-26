@@ -294,18 +294,31 @@ type SubscriptionRequest struct {
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
 // tool surface: an explicit null once or deadline is a stated invalid value, not
-// an omitted one - a decoded default cannot tell the two apart - and unknown
-// fields stay refused exactly as the decoding entries always refused them.
+// an omitted one - a decoded default cannot tell the two apart - an empty
+// deadline never silently becomes an omitted one, and unknown fields stay refused
+// exactly as the decoding entries always refused them. The JSON decoder matches
+// field names case-insensitively, so every spelling of a stated key is checked
+// here; otherwise a case variant could slip a null past the boundary.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	if raw, ok := fields["once"]; ok && string(raw) == "null" {
-		return errors.New("once must be a boolean, got null")
-	}
-	if raw, ok := fields["deadline"]; ok && string(raw) == "null" {
-		return errors.New("deadline must be an RFC3339 timestamp, got null")
+	for key, raw := range fields {
+		switch {
+		case strings.EqualFold(key, "once"):
+			if string(raw) == "null" {
+				return errors.New("once must be a boolean, got null")
+			}
+		case strings.EqualFold(key, "deadline"):
+			if string(raw) == "null" {
+				return errors.New("deadline must be an RFC3339 timestamp, got null")
+			}
+			var literal string
+			if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+				return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+			}
+		}
 	}
 	type plain SubscriptionRequest
 	dec := json.NewDecoder(bytes.NewReader(data))

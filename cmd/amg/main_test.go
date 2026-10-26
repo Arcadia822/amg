@@ -242,6 +242,16 @@ func TestConfigurationRefusesNullSubscriptionLifecycle(t *testing.T) {
 			"deadline must be an RFC3339 timestamp",
 		},
 		{
+			"case-variant null once",
+			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","Once":null}]}`,
+			"once must be a boolean",
+		},
+		{
+			"empty deadline",
+			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","deadline":""}]}`,
+			"omit the field",
+		},
+		{
 			"server-owned status",
 			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","status":"active"}]}`,
 			"unknown field",

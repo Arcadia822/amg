@@ -322,7 +322,7 @@ func (s *Service) syncSubscriptionDeadlineLocked(ctx context.Context, sub model.
 		return
 	}
 	receipt, err := s.scheduleLocked(
-		WithAppScope(ctx, subscriptionDeadlineScheduleOwner),
+		withCoreScope(ctx, subscriptionDeadlineScheduleOwner),
 		ScheduleSpec{Kind: ScheduleKindAt, At: deadline, Payload: payload}, "")
 	if err != nil {
 		// Quota or lead-time refusal: the persisted deadline is still enforced by
@@ -340,7 +340,7 @@ func (s *Service) releaseSubscriptionDeadlineLocked(ctx context.Context, subscri
 	if scheduleID == "" {
 		return
 	}
-	err := s.cancelScheduleLocked(WithAppScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
+	err := s.cancelScheduleLocked(withCoreScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		// Keep the column: the tombstoned row can never fire again, and a later
 		// reconciliation retries the bookkeeping.

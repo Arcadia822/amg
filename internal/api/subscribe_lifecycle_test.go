@@ -33,6 +33,8 @@ func TestCallSubscribeLifecycleBoundary(t *testing.T) {
 	for _, tc := range []struct{ name, args, want string }{
 		{"null once", `{"app":"github","once":null}`, "once must be a boolean"},
 		{"null deadline", `{"app":"github","deadline":null}`, "deadline must be an RFC3339 timestamp"},
+		{"empty deadline", `{"app":"github","deadline":""}`, "omit the field"},
+		{"blank deadline", `{"app":"github","deadline":"   "}`, "omit the field"},
 		{"non-boolean once", `{"app":"github","once":"yes"}`, "invalid amg_subscribe arguments"},
 		{"non-string deadline", `{"app":"github","deadline":123}`, "invalid amg_subscribe arguments"},
 		{"server-owned status", `{"app":"github","status":"consumed"}`, "unknown argument"},
@@ -108,6 +110,9 @@ func TestSubscriptionRequestStrictLifecycleDecode(t *testing.T) {
 	for _, tc := range []struct{ name, raw, want string }{
 		{"null once", `{"mode":"in-session","app":"github","once":null}`, "once must be a boolean"},
 		{"null deadline", `{"mode":"in-session","app":"github","deadline":null}`, "deadline must be an RFC3339 timestamp"},
+		{"case-variant null once", `{"mode":"in-session","app":"github","Once":null}`, "once must be a boolean"},
+		{"case-variant null deadline", `{"mode":"in-session","app":"github","Deadline":null}`, "deadline must be an RFC3339 timestamp"},
+		{"empty deadline", `{"mode":"in-session","app":"github","deadline":""}`, "omit the field"},
 		{"non-boolean once", `{"mode":"in-session","app":"github","once":"yes"}`, "cannot unmarshal string"},
 		{"non-string deadline", `{"mode":"in-session","app":"github","deadline":42}`, "cannot unmarshal number"},
 		{"server-owned status", `{"mode":"in-session","app":"github","status":"active"}`, "unknown field"},

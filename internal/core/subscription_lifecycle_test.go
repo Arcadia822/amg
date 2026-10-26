@@ -506,3 +506,70 @@ func TestSubscriptionDeadlineBoundary(t *testing.T) {
 		t.Fatalf("the stored record must keep the canonical deadline, got %+v", stored)
 	}
 }
+
+func deadlineSchedules(t *testing.T, svc *Service, enabledOnly bool) []string {
+	t.Helper()
+	query := `SELECT id FROM app_schedules WHERE owner_id = ?`
+	if enabledOnly {
+		query += ` AND enabled = 1`
+	}
+	rows, err := svc.db.Query(query, subscriptionDeadlineScheduleOwner)
+	if err != nil {
+		t.Fatalf("failed to read the deadline schedules: %v", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("failed to scan a deadline schedule: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("deadline schedule rows error: %v", err)
+	}
+	return ids
+}
+
+// TestEndSessionDisarmsDeadlineSubscriptions pins the session-owned lifecycle: a
+// session whose in-session subscription armed a deadline one-shot ends cleanly, its
+// subscription rows disappear with it, and the armed schedule becomes a cancelled
+// tombstone instead of being left to fire against a removed record. A session with
+// no deadline subscription keeps ending exactly as before.
+func TestEndSessionDisarmsDeadlineSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, lifecycleOptions(t))
+	session := registerLifecycleSession(t, svc, "sess_end_armed")
+	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	sub := subscribeInSession(t, svc, session.ID, model.Subscription{App: "github", EnableNotify: true, Deadline: deadline})
+	if sub.Status != model.SubscriptionStatusActive {
+		t.Fatalf("the armed subscription must start active, got %+v", sub)
+	}
+	if armed := deadlineSchedules(t, svc, true); len(armed) != 1 {
+		t.Fatalf("a stated deadline must arm exactly one schedule, got %v", armed)
+	}
+
+	if err := svc.EndSession(ctx, session.ID); err != nil {
+		t.Fatalf("ending a session with an armed deadline must succeed: %v", err)
+	}
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+		t.Fatalf("the ended session must own no subscriptions, got %+v (err %v)", subs, err)
+	}
+	if subs, err := svc.Subscriptions(ctx, session.ID); err != nil || len(subs) != 0 {
+		t.Fatalf("the ended session's subscription rows must be gone, got %+v (err %v)", subs, err)
+	}
+	if armed := deadlineSchedules(t, svc, true); len(armed) != 0 {
+		t.Fatalf("ending the session must cancel the armed deadline, got %v", armed)
+	}
+	if all := deadlineSchedules(t, svc, false); len(all) != 1 {
+		t.Fatalf("the cancelled schedule must stay as a tombstone, got %v", all)
+	}
+
+	// A session without any deadline subscription still ends normally.
+	plain := registerLifecycleSession(t, svc, "sess_end_plain")
+	subscribeInSession(t, svc, plain.ID, model.Subscription{App: "github"})
+	if err := svc.EndSession(ctx, plain.ID); err != nil {
+		t.Fatalf("a session without a deadline subscription must still end: %v", err)
+	}
+}

@@ -276,7 +276,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// The deadline callback is bound before the scheduler loop starts: a due fire
 	// of any subscription deadline is handed to this service's own lifecycle
 	// handler, under the Core-owned schedule owner, never an App's handler slot.
-	if err := svc.SetScheduleHandler(WithAppScope(svcCtx, subscriptionDeadlineScheduleOwner), svc.handleSubscriptionDeadline); err != nil {
+	if err := svc.SetScheduleHandler(withCoreScope(svcCtx, subscriptionDeadlineScheduleOwner), svc.handleSubscriptionDeadline); err != nil {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to bind the subscription deadline handler: %w", err)
 	}
