@@ -394,3 +394,23 @@ func TestAppContextToolCallBoundsCallerAuthority(t *testing.T) {
 		t.Fatalf("expected an ended session to be refused, got %v", err)
 	}
 }
+
+// TestAppContextToolCallContextCancellation retires a scope when its call context
+// is canceled, before Release is ever called.
+func TestAppContextToolCallContextCancellation(t *testing.T) {
+	base := context.Background()
+	_, svc, _, session := newProbeEnv(t)
+	callCtx, cancel := context.WithCancel(model.WithAccessContext(base, model.AccessContext{SessionID: session.ID}))
+	scope, err := svc.ToolCall(callCtx, plugin.InboxAppID)
+	if err != nil {
+		t.Fatalf("failed to bind the scope: %v", err)
+	}
+	cancel()
+	if _, err := scope.Subscribe(base, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, core.ErrToolCallEnded) {
+		t.Fatalf("expected a canceled call context to retire the scope, got %v", err)
+	}
+	if _, err := scope.Publish(base, probeEvent("inb_missing", "x")); !errors.Is(err, core.ErrToolCallEnded) {
+		t.Fatalf("expected a canceled call context to refuse publishing, got %v", err)
+	}
+	scope.Release()
+}
