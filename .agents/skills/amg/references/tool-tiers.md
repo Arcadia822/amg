@@ -24,7 +24,7 @@ Progressive disclosure is therefore behavioral and discoverable, not a destructi
 | Tool | Arguments | State effect | Use when |
 |---|---|---|---|
 | `amg_apps` | none | none | Start a turn that may depend on external events. Returns per-app unread counts. |
-| `amg_app` | `app_id` (required), `cursor`, `limit` 1-100, `scope` `received`/`retained` | none | Read summaries. `retained` is the authenticated history path after missed notifications. |
+| `amg_app` | `app_id` (required), `cursor`, `limit` 1-100, `scope` `received`/`retained` | none | Read summaries. `retained` reads history only for Apps declaring `retained_history` (for example `inbox`); for other Apps use the default `received` and fall back on 403. |
 | `amg_open` | `event_id` (required), `fields`, `offset`, `limit` 1-20000 | marks that event seen | Read the body you will act on. `fields` projects dot paths; `offset`/`limit` page by Unicode characters. |
 | `amg_subscribe` | `app` (required), `mode`, `filters`, `enable-notify`, `new-session-setup`, `channel`, `behaviors` | adds a subscription | Register interest. An omitted `mode`/`enable-notify` takes the App's declared `default_mode`/`default_notify` shown by `amg_catalog`; an App's declared `modes` narrow the accepted `mode`, and `new-session-setup` needs a non-empty `instruction`; `channel`/`behaviors` are in-session only. |
 | `amg_wait` | `timeout_ms` 1-300000, default 30000 | none | Block once for the next notify-enabled notification that arrives while waiting. Returns `null` on timeout; it does not drain a backlog. |
@@ -39,7 +39,7 @@ Progressive disclosure is therefore behavioral and discoverable, not a destructi
 | `amg_subscriptions` | none | none | List subscriptions this session or its stable identity may manage. |
 | `amg_unsubscribe` | `subscription_id` (required) | stops future deliveries | Cancel a subscription you own. Does not end a running session. |
 | `amg_runtimes` | none | none | Discover declared runtime targets and their online state before a `new-session` setup. |
-| `amg_catalog` | `app_id` optional | none | Discover app event types, strict filter fields and parameterized templates. |
+| `amg_catalog` | `app_id` optional | none | Discover app event types, strict filter fields, `delivery` defaults (`modes`/`default_mode`/`default_notify`), the `retained_history` capability and parameterized templates. |
 | `amg_validate` | `app_id` (required), `conditions` or `template_id`+`parameters` | none | Check `eq`/`in` conditions or expand a template before subscribing. |
 | `amg_inbox_create` | `name` | creates an Inbox resource | Create a named Inbox and receive its receiver token. Provided by the built-in Inbox app; absent if that app is not installed. |
 

@@ -37,8 +37,10 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 
 - `amg_wait` blocks up to `timeout_ms` (1 to 300000, default 30000) and returns the next notify-enabled notification that arrives while it waits, or `null` on timeout. It does not return a backlog: check `amg_notifications` for anything already delivered before you decide to wait.
 - Do not loop `amg_apps` or `amg_app` to poll. Do not chain `amg_wait` calls to fake polling. When the AMG extension is running it already long-polls and starts a turn, so do not call `amg_wait` yourself; every waiter on a session receives the same notification, and two waiters duplicate it.
-- An omitted `enable-notify` takes the App's declared `default_notify`; `amg_catalog` shows it beside `default_mode`. A subscription is silent only when notifications are off for it: `enable-notify: false`, or an App whose `default_notify` is false. A silent subscription only raises unread counts. It never wakes the session and never starts a model turn. Check badges when you next run.
-- Missed notifications are not replayed after a disconnect. Query retained history yourself with `amg_app(scope: "retained")` and paginate.
+- An omitted `enable-notify` takes the App's declared `default_notify`; `amg_catalog` shows it inside `delivery` beside `default_mode`. Notifications only control turn wakes and notification cards. A silent subscription (`enable-notify: false`, or an App whose `default_notify` is false) behaves differently by mode:
+  - In `in-session` mode, it only raises unread counts. It never wakes the session and never starts a model turn. Check badges when you next run.
+  - In `new-session` mode, it still creates a trigger and asks the Runtime to launch a fresh session on matching events; it only suppresses notifications. If you want no new session to launch, do not create a `new-session` subscription.
+- Missed notifications are not replayed after a disconnect. Check the App's `retained_history` capability in `amg_catalog`: query retained history with `amg_app(scope: "retained")` when the App retains history, or use default `scope: "received"` to read events already delivered to this session. If `scope: "retained"` returns 403, fall back to `received`.
 
 ## Subscribe
 
@@ -57,10 +59,10 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 | Wrong | Right |
 |---|---|
 | Spinning on `amg_apps` or `amg_app` to wait | One bounded `amg_wait`, or rely on the extension's long poll |
-| Expecting a silent subscription to wake you | Silent means `enable-notify: false` (or an App default of false): badges only; check when you run |
+| Expecting a silent subscription to wake you | Silent in-session means badges only; check when you run. Silent new-session still launches a fresh session |
 | Relying on an omitted `mode` or `enable-notify` to pick your lifecycle | Read the App's `delivery` in `amg_catalog`; pass `mode` and `enable-notify` explicitly |
 | Treating `amg_open`, a cleared badge, or a delivered notification as task completion | State the business result yourself |
-| Assuming missed notifications arrive after reconnect | `amg_app(scope: "retained")` |
+| Assuming missed notifications arrive after reconnect | `amg_app(scope: "retained")` for Apps with `retained_history`, or `received` for others (fallback on 403) |
 | Calling tools named by a future milestone (for example Task or completion tools) | Use only tools in the served catalog; report missing ones as unavailable |
 | Passing deprecated `amg_send` fields | Only the five documented arguments |
 

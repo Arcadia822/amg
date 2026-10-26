@@ -18,7 +18,7 @@ The reply is a list of apps with `unread_count`. A count is not content.
 amg tool amg_app --session <session> --json '{"app_id":"agent_message","limit":20}'
 ```
 
-`events[]` carries `id`, `summary.title`, `summary.body` and `occurred_at`. The body is the template summary, truncated by the gateway.
+`events[]` carries `id`, `app_id`, `type`, `summary.title`, `summary.body`, `received_at` and `state`. The body is the template summary, truncated by the gateway.
 
 3. Open only the event you will act on.
 
@@ -44,7 +44,7 @@ Opening the event is not the result. The result is what you actually did.
 amg tool amg_catalog --session <session> --json '{"app_id":"github"}'
 ```
 
-The response includes the App's `delivery`: `modes`, `default_mode` and `default_notify`. Read it before choosing a mode or relying on an omitted field.
+The response includes the App's `delivery`: `modes`, `default_mode` and `default_notify`, plus `retained_history` when the App keeps a queryable history (the `inbox` App does; `github` does not). Read it before choosing a mode, relying on an omitted field, or picking a history scope.
 
 2. Check the condition before subscribing.
 
@@ -58,7 +58,7 @@ amg tool amg_validate --session <session> --json '{"app_id":"github","conditions
 amg tool amg_subscribe --session <session> --json '{"app":"github","mode":"in-session","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":true}'
 ```
 
-`mode` and `enable-notify` are explicit here. Omitted values are not fixed: `mode` takes the App's declared `default_mode` (an App whose default is `new-session` also requires `new-session-setup`), and `enable-notify` takes `default_notify`, so an omitted notify on a default-notify App still wakes the session. Pass `mode: "in-session"` when the watch must end with this session, and use it only when the App declares that mode. For a silent watch, pass `enable-notify: false`; it then only raises badges. Check `amg_catalog` for the App's declaration.
+`mode` and `enable-notify` are explicit here. Omitted values are not fixed: `mode` takes the App's declared `default_mode` (an App whose default is `new-session` also requires `new-session-setup`), and `enable-notify` takes `default_notify`, so an omitted notify on a default-notify App still wakes the session. Pass `mode: "in-session"` when the watch must end with this session, and use it only when the App declares that mode. For a silent watch in this session, pass `enable-notify: false`; it then only raises badges and never starts a turn. A silent `new-session` subscription behaves differently: `enable-notify: false` only suppresses the notification, while the matched event still creates a trigger and launches the fresh session. Skip `new-session` entirely when no new session should start.
 
 For a silent badge-only watch in this session, name both values explicitly:
 
@@ -129,10 +129,20 @@ The snapshot (`runtime`, `harness`, `workspace`, `instruction`) is frozen at cre
 
 ## Reconnect after missed notifications
 
-Notifications are best effort. A disconnect does not replay them.
+Notifications are best effort. A disconnect does not replay them. Which recovery path is available depends on the App: `amg_catalog` shows `retained_history` for an App that keeps a queryable history. The `github` App does not, and `scope: "retained"` against it fails with `HTTP 403: app "github" does not retain history: forbidden`; treat that 403 as the signal to fall back to `scope: "received"`.
+
+For an App that retains history (for example `inbox`):
 
 ```sh
 amg tool amg_app --session <session> --json '{"app_id":"<app>","scope":"retained","limit":100}'
 ```
 
-Page with `cursor`. Retained history is the authenticated path for everything delivered while the session was not listening. Opening an event from retained history marks it seen, same as `received`.
+Page with `cursor`. Retained history covers everything delivered while the session was not listening.
+
+For an App without retained history, read the events already delivered to this session with the default scope:
+
+```sh
+amg tool amg_app --session <session> --json '{"app_id":"<app>","scope":"received","limit":100}'
+```
+
+Opening an event marks it seen, same in both scopes.
