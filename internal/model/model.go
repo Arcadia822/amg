@@ -277,6 +277,7 @@ type Subscription struct {
 	Channel            string           `json:"channel,omitempty"`
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       bool             `json:"enable-notify"`
+	ExplicitNotify     *bool            `json:"-"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
 	Enabled            bool             `json:"enabled"`
 	Behaviors          []string         `json:"behaviors,omitempty"`
@@ -303,7 +304,9 @@ type SubscriptionRequest struct {
 }
 
 // Subscription builds the record for this request, applying the documented
-// defaults.
+// defaults. Enable-notify is carried through ExplicitNotify so an omitted field
+// stays distinguishable from an explicit false and Core can apply the App's
+// declared default only to omitted values.
 func (r SubscriptionRequest) Subscription() Subscription {
 	enabled := true
 	if r.Enabled != nil {
@@ -322,6 +325,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,
@@ -427,6 +431,66 @@ type RuleTemplate struct {
 	Conditions []Condition `json:"conditions"`
 }
 
+// AppDelivery declares an App's supported subscription delivery lifecycles, its
+// default mode and notification preference, and any per-event-type restrictions.
+type AppDelivery struct {
+	Modes         []string            `json:"modes"`
+	DefaultMode   string              `json:"default_mode"`
+	DefaultNotify bool                `json:"default_notify"`
+	ByEventType   map[string][]string `json:"by_event_type,omitempty"`
+}
+
+// SupportedModes returns the modes supported for a specific event type,
+// or the overall Modes if the event type has no specific restriction.
+func (d AppDelivery) SupportedModes(eventType string) []string {
+	if len(d.ByEventType) > 0 && eventType != "" {
+		if modes, ok := d.ByEventType[eventType]; ok && len(modes) > 0 {
+			return modes
+		}
+	}
+	return d.Modes
+}
+
+// SupportsMode reports whether the given mode is supported for eventType.
+// If eventType is empty, it checks against overall Modes.
+func (d AppDelivery) SupportsMode(mode string, eventType string) bool {
+	modes := d.SupportedModes(eventType)
+	for _, m := range modes {
+		if m == mode {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractSelectedEventTypes returns all event types pinned by type conditions
+// (eq or in). Returns nil if no type filter is present.
+func ExtractSelectedEventTypes(filters []Condition) []string {
+	var types []string
+	for _, cond := range filters {
+		if cond.Path != "type" {
+			continue
+		}
+		switch cond.Op {
+		case "eq":
+			var s string
+			if json.Unmarshal(cond.Value, &s) == nil && s != "" {
+				types = append(types, s)
+			}
+		case "in":
+			var arr []string
+			if json.Unmarshal(cond.Value, &arr) == nil {
+				for _, s := range arr {
+					if s != "" {
+						types = append(types, s)
+					}
+				}
+			}
+		}
+	}
+	return types
+}
+
 type App struct {
 	ID              string          `json:"id"`
 	Name            string          `json:"name"`
@@ -435,6 +499,7 @@ type App struct {
 	Enabled         bool            `json:"enabled"`
 	Protected       bool            `json:"protected,omitempty"`
 	RetainedHistory bool            `json:"retained_history,omitempty"`
+	Delivery        AppDelivery     `json:"delivery"`
 	Schema          json.RawMessage `json:"schema"`
 	EventTypes      []string        `json:"event_types"`
 	Fields          []Field         `json:"fields"`

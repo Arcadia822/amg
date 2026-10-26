@@ -1565,11 +1565,6 @@ func (s *Service) CreateSubscription(ctx context.Context, sub model.Subscription
 }
 
 func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
-	mode, err := normalizeSubscriptionMode(sub.Mode)
-	if err != nil {
-		return sub, err
-	}
-	sub.Mode = mode
 	sub.App = strings.TrimSpace(sub.App)
 	if sub.App == "" {
 		return sub, fmt.Errorf("%w: app is required", ErrInvalid)
@@ -1579,6 +1574,37 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	}
 	sub.Behaviors = compactStrings(sub.Behaviors)
 	sub.Channel = strings.TrimSpace(sub.Channel)
+
+	app, ok := s.catalogAppLocked(sub.App)
+	if !ok {
+		app = model.App{ID: sub.App}
+	}
+
+	mode := strings.TrimSpace(sub.Mode)
+	if mode == "" && app.Delivery.DefaultMode != "" {
+		mode = app.Delivery.DefaultMode
+	}
+	if mode == "" {
+		mode = model.SubscriptionModeInSession
+	}
+	normalized, err := normalizeSubscriptionMode(mode)
+	if err != nil {
+		return sub, err
+	}
+	sub.Mode = normalized
+
+	// A request that omits enable-notify carries no explicit marker and the
+	// pre-default false, so the App's declared default fills it in; an explicit
+	// false or true (ExplicitNotify set) and a caller that set the field directly
+	// both keep the value they chose.
+	if sub.ExplicitNotify == nil && !sub.EnableNotify && len(app.Delivery.Modes) > 0 {
+		sub.EnableNotify = app.Delivery.DefaultNotify
+	}
+
+	if err := validateSubscriptionDelivery(sub, app); err != nil {
+		return sub, err
+	}
+
 	if s.catalog != nil {
 		if err := s.catalog.Validate(sub.App, sub.Filters); err != nil {
 			return sub, err
@@ -1614,7 +1640,6 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		}
 		session = &loaded
 	}
-
 	switch sub.Mode {
 	case model.SubscriptionModeInSession:
 		if sub.NewSessionSetup != nil {
@@ -1703,6 +1728,34 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	}
 
 	return s.putSubscriptionLocked(ctx, sub, nil)
+}
+
+// validateSubscriptionDelivery enforces the App's declared delivery contract:
+// the requested mode must be one the App declares, and every event type the
+// subscription's filters (or the App's whole type catalog when unfiltered) can
+// reach must declare that mode. An App whose catalog entry declares no delivery
+// contract has no restriction to enforce here; the declaration itself is
+// required when the App is compiled.
+func validateSubscriptionDelivery(sub model.Subscription, app model.App) error {
+	if len(app.Delivery.Modes) == 0 {
+		return nil
+	}
+	if !app.Delivery.SupportsMode(sub.Mode, "") {
+		return fmt.Errorf("%w: app %q does not support mode %q; supported modes: %s", ErrInvalid, app.ID, sub.Mode, strings.Join(app.Delivery.Modes, ", "))
+	}
+	if len(app.Delivery.ByEventType) == 0 {
+		return nil
+	}
+	eventTypes := model.ExtractSelectedEventTypes(sub.Filters)
+	if len(eventTypes) == 0 {
+		eventTypes = app.EventTypes
+	}
+	for _, eventType := range eventTypes {
+		if !app.Delivery.SupportsMode(sub.Mode, eventType) {
+			return fmt.Errorf("%w: mode %q is not supported for event type %q of app %q; supported modes for this event type: %s", ErrInvalid, sub.Mode, eventType, app.ID, strings.Join(app.Delivery.SupportedModes(eventType), ", "))
+		}
+	}
+	return nil
 }
 
 // subscriptionRequestHarness and subscriptionRequestWorkspace report the launch

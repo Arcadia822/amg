@@ -10,6 +10,11 @@
       "id": "sentry",
       "name": "Sentry",
       "icon": "sentry.png",
+      "delivery": {
+        "modes": ["in-session", "new-session"],
+        "default_mode": "in-session",
+        "default_notify": false
+      },
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "SentryEvent",

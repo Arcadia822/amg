@@ -106,8 +106,9 @@ func writeFixturePlugin(t *testing.T, pluginID, appID, runtimeID, gateFile, pidF
 		"args":             []any{"run", "."},
 		"env":              env,
 		"apps": []any{map[string]any{
-			"id":   appID,
-			"name": appID,
+			"id":       appID,
+			"name":     appID,
+			"delivery": testDeliveryMap(),
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",
@@ -398,8 +399,9 @@ func TestRestoreKeepsUnreadableInstalledPath(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   "ghost_app",
-			"name": "Ghost App",
+			"id":       "ghost_app",
+			"name":     "Ghost App",
+			"delivery": testDeliveryMap(),
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",

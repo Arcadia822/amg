@@ -131,7 +131,7 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 验收需覆盖：
 
 - **App 资源与发现隔离**：Inbox 是内置应用（`inbox`）的公开资源（`AppResource`），Core 不引入专用 Inbox 绑定表。创建通过专属工具 `amg_inbox_create`，直接返回资源元数据及密码学随机 Bearer token；`amg_catalog` 资源发现结果包含 ID、名称、状态与投递目标，绝不包含 token。
-- **标准请求鉴权与独立管理凭据**：接收会话必须在每次 `amg_subscribe`（`in-session`，通过 `data.inbox_id eq` 过滤）请求中携带 Bearer token 授权；服务端动态验证，不将凭据缓存为持久 Session 身份权限。人在管理界面查看 token 需使用独立管理凭据（`management.key`，0600 权限），管理鉴权绝不成为 Agent 创建或接收的前置条件。
+- **标准请求鉴权与可信网络边界**：接收会话必须在每次 `amg_subscribe`（`in-session`，通过 `data.inbox_id eq` 过滤）请求中携带 Bearer token 授权；服务端动态验证，不将凭据缓存为持久 Session 身份权限。人在管理界面查看 token 通过受信任网络边界下的管理面（`GET /api/v1/apps/{app}/resources/{id}/credential`，无全局管理密钥门禁，2026-10-25 FAC-18 撤除 `management.key`）执行，该查看行为绝不成为 Agent 创建或接收的前置条件。
 - **主动补取与已读独立**：新 Session 重新订阅后不扫描回放历史红点或通知，而是通过 `amg_app(scope: "retained")` 主动补取保留期内升序排列的历史事件；超出保留期返回明确的历史缺口（`ErrHistoryGap`）。清红点统一置 `seen=true`（标已读），不再维护独立 `badge_cleared`；清通知与已读独立；清红点或读取绝不代替业务完成。
 
 ## 已批准实施：通用 Runtime 创建与管理（2026-10-16 当轮验收通过，通用协议）

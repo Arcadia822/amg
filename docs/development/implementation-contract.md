@@ -1,5 +1,7 @@
 # AMG M1～M4 实施契约
 
+> 2026-10-25 状态说明：本文保留 M1 至 M4 已实现契约与历史批准记录。M5 至 M10 的目标调整见 [后续规划](../research/2026-10-25-app-roadmap.md)，新实施设计见 [App ctx 与 Plugin SDK 契约](app-context-contract.md) 和 [Task 契约](task-contract.md)。已确认不鉴权的迁移（FAC-18）已实现：撤除 `management.key` 全局管理门禁及 `amg management key` CLI、Mac 壳凭据注入，`serve` 默认 loopback 并新增 `GET /api/v1/hello` 探测（name/version/protocol/mode/可信网络提示），Inbox App 的接收 token 规则保留不变。下文历史管理凭据记录不作为新阶段继续建设鉴权的依据。
+
 状态：M0 已完成，M1～M4 已授权并实现；2026-10-14 用户授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式），2026-10-16 完成集成并通过当轮端到端验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40）。Go 单模块 `github.com/arcadia/amg`，嵌入官方 NATS JetStream，SQLite 保存关系状态；统一协议迁移后的构建与行为测试结果已确认通过，当轮证据见 [smoke 证据](smoke.md) 与 `.amg/logs/verify-amg/inbox-runtime-1792062490154/`。Mac 采用 AppKit/WebKit 薄壳，实际生命周期证据见 [Mac 宿主](mac-host.md)。用户已批准三页、统一 Pad 与接入引导；不新增人工订阅配置表单，配置文件/CLI 的订阅与实际结果解析并只读展示。通用 Runtime 架构的当前边界是两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 不依赖任一具体 Runtime；新增 Tern 提供方正按本文已批准的通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐。
 
 ## 数据与模块所有权

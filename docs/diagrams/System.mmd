@@ -49,5 +49,5 @@ flowchart TB
     management -.->|只读详情不标已读| state
     management -->|维护 Agent 默认设定| agent_settings
     owner -->|CLI / 配置文件维护订阅| subscriptions
-    management -->|插件启停；持管理凭据查看 token 或关闭资源| apps
+    management -->|插件启停；在可信网络边界内查看 token 或关闭资源| apps
     management -.->|展示心跳、创建状态与真实入口| triggers
