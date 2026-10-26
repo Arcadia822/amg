@@ -30,6 +30,15 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁、temp→file sync→rename→父目录 sync、损坏与未知版本 failClosed）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
 - **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）尚未接线，SDK 不得宣称已支持。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
+### 2026-10-26 Task App 跨 Agent 派活与回执（FAC-33）
+
+- 新增内置 Task App（`internal/taskapp`）与两个工具 `amg_task_create` / `amg_task_update`。任务、待发 effect 与操作记录放在唯一聚合 document `tasks` 中，一次 CAS `Commit` 原子提交；重启只从该 document 枚举活跃任务、准备步骤、pending/unknown effect 与操作记录，不建第二索引。
+- 状态机：`preparing`（内部进度 `receipt_subbed → deadline_registered → dispatched`，不产生对外事件）→ `assigned` → `accepted` → `progress` 事件 → 显式 `completed` / `failed`；`cancelled` / `expired` / `orphaned` 与四种终态按先提交者胜出，后到操作返回 `task_conflict` 与当前终态，同一真实操作身份的重试先归还原结果。`data.assignee` 是接收方在订阅过滤里固定的类型化地址（`session:<id>` / `agent:<id>`）。
+- 准入与绑定：`MatchReceiverRules` 只查本 App 与具名目标的启用规则，0 条返回 `target_not_subscribed`、多条返回 `ambiguous_receiver`；接受时以 Core 的真实交付事实绑定（new-session 取该次派活触发器登记的会话，in-session 取目标会话的接收事实），模型参数不提供 caller、owner、operation 或执行会话。
+- 发布恢复：effect 与状态同一次提交，先提交再发布；发布响应丢失时以同 `dedup_key` 的 admission 事实核对为 `confirmed`，超出可核对期保留 `unknown` 可见缺口，不盲再发。
+- M7 ctx 窄接口已由 Core 实现并经 ctx 消费：`MatchReceiverRules`、`Deliveries`、`SessionFacts`、共享 `SchedulerContext`（FAC-31 真实调度器，deadline 以 `task.dl.<task_id>` 稳定步骤身份登记）与 `Cleanup`（App+步骤+owner+资源限定的不透明凭据）。Task 只依赖 `internal/model`，不 import Core，也不定义第二套 RPC。
+- **验收状态**：`internal/taskapp` 覆盖状态机、幂等与冲突、准备中断续做与重启恢复、截止到期（含准备期到期不发布 assigned）、明确结束才 orphan、发布恢复与 unknown 缺口、CAS 冲突、硬上限拒绝与允许的压缩；`internal/core/appcontext_m7_test.go` 覆盖 M7 查询与清理边界；`internal/api/task_journey_test.go` 在真实 Core（真实准入、索引、订阅匹配、触发、调度与文档存储）与真实工具边界上驱动 Claude 会话发起 → Codex 规则触发 → 执行会话 accepted/progress/completed → 发起方及其同 owner 新会话经 Task retained 读回同一条原事件链。**未覆盖**：FAC-55 的真实 Codex 进程拉起与权威会话登记完成后仍需补真实 Runtime 端到端（含 `make smoke` 实际进程证据）；本轮不以 stub Runtime 的旅程代替该验收。
+
 
 ## 实现与验收状态（2026-10-16）
 
