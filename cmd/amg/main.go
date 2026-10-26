@@ -122,7 +122,7 @@ func run(args []string) error {
 	f.StringVar(&harness, "harness", harness, "Harness name (e.g. claude-code)")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
 	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
-	f.StringVar(&sessionEnv, "session-env", "", "Environment variable the host exports with the authoritative session ID")
+	f.StringVar(&sessionEnv, "session-env", "", "Environment variable the host exports with the authoritative session ID (overrides --session and AMG_SESSION_ID)")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -139,12 +139,16 @@ func run(args []string) error {
 	}
 	// The installed MCP configuration can name the variable its host exports
 	// instead of a literal session id: the id is only known once the host starts
-	// this bridge, and a guessed or fabricated id is never used.
-	if session == "" && sessionEnv != "" {
-		session = resolveSessionEnv(sessionEnv)
-	}
-	if sessionEnv != "" && session == "" {
-		return fmt.Errorf("--session-env %s is set but that variable is empty: the host did not export an authoritative session ID", sessionEnv)
+	// this bridge, and a guessed or fabricated id is never used. When
+	// --session-env is passed it is authoritative: an inherited AMG_SESSION_ID
+	// or an explicit --session never overrides the host's own variable, and an
+	// empty variable fails instead of falling back to either.
+	if sessionEnv != "" {
+		resolved := resolveSessionEnv(sessionEnv)
+		if resolved == "" {
+			return fmt.Errorf("--session-env %s is set but that variable is empty: the host did not export an authoritative session ID", sessionEnv)
+		}
+		session = resolved
 	}
 	if *file != "" {
 		b, err := os.ReadFile(*file)

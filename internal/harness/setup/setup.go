@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -193,6 +194,16 @@ func setupClaudeCode(integ harness.Integration, opts Options, report *Report) (*
 	if err != nil {
 		return report, err
 	}
+	if !checkRecordRoot(rec, opts, report) {
+		return report, nil
+	}
+	if !opts.DryRun {
+		release, err := acquireWriterLock(opts.StateDir)
+		if err != nil {
+			return report, err
+		}
+		defer release()
+	}
 	if err := applyJSONMember(integ, opts, report, rec, file, pointer, value, 0o600); err != nil {
 		return report, err
 	}
@@ -258,32 +269,50 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 		}
 	}
 
+	pointerName := strings.Join(pointer, ".")
 	digestValue := digest(desired)
+	// edit is both the first computation and the bounded retry: it re-decides
+	// insert, keep or replace against whatever bytes it is handed, and refuses
+	// to replace content AMG does not own.
+	edit := func(cur []byte) ([]byte, []string, error) {
+		if cur == nil {
+			cur = []byte("{}\n")
+		}
+		curValue, curPresent, err := pathValue(cur, pointer)
+		if err != nil && !errors.Is(err, errMissing) {
+			return nil, nil, err
+		}
+		switch {
+		case !curPresent:
+			return insertPath(cur, pointer, value)
+		case digestOf(curValue) == digestValue:
+			return cur, nil, nil
+		case ownedDigest == "" || digestOf(curValue) != ownedDigest:
+			return nil, nil, errConcurrentChange
+		default:
+			updated, err := replaceMember(cur, pointer[:len(pointer)-1], pointer[len(pointer)-1], value)
+			return updated, nil, err
+		}
+	}
+
 	action := "create"
-	createdContainers := []string{}
 	next := src
+	createdContainers := []string{}
 	switch {
 	case !present:
-		next, createdContainers, err = insertPath(src, pointer, value)
+		next, createdContainers, err = edit(src)
 		if err != nil {
-			return fmt.Errorf("failed to insert %s into %s: %w", strings.Join(pointer, "."), file, err)
+			return fmt.Errorf("failed to insert %s into %s: %w", pointerName, file, err)
 		}
 	case digestOf(current) == digestValue:
 		action = "unchanged"
 	default:
 		if ownedDigest == "" || digestOf(current) != ownedDigest {
-			report.Conflicts = append(report.Conflicts, Conflict{
-				Path:    file,
-				Pointer: strings.Join(pointer, "."),
-				Reason:  "an amg entry already exists with different content and is not owned by AMG; preserved untouched",
-			})
-			report.Status = "conflict"
-			report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: strings.Join(pointer, ".")})
-			return nil
+			return keepContent(report, file, pointerName, "an amg entry already exists with different content and is not owned by AMG; preserved untouched")
 		}
 		next, err = replaceMember(src, pointer[:len(pointer)-1], pointer[len(pointer)-1], value)
 		if err != nil {
-			return fmt.Errorf("failed to update %s in %s: %w", strings.Join(pointer, "."), file, err)
+			return fmt.Errorf("failed to update %s in %s: %w", pointerName, file, err)
 		}
 		action = "update"
 	}
@@ -291,12 +320,32 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 	report.Changes = append(report.Changes, Change{
 		Action:  action,
 		Path:    file,
-		Pointer: strings.Join(pointer, "."),
+		Pointer: pointerName,
 		Bytes:   len(desired),
 		SHA256:  digestValue,
 	})
 	if action == "unchanged" {
-		return persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), false, nil)
+		switch {
+		case ownedDigest == digestValue:
+			return persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), false, nil)
+		default:
+			previous, proven, err := intentMemberRecord(opts.StateDir, integ.ID, opts.ConfigRoot, file, pointer, digestValue)
+			if err != nil {
+				return err
+			}
+			if !proven {
+				report.Notes = append(report.Notes, fmt.Sprintf("%s already holds the amg entry but AMG has no record of writing it; nothing is recorded, so unsetup will leave it alone.", file))
+				return nil
+			}
+			report.Notes = append(report.Notes, fmt.Sprintf("%s was written by an earlier AMG install whose record never landed; ownership was adopted from its write intent.", file))
+			if err := persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), previous.FileCreated, previous.CreatedContainers); err != nil {
+				return err
+			}
+			if opts.DryRun {
+				return nil
+			}
+			return clearIntent(opts.StateDir, integ.ID)
+		}
 	}
 	if opts.DryRun {
 		report.Status = "dry-run"
@@ -311,11 +360,48 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 			report.Backups = append(report.Backups, backup)
 		}
 	}
-	if err := writeFileAtomic(file, next, fileMode(file, mode)); err != nil {
+	pending := FileRecord{
+		Path:              file,
+		Kind:              KindJSON,
+		FileCreated:       !existed,
+		CreatedContainers: createdContainers,
+		Entries:           []Entry{{Pointer: pointer, Digest: digestValue, Bytes: len(desired)}},
+	}
+	if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
 		return err
 	}
+	expected := orig
+	if !existed {
+		expected = nil
+	}
+	outcome, err := commitAtomic(file, expected, next, createdContainers, fileMode(file, mode), edit)
+	if errors.Is(err, errConcurrentChange) {
+		return keepContent(report, file, pointerName, "the file changed while AMG was preparing its write; the newer content is preserved untouched")
+	}
+	if err != nil {
+		return err
+	}
+	if outcome.FileCreated != pending.FileCreated {
+		pending.FileCreated = outcome.FileCreated
+		pending.CreatedContainers = outcome.Created
+		if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
+			return err
+		}
+	}
 	report.Status = "installed"
-	return persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), !existed, createdContainers)
+	if err := persistRecord(opts, integ, report, rec, file, pointer, digestValue, len(desired), outcome.FileCreated, outcome.Created); err != nil {
+		return err
+	}
+	return clearIntent(opts.StateDir, integ.ID)
+}
+
+// keepContent records that a target holds content AMG must not replace, and
+// leaves every byte of it in place.
+func keepContent(report *Report, file, pointerName, reason string) error {
+	report.Conflicts = append(report.Conflicts, Conflict{Path: file, Pointer: pointerName, Reason: reason})
+	report.Status = "conflict"
+	report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: pointerName})
+	return nil
 }
 
 // persistRecord records ownership of the member just written.
@@ -371,17 +457,46 @@ func mergeContainers(existing, added []string) []string {
 }
 
 // removeRecordedFiles deletes every recorded entry whose bytes AMG still owns.
+// It acts only for the config root the record was written for, and it can also
+// finish an install whose ownership record never landed by trusting the write
+// intent that preceded that install's target commit.
 func removeRecordedFiles(integ harness.Integration, opts Options, report *Report) error {
+	if !opts.DryRun {
+		release, err := acquireWriterLock(opts.StateDir)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	rec, err := loadRecord(opts.StateDir, integ.ID)
+	if err != nil {
+		return err
+	}
+	intent, err := pendingIntent(opts.StateDir, integ.ID, opts.ConfigRoot)
 	if err != nil {
 		return err
 	}
 	report.Record = recordPath(opts.StateDir, integ.ID)
 	if rec == nil {
-		report.Status = "noop"
-		report.Record = ""
-		report.Notes = append(report.Notes, "No ownership record for this harness; nothing to remove.")
+		if intent == nil {
+			report.Status = "noop"
+			report.Record = ""
+			report.Notes = append(report.Notes, "No ownership record for this harness; nothing to remove.")
+			return nil
+		}
+		report.Record = intentPath(opts.StateDir, integ.ID)
+		report.Notes = append(report.Notes, "Finishing an interrupted AMG install: its write intent names exactly the bytes this command removes.")
+		rec = &Record{Harness: integ.ID, ConfigRoot: intent.ConfigRoot, Files: intent.Files}
+	}
+	if !checkRecordRoot(rec, opts, report) {
 		return nil
+	}
+	if intent != nil {
+		for _, fr := range intent.Files {
+			if _, ok := rec.file(fr.Path); !ok {
+				rec.Files = append(rec.Files, fr)
+			}
+		}
 	}
 	for _, fr := range rec.Files {
 		if err := removeOneFile(integ, opts, report, fr); err != nil {
@@ -399,8 +514,26 @@ func removeRecordedFiles(integ harness.Integration, opts Options, report *Report
 	if err := deleteRecord(opts.StateDir, integ.ID); err != nil {
 		return err
 	}
+	if err := clearIntent(opts.StateDir, integ.ID); err != nil {
+		return err
+	}
 	report.Record = ""
 	return nil
+}
+
+// checkRecordRoot refuses to act on a record written for another config root:
+// one state directory may serve several roots, and only the root a record was
+// created for may be uninstalled from it.
+func checkRecordRoot(rec *Record, opts Options, report *Report) bool {
+	if rec == nil || sameRoot(rec.ConfigRoot, opts.ConfigRoot) {
+		return true
+	}
+	report.Conflicts = append(report.Conflicts, Conflict{
+		Path:   recordPath(opts.StateDir, rec.Harness),
+		Reason: fmt.Sprintf("ownership record belongs to config root %s, not %s; nothing was touched", rec.ConfigRoot, opts.ConfigRoot),
+	})
+	report.Status = "conflict"
+	return false
 }
 
 func removeOneFile(integ harness.Integration, opts Options, report *Report, fr FileRecord) error {
@@ -421,41 +554,82 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 		report.Status = "conflict"
 		return nil
 	}
-	next := src
+	planned := []string{}
 	for _, e := range fr.Entries {
-		current, present, err := pathValue(next, e.Pointer)
+		name := strings.Join(e.Pointer, ".")
+		current, present, err := pathValue(src, e.Pointer)
 		if err != nil && !errors.Is(err, errMissing) {
 			return fmt.Errorf("failed to inspect %s: %w", file, err)
 		}
 		if !present {
-			report.Changes = append(report.Changes, Change{Action: "unchanged", Path: file, Pointer: strings.Join(e.Pointer, ".")})
+			report.Changes = append(report.Changes, Change{Action: "unchanged", Path: file, Pointer: name})
 			continue
 		}
 		if digestOf(current) != e.Digest {
 			report.Conflicts = append(report.Conflicts, Conflict{
 				Path:    file,
-				Pointer: strings.Join(e.Pointer, "."),
+				Pointer: name,
 				Reason:  "entry was modified after AMG wrote it; preserved untouched",
 			})
-			report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: strings.Join(e.Pointer, ".")})
+			report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: name})
 			continue
 		}
-		updated, derr := deleteMember(next, e.Pointer[:len(e.Pointer)-1], e.Pointer[len(e.Pointer)-1])
-		if derr != nil && !errors.Is(derr, errMissing) {
-			return fmt.Errorf("failed to remove %s from %s: %w", strings.Join(e.Pointer, "."), file, derr)
-		}
-		next = updated
-		report.Changes = append(report.Changes, Change{Action: "remove", Path: file, Pointer: strings.Join(e.Pointer, "."), Bytes: e.Bytes, SHA256: e.Digest})
+		planned = append(planned, name)
 	}
 	if len(report.Conflicts) > 0 {
 		report.Status = "conflict"
 		return nil
 	}
-	next = pruneContainers(next, fr.CreatedContainers, file, report)
+	// edit recomputes the whole removal against the bytes it is handed, so a
+	// concurrent writer makes the commit fail instead of being overwritten.
+	edit := func(cur []byte) ([]byte, []string, error) {
+		if cur == nil {
+			return nil, nil, nil
+		}
+		if !json.Valid(cur) {
+			return nil, nil, errConcurrentChange
+		}
+		next := cur
+		for _, e := range fr.Entries {
+			current, present, err := pathValue(next, e.Pointer)
+			if err != nil && !errors.Is(err, errMissing) {
+				return nil, nil, err
+			}
+			if !present {
+				continue
+			}
+			if digestOf(current) != e.Digest {
+				return nil, nil, errConcurrentChange
+			}
+			updated, derr := deleteMember(next, e.Pointer[:len(e.Pointer)-1], e.Pointer[len(e.Pointer)-1])
+			if derr != nil && !errors.Is(derr, errMissing) {
+				return nil, nil, derr
+			}
+			next = updated
+		}
+		next, pruned := pruneContainers(next, fr.CreatedContainers)
+		return next, pruned, nil
+	}
+	next, pruned, err := edit(src)
+	if err != nil {
+		return err
+	}
 	if bytes.Equal(next, src) {
 		return nil
 	}
+	recordRemovals := func(containers []string) {
+		for _, e := range fr.Entries {
+			name := strings.Join(e.Pointer, ".")
+			if slices.Contains(planned, name) {
+				report.Changes = append(report.Changes, Change{Action: "remove", Path: file, Pointer: name, Bytes: e.Bytes, SHA256: e.Digest})
+			}
+		}
+		for _, container := range containers {
+			report.Changes = append(report.Changes, Change{Action: "remove", Path: file, Pointer: container})
+		}
+	}
 	if opts.DryRun {
+		recordRemovals(pruned)
 		report.Status = "dry-run"
 		return nil
 	}
@@ -467,26 +641,37 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 		report.Backups = append(report.Backups, backup)
 	}
 	if fr.FileCreated && emptyDocument(next) {
-		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeChecked(file, src); err != nil {
+			if errors.Is(err, errConcurrentChange) {
+				return keepContent(report, file, "file", "the file changed while AMG was preparing its removal; the newer content is preserved untouched")
+			}
 			return err
 		}
+		recordRemovals(pruned)
 		report.Changes = append(report.Changes, Change{Action: "remove", Path: file, Pointer: "file"})
 		report.Status = "removed"
 		return nil
 	}
-	if err := writeFileAtomic(file, next, fileMode(file, 0o600)); err != nil {
+	outcome, err := commitAtomic(file, src, next, pruned, fileMode(file, 0o600), edit)
+	if err != nil {
+		if errors.Is(err, errConcurrentChange) {
+			return keepContent(report, file, "file", "the file changed while AMG was preparing its removal; the newer content is preserved untouched")
+		}
 		return err
 	}
+	recordRemovals(outcome.Created)
 	report.Status = "removed"
 	return nil
 }
 
-// pruneContainers removes objects AMG created, deepest first, once they are empty.
-func pruneContainers(doc []byte, containers []string, file string, report *Report) []byte {
+// pruneContainers removes objects AMG created, deepest first, once they are
+// empty, and reports which containers it removed.
+func pruneContainers(doc []byte, containers []string) ([]byte, []string) {
 	ordered := append([]string(nil), containers...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return strings.Count(ordered[i], ".") > strings.Count(ordered[j], ".")
 	})
+	removed := []string{}
 	next := doc
 	for _, container := range ordered {
 		path := strings.Split(container, ".")
@@ -502,9 +687,9 @@ func pruneContainers(doc []byte, containers []string, file string, report *Repor
 			continue
 		}
 		next = updated
-		report.Changes = append(report.Changes, Change{Action: "remove", Path: file, Pointer: container})
+		removed = append(removed, container)
 	}
-	return next
+	return next, removed
 }
 
 func removeOwnedFile(opts Options, report *Report, fr FileRecord, src []byte) error {
@@ -522,7 +707,10 @@ func removeOwnedFile(opts Options, report *Report, fr FileRecord, src []byte) er
 		report.Status = "dry-run"
 		return nil
 	}
-	if err := os.Remove(fr.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := removeChecked(fr.Path, src); err != nil {
+		if errors.Is(err, errConcurrentChange) {
+			return keepContent(report, fr.Path, "file", "the file changed while AMG was preparing its removal; the newer content is preserved untouched")
+		}
 		return err
 	}
 	report.Status = "removed"
@@ -541,7 +729,7 @@ func digestOf(raw []byte) string {
 }
 
 func emptyDocument(doc []byte) bool {
-	members, _, err := rootMembers(doc)
+	members, _, _, err := rootMembers(doc)
 	return err == nil && len(members) == 0
 }
 
@@ -558,7 +746,11 @@ func equalPointer(a, b []string) bool {
 }
 
 func (r *Record) file(path string) (FileRecord, bool) {
-	for _, fr := range r.Files {
+	return findFileRecord(r.Files, path)
+}
+
+func findFileRecord(files []FileRecord, path string) (FileRecord, bool) {
+	for _, fr := range files {
 		if fr.Path == path {
 			return fr, true
 		}

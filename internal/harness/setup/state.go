@@ -16,11 +16,15 @@ import (
 const (
 	// RecordSchema versions the on-disk ownership record.
 	RecordSchema = "amg.setup.record.v1"
+	// IntentSchema versions the pending-write intent.
+	IntentSchema = "amg.setup.intent.v1"
 	// ReportSchema versions the machine-readable command report.
 	ReportSchema = "amg.setup.v1"
 
-	recordDir = "records"
-	backupDir = "backups"
+	recordDir      = "records"
+	backupDir      = "backups"
+	intentDir      = "intents"
+	writerLockFile = "writer.lock"
 
 	// KindJSON is a member of a JSON document shared with the harness and its user.
 	KindJSON = "json-member"
@@ -28,8 +32,10 @@ const (
 	KindFile = "file"
 )
 
-// Entry is one owned change. Digest is the sha256 of exactly the bytes AMG
-// wrote, so any later edit by anyone else is detectable.
+// Entry is one owned change. Digest is the sha256 of what AMG wrote for that
+// member: the canonical JSON encoding of the value, not the bytes surrounding
+// it. Host or user reformatting therefore never looks like drift, while any
+// semantic edit does. Whole-file entries hash the file's own bytes.
 type Entry struct {
 	Pointer []string `json:"pointer,omitempty"`
 	Digest  string   `json:"digest"`
@@ -138,15 +144,31 @@ func backupFile(stateDir, harness, path string) (string, error) {
 }
 
 // writeFileAtomic writes data to a temporary file beside path and renames it
-// into place, so a reader never observes a partially written file.
+// into place, so a reader never observes a partially written file. It is for
+// AMG's own state files; harness configuration goes through commitAtomic, which
+// verifies the target bytes at commit time.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := writeTemp(path, data, mode)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// writeTemp writes data to a fresh temporary file beside path, synced and
+// closed, and returns its name for the caller to rename or remove.
+func writeTemp(path string, data []byte, mode os.FileMode) (string, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	f, err := os.CreateTemp(dir, ".amg-setup-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmp := f.Name()
 	cleanup := func() {
@@ -155,25 +177,21 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	if err := f.Chmod(mode); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if _, err := f.Write(data); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if err := f.Sync(); err != nil {
 		cleanup()
-		return err
+		return "", err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return tmp, nil
 }
 
 // fileMode returns the mode to write path with: the existing file's mode when

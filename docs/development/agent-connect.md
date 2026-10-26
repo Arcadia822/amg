@@ -233,12 +233,12 @@ amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
 | `--dry-run` | 关 | 只报告计划，不写任何文件，也不产生 ownership record。 |
 | `--json` | 关 | 在 stdout 输出稳定 JSON（`schema: amg.setup.v1`）。 |
 | `--config-root` | `$HOME`；`claude-code` 优先取 `CLAUDE_CONFIG_DIR` | 宿主配置根。真实机器用默认值；隔离验证显式指定，绝不改真实 HOME 配置。 |
-| `--state-dir` | `$AMG_SETUP_STATE_DIR` 或 `~/.amg/setup` | AMG 自己的状态目录：`records/`（ownership）与 `backups/`。只存安装事实，不存网关或 App 业务数据。 |
+| `--state-dir` | `$AMG_SETUP_STATE_DIR` 或 `~/.amg/setup` | AMG 自己的状态目录：`records/`（ownership）、`intents/`（写入意图）、`backups/` 与 `writer.lock`（AMG 进程互斥锁）。只存安装事实，不存网关或 App 业务数据。 |
 | `--url` | `AMG_URL` 或 `http://127.0.0.1:17890` | 写进安装配置的网关地址。 |
 | `--token-file` | 无 | 只写**文件路径引用**，token 明文永不进入配置。 |
 | `--extension-source` | 二进制旁或工作目录的 `extensions/` | 发行版扩展源目录；缺失时显式失败，不回退到内置或残缺副本。 |
 
-`amg mcp` 新增 `--session-env NAME`：从宿主导出的环境变量读取权威会话 ID（Claude Code 为 `CLAUDE_CODE_SESSION_ID`）。变量为空时显式失败，绝不生成随机 ID。安装出的配置因此不含任何一次性的会话 ID。
+`amg mcp` 新增 `--session-env NAME`：从宿主导出的环境变量读取权威会话 ID（Claude Code 为 `CLAUDE_CODE_SESSION_ID`）。显式传入该参数时它是权威来源，覆盖继承的 `AMG_SESSION_ID` 与显式 `--session`；变量为空时显式失败，绝不回退到其他来源，也绝不生成随机 ID。安装出的配置因此不含任何一次性的会话 ID。
 
 ### 2. 三个宿主的真实写入点
 
@@ -254,12 +254,15 @@ amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
 ### 3. 写入纪律
 
 1. **先备份，后写入**：任何已存在文件在修改前复制到 `<state-dir>/backups/<harness>-<name>-<nanos>.bak`（`0600`）。备份永不自动还原，也永不覆盖其它备份。
-2. **记录具体 owned 事实**：`<state-dir>/records/<harness>.json` 记录每个文件的 `kind`、`file_created`、`created_containers`、以及每条 owned entry 的 `pointer` 与**写入字节的 sha256**。
-3. **原子写与权限**：同目录临时文件 + `fsync` + `rename`；新文件用 `0600`（Claude 配置）或 `0644`（扩展源文件），已存在文件沿用原权限。
-4. **只动自己写的字节**：JSON 编辑按字节区间插入/替换/删除成员，不重新序列化整份文件；路径含空格时同样成立。
-5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动 → 同样保留并 `exit 3`，record 保留以便日后重试。
+2. **记录具体 owned 事实**：`<state-dir>/records/<harness>.json` 记录每个文件的 `kind`、`file_created`、`created_containers`、`config_root`，以及每条 owned entry 的 `pointer` 与对应 sha256。JSON 成员按 **canonical JSON**（紧凑重编码后的语义值）计算，宿主或用户重新排版不算 drift；整文件按文件自身字节计算。
+3. **原子写与提交前自检**：同目录临时文件 + `fsync`；`rename` 之前重读目标，只有仍等于本次编辑所依据的字节时才覆盖（新建文件则要求目标仍不存在）。不匹配时用最新字节重算一次并重试；第二次仍不匹配 → `conflict`，保留对方字节，`exit 3`。`setup`/`unsetup` 全程持有 `<state-dir>/writer.lock` 的 `flock`，AMG 自己的进程彼此串行。
+   诚实限制：`rename(2)` 不提供 compare-and-swap，最终读取到 `rename` 之间的微秒窗口对**非协作的外部编辑器**无法完全消除；state 目录不是事务日志，任何情况下都不承诺回滚，只承诺检测到的冲突不覆盖对方内容。
+4. **只动自己写的字节**：JSON 编辑按字节区间插入/替换/删除成员，不重新序列化整份文件；路径含空格时同样成立；文档以空白开头时保留其真实根对象偏移。
+5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动 → 同样保留并 `exit 3`，record 保留以便日后重试。内容与 AMG 要写的一致但没有 record 也没有 write intent 时，视为外来内容：不登记 ownership，`unsetup` 不删除。
 6. **不越权**：`unsetup` 只在 `file_created` 为真且文件已空时删除该文件，并只回收 AMG 自己创建的容器（如空的 `mcpServers`）；他人后来新增的成员与文件永不删除。
 7. **幂等**：重复 `setup` 报 `unchanged`，不改写文件（mtime 不变）；重复 `unsetup` 在 record 已删除后报 `noop`。
+8. **先证明可记录，再改目标**：写目标前先预检 state 目录可写，并把 write intent 落到 `<state-dir>/intents/<harness>.json`；record 落盘失败因此发生在目标修改之前，不会留下无法证明 ownership 的半安装。若进程在目标提交与 record 保存之间中断，下一次 `setup` 用 intent 认领那批字节，`unsetup` 也按 intent 撤销；intent 只覆盖 AMG 亲自写下的 bytes。
+9. **record 绑定 config root**：`setup`/`unsetup` 只处理 record 里记录的 config root；同一 `--state-dir` 上换 root 会 `conflict`、`exit 3`，不动任何文件。
 
 ### 4. 退出码
 

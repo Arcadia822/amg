@@ -113,61 +113,61 @@ func (s *jsonScanner) skipValue() error {
 	}
 }
 
-// objectSpans parses the JSON object that starts at src[start] and returns its
-// members plus the offset just past the closing brace.
-func objectSpans(src []byte, start int) ([]memberSpan, int, error) {
+// objectSpans parses the JSON object at src[start], skipping leading
+// whitespace, and returns its members, the offset of the opening brace and the
+// offset just past the closing brace.
+func objectSpans(src []byte, start int) ([]memberSpan, int, int, error) {
 	s := &jsonScanner{src: src, i: start}
 	s.skipSpace()
 	if s.i >= len(src) || src[s.i] != '{' {
-		return nil, 0, fmt.Errorf("expected object at byte %d", s.i)
+		return nil, 0, 0, fmt.Errorf("expected object at byte %d", s.i)
 	}
+	objStart := s.i
 	s.i++
 	var members []memberSpan
 	for {
 		s.skipSpace()
 		if s.i >= len(src) {
-			return nil, 0, fmt.Errorf("unterminated object")
+			return nil, 0, 0, fmt.Errorf("unterminated object")
 		}
 		if src[s.i] == '}' {
-			return members, s.i + 1, nil
+			return members, objStart, s.i + 1, nil
 		}
 		if len(members) > 0 {
 			if src[s.i] != ',' {
-				return nil, 0, fmt.Errorf("expected ',' at byte %d", s.i)
+				return nil, 0, 0, fmt.Errorf("expected ',' at byte %d", s.i)
 			}
 			s.i++
 			s.skipSpace()
 		}
 		keyStart := s.i
 		if err := s.skipString(); err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		keyEnd := s.i
 		var key string
 		if err := json.Unmarshal(src[keyStart:keyEnd], &key); err != nil {
-			return nil, 0, fmt.Errorf("invalid object key at byte %d: %w", keyStart, err)
+			return nil, 0, 0, fmt.Errorf("invalid object key at byte %d: %w", keyStart, err)
 		}
 		s.skipSpace()
 		if s.i >= len(src) || src[s.i] != ':' {
-			return nil, 0, fmt.Errorf("expected ':' at byte %d", s.i)
+			return nil, 0, 0, fmt.Errorf("expected ':' at byte %d", s.i)
 		}
 		s.i++
 		s.skipSpace()
 		valStart := s.i
 		if err := s.skipValue(); err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		members = append(members, memberSpan{key: key, keyStart: keyStart, keyEnd: keyEnd, valStart: valStart, valEnd: s.i})
 	}
 }
 
-// rootMembers returns the members of the document's top-level object.
-func rootMembers(src []byte) ([]memberSpan, int, error) {
-	start := 0
-	for start < len(src) && (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') {
-		start++
-	}
-	return objectSpans(src, start)
+// rootMembers returns the members of the document's top-level object together
+// with that object's real byte range, which starts at the opening brace even
+// when the document begins with whitespace.
+func rootMembers(src []byte) ([]memberSpan, int, int, error) {
+	return objectSpans(src, 0)
 }
 
 func findMember(members []memberSpan, key string) (memberSpan, bool) {
@@ -180,24 +180,22 @@ func findMember(members []memberSpan, key string) (memberSpan, bool) {
 }
 
 // objectAt resolves the object at the given member path, returning its members
-// and the byte range of the object itself.
+// and the byte range of the object itself. The root range starts at the real
+// opening brace, so a document that begins with whitespace keeps it.
 func objectAt(src []byte, path []string) (members []memberSpan, objStart, objEnd int, err error) {
-	members, end, err := rootMembers(src)
+	members, objStart, objEnd, err = rootMembers(src)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	objStart, objEnd = 0, end
 	for _, key := range path {
 		m, ok := findMember(members, key)
 		if !ok {
 			return nil, 0, 0, errMissing
 		}
-		objStart = m.valStart
-		members, end, err = objectSpans(src, m.valStart)
+		members, objStart, objEnd, err = objectSpans(src, m.valStart)
 		if err != nil {
 			return nil, 0, 0, fmt.Errorf("member %q is not an object: %w", key, err)
 		}
-		objEnd = end
 	}
 	return members, objStart, objEnd, nil
 }
