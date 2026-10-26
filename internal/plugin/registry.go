@@ -785,12 +785,15 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
-// AppTools returns discoverable tools provided by registered apps.
+// AppTools returns discoverable tools provided by registered apps. Each definition
+// names the App that owns it, so dispatch can check that a call was bound to the
+// same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
 	return []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
+			App:         InboxAppID,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -805,36 +808,60 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 	}
 }
 
-// CallAppTool executes an app tool by name.
-func (r *Registry) CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
+// appToolOwner reports the App that owns one tool, and whether the tool exists.
+func (r *Registry) appToolOwner(name string) (string, bool) {
+	for _, definition := range r.AppTools() {
+		if definition.Name == name {
+			return definition.App, true
+		}
+	}
+	return "", false
+}
+
+// CallAppTool executes an app tool for the scope Core bound to the call. The tool
+// name and the App the catalog resolved as owner are the only authority this
+// dispatch honors: a scope bound to another App is refused, and the tool arguments
+// never name a caller.
+func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	name := strings.TrimSpace(call.Name)
+	owner, ok := r.appToolOwner(name)
+	if !ok {
+		return nil, fmt.Errorf("unknown app tool %q", name)
+	}
+	if call.Scope == nil || call.App != owner || call.Scope.AppID() != owner {
+		return nil, fmt.Errorf("%w: app tool %q belongs to app %q", model.ErrForbidden, name, owner)
+	}
 	switch name {
 	case "amg_inbox_create":
-		if r.inbox == nil {
-			return nil, fmt.Errorf("inbox app is unavailable")
-		}
-		var input struct {
-			Name string `json:"name"`
-		}
-		if len(args) > 0 {
-			if err := json.Unmarshal(args, &input); err != nil {
-				return nil, fmt.Errorf("invalid arguments: %w", err)
-			}
-		}
-		if strings.TrimSpace(input.Name) == "" {
-			return nil, fmt.Errorf("inbox name is required")
-		}
-		access := model.AccessContextFrom(ctx)
-		inst, token, err := r.inbox.CreateInbox(input.Name, access.SessionID)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{
-			"inbox": inst,
-			"token": token,
-		}, nil
+		return r.callInboxCreate(call.Scope.Caller(), args)
 	default:
 		return nil, fmt.Errorf("unknown app tool %q", name)
 	}
+}
+
+func (r *Registry) callInboxCreate(caller model.CallerRef, args json.RawMessage) (any, error) {
+	if r.inbox == nil {
+		return nil, fmt.Errorf("inbox app is unavailable")
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	if strings.TrimSpace(input.Name) == "" {
+		return nil, fmt.Errorf("inbox name is required")
+	}
+	inst, token, err := r.inbox.CreateInbox(input.Name, caller.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"inbox": inst,
+		"token": token,
+	}, nil
 }
 
 // ManageResource executes management operations on app resources.

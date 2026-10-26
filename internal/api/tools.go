@@ -477,7 +477,8 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			var appTool *model.AppToolDefinition
 			for _, at := range appCatalog.AppTools() {
 				if at.Name == name {
-					appTool = &at
+					definition := at
+					appTool = &definition
 					break
 				}
 			}
@@ -485,7 +486,16 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				if err := validateAppToolArguments(appTool.InputSchema, args); err != nil {
 					return nil, err
 				}
-				return appCatalog.CallAppTool(ctx, name, args)
+				// The catalog decided which App owns this tool; Core binds that
+				// App, the registered session and the transport operation into a
+				// scope the tool cannot restate. Release retires it when the call
+				// returns, so nothing the tool kept stays usable afterwards.
+				scope, err := t.Core.ToolCall(ctx, appTool.App)
+				if err != nil {
+					return nil, err
+				}
+				defer scope.Release()
+				return appCatalog.CallAppTool(ctx, model.AppToolCall{Name: name, App: appTool.App, Scope: scope}, args)
 			}
 		}
 		return nil, fmt.Errorf("unknown tool %q", name)

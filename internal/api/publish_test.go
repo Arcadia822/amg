@@ -62,6 +62,18 @@ func protectedEvent() model.Event {
 	}
 }
 
+// callInboxCreate goes through the same Core binding a real tool call gets: a
+// registered session, the catalog-resolved App and a released scope.
+func callInboxCreate(ctx context.Context, t *testing.T, svc *core.Service, registry *plugin.Registry, sessionID, name string) (any, error) {
+	t.Helper()
+	scope, err := svc.ToolCall(model.WithAccessContext(ctx, model.AccessContext{SessionID: sessionID}), plugin.InboxAppID)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.Release()
+	return registry.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_create", App: plugin.InboxAppID, Scope: scope}, json.RawMessage(`{"name":"`+name+`"}`))
+}
+
 // TestPublishAdmissionWithholdsProtectedContent verifies the publish response policy:
 // an event of a protected App is returned only to a request that may read that App,
 // and every other publisher receives the admission facts without the summary, the
@@ -157,8 +169,12 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 		t.Fatalf("failed to create the core service: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
+	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_probe", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
+	if err != nil {
+		t.Fatalf("failed to register the publishing session: %v", err)
+	}
 
-	created, err := registry.CallAppTool(ctx, "amg_inbox_create", json.RawMessage(`{"name":"publish-probe"}`))
+	created, err := callInboxCreate(ctx, t, svc, registry, publisher.ID, "publish-probe")
 	if err != nil {
 		t.Fatalf("failed to create the Inbox: %v", err)
 	}
@@ -279,10 +295,14 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 		t.Fatalf("failed to create the core service: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
+	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_across", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
+	if err != nil {
+		t.Fatalf("failed to register the publishing session: %v", err)
+	}
 
 	createInbox := func(name string) (model.AppResource, string) {
 		t.Helper()
-		created, err := registry.CallAppTool(ctx, "amg_inbox_create", json.RawMessage(`{"name":"`+name+`"}`))
+		created, err := callInboxCreate(ctx, t, svc, registry, publisher.ID, name)
 		if err != nil {
 			t.Fatalf("failed to create the Inbox %q: %v", name, err)
 		}

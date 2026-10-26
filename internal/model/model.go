@@ -101,11 +101,14 @@ type AppToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
+	// App is the App that owns this tool. The catalog fills it at discovery time;
+	// it is never part of the served definition and never supplied by a model.
+	App string `json:"-"`
 }
 
 type AppToolCatalog interface {
 	AppTools() []AppToolDefinition
-	CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+	CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
 }
 
 type AppResourceManager interface {
@@ -739,20 +742,24 @@ func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
 // that created it, a new-session record by a stable Agent identity (never a
 // session row). NewSessionSetup is set for new-session records only.
 type Subscription struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id,omitempty"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel,omitempty"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       bool             `json:"enable-notify"`
-	ExplicitNotify     *bool            `json:"-"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            bool             `json:"enabled"`
-	Behaviors          []string         `json:"behaviors,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id,omitempty"`
+	// CreatedByApp is the App that created this subscription on its caller's
+	// behalf. It is always an App ID, never a plugin ID, and only the App scope
+	// sets it: a request can restate neither it nor the owner.
+	CreatedByApp    string           `json:"created_by_app,omitempty"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel,omitempty"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    bool             `json:"enable-notify"`
+	ExplicitNotify  *bool            `json:"-"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         bool             `json:"enabled"`
+	Behaviors       []string         `json:"behaviors,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -760,19 +767,21 @@ type Subscription struct {
 // different from an explicit false: enabled defaults to true and enable-notify to
 // false. Subscription applies those defaults and yields the stored record.
 type SubscriptionRequest struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       *bool            `json:"enable-notify"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            *bool            `json:"enabled"`
-	Behaviors          []string         `json:"behaviors"`
-	CreatedAt          time.Time        `json:"created_at"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id"`
+	// CreatedByApp is bound by the App scope, never decoded from a request.
+	CreatedByApp    string           `json:"-"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    *bool            `json:"enable-notify"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         *bool            `json:"enabled"`
+	Behaviors       []string         `json:"behaviors"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
@@ -821,6 +830,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Mode:               r.Mode,
 		OwnerID:            r.OwnerID,
 		CreatedBySessionID: r.CreatedBySessionID,
+		CreatedByApp:       r.CreatedByApp,
 		App:                r.App,
 		Channel:            r.Channel,
 		Filters:            r.Filters,
