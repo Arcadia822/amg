@@ -11,7 +11,7 @@
   "plugins": [
     {
       "name": "amg",
-      "source": "./claude",
+      "source": "./plugins/claude",
       "description": "Registers the Claude Code session with an AMG gateway, shows one unread status line at session start, attaches throttled unread hints on normal turns, and exposes the gateway's own MCP tool surface.",
       "version": "0.1.0",
       "author": {

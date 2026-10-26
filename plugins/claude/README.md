@@ -6,10 +6,17 @@ Claude Code 原生插件：把当前会话接入 AMG 网关。它做四件事—
 
 ## 安装
 
-插件通过本仓库的 marketplace 元数据分发，条目名与 manifest 名都是 `amg`：
+插件通过本仓库根目录的 `.claude-plugin/marketplace.json` 分发，条目名与 manifest 名都是 `amg`。按 tag 固定版本安装：
 
 ```sh
-claude plugin marketplace add ./plugins
+claude plugin marketplace add Arcadia822/amg#amg--v0.1.0
+claude plugin install amg@amg
+```
+
+直接用当前检出（本地路径）也行：
+
+```sh
+claude plugin marketplace add ./
 claude plugin install amg@amg
 ```
 
@@ -19,7 +26,16 @@ claude plugin install amg@amg
 claude --plugin-dir ./plugins/claude
 ```
 
-`claude plugin validate --strict ./plugins/claude` 与 `claude plugin validate --strict ./plugins` 均通过。
+更新与卸载：
+
+```sh
+claude plugin update amg
+claude plugin uninstall amg
+```
+
+`claude plugin validate --strict ./plugins/claude` 与 `claude plugin validate --strict ./`（仓库根 marketplace 清单）均通过。
+
+网关需要 FAC-18 及之后的版本（提供 `GET /api/v1/hello`）。插件在接入前先做 hello 握手：网关缺少 hello 或协议版本不兼容时，hook 打印明确原因且不登记会话（不破会话），MCP 启动器报错并非零退出。
 
 ## 运行期配置
 
@@ -38,7 +54,7 @@ claude --plugin-dir ./plugins/claude
 
 | 事件 | 插件行为 |
 | :--- | :--- |
-| `SessionStart`（`startup`/`resume`/`clear`/`compact`/`fork`） | 读取权威 `session_id` 与 `cwd`，登记会话（`harness=claude-code`，`workspace=cwd`），打印一行未读状态。已登记则不重复写入；已结束则明确拒绝，不复活。 |
+| `SessionStart`（`startup`/`resume`/`clear`/`compact`/`fork`） | 先做 hello 握手（见安装节）。通过后读取权威 `session_id` 与 `cwd`，登记会话（`harness=claude-code`，`workspace=cwd`），打印一行未读状态。已登记则不重复写入；已结束则明确拒绝，不复活。 |
 | `UserPromptSubmit` | 按 FAC-16 节流（检查间隔 60s、快照新鲜度 120s、展示节流 600s）附带一行未读提示；只报计数与入口，不展开正文，不标已读。 |
 | `SessionEnd`（全部官方 `reason`，刻意不设 matcher） | 用同一权威 `session_id` 回传 `POST /api/v1/sessions/{id}/end`。重复回传或已结束不视为失败。不筛 `reason`：`/clear`、`/resume` 等结束都会产生结束事实，官方日后新增 `reason` 也不会被丢弃。 |
 | `Stop` | **刻意不挂。** 真实会话中 `Stop` 每个助手轮次触发一次（两轮即两次），`SessionEnd` 才是每个会话一次。把结束事实挂到 `Stop` 会在第一轮就把会话标成 ended。 |
@@ -52,7 +68,7 @@ claude --plugin-dir ./plugins/claude
 
 ## 验证
 
-`plugins/claude/scripts/smoke.py` 对活网关执行真实断言（49 项，全部通过；会话 id 每轮派生，同一网关可重复运行）：
+`plugins/claude/scripts/smoke.py` 对活网关执行真实断言（61 项，全部通过；会话 id 每轮派生，同一网关可重复运行）：
 
 ```sh
 make build
@@ -60,6 +76,8 @@ make build
 AMG_URL=http://127.0.0.1:17991 python3 plugins/claude/scripts/smoke.py
 ```
 
-覆盖：登记/重连/结束事实（含 `reason=clear`/`resume`）、Runtime 让位、真实 Inbox 收件（创建→订阅→投递→未读→`amg_open`→清零，MCP 建的 Inbox 归属活跃会话）、节流、网关不可达与凭据文件不可读时 hook 不阻塞会话且错误归因正确、MCP `initialize`/`tools/list`（与网关 `tool-schemas` 逐项一致）/`tools/call`、stdin 关闭即退出、缺失会话身份或 `AMG_BIN` 无效时拒绝启动、裸 `AMG_BIN` 名走 `PATH` 解析。
+被驱动的 `./bin/amg` 需包含 FAC-18 的 `GET /api/v1/hello`（main 合并 PR #5 后满足）；缺少 hello 的旧网关会被插件判定为未接入，这是预期行为。
+
+覆盖：登记/重连/结束事实（含 `reason=clear`/`resume`）、Runtime 让位、真实 Inbox 收件（创建→订阅→投递→未读→`amg_open`→清零，MCP 建的 Inbox 归属活跃会话）、节流、网关不可达时 hook 不阻塞会话、凭据文件缺失或非 UTF-8 时准确归因到凭据文件（不误报网关）、hello 协议分类（兼容、404 缺失、未知协议：hook 报未接入且不登记，MCP 非零退出）、MCP `initialize`/`tools/call` 真实业务、stdin 关闭即退出、缺失会话身份或 `AMG_BIN` 无效时拒绝启动、裸 `AMG_BIN` 名走 `PATH` 解析。
 
 真实 Claude Code 会话另验：`claude --plugin-dir ... -p --session-id <uuid>` 中 MCP 连上、`amg_apps` 报 1 条未读、`amg_open` 读回正文、网关未读归零。

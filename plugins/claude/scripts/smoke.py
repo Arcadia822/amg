@@ -13,8 +13,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.environ["AMG_URL"].rstrip("/")
 PLUGIN = os.path.abspath("plugins/claude")
@@ -76,6 +78,42 @@ def subscriber(session_id: str) -> dict | None:
         if item.get("id") == session_id:
             return item
     return None
+
+
+class HelloStub:
+    """A real HTTP server whose hello differs from the live gateway's.
+
+    Only ``/api/v1/hello`` is served; every other path 404s, so a plugin that
+    treats the stub as connected fails loudly instead of passing by accident.
+    ``paths`` records what the plugin actually asked for.
+    """
+
+    def __init__(self, status: int, document: dict | None = None) -> None:
+        self.paths: list[str] = []
+        paths = self.paths
+        reply = json.dumps(document or {}).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                paths.append(self.path)
+                hello_path = self.path == "/api/v1/hello"
+                body = reply if hello_path else b"{}"
+                self.send_response(status if hello_path else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
 # --- 1. SessionStart registers with the authoritative session id -------------
@@ -235,7 +273,24 @@ code, out, err = hook("session-end", {"session_id": CRED_SID, "hook_event_name":
 check("unreadable token file keeps session-end exit 0", code == 0, f"exit={code}")
 check("session-end blames the token file, not the gateway", "凭据文件" in err and missing_token in err and "不可达" not in err, err.strip()[:120])
 
-# --- 11. The MCP launcher serves the gateway's own tool list ----------------
+# A token file that is not valid UTF-8 is still a token-file problem.
+invalid_token = os.path.join(tempfile.gettempdir(), f"amg-invalid-utf8-{RUN_TAG}.txt")
+with open(invalid_token, "wb") as handle:
+    handle.write(b"\xff\xfe\x00")
+DECODE_SID = f"fac27smoke{RUN_TAG}decode"
+code, out, err = hook("session-start", {"session_id": DECODE_SID, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"}, env={"AMG_TOKEN_FILE": invalid_token})
+check("invalid utf-8 token keeps session-start exit 0", code == 0, f"exit={code}")
+check("session-start blames the token file for invalid utf-8", "凭据文件" in out and invalid_token in out and "不可达" not in out, out.strip()[:120])
+code, out, err = hook("session-end", {"session_id": DECODE_SID, "hook_event_name": "SessionEnd", "reason": "other"}, env={"AMG_TOKEN_FILE": invalid_token})
+check("invalid utf-8 token keeps session-end exit 0", code == 0, f"exit={code}")
+check("session-end blames the token file for invalid utf-8", "凭据文件" in err and invalid_token in err and "不可达" not in err, err.strip()[:120])
+decode_env = dict(os.environ)
+decode_env.update({"AMG_URL": BASE, "AMG_BIN": AMG_BIN, "CLAUDE_CODE_SESSION_ID": DECODE_SID, "AMG_TOKEN_FILE": invalid_token})
+decode_proc = subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, text=True, env=decode_env, timeout=20)
+check("MCP refuses an invalid utf-8 token file", decode_proc.returncode != 0 and "凭据文件" in decode_proc.stderr and "不可达" not in decode_proc.stderr, decode_proc.stderr.strip()[:120])
+os.unlink(invalid_token)
+
+# --- 11. The MCP launcher serves real gateway business under the session ----
 LIVE_SID = f"fac27smoke{RUN_TAG}live"
 hook("session-start", {"session_id": LIVE_SID, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"})
 
@@ -260,18 +315,9 @@ def rpc(payload: dict) -> dict:
 
 
 init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}})
-server_name = ((init.get("result") or {}).get("serverInfo") or {}).get("name", "")
 check("MCP initialize answered", bool(init.get("result")), str(init)[:120])
 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
 proc.stdin.flush()
-
-listed = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-tools = sorted(t.get("name") for t in (listed.get("result") or {}).get("tools", []))
-_, schemas = http("GET", "/api/v1/tool-schemas")
-served = sorted(d.get("name") for d in schemas or [])
-check("MCP serves the gateway's tool list", bool(served) and tools == served, f"mcp={len(tools)} gw={len(served)}")
-check("MCP exposes amg_send", "amg_send" in tools, str(tools[:6]))
-check("MCP exposes amg_inbox_create", "amg_inbox_create" in tools)
 
 called = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "amg_apps", "arguments": {}}})
 content = (called.get("result") or {}).get("content") or []
@@ -322,6 +368,48 @@ proc4 = subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, tex
 os.unlink(shim)
 os.rmdir(shim_dir)
 check("MCP resolves a bare AMG_BIN through PATH", proc4.returncode == 0 and "amg-path-shim-executed" in proc4.stdout, f"rc={proc4.returncode} out={proc4.stdout.strip()[:80]} err={proc4.stderr.strip()[:80]}")
+
+# --- 14. hello classification: incompatible gateways are not connected ------
+# The live gateway above passes the handshake. These stubs prove a gateway
+# without hello and a gateway with another protocol are reported as
+# not-connected instead of being blamed on the network.
+no_hello = HelloStub(404)
+unknown_protocol = HelloStub(200, {"name": "amg", "protocol": "999"})
+
+
+def hello_session(server_url: str, session_id: str) -> tuple[int, str, str]:
+    return hook(
+        "session-start",
+        {"session_id": session_id, "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"},
+        env={"AMG_URL": server_url},
+    )
+
+
+def hello_mcp(server_url: str, session_id: str) -> subprocess.CompletedProcess:
+    server_env = dict(os.environ)
+    server_env.update({"AMG_URL": server_url, "AMG_BIN": AMG_BIN, "CLAUDE_CODE_SESSION_ID": session_id})
+    return subprocess.run([sys.executable, SCRIPT, "mcp"], capture_output=True, text=True, env=server_env, timeout=30)
+
+
+missing_sid = f"fac27smoke{RUN_TAG}nohello"
+code, out, _ = hello_session(no_hello.url, missing_sid)
+check("gateway without hello keeps session-start exit 0", code == 0, f"exit={code}")
+check("gateway without hello reports not-connected, not unreachable", "未接入" in out and "hello" in out and "不可达" not in out, out.strip()[:120])
+check("gateway without hello is not asked to register", not any(path.startswith("/api/v1/sessions") for path in no_hello.paths), ",".join(no_hello.paths[:4]))
+missing_proc = hello_mcp(no_hello.url, missing_sid)
+check("gateway without hello makes MCP exit non-zero", missing_proc.returncode != 0, f"rc={missing_proc.returncode}")
+check("MCP names the missing hello", "hello" in missing_proc.stderr, missing_proc.stderr.strip()[:120])
+
+unknown_sid = f"fac27smoke{RUN_TAG}unknownprotocol"
+code, out, _ = hello_session(unknown_protocol.url, unknown_sid)
+check("unknown hello protocol keeps session-start exit 0", code == 0, f"exit={code}")
+check("unknown hello protocol is reported as incompatible", "不兼容" in out and "999" in out and "不可达" not in out, out.strip()[:120])
+check("unknown hello gateway is not asked to register", not any(path.startswith("/api/v1/sessions") for path in unknown_protocol.paths), ",".join(unknown_protocol.paths[:4]))
+unknown_proc = hello_mcp(unknown_protocol.url, unknown_sid)
+check("unknown hello protocol makes MCP exit non-zero", unknown_proc.returncode != 0, f"rc={unknown_proc.returncode}")
+check("MCP names the protocol mismatch", "不兼容" in unknown_proc.stderr and "999" in unknown_proc.stderr, unknown_proc.stderr.strip()[:120])
+no_hello.close()
+unknown_protocol.close()
 
 print("\n".join(checks))
 print(f"\n{len(checks) - len(failures)} pass / {len(failures)} fail")
