@@ -133,6 +133,10 @@ func (b *remoteBackend) recordProbe(spec model.RuntimeSpec, probe remoteProbe) m
 	return applyRemoteProbe(spec, probe, cause)
 }
 
+// applyRemoteProbe renders one probe into a routing view. A non-empty cause means
+// the host's command stream has ended: the last probe's online answer is stale, so
+// the runtime is offline immediately with the disconnect reason instead of waiting
+// for the next probe cycle. The last successful heartbeat is kept either way.
 func applyRemoteProbe(spec model.RuntimeSpec, probe remoteProbe, cause string) model.RuntimeSpec {
 	if probe.probedAt.IsZero() {
 		spec.Online = false
@@ -141,19 +145,21 @@ func applyRemoteProbe(spec model.RuntimeSpec, probe remoteProbe, cause string) m
 		}
 		return spec
 	}
-	spec.Online = probe.online
 	if !probe.lastSuccessAt.IsZero() {
 		at := probe.lastSuccessAt
 		spec.LastHeartbeatAt = &at
 	} else {
 		spec.LastHeartbeatAt = nil
 	}
+	if cause != "" {
+		spec.Online = false
+		spec.Error = cause
+		return spec
+	}
+	spec.Online = probe.online
 	spec.Error = ""
 	if !probe.online {
 		spec.Error = probe.detail
-		if spec.Error == "" && cause != "" {
-			spec.Error = cause
-		}
 		if spec.Error == "" {
 			spec.Error = "runtime reported it is unavailable"
 		}
