@@ -371,7 +371,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// so Core binds its own before the scheduler loop starts: a deadline that came
 	// due while the process was down is settled by the first scan instead of
 	// waiting for a handler that never attaches.
-	if err := svc.SetScheduleHandler(WithAppScope(ctx, askScheduleOwner), svc.handleAskDeadline); err != nil {
+	if err := svc.SetScheduleHandler(withCoreScope(ctx, askScheduleOwner), svc.handleAskDeadline); err != nil {
 		_ = svc.Close()
 		return nil, err
 	}

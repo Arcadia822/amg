@@ -346,7 +346,7 @@ func (s *Service) Ask(ctx context.Context, sessionID string, q model.AskQuestion
 		if err != nil {
 			return s.abandonAsk(ctx, row.id, subscription.ID, "", fmt.Errorf("failed to encode the deadline payload: %w", err))
 		}
-		receipt, err := s.Schedule(WithAppScope(ctx, askScheduleOwner), ScheduleSpec{
+		receipt, err := s.Schedule(withCoreScope(ctx, askScheduleOwner), ScheduleSpec{
 			Kind:    ScheduleKindAt,
 			At:      *question.Deadline,
 			Payload: payload,
