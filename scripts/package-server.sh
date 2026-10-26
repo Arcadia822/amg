@@ -93,7 +93,10 @@ for ARCH in "${ARCHES[@]}"; do
     cp "$CONFIG_FILE" "$STAGING_DIR/config/amg.json"
     cp "$SYSTEMD_UNIT" "$STAGING_DIR/systemd/amg.service"
     cp "$REPO_ROOT/compose.yaml" "$STAGING_DIR/compose.yaml"
-    cp "$REPO_ROOT/.dockerignore" "$STAGING_DIR/.dockerignore"
+    # Package-scoped .dockerignore: the repo one excludes bin/, which would break COPY bin/amg below
+    cat > "$STAGING_DIR/.dockerignore" <<'EOF'
+dist/
+EOF
 
     # Packaged Dockerfile uses pre-compiled binary
     cat > "$STAGING_DIR/Dockerfile" <<'EOF'
@@ -103,8 +106,8 @@ RUN apk add --no-cache ca-certificates tzdata
 
 RUN addgroup -S -g 1000 amg && adduser -S -u 1000 -G amg -h /var/lib/amg amg
 
-RUN mkdir -p /var/lib/amg /etc/amg /var/cache/amg /opt/amg/web \
-    && chown -R amg:amg /var/lib/amg /var/cache/amg
+RUN mkdir -p /var/lib/amg /etc/amg /opt/amg/web \
+    && chown -R amg:amg /var/lib/amg
 
 COPY bin/amg /usr/local/bin/amg
 COPY web/ /opt/amg/web/
@@ -121,7 +124,7 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
   CMD wget -q -O - http://127.0.0.1:17890/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/amg"]
-CMD ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "127.0.0.1:17890"]
+CMD ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "0.0.0.0:17890"]
 EOF
 
     # Packaged README documenting directories, loopback, HA boundaries, backup/restore
@@ -138,16 +141,14 @@ The server requires three primary locations:
   Stores SQLite database (\`amg.db\`, \`amg.db-wal\`, \`amg.db-shm\`), embedded NATS JetStream event storage (\`jetstream/\`), operator credential (\`management.key\`, 0600), plugin state (\`plugins.json\`), and App state (\`apps/inbox.json\`).
 - **Configuration File** (\`--config FILE\`, default: \`/etc/amg/amg.json\`, local: \`./config/amg.json\`):
   Declarative JSON bootstrap for agents, subscriptions, and plugins.
-- **Cache Directory** (\`/var/cache/amg\` or \`./cache\`):
-  Transient temporary workspace.
 - **Web Assets Directory** (\`--web-dir PATH\`, default: \`/usr/local/share/amg/web\` or \`./web\`):
   Static UI files served by the gateway.
 
 ## 2. Default Network Binding
 
-AMG listens on loopback (\`127.0.0.1:17890\`) by default.
+AMG listens on loopback (\`127.0.0.1:17890\`) by default on the host.
 It does not expose itself to public interfaces unless explicitly requested via \`--listen\`.
-In container deployments, use port mapping \`127.0.0.1:17890:17890\` with container command \`--listen 0.0.0.0:17890\`.
+The packaged container image listens on \`0.0.0.0:17890\`; host exposure is controlled solely by the compose port mapping \`127.0.0.1:17890:17890\`.
 
 ## 3. High Availability (HA) Boundary
 
@@ -204,18 +205,18 @@ systemctl start amg
 
 ### Option A: Standalone Binary (Unprivileged)
 \`\`\`bash
-mkdir -p ./data ./cache
+mkdir -p ./data
 ./bin/amg serve --data-dir ./data --config ./config/amg.json --web-dir ./web --listen 127.0.0.1:17890
 \`\`\`
 
 ### Option B: Systemd Service (Manual Installation)
 1. Copy binary: \`cp bin/amg /usr/local/bin/amg\`
-2. Copy web assets: \`cp -R web /usr/local/share/amg/web\`
+2. Copy web assets: \`mkdir -p /usr/local/share/amg && cp -R web /usr/local/share/amg/web\`
 3. Copy config: \`mkdir -p /etc/amg && cp config/amg.json /etc/amg/amg.json\`
 4. Copy systemd unit: \`cp systemd/amg.service /etc/systemd/system/amg.service\`
 5. Create user and directories:
    \`useradd -r -s /usr/sbin/nologin -d /var/lib/amg amg\`
-   \`mkdir -p /var/lib/amg /var/cache/amg && chown -R amg:amg /var/lib/amg /var/cache/amg\`
+   \`mkdir -p /var/lib/amg && chown -R amg:amg /var/lib/amg\`
 6. Start service:
    \`systemctl daemon-reload && systemctl enable --now amg\`
 

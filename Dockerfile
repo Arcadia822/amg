@@ -21,10 +21,9 @@ RUN addgroup -S -g 1000 amg && adduser -S -u 1000 -G amg -h /var/lib/amg amg
 # Directory layout:
 #   Data:   /var/lib/amg
 #   Config: /etc/amg
-#   Cache:  /var/cache/amg
 #   Web:    /opt/amg/web
-RUN mkdir -p /var/lib/amg /etc/amg /var/cache/amg /opt/amg/web \
-    && chown -R amg:amg /var/lib/amg /var/cache/amg
+RUN mkdir -p /var/lib/amg /etc/amg /opt/amg/web \
+    && chown -R amg:amg /var/lib/amg
 
 COPY --from=builder /amg-bin /usr/local/bin/amg
 COPY web/ /opt/amg/web/
@@ -41,4 +40,4 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
   CMD wget -q -O - http://127.0.0.1:17890/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/amg"]
-CMD ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "127.0.0.1:17890"]
+CMD ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "0.0.0.0:17890"]

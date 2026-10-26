@@ -11,16 +11,15 @@ AMG（Agent Message Gateway）在服务器单节点场景下与 Mac App 共享�
 
 ## 2. 目录模型与职责边界
 
-服务器运行包含四个明确的目录语义：
+服务器运行包含三个明确的目录语义：
 
 | 目录类型 | 默认路径（Systemd / 容器） | CLI 参数 / 环境变量 | 职责与持久化说明 |
 |---|---|---|---|
 | **Data 状态目录** | `/var/lib/amg` | `--data-dir` | **核心状态**：包含 SQLite 数据库（`amg.db`、`amg.db-wal`、`amg.db-shm`）、内嵌 NATS JetStream 消息存储（`jetstream/`）、管理密钥（`management.key`，0600）、插件注册状态（`plugins.json`）以及内置应用数据（如 `apps/inbox.json`）。 |
 | **Config 配置目录** | `/etc/amg/amg.json` | `--config` | **声明式配置**：只读挂载的 JSON 配置文件，声明开机预载的 agents、subscriptions 与 plugins。 |
-| **Cache 缓存目录** | `/var/cache/amg` | （运行时临时环境） | **临时数据**：外部插件、执行器解压或临时交换文件，可被安全清除，不影响消息和会话状态。 |
 | **Web 资源目录** | `/usr/local/share/amg/web` 或 `/opt/amg/web` | `--web-dir` | **静态资源**：生产 Web Pad、管理视图与品牌静态资源（HTML/CSS/JS/brand）。 |
 
-打包与容器构建过程严格执行安全边界，`.dockerignore` 与打包脚本自动剥离私有 `.amg/` 目录、本地构建中间件（`bin/`、`dist/`）及任何凭据与 token 文件。
+打包与容器构建过程严格执行安全边界：仓库根目录的 `.dockerignore` 在容器构建上下文中剥离私有 `.amg/` 目录、本地构建中间件（`bin/`、`dist/`）及任何凭据与 token 文件；交付包内的 `.dockerignore` 由打包脚本单独生成（仅排除 `dist/`），确保预编译的 `bin/amg` 不被排除。
 
 ## 3. 高可用（HA）边界
 
@@ -126,8 +125,8 @@ make package-server
 3. 建立非特权运行用户与目录：
    ```bash
    useradd -r -s /usr/sbin/nologin -d /var/lib/amg amg
-   mkdir -p /var/lib/amg /var/cache/amg
-   chown -R amg:amg /var/lib/amg /var/cache/amg
+   mkdir -p /var/lib/amg
+   chown -R amg:amg /var/lib/amg
    chmod 700 /var/lib/amg
    ```
 4. 安装 Systemd 单元并启动：
@@ -152,10 +151,9 @@ services:
       - "127.0.0.1:17890:17890"
     volumes:
       - amg-data:/var/lib/amg
-      - amg-cache:/var/cache/amg
       - ./config:/etc/amg:ro
-    command: ["serve", "--data-dir", "/var/lib/amg", "--config", "/etc/amg/amg.json", "--web-dir", "/opt/amg/web", "--listen", "0.0.0.0:17890"]
 ```
+镜像默认 CMD 在容器内监听 `0.0.0.0:17890`；宿主机暴露范围完全由 Compose 端口映射 `127.0.0.1:17890:17890` 控制。
 执行启动：
 ```bash
 docker compose up -d

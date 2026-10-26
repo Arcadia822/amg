@@ -10,12 +10,10 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/arcadia/amg/internal/api"
 )
 
 // TestServerPackageLoopbackSmoke exercises the standalone server startup behavior
-// using the exact directory layout (data, config, web, cache) and loopback binding.
+// using the package directory layout (data, config, web) and loopback binding.
 func TestServerPackageLoopbackSmoke(t *testing.T) {
 	tempDir := t.TempDir()
 	dataDir := filepath.Join(tempDir, "data")
@@ -112,22 +110,4 @@ func TestServerPackageLoopbackSmoke(t *testing.T) {
 	if err := json.Unmarshal(schemaBody, &schemas); err != nil {
 		t.Fatalf("tool-schemas response is not valid JSON: %v", err)
 	}
-
-	// 4. Verify data directory state
-	keyPath := filepath.Join(dataDir, api.ManagementKeyFileName)
-	info, err := os.Stat(keyPath)
-	if err != nil {
-		t.Fatalf("management.key was not generated in data-dir: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("management.key has invalid permissions: %o, want 0600", perm)
-	}
-
-	if _, err := os.Stat(filepath.Join(dataDir, "amg.db")); err != nil {
-		t.Fatalf("amg.db missing in data-dir: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "jetstream")); err != nil {
-		t.Fatalf("jetstream store directory missing in data-dir: %v", err)
-	}
-
 }

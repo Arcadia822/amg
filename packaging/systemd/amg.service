@@ -13,7 +13,6 @@ Group=amg
 #   Data dir:   /var/lib/amg
 #   Config:     /etc/amg/amg.json
 #   Web assets: /usr/local/share/amg/web
-#   Cache:      /var/cache/amg
 WorkingDirectory=/var/lib/amg
 ExecStart=/usr/local/bin/amg serve --data-dir /var/lib/amg --config /etc/amg/amg.json --web-dir /usr/local/share/amg/web --listen 127.0.0.1:17890
 
@@ -25,7 +24,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/amg /var/cache/amg
+ReadWritePaths=/var/lib/amg
 ReadOnlyPaths=/etc/amg /usr/local/share/amg/web
 
 [Install]
