@@ -212,3 +212,72 @@ claude --mcp-config .claude/amg-mcp.json \
 请调用 amg_apps 工具查看当前未读消息与可用应用。
 ```
 核对返回的 JSON 结果，比对宿主权威会话 ID、网关登记会话 ID 与 MCP 配置 ID 三者严格相等，完成接入验收。
+
+---
+
+## 六、`amg setup` / `amg unsetup` / `amg config mcp show`
+
+`amg connect` 是**单会话**接入：它核对一次真实会话并生成一份独立配置文件，从不写用户全局配置。`amg setup` 是**宿主级**安装：它把 AMG 写进宿主自己的配置扩展点，并在 AMG 自己的状态目录里记录写了什么，使 `amg unsetup` 能只撤销 AMG 写的那部分。两者并存，互不替代。
+
+### 1. 命令
+
+```sh
+amg setup <harness> [--dry-run] [--json] \
+  [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH] [--extension-source DIR]
+amg unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]
+amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
+```
+
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `--dry-run` | 关 | 只报告计划，不写任何文件，也不产生 ownership record。 |
+| `--json` | 关 | 在 stdout 输出稳定 JSON（`schema: amg.setup.v1`）。 |
+| `--config-root` | `$HOME`；`claude-code` 优先取 `CLAUDE_CONFIG_DIR` | 宿主配置根。真实机器用默认值；隔离验证显式指定，绝不改真实 HOME 配置。 |
+| `--state-dir` | `$AMG_SETUP_STATE_DIR` 或 `~/.amg/setup` | AMG 自己的状态目录：`records/`（ownership）与 `backups/`。只存安装事实，不存网关或 App 业务数据。 |
+| `--url` | `AMG_URL` 或 `http://127.0.0.1:17890` | 写进安装配置的网关地址。 |
+| `--token-file` | 无 | 只写**文件路径引用**，token 明文永不进入配置。 |
+| `--extension-source` | 二进制旁或工作目录的 `extensions/` | 发行版扩展源目录；缺失时显式失败，不回退到内置或残缺副本。 |
+
+`amg mcp` 新增 `--session-env NAME`：从宿主导出的环境变量读取权威会话 ID（Claude Code 为 `CLAUDE_CODE_SESSION_ID`）。变量为空时显式失败，绝不生成随机 ID。安装出的配置因此不含任何一次性的会话 ID。
+
+### 2. 三个宿主的真实写入点
+
+| 宿主 | 注册表 setup 自主度 | 写入点 | 形态 |
+| :--- | :--- | :--- | :--- |
+| `claude-code` | guided | `<config-root>/.claude.json` 的 `mcpServers.amg` | 单成员手术式 JSON 编辑，保留文件其余字节与格式 |
+| `omp` | automatic | `<config-root>/.omp/agent/extensions/amg/` | 扩展包：`package.json`（`omp.extensions`）、`index.ts`、`lib/omp/index.ts`、`lib/shared/hints.ts` |
+| `pi` | guided | `<config-root>/.pi/agent/extensions/amg/` | 扩展包：`package.json`（`pi.extensions`）、`index.ts`、`lib/pi/index.ts`、`lib/shared/hints.ts` |
+| `codex` / `dsh` / `cursor` / `hermes` / `openclaw` | manual | 不写 | 只输出可执行的人工步骤与 `codex mcp add ...` 形式 |
+
+`omp` 与 `pi` 的 `index.ts` 由 AMG 生成：它 `||=` 设置 `AMG_URL`（与 `AMG_TOKEN_FILE`，若给了 `--token-file`），再 `export { default } from "./lib/<host>/index.ts"` 转发到原样复制的发行版扩展。生成物与发行版扩展分开，因此宿主 SDK 升级后重新 `amg setup` 只会替换被记录的整文件。
+
+### 3. 写入纪律
+
+1. **先备份，后写入**：任何已存在文件在修改前复制到 `<state-dir>/backups/<harness>-<name>-<nanos>.bak`（`0600`）。备份永不自动还原，也永不覆盖其它备份。
+2. **记录具体 owned 事实**：`<state-dir>/records/<harness>.json` 记录每个文件的 `kind`、`file_created`、`created_containers`、以及每条 owned entry 的 `pointer` 与**写入字节的 sha256**。
+3. **原子写与权限**：同目录临时文件 + `fsync` + `rename`；新文件用 `0600`（Claude 配置）或 `0644`（扩展源文件），已存在文件沿用原权限。
+4. **只动自己写的字节**：JSON 编辑按字节区间插入/替换/删除成员，不重新序列化整份文件；路径含空格时同样成立。
+5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动 → 同样保留并 `exit 3`，record 保留以便日后重试。
+6. **不越权**：`unsetup` 只在 `file_created` 为真且文件已空时删除该文件，并只回收 AMG 自己创建的容器（如空的 `mcpServers`）；他人后来新增的成员与文件永不删除。
+7. **幂等**：重复 `setup` 报 `unchanged`，不改写文件（mtime 不变）；重复 `unsetup` 在 record 已删除后报 `noop`。
+
+### 4. 退出码
+
+| 码 | 含义 |
+| :--- | :--- |
+| `0` | 成功（含 `unchanged` / `removed` / `noop` / `dry-run`） |
+| `1` | 运行期错误（不可读、不可写、源缺失等） |
+| `2` | 用法错误（未知 harness、缺参数） |
+| `3` | 冲突：发现非 AMG 写入或已被他人改动的内容，已保留 |
+| `4` | 该宿主只能人工安装（manual），未写任何文件 |
+
+### 5. 隔离验证
+
+```sh
+./bin/amg setup claude-code --config-root /tmp/amg-home --state-dir /tmp/amg-state --json
+CLAUDE_CONFIG_DIR=/tmp/amg-home claude mcp get amg          # 宿主真实读取到该 entry
+PI_CODING_AGENT_DIR=/tmp/amg-home/.pi/agent pi --offline --no-session -p "hi"   # 扩展被加载并登记
+./bin/amg unsetup claude-code --config-root /tmp/amg-home --state-dir /tmp/amg-state
+```
+
+`--config-root` 与宿主的 `CLAUDE_CONFIG_DIR` / `PI_CODING_AGENT_DIR` 组合让整套验证不触碰真实 HOME。`amg setup` 自身从不启动宿主会话、不调用模型。

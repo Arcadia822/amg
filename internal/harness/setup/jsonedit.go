@@ -1,0 +1,367 @@
+package setup
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// memberSpan is one member of a JSON object: its decoded key and the byte
+// ranges of the key and value in the source document.
+type memberSpan struct {
+	key      string
+	keyStart int
+	keyEnd   int
+	valStart int
+	valEnd   int
+}
+
+type jsonScanner struct {
+	src []byte
+	i   int
+}
+
+func (s *jsonScanner) skipSpace() {
+	for s.i < len(s.src) {
+		switch s.src[s.i] {
+		case ' ', '\t', '\r', '\n':
+			s.i++
+		default:
+			return
+		}
+	}
+}
+
+func (s *jsonScanner) skipString() error {
+	if s.i >= len(s.src) || s.src[s.i] != '"' {
+		return fmt.Errorf("expected string at byte %d", s.i)
+	}
+	s.i++
+	for s.i < len(s.src) {
+		switch s.src[s.i] {
+		case '\\':
+			s.i += 2
+		case '"':
+			s.i++
+			return nil
+		default:
+			s.i++
+		}
+	}
+	return fmt.Errorf("unterminated string starting before byte %d", s.i)
+}
+
+func (s *jsonScanner) skipLiteral(lit string) error {
+	if !bytes.HasPrefix(s.src[s.i:], []byte(lit)) {
+		return fmt.Errorf("expected %s at byte %d", lit, s.i)
+	}
+	s.i += len(lit)
+	return nil
+}
+
+// skipValue advances past exactly one JSON value.
+func (s *jsonScanner) skipValue() error {
+	s.skipSpace()
+	if s.i >= len(s.src) {
+		return fmt.Errorf("unexpected end of document")
+	}
+	switch c := s.src[s.i]; c {
+	case '"':
+		return s.skipString()
+	case '{', '[':
+		depth := 0
+		for s.i < len(s.src) {
+			switch s.src[s.i] {
+			case '"':
+				if err := s.skipString(); err != nil {
+					return err
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					s.i++
+					return nil
+				}
+			}
+			s.i++
+		}
+		return fmt.Errorf("unterminated container starting before byte %d", s.i)
+	case 't':
+		return s.skipLiteral("true")
+	case 'f':
+		return s.skipLiteral("false")
+	case 'n':
+		return s.skipLiteral("null")
+	default:
+		start := s.i
+		for s.i < len(s.src) {
+			ch := s.src[s.i]
+			if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+				s.i++
+				continue
+			}
+			break
+		}
+		if s.i == start {
+			return fmt.Errorf("unexpected character %q at byte %d", s.src[s.i], s.i)
+		}
+		return nil
+	}
+}
+
+// objectSpans parses the JSON object that starts at src[start] and returns its
+// members plus the offset just past the closing brace.
+func objectSpans(src []byte, start int) ([]memberSpan, int, error) {
+	s := &jsonScanner{src: src, i: start}
+	s.skipSpace()
+	if s.i >= len(src) || src[s.i] != '{' {
+		return nil, 0, fmt.Errorf("expected object at byte %d", s.i)
+	}
+	s.i++
+	var members []memberSpan
+	for {
+		s.skipSpace()
+		if s.i >= len(src) {
+			return nil, 0, fmt.Errorf("unterminated object")
+		}
+		if src[s.i] == '}' {
+			return members, s.i + 1, nil
+		}
+		if len(members) > 0 {
+			if src[s.i] != ',' {
+				return nil, 0, fmt.Errorf("expected ',' at byte %d", s.i)
+			}
+			s.i++
+			s.skipSpace()
+		}
+		keyStart := s.i
+		if err := s.skipString(); err != nil {
+			return nil, 0, err
+		}
+		keyEnd := s.i
+		var key string
+		if err := json.Unmarshal(src[keyStart:keyEnd], &key); err != nil {
+			return nil, 0, fmt.Errorf("invalid object key at byte %d: %w", keyStart, err)
+		}
+		s.skipSpace()
+		if s.i >= len(src) || src[s.i] != ':' {
+			return nil, 0, fmt.Errorf("expected ':' at byte %d", s.i)
+		}
+		s.i++
+		s.skipSpace()
+		valStart := s.i
+		if err := s.skipValue(); err != nil {
+			return nil, 0, err
+		}
+		members = append(members, memberSpan{key: key, keyStart: keyStart, keyEnd: keyEnd, valStart: valStart, valEnd: s.i})
+	}
+}
+
+// rootMembers returns the members of the document's top-level object.
+func rootMembers(src []byte) ([]memberSpan, int, error) {
+	start := 0
+	for start < len(src) && (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') {
+		start++
+	}
+	return objectSpans(src, start)
+}
+
+func findMember(members []memberSpan, key string) (memberSpan, bool) {
+	for _, m := range members {
+		if m.key == key {
+			return m, true
+		}
+	}
+	return memberSpan{}, false
+}
+
+// objectAt resolves the object at the given member path, returning its members
+// and the byte range of the object itself.
+func objectAt(src []byte, path []string) (members []memberSpan, objStart, objEnd int, err error) {
+	members, end, err := rootMembers(src)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	objStart, objEnd = 0, end
+	for _, key := range path {
+		m, ok := findMember(members, key)
+		if !ok {
+			return nil, 0, 0, errMissing
+		}
+		objStart = m.valStart
+		members, end, err = objectSpans(src, m.valStart)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("member %q is not an object: %w", key, err)
+		}
+		objEnd = end
+	}
+	return members, objStart, objEnd, nil
+}
+
+var errMissing = fmt.Errorf("member path does not exist")
+
+// pathValue returns the raw JSON text of the value at path.
+func pathValue(src []byte, path []string) ([]byte, bool, error) {
+	if len(path) == 0 {
+		return nil, false, fmt.Errorf("empty member path")
+	}
+	parent, _, _, err := objectAt(src, path[:len(path)-1])
+	if err != nil {
+		return nil, false, err
+	}
+	m, ok := findMember(parent, path[len(path)-1])
+	if !ok {
+		return nil, false, nil
+	}
+	return src[m.valStart:m.valEnd], true, nil
+}
+
+// indentUnit infers the indentation step between an object and its members,
+// falling back to two spaces when the document is written on one line.
+func indentUnit(src []byte, objStart int, members []memberSpan) string {
+	if len(members) == 0 {
+		return "  "
+	}
+	parent := indentOf(src, objStart)
+	member := indentOf(src, members[0].keyStart)
+	if len(member) > len(parent) && strings.HasPrefix(member, parent) {
+		return member[len(parent):]
+	}
+	return "  "
+}
+
+// indentJSON re-indents compact JSON so each line begins with prefix.
+func indentJSON(value []byte, prefix, unit string) []byte {
+	var out bytes.Buffer
+	if err := json.Indent(&out, value, prefix, unit); err != nil {
+		return value
+	}
+	return out.Bytes()
+}
+
+func quoteKey(key string) []byte {
+	b, err := json.Marshal(key)
+	if err != nil {
+		return []byte(`""`)
+	}
+	return b
+}
+
+// insertMember adds key: value to the object at path (empty path = document
+// root), leaving every other byte untouched.
+func insertMember(src []byte, path []string, key string, value []byte) ([]byte, error) {
+	members, objStart, objEnd, err := objectAt(src, path)
+	if err != nil {
+		return nil, err
+	}
+	unit := indentUnit(src, objStart, members)
+	parentIndent := indentOf(src, objStart)
+	childIndent := parentIndent + unit
+	valueText := indentJSON(value, childIndent, unit)
+
+	var b bytes.Buffer
+	if len(members) == 0 {
+		b.Write(src[:objStart+1])
+		b.WriteString("\n")
+		b.WriteString(childIndent)
+		b.Write(quoteKey(key))
+		b.WriteString(": ")
+		b.Write(valueText)
+		b.WriteString("\n")
+		b.WriteString(parentIndent)
+		b.Write(src[objEnd-1:])
+		return b.Bytes(), nil
+	}
+	last := members[len(members)-1]
+	b.Write(src[:last.valEnd])
+	b.WriteString(",\n")
+	b.WriteString(childIndent)
+	b.Write(quoteKey(key))
+	b.WriteString(": ")
+	b.Write(valueText)
+	b.Write(src[last.valEnd:])
+	return b.Bytes(), nil
+}
+
+// indentOf returns the leading whitespace of the line that holds pos.
+func indentOf(src []byte, pos int) string {
+	start := pos
+	for start > 0 && src[start-1] != '\n' {
+		start--
+	}
+	end := start
+	for end < len(src) && (src[end] == ' ' || src[end] == '\t') {
+		end++
+	}
+	return string(src[start:end])
+}
+
+// replaceMember replaces the value of an existing member, preserving the key
+// and every separator byte.
+func replaceMember(src []byte, path []string, key string, value []byte) ([]byte, error) {
+	members, objStart, _, err := objectAt(src, path)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := findMember(members, key)
+	if !ok {
+		return nil, errMissing
+	}
+	unit := indentUnit(src, objStart, members)
+	indent := indentOf(src, m.keyStart)
+	valueText := indentJSON(value, indent+unit, unit)
+
+	var b bytes.Buffer
+	b.Write(src[:m.valStart])
+	b.Write(valueText)
+	b.Write(src[m.valEnd:])
+	return b.Bytes(), nil
+}
+
+// deleteMember removes one member from the object at path, leaving every other
+// byte untouched.
+func deleteMember(src []byte, path []string, key string) ([]byte, error) {
+	members, objStart, objEnd, err := objectAt(src, path)
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for i, m := range members {
+		if m.key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return src, errMissing
+	}
+	var from, to int
+	switch {
+	case len(members) == 1:
+		from, to = objStart+1, objEnd-1
+	case idx == 0:
+		from, to = members[0].keyStart, members[1].keyStart
+	default:
+		from, to = members[idx-1].valEnd, members[idx].valEnd
+	}
+	var b bytes.Buffer
+	b.Write(src[:from])
+	b.Write(src[to:])
+	return b.Bytes(), nil
+}
+
+// canonicalJSON re-encodes raw JSON in a stable compact form so two spellings
+// of the same value compare equal.
+func canonicalJSON(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}

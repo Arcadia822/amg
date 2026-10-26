@@ -26,14 +26,35 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var exit exitError
+		if errors.As(err, &exit) {
+			if exit.err != nil {
+				fmt.Fprintln(os.Stderr, exit.err)
+			}
+			os.Exit(exit.code)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
+// exitError carries the documented process exit code of a command whose
+// outcome is neither plain success nor plain failure, such as a conflict.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e exitError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -44,6 +65,20 @@ func run(args []string) error {
 	}
 	if args[0] == "integrations" {
 		return runIntegrations(args[1:])
+	}
+	if args[0] == "setup" || args[0] == "unsetup" {
+		command := runSetup
+		if args[0] == "unsetup" {
+			command = runUnsetup
+		}
+		code, err := command(args[1:])
+		if err != nil || code != 0 {
+			return exitError{code: code, err: err}
+		}
+		return nil
+	}
+	if args[0] == "config" {
+		return runConfig(args[1:])
 	}
 	if args[0] == "management" {
 		// The documented form is `amg management key [--data-dir PATH]`: the
@@ -78,6 +113,7 @@ func run(args []string) error {
 	harness := os.Getenv("AMG_HARNESS")
 	workspace := os.Getenv("AMG_WORKSPACE")
 	operationID := os.Getenv("AMG_OPERATION_ID")
+	sessionEnv := ""
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	f.StringVar(&url, "url", url, "Gateway URL")
@@ -86,6 +122,7 @@ func run(args []string) error {
 	f.StringVar(&harness, "harness", harness, "Harness name (e.g. claude-code)")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
 	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
+	f.StringVar(&sessionEnv, "session-env", "", "Environment variable the host exports with the authoritative session ID")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -99,6 +136,15 @@ func run(args []string) error {
 	}
 	if len(f.Args()) > 0 {
 		return errors.New("unexpected arguments")
+	}
+	// The installed MCP configuration can name the variable its host exports
+	// instead of a literal session id: the id is only known once the host starts
+	// this bridge, and a guessed or fabricated id is never used.
+	if session == "" && sessionEnv != "" {
+		session = resolveSessionEnv(sessionEnv)
+	}
+	if sessionEnv != "" && session == "" {
+		return fmt.Errorf("--session-env %s is set but that variable is empty: the host did not export an authoritative session ID", sessionEnv)
 	}
 	if *file != "" {
 		b, err := os.ReadFile(*file)
