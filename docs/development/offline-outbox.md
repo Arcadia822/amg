@@ -19,7 +19,8 @@
 ```
 
 - 目录解析顺序：`--outbox-dir` > `AMG_OUTBOX_DIR` > `~/.amg/outbox`。
-- 文档上限 `model.MaxDocBytes` = 1 MiB。入队后若整份文档超限，入队被显式拒绝（`outbox queue reached its size limit`），队列保持原样。
+- 文档上限 `model.MaxDocBytes` = 1 MiB。入队必须为每条目预留 512 字节的状态转换头寸（attempt 时间、确认事件 id、状态字面量与有界错误文本）：若文档加上头寸会超限，入队被显式拒绝（`outbox queue reached its size limit ... transition headroom`），队列保持原样。这样贴近上限的队列仍能完成首次 flush 的尝试与确认落盘，不会卡在“写不进状态、永远 pending”。
+- `amg outbox prune` 删除所有终态条目（`confirmed` 与 `failure`）：已确认的发送在 Core 里已经是真实事件，失败是用户已经看到的决定，两者都可安全移除；它是队列达到上限后的维护入口，不触碰 Core。
 - 校验和不匹配、信封版本未知、或文档里的 `format_version` 不是本客户端写入的版本时一律 fail closed：`status` 与 `flush` 都报错退出，绝不把它当作空队列重建。
 - 目录与文档中没有任何凭据：bearer token 只在 flush 时从 `--token-file` / `AMG_TOKEN_FILE` 现读。
 
@@ -31,13 +32,13 @@
 | `operation_id` | 传输操作身份。显式给出则持久化；未给出时客户端在**用户显式创建一个新操作**的这一刻生成一次，之后每次 flush 都复用它。绝不给"无身份的在线结果未知"补造身份。 |
 | `session_id` | caller 上下文（`X-AMG-Session-ID`）。flush 从不换 caller，也不代注册。 |
 | `tool` / `target` | 固定 `amg_send` 与目标（`inbox.<id>`、`session.<id>`/已登记 Session、`agent.<owner>`） |
-| `payload` | 五参数原文 `json.RawMessage`，大整数与业务数据逐字保留 |
-| `payload_hash` | `sha256:<hex>`，绑定**存储的确切字节** |
+| `payload` | 五参数原文文本（作为 JSON 字符串保存），大整数与业务数据逐字保留，投递时按原字节重放 |
+| `payload_hash` | `sha256:<hex>`，覆盖**存储并重放的确切字节**（入队前只做外层空白裁剪） |
 | `state` | `pending` / `unknown` / `confirmed` / `failure` |
 | `enqueued_at` / `first_attempt_at` | 入队时间与首次尝试时间 |
 | `confirmed_event_id` / `last_error` | 确认后的 Core 事件 id / 可见错误 |
 
-同一 `operation_id` 再次入队：内容（payload hash）相同则返回原条目（`duplicate: true`，不改状态）；内容不同则显式 `operation ID already queued with different content` 冲突，队列不变。两次同内容但各自显式入队的发送拥有不同 operation id，就是两次独立发送。
+本地身份与 Core 完全对齐：`(session_id, operation_id)`。同一 session 同一 operation 再次入队时，内容（payload hash）相同则返回原条目（`duplicate: true`，不改状态），内容不同则显式冲突、队列不变；**不同 session 使用同一 `operation_id` 是两个不同操作**，各自入队、各自投递，不会互相吞掉。两次同内容但各自显式入队的发送拥有不同 operation id，就是两次独立发送。
 
 ## 状态机与投递顺序
 
@@ -66,7 +67,7 @@
 - 请求：`X-AMG-Session-ID` + `Idempotency-Key`。
 - 应答：`found`、`event_id`、`app_id`、`type`、`channel`、`received_at`、`matches`、`retention_seconds`；**没有 payload**。
 - 复用与 `amg_send` 相同的去重键派生（session + operation 的 sha256），App 把该键作为自己去重键末段（Inbox 的 `<inbox_id>:` 前缀）时仍能解析；被 App 整体替换的键如实报未找到。
-- 授权：沿用发布准入的同一可读判定。受保护 App 需要本次请求携带的 App 读 token/scope；未授权与未准入不可区分，知道 operation id 不是跨 Inbox 读权。
+- 授权：Core 对**每一条匹配事件**分别做读取授权（与列表/查询同一判定），只聚合本次请求可读的匹配，并只披露其中最早一条。受保护 App 需要本次请求携带的 App 读 token/scope；未授权与未准入不可区分，知道 operation id 不是跨 Inbox 读权，同一身份落在两个 Inbox 时各自 token 只看到自己那一条（`matches` 不会因另一 Inbox 而增加）。
 - 不要求会话仍然 active：已结束的 caller 仍可读到它已经提交的事实；但**新的发送**仍会被 Core 以"会话已结束"拒绝，不会被复活，也不会伪造登记。
 
 ## 验收要点
@@ -77,3 +78,6 @@
 2. 用丢响应的代理转发 `amg_send`（事件已准入、响应被切断）→ 条目为 `unknown` → 下一次 flush 以回执确认为 `confirmed`，事件数仍为 1。
 3. 同内容两次显式入队 → 两个操作、两个事件。
 4. 非法 payload 拒绝且队列不变；同目录第二个进程被拒；损坏文档 fail closed；`--session` 已结束时条目为可见 `failure`，再次 flush 不重试；`status` 与队列文件不含 token。
+5. 贴近上限（仅因预留头寸而可入队）的队列仍能 flush 并落盘 confirmed；再大一点则入队显式拒绝。
+6. 两个 session 用同一 operation id 各自入队、各自投递；跨两个 Inbox 的同一身份在各自 token 下各看到自己的一条。
+7. `payload_hash` 与实际重放字节一致（含 `<`、`&`、大整数）；`amg session amg_send --offline ...` 这类错误顶层命令显式拒绝且不写队列。

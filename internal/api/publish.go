@@ -30,14 +30,16 @@ func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Ev
 		return event
 	}
 	return map[string]any{
-		"admitted":    true,
-		"id":          event.ID,
-		"app_id":      event.AppID,
-		"type":        event.Type,
-		"channel":     event.Channel,
-		"dedup_key":   event.DedupKey,
-		"occurred_at": event.OccurredAt,
-		"received_at": event.ReceivedAt,
+		"admitted":       true,
+		"id":             event.ID,
+		"app_id":         event.AppID,
+		"type":           event.Type,
+		"channel":        event.Channel,
+		"dedup_key":      event.DedupKey,
+		"reply_to":       event.ReplyTo,
+		"correlation_id": event.CorrelationID,
+		"occurred_at":    event.OccurredAt,
+		"received_at":    event.ReceivedAt,
 	}
 }
 

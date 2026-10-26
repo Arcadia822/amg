@@ -14,7 +14,10 @@ A client that cannot reach the gateway queues an `amg_send` durably, and a later
 - `terminal-failure` records a Core rejection (ended session, unknown target, missing scope) as a visible `failure`, does not auto-retry, and does not revive or register a caller.
 - `secret-free-queue` never writes a bearer token into the queue or reports: the flush reads `--token-file` / `AMG_TOKEN_FILE` at delivery time.
 - `single-writer` refuses a second process on the same queue directory (engine lock) and fails closed on a corrupt or foreign-format queue document.
-- `document-limit` refuses an enqueue that would exceed the 1 MiB queue document instead of truncating it.
+- `document-limit` refuses an enqueue that would exceed the 1 MiB queue document or consume the 512-byte per-entry transition reserve, so a queue filled to the contract limit still commits its attempt and confirmation; `amg outbox prune` removes terminal entries.
+- `session-scoped-identity` keys the local identity as (session, operation id) like Core, so two sessions reusing one operation id are two independent sends and never a silent duplicate.
+- `per-match-authority` authorizes every receipt match on its own event: one Inbox token never sees another Inbox's admission, and an unauthorized caller cannot distinguish admitted from unadmitted.
+- `payload-fidelity` stores the exact argument text and hashes the replayed bytes, so `<`, `&` and large integers survive enqueue, status and delivery unchanged.
 
 ## How to get to it (user POV)
 
@@ -32,5 +35,10 @@ Preconditions: a built `amg` binary, a disposable gateway (`amg serve --data-dir
 6. **Rejected payload and corrupt queue.** An invalid payload exits non-zero with the queue unchanged; a flipped byte in the queue document makes `status` and `flush` fail closed with a checksum error.
 7. **Second process.** Hold the queue directory's lock from another process and require `status`/`flush` to fail with `app state engine locked by another process`.
 8. **Ended caller and credentials.** End the caller session and flush: require a visible `failure` naming the ended session and no event; require `amg outbox status` and every queue file to contain no token. Query the receipt with a wrong App read token: require `found: false`, and with the right token `found: true` for the same event.
+
+9. **Capacity and prune.** Fill a queue to the reserved limit, flush, and require both entries confirmed with the document still within 1 MiB; require a slightly larger enqueue to be refused and `amg outbox prune` to drop the terminal entries.
+10. **Cross-session identity.** Enqueue the same operation id from two sessions: require two entries and two deliveries, not a duplicate. Require the same session reusing the id for different content to be an explicit conflict.
+11. **Cross-Inbox authority.** With one operation identity admitted to two Inboxes, require each Inbox token to receive found with matches 1 and only its own event, and no/wrong token to receive found=false.
+12. **Payload fidelity.** Enqueue a payload containing `<`, `&` and a >2^53 integer: require the stored and replayed bytes to equal the input exactly and the reported hash to cover them. Require `amg session amg_send --offline ...` to be refused without writing the queue.
 
 Clean up the owned run: stop the gateway and any proxy, delete the run's queue directory and temporary processes. Keep the captured report JSON as the receipt.

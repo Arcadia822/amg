@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -135,7 +136,7 @@ func flushEntry(ctx context.Context, store *Store, gateway Gateway, entry Entry)
 				entry.FirstAttemptAt.UTC().Format(time.RFC3339), retention)
 			updated, uerr := store.Update(ctx, entry.ID, func(e *Entry) error {
 				e.State = StateUnknown
-				e.LastError = message
+				e.LastError = trimDiagnostic(message)
 				return nil
 			})
 			if uerr != nil {
@@ -162,7 +163,7 @@ func flushEntry(ctx context.Context, store *Store, gateway Gateway, entry Entry)
 		return unknownItem(entry, uerr), "cannot write the queue: " + uerr.Error()
 	}
 
-	outcome, serr := gateway.Send(ctx, entry.SessionID, entry.OperationID, entry.Payload)
+	outcome, serr := gateway.Send(ctx, entry.SessionID, entry.OperationID, json.RawMessage(entry.Payload))
 	if serr != nil {
 		if rejection, ok := Classify(serr); ok {
 			item, uerr := recordFailure(ctx, store, entry, rejection.Error())
@@ -173,7 +174,7 @@ func flushEntry(ctx context.Context, store *Store, gateway Gateway, entry Entry)
 		}
 		updated, uerr := store.Update(ctx, entry.ID, func(e *Entry) error {
 			e.State = StateUnknown
-			e.LastError = serr.Error()
+			e.LastError = trimDiagnostic(serr.Error())
 			return nil
 		})
 		if uerr != nil {
@@ -200,7 +201,7 @@ func flushEntry(ctx context.Context, store *Store, gateway Gateway, entry Entry)
 func recordFailure(ctx context.Context, store *Store, entry Entry, message string) (ItemResult, error) {
 	updated, err := store.Update(ctx, entry.ID, func(e *Entry) error {
 		e.State = StateFailure
-		e.LastError = message
+		e.LastError = trimDiagnostic(message)
 		return nil
 	})
 	if err != nil {

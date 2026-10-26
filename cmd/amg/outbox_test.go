@@ -94,6 +94,22 @@ func TestOfflineRejectsEverythingButAmgSend(t *testing.T) {
 	}
 }
 
+func TestOfflineRejectsAWrongTopLevelCommand(t *testing.T) {
+	dir := t.TempDir()
+	err := run([]string{"session", "amg_send", "--offline", "--outbox-dir", dir, "--session", "sess_cli", "--json", cliSendPayload})
+	if err == nil || !strings.Contains(err.Error(), "tool amg_send") {
+		t.Fatalf("misplaced --offline = %v, want a refusal naming `tool amg_send`", err)
+	}
+	statusRaw := mustRunOffline(t, "outbox", "status", "--outbox-dir", dir)
+	var status outboxStatus
+	if err := json.Unmarshal([]byte(statusRaw), &status); err != nil {
+		t.Fatalf("status does not decode: %v", err)
+	}
+	if len(status.Entries) != 0 {
+		t.Fatalf("a misplaced command wrote the queue: %+v", status)
+	}
+}
+
 func TestOfflineInvalidPayloadLeavesTheQueueUntouched(t *testing.T) {
 	dir := t.TempDir()
 	err := run([]string{

@@ -108,13 +108,15 @@ func enqueueOffline(pos []string, raw string, session, operationID, outboxDir st
 // a command the caller issued.
 func runOutbox(args []string) error {
 	if len(args) == 0 {
-		return errors.New("outbox requires status or flush")
+		return errors.New("outbox requires status, flush or prune")
 	}
 	switch args[0] {
 	case "status":
 		return runOutboxStatus(args[1:])
 	case "flush":
 		return runOutboxFlush(args[1:])
+	case "prune":
+		return runOutboxPrune(args[1:])
 	default:
 		return fmt.Errorf("unknown outbox command %q", args[0])
 	}
@@ -198,6 +200,41 @@ func runOutboxFlush(args []string) error {
 		return err
 	}
 	return printJSON(outboxFlushOutput{OutboxDir: store.Dir(), FlushReport: report})
+}
+
+// runOutboxPrune removes every terminal entry (confirmed and failure). It is the
+// maintenance path a queue needs after it reaches its document limit: delivered
+// sends are already events in Core, and a failure is a decision the user saw.
+func runOutboxPrune(args []string) error {
+	f := flag.NewFlagSet("outbox prune", flag.ContinueOnError)
+	f.SetOutput(os.Stderr)
+	dir := f.String("outbox-dir", os.Getenv("AMG_OUTBOX_DIR"), "Outbox queue directory (default ~/.amg/outbox)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if len(f.Args()) > 0 {
+		return errors.New("unexpected arguments")
+	}
+	resolved, err := resolveOutboxDir(*dir)
+	if err != nil {
+		return err
+	}
+	store, err := outbox.Open(resolved)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	result, err := store.Prune(context.Background())
+	if err != nil {
+		return err
+	}
+	return printJSON(outboxPruneOutput{OutboxDir: store.Dir(), PruneResult: result})
+}
+
+// outboxPruneOutput flattens one prune run next to its directory.
+type outboxPruneOutput struct {
+	OutboxDir string `json:"outbox_dir"`
+	outbox.PruneResult
 }
 
 // readToken reads the caller's credential at delivery time. It is never stored

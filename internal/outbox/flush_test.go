@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -111,7 +112,7 @@ func TestFlushRecordsAttemptBeforeSending(t *testing.T) {
 	if len(gateway.sends) != 1 || gateway.sends[0].operationID != entry.OperationID || gateway.sends[0].sessionID != "sess-1" {
 		t.Fatalf("send calls = %+v, want one under operation %q", gateway.sends, entry.OperationID)
 	}
-	if string(gateway.sends[0].payload) != string(entry.Payload) {
+	if string(gateway.sends[0].payload) != entry.Payload {
 		t.Fatalf("replayed payload changed: %s", gateway.sends[0].payload)
 	}
 	if stored := entryByID(t, store, entry.ID); stored.State != StateConfirmed || stored.ConfirmedEventID == "" {
@@ -269,5 +270,46 @@ func TestFlushLimitCapsProcessed(t *testing.T) {
 	}
 	if entries[2].State != StatePending {
 		t.Fatalf("third entry = %+v, want it untouched by the cap", entries[2])
+	}
+}
+
+func TestEnqueueReservesTransitionHeadroomAndFlushStillCommits(t *testing.T) {
+	store, _ := openTestStore(t)
+	small := enqueue(t, store, "inbox.inb_1", 1, "").Entry
+	_, current, err := store.docs.Read(context.Background(), docName)
+	if err != nil {
+		t.Fatalf("read queue: %v", err)
+	}
+	// Fill the queue as far as the enqueue contract allows: the document may reach
+	// the limit only with the per-entry transition reserve still free, because the
+	// attempt and confirmation writes come later.
+	filler := strings.Repeat("x", model.MaxDocBytes-2*transitionReserveBytes-len(current)-512)
+	huge := fmt.Sprintf(`{"format":"amg.message.v1","target":"inbox.inb_1","content":%q}`, filler)
+	big, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sess-1", Tool: SendTool, Args: json.RawMessage(huge)})
+	if err != nil {
+		t.Fatalf("enqueue at the reserved limit: %v", err)
+	}
+	// Anything that would eat the reserve is refused instead of becoming a queue
+	// that cannot record its own flush.
+	tooBig := fmt.Sprintf(`{"format":"amg.message.v1","target":"inbox.inb_1","content":%q}`, filler+strings.Repeat("y", 2*transitionReserveBytes))
+	if _, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sess-1", Tool: SendTool, Args: json.RawMessage(tooBig)}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("enqueue into the reserve = %v, want ErrQueueFull", err)
+	}
+	gateway := &fakeGateway{}
+	report, err := Flush(context.Background(), store, gateway, FlushOptions{})
+	if err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if report.Confirmed != 2 || len(gateway.sends) != 2 {
+		t.Fatalf("report = %+v, sends = %d; a near-limit queue must still deliver", report, len(gateway.sends))
+	}
+	for _, id := range []string{small.ID, big.Entry.ID} {
+		stored := entryByID(t, store, id)
+		if stored.State != StateConfirmed || stored.FirstAttemptAt == nil || stored.ConfirmedEventID == "" {
+			t.Fatalf("stored entry %q = %+v, want the attempt and confirmation committed", id, stored)
+		}
+	}
+	if _, payload, err := store.docs.Read(context.Background(), docName); err != nil || len(payload) > model.MaxDocBytes {
+		t.Fatalf("queue document after flush = %d bytes, err %v", len(payload), err)
 	}
 }

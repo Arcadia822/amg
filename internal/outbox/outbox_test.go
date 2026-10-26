@@ -62,7 +62,7 @@ func TestEnqueuePersistsPendingEntry(t *testing.T) {
 	if entry.PayloadHash != PayloadHash(entry.Payload) {
 		t.Fatalf("payload hash %q does not match the stored payload", entry.PayloadHash)
 	}
-	if !strings.Contains(string(entry.Payload), "9007199254740993") {
+	if !strings.Contains(entry.Payload, "9007199254740993") {
 		t.Fatalf("payload lost the large integer literal: %s", entry.Payload)
 	}
 	if entry.FirstAttemptAt != nil {
@@ -339,5 +339,90 @@ func TestMarkAttemptIsDurable(t *testing.T) {
 	}
 	if entries[0].FirstAttemptAt == nil || !entries[0].FirstAttemptAt.Equal(attemptedAt) {
 		t.Fatalf("first attempt was not durable: %+v", entries[0].FirstAttemptAt)
+	}
+}
+
+func TestEnqueueIdentityIsSessionPlusOperation(t *testing.T) {
+	store, _ := openTestStore(t)
+	args := sendArgs("inbox.inb_1", 1)
+	first, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sender", Tool: SendTool, OperationID: "shared-op", Args: args})
+	if err != nil {
+		t.Fatalf("enqueue sender: %v", err)
+	}
+	// Core scopes the transport identity to the session, so another session using
+	// the same id is a different operation, not a duplicate of the first one.
+	second, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sender2", Tool: SendTool, OperationID: "shared-op", Args: args})
+	if err != nil {
+		t.Fatalf("enqueue sender2: %v", err)
+	}
+	if second.Duplicate || second.Entry.ID == first.Entry.ID {
+		t.Fatalf("second session's send was treated as a duplicate: %+v", second)
+	}
+	entries, err := store.Entries(context.Background())
+	if err != nil {
+		t.Fatalf("entries: %v", err)
+	}
+	if len(entries) != 2 || entries[0].SessionID != "sender" || entries[1].SessionID != "sender2" {
+		t.Fatalf("entries = %+v, want one per session", entries)
+	}
+	// The same session reusing the id for different content is still a conflict.
+	if _, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sender", Tool: SendTool, OperationID: "shared-op", Args: sendArgs("inbox.inb_1", 2)}); !errors.Is(err, ErrOperationConflict) {
+		t.Fatalf("same session, same operation, different content = %v, want ErrOperationConflict", err)
+	}
+}
+
+func TestPayloadHashCoversStoredAndReplayedBytes(t *testing.T) {
+	store, _ := openTestStore(t)
+	raw := `{"format":"amg.message.v1","target":"inbox.inb_1","content":"a<b&c>d","data":{"id":9007199254740993,"note":"\u00e9"}}`
+	entry, err := store.Enqueue(context.Background(), EnqueueRequest{SessionID: "sess-1", Tool: SendTool, Args: json.RawMessage(raw)})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if entry.Entry.Payload != raw {
+		t.Fatalf("stored payload was rewritten:\n got %q\nwant %q", entry.Entry.Payload, raw)
+	}
+	if entry.Entry.PayloadHash != PayloadHash(raw) {
+		t.Fatalf("hash %q does not cover the stored bytes", entry.Entry.PayloadHash)
+	}
+	reopened, err := Open(store.Dir())
+	if err == nil {
+		reopened.Close()
+		t.Fatal("second open must be refused while the first holds the lock")
+	}
+	// The stored bytes survive the document round-trip unchanged, so the replayed
+	// request is exactly what the hash covers.
+	entries, err := store.Entries(context.Background())
+	if err != nil {
+		t.Fatalf("entries: %v", err)
+	}
+	if entries[0].Payload != raw || PayloadHash(entries[0].Payload) != entry.Entry.PayloadHash {
+		t.Fatalf("round-trip changed the payload: %q", entries[0].Payload)
+	}
+}
+
+func TestPruneRemovesOnlyTerminalEntries(t *testing.T) {
+	store, _ := openTestStore(t)
+	confirmed := enqueue(t, store, "inbox.inb_1", 1, "").Entry
+	failure := enqueue(t, store, "inbox.inb_1", 2, "").Entry
+	pending := enqueue(t, store, "inbox.inb_1", 3, "").Entry
+	if _, err := store.Update(context.Background(), confirmed.ID, func(e *Entry) error { e.State = StateConfirmed; return nil }); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if _, err := store.Update(context.Background(), failure.ID, func(e *Entry) error { e.State = StateFailure; e.LastError = "rejected"; return nil }); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+	result, err := store.Prune(context.Background())
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if result.Removed != 2 || result.Counts[StatePending] != 1 {
+		t.Fatalf("prune = %+v, want two removed and one pending left", result)
+	}
+	entries, err := store.Entries(context.Background())
+	if err != nil {
+		t.Fatalf("entries: %v", err)
+	}
+	if len(entries) != 1 || entries[0].ID != pending.ID {
+		t.Fatalf("entries after prune = %+v", entries)
 	}
 }
