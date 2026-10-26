@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,7 +42,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/arcadia/amg/internal/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 const (
@@ -196,6 +199,7 @@ var knownScenarioGroups = []string{
 	"mcp.transport",
 	"plugin.external",
 	"inbox.protected_app",
+	"inbox.default_addresses",
 	"subscription.unified",
 	"trigger.failure",
 	"trigger.rules",
@@ -1541,6 +1545,12 @@ func eqCondition(path string, value any) map[string]any {
 	return map[string]any{"path": path, "op": "eq", "value": value}
 }
 
+// opCondition builds a filter with an explicit operator; the value is encoded as
+// JSON exactly as given, so exists keeps a boolean and gte/lte keep a number.
+func opCondition(path, op string, value any) map[string]any {
+	return map[string]any{"path": path, "op": op, "value": value}
+}
+
 // conditionsToFilters rewrites declared or expanded conditions into the unified
 // filter input shape, preserving path, operator and value exactly. It returns
 // nil when any value cannot be re-encoded, so a partial rewrite is never sent.
@@ -2368,7 +2378,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	return path, nil
 }
 
-
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
 func inboxSubtreeContains(raw []byte, secret string) bool {
@@ -2808,7 +2817,25 @@ func (r *runner) checkInbox(e *env) {
 			break
 		}
 	}
-	noKeyStatus, noKeyBody, noKeyErr := e.toolAuthorized(ctx.reader, "amg_app", map[string]any{"app_id": "inbox", "scope": "retained"}, "")
+	// A retained read is authorized per request. The direct route without any
+	// caller credential holds no scope at all and must be refused...
+	noKeyStatus, noKeyBody, noKeyErr := e.getJSON("/api/v1/subscribers/"+ctx.reader+"/apps/inbox/events?scope=retained", nil)
+	// ...while a registered session reads without a token only the implicit
+	// addresses its own rules cover and its owner relation. That scope never
+	// includes a named Inbox's events, which stay behind that Inbox's token.
+	readerNoKeyStatus, readerNoKeyBody, readerNoKeyErr := e.toolAuthorized(ctx.reader, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
+	readerNoKeyPage := wireEventPage{}
+	readerNoKeyDecodeErr := error(nil)
+	if readerNoKeyErr == nil {
+		readerNoKeyDecodeErr = json.Unmarshal(readerNoKeyBody, &readerNoKeyPage)
+	}
+	readerNoKeyLeak := []string{}
+	for _, row := range readerNoKeyPage.Events {
+		if containsString(retainedIDs, row.ID) {
+			readerNoKeyLeak = append(readerNoKeyLeak, row.ID)
+		}
+	}
 	// A retained read is authorized per request. Another Inbox's credential reads
 	// its own resource's history, so its generic query cannot disclose this
 	// resource's events, and continuing this walk's own cursor under it must be an
@@ -2859,6 +2886,10 @@ func (r *runner) checkInbox(e *env) {
 		"reader_seen":           readerSeen,
 		"no_key_status":         noKeyStatus,
 		"no_key_error":          errorText(noKeyBody),
+		"reader_no_key_status":  readerNoKeyStatus,
+		"reader_no_key_rows":    len(readerNoKeyPage.Events),
+		"reader_no_key_leak":    readerNoKeyLeak,
+		"reader_no_key_error":   errorText(readerNoKeyBody),
 		"foreign_status":        foreignStatus,
 		"foreign_error":         errorText(foreignBody),
 		"foreign_rows":          len(foreignPage.Events),
@@ -2868,8 +2899,9 @@ func (r *runner) checkInbox(e *env) {
 		"walk_issued_cursor":    primaryCursor != "",
 		"cli_ids":               cliIDs,
 		"token_file":            filepath.Base(tokenPath),
-		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(foreignErr) +
-			errText(foreignDecodeErr) + errText(foreignCursorErr) + errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
+		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(readerNoKeyErr) +
+			errText(readerNoKeyDecodeErr) + errText(foreignErr) + errText(foreignDecodeErr) + errText(foreignCursorErr) +
+			errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
 		"token": tokenFingerprint(ctx.primary.Token),
 	}
 	switch {
@@ -2880,7 +2912,14 @@ func (r *runner) checkInbox(e *env) {
 	case readerSeen:
 		r.fail(historyCheck, "an unsubscribed reader was reported as having seen the message", historyEvidence)
 	case noKeyStatus != http.StatusUnauthorized:
-		r.fail(historyCheck, fmt.Sprintf("a retained read without a token must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+		r.fail(historyCheck, fmt.Sprintf("a retained read without any caller credential must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+	case readerNoKeyErr != nil || readerNoKeyDecodeErr != nil:
+		r.fail(historyCheck, "the registered no-token retained read failed: "+errText(readerNoKeyErr)+errText(readerNoKeyDecodeErr), historyEvidence)
+	case readerNoKeyStatus != http.StatusOK:
+		r.fail(historyCheck, fmt.Sprintf("a registered session's no-token retained read must serve only its default-address scope (200), got %d %s",
+			readerNoKeyStatus, errorText(readerNoKeyBody)), historyEvidence)
+	case len(readerNoKeyLeak) > 0:
+		r.fail(historyCheck, fmt.Sprintf("a registered session read this named Inbox's retained events without its token: %v", readerNoKeyLeak), historyEvidence)
 	case foreignStatus != http.StatusOK:
 		r.fail(historyCheck, fmt.Sprintf("another Inbox's credential must read its own resource's retained view (200), got %d %s",
 			foreignStatus, errorText(foreignBody)), historyEvidence)
@@ -2894,7 +2933,7 @@ func (r *runner) checkInbox(e *env) {
 	case !reflect.DeepEqual(cliIDs, firstPage):
 		r.fail(historyCheck, fmt.Sprintf("the CLI token-file read returned %v, the tool route's first page was %v", cliIDs, firstPage), historyEvidence)
 	default:
-		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, and the CLI token-file path agreed",
+		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read saw none of this Inbox's events",
 			len(retainedIDs), pages), historyEvidence)
 	}
 
@@ -3149,6 +3188,261 @@ func (r *runner) checkInbox(e *env) {
 	}
 }
 
+// checkDefaultInboxAddresses proves the implicit Inbox identities one
+// registration establishes against the isolated gateway: session.<id> and
+// agent.<owner> need no token, a message addressed to session.<receiver> is
+// admitted with the sender's own address as reply_to, the receiver reads the
+// 64-bit integer back verbatim, and a reply to session.<sender> reaches the
+// sender the same way. The rules behind those addresses are visible to the
+// session and never become new-session rules.
+func (r *runner) checkDefaultInboxAddresses(e *env) {
+	if !r.group("inbox.default_addresses") {
+		return
+	}
+	const replyCheck = "inbox.default_addresses_and_reply"
+	const ruleCheck = "inbox.default_address_rejects_new_session"
+
+	sender, receiver := "smoke-sess-default-sender", "smoke-sess-default-receiver"
+	senderOwner, receiverOwner := "smoke-owner-default-sender", "smoke-owner-default-receiver"
+	senderAddress, receiverAddress := "session."+sender, "session."+receiver
+	receiverAgentAddress := "agent." + receiverOwner
+	evidence := map[string]any{
+		"sender":           sender,
+		"receiver":         receiver,
+		"sender_owner":     senderOwner,
+		"receiver_owner":   receiverOwner,
+		"sender_address":   senderAddress,
+		"receiver_address": receiverAddress,
+	}
+
+	// ---- two registrations with distinct owners ----------------------------
+	senderSub, senderErr := e.registerOwnedSession(sender, "Smoke default address sender", senderOwner, "", "", false)
+	receiverSub, receiverErr := e.registerOwnedSession(receiver, "Smoke default address receiver", receiverOwner, "", "", false)
+	evidence["sender_owner_id"] = senderSub.OwnerID
+	evidence["receiver_owner_id"] = receiverSub.OwnerID
+	evidence["register_errors"] = errText(senderErr) + errText(receiverErr)
+
+	// ---- a message to the receiver's default address -----------------------
+	//
+	// The 64-bit integer travels inside data, so every hop has to keep it exact:
+	// a float64 decode anywhere would answer 9007199254740992 instead.
+	const bigOrder = int64(9007199254740993)
+	bigOrderText := strconv.FormatInt(bigOrder, 10)
+	sendRaw, sendErr := e.tool(sender, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  receiverAddress,
+		"title":   "Smoke default address ping",
+		"content": "ping through the default address",
+		"data":    map[string]any{"order_id": bigOrder},
+	})
+	var admission struct {
+		ID      string `json:"id"`
+		AppID   string `json:"app_id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	sendDecodeErr := error(nil)
+	if sendErr == nil {
+		sendDecodeErr = json.Unmarshal(sendRaw, &admission)
+	}
+	evidence["sent_admission"] = admission
+	evidence["send_errors"] = errText(sendErr) + errText(sendDecodeErr)
+
+	delivered, deliveryProbe := false, "no listing"
+	if admission.ID != "" {
+		delivered, deliveryProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(receiver, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			row, ok := findEvent(page, admission.ID)
+			if !ok {
+				return false, "the receiver's Inbox does not list the message yet"
+			}
+			return true, fmt.Sprintf("listed with seen=%v notify=%v", row.State.Seen, row.State.Notify)
+		})
+	}
+
+	var opened wireOpen
+	openErr := error(nil)
+	if admission.ID != "" {
+		openRaw, err := e.tool(receiver, "amg_open", map[string]any{"event_id": admission.ID})
+		if err != nil {
+			openErr = err
+		} else if err := json.Unmarshal(openRaw, &opened); err != nil {
+			openErr = err
+		}
+	}
+	var openData map[string]any
+	openDecodeErr := error(nil)
+	if openErr == nil {
+		decoder := json.NewDecoder(strings.NewReader(opened.Content))
+		decoder.UseNumber()
+		openDecodeErr = decoder.Decode(&openData)
+	}
+	// The reply address and channel are top-level envelope fields; the payload the
+	// sender wrote travels under data.message.data.
+	openReplyTo, _ := openData["reply_to"].(string)
+	openChannel, _ := openData["channel"].(string)
+	openOrder := ""
+	if envelope, ok := openData["data"].(map[string]any); ok {
+		if message, ok := envelope["message"].(map[string]any); ok {
+			if inner, ok := message["data"].(map[string]any); ok {
+				if number, ok := inner["order_id"].(json.Number); ok {
+					openOrder = number.String()
+				}
+			}
+		}
+	}
+
+	// ---- the receiver answers the sender's own address ---------------------
+	replyRaw, replyErr := e.tool(receiver, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  senderAddress,
+		"title":   "Smoke default address pong",
+		"content": "pong through the default address",
+	})
+	var replyAdmission struct {
+		ID      string `json:"id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	replyDecodeErr := error(nil)
+	if replyErr == nil {
+		replyDecodeErr = json.Unmarshal(replyRaw, &replyAdmission)
+	}
+	replyDelivered, replyProbe := false, "no listing"
+	if replyAdmission.ID != "" {
+		replyDelivered, replyProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(sender, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			if _, ok := findEvent(page, replyAdmission.ID); !ok {
+				return false, "the sender's Inbox does not list the reply yet"
+			}
+			return true, "listed"
+		})
+	}
+
+	// ---- no model-supplied address or correlation is accepted --------------
+	replyToStatus, replyToBody, replyToErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":   "amg.message.v1",
+		"target":   receiverAddress,
+		"content":  "must not be admitted",
+		"reply_to": receiverAddress,
+	}, "")
+	correlationStatus, correlationBody, correlationErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":         "amg.message.v1",
+		"target":         receiverAddress,
+		"content":        "must not be admitted",
+		"correlation_id": "smoke-correlation",
+	}, "")
+
+	evidence["delivered_to_receiver"] = delivered
+	evidence["delivery_probe"] = deliveryProbe
+	evidence["opened_event"] = opened.EventID
+	evidence["opened_content"] = tail(opened.Content, 600)
+	evidence["open_reply_to"] = openReplyTo
+	evidence["open_channel"] = openChannel
+	evidence["open_order_id"] = openOrder
+	evidence["expected_order_id"] = bigOrderText
+	evidence["open_errors"] = errText(openErr) + errText(openDecodeErr)
+	evidence["reply_admission"] = replyAdmission
+	evidence["reply_errors"] = errText(replyErr) + errText(replyDecodeErr)
+	evidence["reply_delivered_to_sender"] = replyDelivered
+	evidence["reply_probe"] = replyProbe
+	evidence["reply_to_parameter_status"] = replyToStatus
+	evidence["reply_to_parameter_error"] = errorText(replyToBody)
+	evidence["correlation_id_parameter_status"] = correlationStatus
+	evidence["correlation_id_parameter_error"] = errorText(correlationBody)
+	evidence["parameter_probe_errors"] = errText(replyToErr) + errText(correlationErr)
+
+	switch {
+	case evidence["register_errors"].(string) != "":
+		r.fail(replyCheck, "registering the sender and receiver failed: "+evidence["register_errors"].(string), evidence)
+	case sendErr != nil || sendDecodeErr != nil || admission.ID == "":
+		r.fail(replyCheck, "amg_send to the receiver's default address failed: "+evidence["send_errors"].(string), evidence)
+	case admission.ReplyTo != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission carries reply_to=%q, not the sender's own address %q", admission.ReplyTo, senderAddress), evidence)
+	case admission.Channel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission channel is %q, not the addressed default address %q", admission.Channel, receiverAddress), evidence)
+	case !delivered:
+		r.fail(replyCheck, "the receiver's Inbox never listed the message: "+deliveryProbe, evidence)
+	case openErr != nil || openDecodeErr != nil:
+		r.fail(replyCheck, "amg_open on the default-address message failed: "+evidence["open_errors"].(string), evidence)
+	case openReplyTo != senderAddress || openChannel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("amg_open returned reply_to=%q channel=%q, not %q / %q", openReplyTo, openChannel, senderAddress, receiverAddress), evidence)
+	case openOrder != bigOrderText:
+		r.fail(replyCheck, fmt.Sprintf("the opened 64-bit integer is %q, not %q", openOrder, bigOrderText), evidence)
+	case replyErr != nil || replyDecodeErr != nil || replyAdmission.ID == "":
+		r.fail(replyCheck, "the reply to the sender's default address failed: "+evidence["reply_errors"].(string), evidence)
+	case replyAdmission.ReplyTo != receiverAddress || replyAdmission.Channel != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the reply admission is channel=%q reply_to=%q, not %q / %q",
+			replyAdmission.Channel, replyAdmission.ReplyTo, senderAddress, receiverAddress), evidence)
+	case !replyDelivered:
+		r.fail(replyCheck, "the sender's Inbox never listed the reply: "+replyProbe, evidence)
+	case evidence["parameter_probe_errors"].(string) != "":
+		r.fail(replyCheck, "an address-parameter probe failed at the transport: "+evidence["parameter_probe_errors"].(string), evidence)
+	case replyToStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a reply_to argument (HTTP %d)", replyToStatus), evidence)
+	case correlationStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a correlation_id argument (HTTP %d)", correlationStatus), evidence)
+	default:
+		r.pass(replyCheck, fmt.Sprintf("session.%s and session.%s exchanged messages without a token: the admission stamped reply_to=%s, amg_open returned the same reply address and the exact 64-bit integer %s, and the reply reached the sender while reply_to/correlation_id arguments were refused",
+			sender, receiver, senderAddress, bigOrderText), evidence)
+	}
+
+	// ---- the rules behind the addresses, and the refused lifecycle ---------
+	subs, subsErr := e.toolSubscriptions(receiver)
+	addresses := []string{}
+	for _, sub := range subs {
+		if sub.App == "inbox" && sub.Mode == modeInSession && sub.Enabled {
+			addresses = append(addresses, sub.Channel)
+		}
+	}
+	newSessionStatus, newSessionBody, newSessionErr := e.toolAuthorized(receiver, "amg_subscribe", map[string]any{
+		subscribeAppArg:     "inbox",
+		subscribeModeArg:    modeNewSession,
+		subscribeFiltersArg: []any{eqCondition("data.inbox_id", receiverAddress)},
+		subscribeNotifyArg:  false,
+		subscribeSetupArg:   setupArg("smoke-default-address-runtime", "omp", e.workspace, "smoke default address probe"),
+	}, "")
+	ruleEvidence := map[string]any{
+		"receiver":               receiver,
+		"receiver_address":       receiverAddress,
+		"receiver_agent_address": receiverAgentAddress,
+		"addresses":              addresses,
+		"subscriptions_error":    errText(subsErr),
+		"new_session_status":     newSessionStatus,
+		"new_session_error":      errorText(newSessionBody),
+		"probe_error":            errText(newSessionErr),
+	}
+	switch {
+	case subsErr != nil:
+		r.fail(ruleCheck, "reading the receiver's subscriptions failed: "+subsErr.Error(), ruleEvidence)
+	case !containsString(addresses, receiverAddress) || !containsString(addresses, receiverAgentAddress):
+		r.fail(ruleCheck, fmt.Sprintf("registration did not create both default rules (%v)", addresses), ruleEvidence)
+	case newSessionErr != nil:
+		r.fail(ruleCheck, "the new-session probe failed at the transport: "+newSessionErr.Error(), ruleEvidence)
+	case newSessionStatus < 400:
+		r.fail(ruleCheck, fmt.Sprintf("amg_subscribe accepted a new-session rule on the default address (HTTP %d)", newSessionStatus), ruleEvidence)
+	case !strings.Contains(errorText(newSessionBody), modeNewSession):
+		r.fail(ruleCheck, "the new-session attempt was refused without naming the unsupported mode: "+errorText(newSessionBody), ruleEvidence)
+	default:
+		r.pass(ruleCheck, fmt.Sprintf("registration created the visible rules %s and %s, and a new-session rule on the default address was refused (HTTP %d)",
+			receiverAddress, receiverAgentAddress, newSessionStatus), ruleEvidence)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // driver
 // ---------------------------------------------------------------------------
@@ -3338,6 +3632,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkPlugins(e, f)
 	r.checkCatalogRefresh(e, f)
 	r.checkInbox(e)
+	r.checkDefaultInboxAddresses(e)
 	r.checkUnifiedSubscriptions(e, f)
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)
@@ -3818,6 +4113,14 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	default:
 		r.pass("schema.subscribe_input_contract",
 			fmt.Sprintf("the subscribe schema declares %s with a catalog-derived enum value and no legacy parameters", strings.Join(declared, ", ")), schemaEvidence)
+	}
+	// The published filter schema must keep up with the runtime operator
+	// registry: a schema that lags the matcher makes a valid subscription
+	// inexpressible for an Agent that follows the published contract.
+	if schemaErr != nil {
+		r.unconfirmed("schema.filter_operator_contract", "amg_subscribe is not served: "+errText(schemaErr))
+	} else {
+		r.checkSubscribeFilterOperators(schemaEntry, github.Fields)
 	}
 	// amg_send input schema contract
 	sendEntry, sendText, sendErr := e.toolSchema("amg_send")
@@ -5672,22 +5975,58 @@ func (e *env) pluginByID(id string) (wirePlugin, error) {
 	return wirePlugin{}, fmt.Errorf("plugin %q is not installed", id)
 }
 
-func sentryPayload(id, title, level string) map[string]any {
+// sentryIssuePayload builds the documented Sentry issue webhook body
+// (Sentry-Hook-Resource: issue): action, data.issue and installation, with the
+// issue fields the app declares.
+func sentryIssuePayload(issueID, action, substatus, lastSeen, title, level string, userCount int) map[string]any {
+	status := "unresolved"
+	if action == "resolved" {
+		status = "resolved"
+	}
 	return map[string]any{
-		"action": "created",
-		"issue": map[string]any{
-			"id":      id,
-			"title":   title,
-			"level":   level,
-			"project": map[string]any{"slug": "amg-smoke"},
+		"action": action,
+		"data": map[string]any{
+			"issue": map[string]any{
+				"id":            issueID,
+				"shortId":       "AMG-SMOKE-1",
+				"title":         title,
+				"culprit":       "?(smoke)",
+				"level":         level,
+				"status":        status,
+				"substatus":     substatus,
+				"url":           "https://sentry.io/api/0/organizations/amg-smoke/issues/" + issueID + "/",
+				"web_url":       "https://amg-smoke.sentry.io/issues/" + issueID + "/",
+				"project_url":   "https://amg-smoke.sentry.io/issues/?project=1",
+				"platform":      "go",
+				"type":          "error",
+				"issueType":     "error",
+				"issueCategory": "error",
+				"count":         "3",
+				"userCount":     userCount,
+				"firstSeen":     "2026-10-25T09:00:00Z",
+				"lastSeen":      lastSeen,
+				"metadata":      map[string]any{"title": title, "type": "error", "value": title},
+				"project":       map[string]any{"id": "1", "name": "amg-smoke", "slug": "amg-smoke", "platform": "go"},
+			},
 		},
+		"installation": map[string]any{"uuid": "smoke-installation"},
 	}
 }
 
-func sentryHeaders() map[string]string {
+func sentryPayload(id, title, level string) map[string]any {
+	return sentryIssuePayload(id, "created", "new", "2026-10-25T09:00:00Z", title, level, 3)
+}
+
+// sentryHeaders builds the documented generic webhook headers for one Sentry
+// delivery. The delivery id is the identity the plugin deduplicates on: a retry
+// of the same delivery repeats it, while a new state transition is a new
+// delivery with its own id.
+func sentryHeaders(delivery string) map[string]string {
 	return map[string]string{
 		"Sentry-Hook-Resource":  "issue",
 		"Sentry-Hook-Timestamp": "1700000000",
+		"Sentry-Delivery":       delivery,
+		"Request-ID":            "request-" + delivery,
 	}
 }
 
@@ -5704,7 +6043,7 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			"the repository must ship examples/plugins/sentry_app", nil)
 	} else if _, err := e.cli("plugin", "install", e.sentryDir, "--url", e.gw.url); err != nil {
 		r.failPrereq("plugin.sentry_install_and_recognize", "amg plugin install failed: "+err.Error(),
-			"the example plugin must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
+			"the plugin package must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
 	} else {
 		plugin, err := e.pluginByID("sentry")
 		if err != nil {
@@ -5718,26 +6057,41 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", false, nil)); err != nil {
 				r.fail("plugin.sentry_install_and_recognize", "subscribe session B to the sentry app: "+err.Error(), nil)
 			} else {
-				event, _, _, err := e.postWebhook(sentryPayload("sentry-issue-1", "Smoke: unhandled panic in checkout", "fatal"), sentryHeaders())
+				event, _, _, err := e.postWebhook(sentryPayload("sentry-issue-1", "Smoke: unhandled panic in checkout", "fatal"), sentryHeaders("smoke-sentry-created"))
 				if err != nil {
 					r.fail("plugin.sentry_install_and_recognize", "sentry webhook failed: "+err.Error(), nil)
 				} else {
 					f.sentryEvent = event.ID
 					evidence := map[string]any{
-						"plugin_id": plugin.ID,
-						"apps":      len(plugin.Apps),
-						"event_id":  event.ID,
-						"app_id":    event.AppID,
-						"type":      event.Type,
-						"summary":   event.Summary,
-						"merge_key": event.MergeKey,
+						"plugin_id":         plugin.ID,
+						"apps":              len(plugin.Apps),
+						"event_id":          event.ID,
+						"app_id":            event.AppID,
+						"type":              event.Type,
+						"summary":           event.Summary,
+						"merge_key":         event.MergeKey,
+						"source_verified":   event.Source.Verified,
+						"source_platform":   event.Source.Platform,
+						"source_request_id": event.Source.Headers["Request-ID"],
 					}
-					if event.AppID == "sentry" && event.Type != "" && event.Summary.Title != "" {
-						r.pass("plugin.sentry_install_and_recognize",
-							"the sentry plugin was installed through the CLI and recognized a real webhook through its declared app", evidence)
-					} else {
+					switch {
+					case event.AppID != "sentry":
 						r.fail("plugin.sentry_install_and_recognize",
-							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q type=%q", event.AppID, event.Type), evidence)
+							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q", event.AppID), evidence)
+					case event.Type != "issue.created":
+						r.fail("plugin.sentry_install_and_recognize",
+							fmt.Sprintf("the documented created action mapped to %q, want issue.created", event.Type), evidence)
+					case event.MergeKey != "sentry:issue:sentry-issue-1":
+						r.fail("plugin.sentry_install_and_recognize",
+							"the merge key is not anchored on the Sentry issue identity: "+event.MergeKey, evidence)
+					case event.Source.Verified:
+						r.fail("plugin.sentry_install_and_recognize",
+							"the event claims source verification although no signature was verified (FAC-35 is not implemented)", evidence)
+					case event.Summary.Title == "" || event.Summary.Body == "":
+						r.fail("plugin.sentry_install_and_recognize", "the normalized summary is empty", evidence)
+					default:
+						r.pass("plugin.sentry_install_and_recognize",
+							"the sentry plugin was installed through the CLI and translated a documented issue webhook through its declared app", evidence)
 					}
 				}
 			}
@@ -5745,19 +6099,40 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 	}
 
 	if sentryInstalled && f.sessB != "" {
-		valid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "fatal")},
-		})
-		invalid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "bogus")},
-		})
-		unknown := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.missing", "x")},
-		})
-		evidence := map[string]any{"valid_error": valid, "invalid_enum_error": invalid, "unknown_field_error": unknown}
+		validate := func(conditions []any) string {
+			return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+				"app_id":     "sentry",
+				"conditions": conditions,
+			})
+		}
+		valid := validate([]any{eqCondition("data.data.issue.level", "fatal")})
+		invalid := validate([]any{eqCondition("data.data.issue.level", "bogus")})
+		unknown := validate([]any{eqCondition("data.data.issue.missing", "x")})
+		existsValid := validate([]any{opCondition("data.data.issue.id", "exists", true)})
+		existsInvalid := validate([]any{opCondition("data.data.issue.id", "exists", "yes")})
+		gteValid := validate([]any{opCondition("data.data.issue.userCount", "gte", 2)})
+		lteValid := validate([]any{opCondition("data.data.issue.userCount", "lte", 10)})
+		gteStringBound := validate([]any{opCondition("data.data.issue.userCount", "gte", "2")})
+		prefixValid := validate([]any{opCondition("data.data.issue.title", "prefix", "Smoke")})
+		prefixNumber := validate([]any{opCondition("data.data.issue.title", "prefix", 5)})
+		actorNumeric := validate([]any{opCondition("data.actor.id", "eq", 42)})
+		actorString := validate([]any{opCondition("data.actor.id", "eq", "app-42")})
+		actorBoolean := validate([]any{opCondition("data.actor.id", "eq", true)})
+		evidence := map[string]any{
+			"valid_error":         valid,
+			"invalid_enum_error":  invalid,
+			"unknown_field_error": unknown,
+			"exists_error":        existsValid,
+			"exists_type_error":   existsInvalid,
+			"gte_error":           gteValid,
+			"lte_error":           lteValid,
+			"gte_type_error":      gteStringBound,
+			"prefix_error":        prefixValid,
+			"prefix_type_error":   prefixNumber,
+			"actor_numeric_error": actorNumeric,
+			"actor_string_error":  actorString,
+			"actor_boolean_error": actorBoolean,
+		}
 		switch {
 		case valid != "":
 			r.fail("plugin.sentry_schema_governs_conditions", "a declared sentry enum value was rejected: "+valid, evidence)
@@ -5765,12 +6140,40 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.fail("plugin.sentry_schema_governs_conditions", "an out-of-enum sentry condition was accepted", evidence)
 		case unknown == "":
 			r.fail("plugin.sentry_schema_governs_conditions", "an undeclared sentry field path was accepted", evidence)
+		case existsValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a boolean exists condition was rejected: "+existsValid, evidence)
+		case existsInvalid == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a non-boolean exists value was accepted", evidence)
+		case gteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric gte bound was rejected: "+gteValid, evidence)
+		case lteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric lte bound was rejected: "+lteValid, evidence)
+		case gteStringBound == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string gte bound was accepted", evidence)
+		case prefixValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string prefix condition was rejected: "+prefixValid, evidence)
+		case prefixNumber == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric prefix was accepted", evidence)
+		case actorNumeric != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric Sentry user actor id was rejected: "+actorNumeric, evidence)
+		case actorString != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string Sentry application actor id was rejected: "+actorString, evidence)
+		case actorBoolean == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a boolean actor id was accepted by the string/integer union", evidence)
 		default:
 			r.pass("plugin.sentry_schema_governs_conditions",
-				"external app declarations govern condition validation exactly like built-in apps", evidence)
+				"external app declarations govern eq, exists, gte, lte and prefix validation exactly like built-in apps, and the actor id union accepts both the numeric user and string application identity", evidence)
 		}
 	} else {
 		r.unconfirmed("plugin.sentry_schema_governs_conditions", "the sentry plugin is not available")
+	}
+
+	if sentryInstalled && f.sessB != "" {
+		r.checkSentryIssueLifecycle(e, f)
+		r.checkSentryActorFilter(e, f)
+	} else {
+		r.unconfirmed("plugin.sentry_issue_lifecycle", "the sentry plugin is not available")
+		r.unconfirmed("plugin.sentry_actor_identity_filter", "the sentry plugin is not available")
 	}
 
 	// ---- downstream forwarder plugin ---------------------------------------
@@ -5934,7 +6337,7 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 		if err := e.pluginEnabled("sentry", false); err != nil {
 			r.fail("plugin.lifecycle_disable_history_preserved", "disable the sentry plugin: "+err.Error(), nil)
 		} else {
-			fallback, _, _, err := e.postWebhook(sentryPayload("sentry-issue-2", "Disabled sentry plugin", "error"), sentryHeaders())
+			fallback, _, _, err := e.postWebhook(sentryPayload("sentry-issue-2", "Disabled sentry plugin", "error"), sentryHeaders("smoke-sentry-disabled"))
 			history, _ := e.uiEvents(f.sessB, "sentry", 100)
 			evidence := map[string]any{
 				"fallback_app_id":    fallback.AppID,
@@ -5990,6 +6393,258 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.pass("plugin.lifecycle_uninstall_history_preserved",
 				"uninstall removed both external plugins while every historical event stayed readable, and a re-install (upgrade) succeeded", evidence)
 		}
+	}
+}
+
+// checkSentryIssueLifecycle drives one Sentry issue through its real lifecycle
+// over the gateway. The subscription's exists/gte/prefix filters must gate
+// delivery, a regression must be a distinct event under the same merge identity,
+// a replayed delivery must dedup to the same event, and the resolution must
+// replace the raised notification while both events stay readable.
+func (r *runner) checkSentryIssueLifecycle(e *env, f *fixture) {
+	const issueID = "sentry-issue-1"
+	const mergeKey = "sentry:issue:" + issueID
+
+	filters := []any{
+		opCondition("type", "in", []string{"issue.created", "issue.regressed", "issue.resolved"}),
+		opCondition("data.data.issue.title", "prefix", "Smoke"),
+		opCondition("data.data.issue.userCount", "gte", 2),
+	}
+	if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", true, filters)); err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "subscribe with exists/gte/prefix filters: "+err.Error(), nil)
+		return
+	}
+
+	filtered, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "created", "new", "2026-10-25T13:00:00Z", "Smoke: excluded by userCount", "info", 1),
+		sentryHeaders("smoke-sentry-filtered"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the filter-excluded sentry event: "+err.Error(), nil)
+		return
+	}
+	regressionBody := sentryIssuePayload(issueID, "unresolved", "regressed", "2026-10-25T14:00:00Z", "Smoke: checkout panic regressed", "fatal", 4)
+	regressed, _, _, err := e.postWebhook(regressionBody, sentryHeaders("smoke-sentry-regressed"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry regression: "+err.Error(), nil)
+		return
+	}
+	replay, _, _, err := e.postWebhook(regressionBody, sentryHeaders("smoke-sentry-regressed"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "replay the sentry regression: "+err.Error(), nil)
+		return
+	}
+	resolved, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "resolved", "ongoing", "2026-10-25T15:00:00Z", "Smoke: checkout panic resolved", "fatal", 4),
+		sentryHeaders("smoke-sentry-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry resolution: "+err.Error(), nil)
+		return
+	}
+
+	// Reopen and resolve again with no new error: the second resolution repeats
+	// the first resolution's payload exactly (same action, substatus and
+	// lastSeen), so only the delivery identity separates them. A state-derived
+	// dedup key would return the first resolution here and silently drop the
+	// second one, leaving the reopened issue's notification unreplaced.
+	reopened, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "unresolved", "regressed", "2026-10-25T15:00:00Z", "Smoke: checkout panic regressed again", "fatal", 4),
+		sentryHeaders("smoke-sentry-reopened"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry reopen: "+err.Error(), nil)
+		return
+	}
+	resolvedAgainBody := sentryIssuePayload(issueID, "resolved", "ongoing", "2026-10-25T15:00:00Z", "Smoke: checkout panic resolved", "fatal", 4)
+	resolvedAgain, _, _, err := e.postWebhook(resolvedAgainBody, sentryHeaders("smoke-sentry-reopened-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the second sentry resolution: "+err.Error(), nil)
+		return
+	}
+	resolvedAgainReplay, _, _, err := e.postWebhook(resolvedAgainBody, sentryHeaders("smoke-sentry-reopened-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "replay the second sentry resolution: "+err.Error(), nil)
+		return
+	}
+
+	page, err := e.uiEvents(f.sessB, "sentry", 100)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read sentry events: "+err.Error(), nil)
+		return
+	}
+	notifications, err := e.uiNotifications(f.sessB)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read notifications: "+err.Error(), nil)
+		return
+	}
+
+	regressedRow, regressedListed := findEvent(page, regressed.ID)
+	_, resolvedListed := findEvent(page, resolved.ID)
+	_, reopenedListed := findEvent(page, reopened.ID)
+	_, resolvedAgainListed := findEvent(page, resolvedAgain.ID)
+	reopenedRow, _ := findEvent(page, reopened.ID)
+	_, filteredNotified := notificationFor(notifications, filtered.ID)
+	_, regressedNotified := notificationFor(notifications, regressed.ID)
+	_, resolvedNotified := notificationFor(notifications, resolved.ID)
+	_, reopenedNotified := notificationFor(notifications, reopened.ID)
+	_, resolvedAgainNotified := notificationFor(notifications, resolvedAgain.ID)
+
+	evidence := map[string]any{
+		"filtered_event":             filtered.ID,
+		"filtered_type":              filtered.Type,
+		"regression_event":           regressed.ID,
+		"regression_type":            regressed.Type,
+		"replay_event":               replay.ID,
+		"resolution_event":           resolved.ID,
+		"resolution_type":            resolved.Type,
+		"reopened_event":             reopened.ID,
+		"reopened_type":              reopened.Type,
+		"second_resolution_event":    resolvedAgain.ID,
+		"second_resolution_type":     resolvedAgain.Type,
+		"second_resolution_replay":   resolvedAgainReplay.ID,
+		"merge_keys":                 []string{filtered.MergeKey, regressed.MergeKey, resolved.MergeKey, reopened.MergeKey, resolvedAgain.MergeKey},
+		"expected_merge_key":         mergeKey,
+		"filtered_notified":          filteredNotified,
+		"regression_notified":        regressedNotified,
+		"resolution_notified":        resolvedNotified,
+		"reopened_notified":          reopenedNotified,
+		"second_resolution_notified": resolvedAgainNotified,
+		"regression_state_replaced":  regressedRow.State.NotificationReplaced,
+		"reopened_state_replaced":    reopenedRow.State.NotificationReplaced,
+		"events_readable":            []bool{regressedListed, resolvedListed, reopenedListed, resolvedAgainListed},
+		"verified_flags":             []bool{filtered.Source.Verified, regressed.Source.Verified, resolved.Source.Verified},
+	}
+
+	switch {
+	case filtered.Type != "issue.created" || regressed.Type != "issue.regressed" || resolved.Type != "issue.resolved" ||
+		reopened.Type != "issue.regressed" || resolvedAgain.Type != "issue.resolved":
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("actions mapped to %q/%q/%q/%q/%q, want issue.created/issue.regressed/issue.resolved/issue.regressed/issue.resolved",
+				filtered.Type, regressed.Type, resolved.Type, reopened.Type, resolvedAgain.Type), evidence)
+	case replay.ID != regressed.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("a replayed delivery produced %s instead of the original %s", replay.ID, regressed.ID), evidence)
+	case resolvedAgainReplay.ID != resolvedAgain.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("replaying the second resolution's delivery produced %s instead of %s", resolvedAgainReplay.ID, resolvedAgain.ID), evidence)
+	case resolvedAgain.ID == resolved.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			"the second resolution returned the first resolution's event, so the transition was swallowed by dedup", evidence)
+	case reopened.ID == resolved.ID || reopened.ID == resolvedAgain.ID:
+		r.fail("plugin.sentry_issue_lifecycle", "the reopened issue shared an event with a resolution", evidence)
+	case filtered.MergeKey != mergeKey || regressed.MergeKey != mergeKey || resolved.MergeKey != mergeKey ||
+		reopened.MergeKey != mergeKey || resolvedAgain.MergeKey != mergeKey:
+		r.fail("plugin.sentry_issue_lifecycle", "the issue lifecycle did not share one merge identity", evidence)
+	case filtered.Source.Verified || regressed.Source.Verified || resolved.Source.Verified:
+		r.fail("plugin.sentry_issue_lifecycle", "a sentry event claimed verification although no signature was verified (FAC-35)", evidence)
+	case !regressedListed || !resolvedListed || !reopenedListed || !resolvedAgainListed:
+		r.fail("plugin.sentry_issue_lifecycle", "not every sentry lifecycle event stayed readable", evidence)
+	case filteredNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "a filter-excluded sentry event raised a notification", evidence)
+	case regressedNotified || reopenedNotified || resolvedNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "a replaced sentry notification is still raised beside a newer transition", evidence)
+	case !regressedRow.State.NotificationReplaced || !reopenedRow.State.NotificationReplaced:
+		r.fail("plugin.sentry_issue_lifecycle", "a replaced transition is not marked notification_replaced", evidence)
+	case !resolvedAgainNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "the second resolution did not raise the surviving notification", evidence)
+	default:
+		r.pass("plugin.sentry_issue_lifecycle",
+			"filters gated delivery, a regression and a second resolution were distinct events under one issue identity, each replay deduplicated on its delivery identity, and every new transition replaced the previous notification", evidence)
+	}
+}
+
+// checkSentryActorFilter proves the actor identity contract end to end over the
+// gateway: the official payload carries a numeric id for a user actor and a
+// string id for an application actor, so the app declares the union and a strict
+// eq condition on the numeric id matches only the numeric event. Matching is
+// observed through notifications, because the install check's unfiltered
+// subscription still delivers every sentry event to the same session.
+func (r *runner) checkSentryActorFilter(e *env, f *fixture) {
+	const (
+		check   = "plugin.sentry_actor_identity_filter"
+		issueID = "sentry-actor-issue"
+	)
+	if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", true, []any{opCondition("data.actor.id", "eq", 42)})); err != nil {
+		r.fail(check, "subscribe with a numeric actor id filter: "+err.Error(), nil)
+		return
+	}
+	numericBody := sentryIssuePayload(issueID, "created", "new", "2026-10-25T16:00:00Z", "Actor: numeric user", "error", 1)
+	numericBody["actor"] = map[string]any{"type": "user", "id": 42, "name": "Smoke User"}
+	stringBody := sentryIssuePayload(issueID, "created", "new", "2026-10-25T16:05:00Z", "Actor: string application", "error", 1)
+	stringBody["actor"] = map[string]any{"type": "application", "id": "42", "name": "Smoke App"}
+	numeric, _, _, err := e.postWebhook(numericBody, sentryHeaders("smoke-sentry-actor-numeric"))
+	if err != nil {
+		r.fail(check, "ingest the numeric actor webhook: "+err.Error(), nil)
+		return
+	}
+	stringActor, _, _, err := e.postWebhook(stringBody, sentryHeaders("smoke-sentry-actor-string"))
+	if err != nil {
+		r.fail(check, "ingest the string actor webhook: "+err.Error(), nil)
+		return
+	}
+	notifications, err := e.uiNotifications(f.sessB)
+	if err != nil {
+		r.fail(check, "read notifications: "+err.Error(), nil)
+		return
+	}
+	_, numericNotified := notificationFor(notifications, numeric.ID)
+	_, stringNotified := notificationFor(notifications, stringActor.ID)
+	// The published schema must agree with the runtime on the value shape the
+	// field still allows: a fractional gte bound is refused by both surfaces, and
+	// an integral one is accepted by both. A schema that published the bare
+	// number shape would accept 42.5 while the runtime rejects it.
+	publishedAccepts := func(request string) bool {
+		entry, _, err := e.toolSchema("amg_subscribe")
+		if err != nil {
+			return false
+		}
+		input, ok := toolInputSchema(entry)
+		if !ok {
+			return false
+		}
+		compiled, err := compileInputSchema(input)
+		if err != nil {
+			return false
+		}
+		arguments, err := jsonschema.UnmarshalJSON(strings.NewReader(request))
+		if err != nil {
+			return false
+		}
+		return compiled.Validate(arguments) == nil
+	}
+	runtimeError := func(value any) string {
+		return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+			"app_id":     "sentry",
+			"conditions": []any{opCondition("data.actor.id", "gte", value)},
+		})
+	}
+	publishedInteger := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42}]}`)
+	publishedFraction := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42.5}]}`)
+	runtimeInteger := runtimeError(42)
+	runtimeFraction := runtimeError(42.5)
+	evidence := map[string]any{
+		"numeric_event":            numeric.ID,
+		"string_event":             stringActor.ID,
+		"numeric_notified":         numericNotified,
+		"string_notified":          stringNotified,
+		"numeric_dedup_key":        numeric.DedupKey,
+		"string_dedup_key":         stringActor.DedupKey,
+		"published_actor_gte_int":  publishedInteger,
+		"published_actor_gte_frac": publishedFraction,
+		"runtime_actor_gte_int":    runtimeInteger,
+		"runtime_actor_gte_frac":   runtimeFraction,
+	}
+	switch {
+	case !numericNotified:
+		r.fail(check, "the numeric Sentry user actor id 42 did not reach the subscription that filters on it", evidence)
+	case stringNotified:
+		r.fail(check, "the string actor id \"42\" matched a numeric eq 42 condition", evidence)
+	case numeric.DedupKey == stringActor.DedupKey:
+		r.fail(check, "two different deliveries shared one dedup key", evidence)
+	case !publishedInteger || runtimeInteger != "":
+		r.fail(check, "an integral gte bound on the string|integer actor id is not accepted by both the published schema and the runtime", evidence)
+	case publishedFraction || runtimeFraction == "":
+		r.fail(check, "a fractional gte bound on the actor id is not refused by both the published schema and the runtime", evidence)
+	default:
+		r.pass(check, "a numeric Sentry user actor id is filterable and matches exact numeric eq while a string application actor id does not, different deliveries carry distinct dedup identities, and the published actor-id bound schema agrees with the runtime", evidence)
 	}
 }
 
@@ -6089,7 +6744,7 @@ func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
 			errText(installedErr)+errText(removedErr)+errText(reinstalledErr), evidence)
 	case uninstallErr != nil:
 		r.fail(name, "uninstalling the sentry plugin failed: "+uninstallErr.Error(), evidence)
-	case !installedApp || !installedPaths["data.issue.level"]:
+	case !installedApp || !installedPaths["data.data.issue.level"]:
 		r.fail(name, "the installed app's discriminator or declared filter path is missing from the live MCP subscribe schema", evidence)
 	case !installedValues["fatal"] || !installedValues["error"]:
 		r.fail(name, "the installed app's declared filter values are missing from the live MCP subscribe schema", evidence)
@@ -6097,7 +6752,7 @@ func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
 		r.fail(name, "the uninstalled app is still offered as a subscribe discriminator by the live MCP schema", evidence)
 	case reinstallErr != nil:
 		r.fail(name, "re-installing the sentry plugin failed: "+reinstallErr.Error(), evidence)
-	case !reinstalledApp || !reinstalledPaths["data.issue.level"]:
+	case !reinstalledApp || !reinstalledPaths["data.data.issue.level"]:
 		r.fail(name, "the freshly installed app was not published to the live MCP subscribe schema", evidence)
 	default:
 		r.pass(name,
@@ -9315,21 +9970,35 @@ func eventFieldValue(envelopeType string, payload map[string]any, path string) (
 	return current, true
 }
 
-// conditionsSatisfied evaluates eq/in conditions locally, so the exact-match
-// check only runs when the payload really satisfies the expanded declaration.
+// conditionsSatisfied evaluates the documented condition operators locally, so
+// the exact-match check only runs when the payload really satisfies the expanded
+// declaration. It mirrors Core semantics: exists reports presence, gte/lte
+// compare numbers exactly, and prefix is string-only.
 func conditionsSatisfied(conditions []wireCondition, envelopeType string, payload map[string]any) bool {
 	for _, cond := range conditions {
-		actual, ok := eventFieldValue(envelopeType, payload, cond.Path)
-		if !ok {
-			return false
-		}
+		actual, present := eventFieldValue(envelopeType, payload, cond.Path)
+
+		dec := json.NewDecoder(bytes.NewReader(cond.Value))
+		dec.UseNumber()
 		var expected any
-		if err := json.Unmarshal(cond.Value, &expected); err != nil {
+		if err := dec.Decode(&expected); err != nil {
 			return false
 		}
+
+		if cond.Op == "exists" {
+			want, ok := expected.(bool)
+			if !ok || present != want {
+				return false
+			}
+			continue
+		}
+		if !present {
+			return false
+		}
+
 		switch cond.Op {
 		case "eq":
-			if !sameJSON(actual, expected) {
+			if !conditionValuesEqual(actual, expected) {
 				return false
 			}
 		case "in":
@@ -9339,11 +10008,30 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 			}
 			found := false
 			for _, item := range list {
-				if sameJSON(actual, item) {
+				if conditionValuesEqual(actual, item) {
 					found = true
 				}
 			}
 			if !found {
+				return false
+			}
+		case "gte", "lte":
+			actualNumber, actualOK := conditionNumber(actual)
+			boundNumber, boundOK := conditionNumber(expected)
+			if !actualOK || !boundOK {
+				return false
+			}
+			cmp := actualNumber.Cmp(boundNumber)
+			if (cond.Op == "gte" && cmp < 0) || (cond.Op == "lte" && cmp > 0) {
+				return false
+			}
+		case "prefix":
+			prefix, ok := expected.(string)
+			if !ok {
+				return false
+			}
+			text, ok := actual.(string)
+			if !ok || !strings.HasPrefix(text, prefix) {
 				return false
 			}
 		default:
@@ -9351,4 +10039,238 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 		}
 	}
 	return true
+}
+
+// conditionValuesEqual compares two JSON values, treating numbers numerically and
+// everything else structurally. Numbers go through exact rationals, so a large
+// integer never compares equal to its float64 neighbour.
+func conditionValuesEqual(actual, expected any) bool {
+	actualNumber, actualOK := conditionNumber(actual)
+	expectedNumber, expectedOK := conditionNumber(expected)
+	if actualOK || expectedOK {
+		return actualOK && expectedOK && actualNumber.Cmp(expectedNumber) == 0
+	}
+	return sameJSON(actual, expected)
+}
+
+// conditionNumber renders a decoded JSON number as an exact rational; other JSON
+// types report false.
+func conditionNumber(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(n.String())
+		return r, ok
+	case float64:
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
+		return r, ok
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	}
+	return nil, false
+}
+
+// checkSubscribeFilterOperators holds the served filter schema to the runtime
+// operator registry: a schema-following Agent must be able to express every
+// operator the matcher accepts, on exactly the fields whose declared type can
+// satisfy it, with the value shape the validator requires.
+func (r *runner) checkSubscribeFilterOperators(entry map[string]any, fields []wireField) {
+	const check = "schema.filter_operator_contract"
+	input, ok := toolInputSchema(entry)
+	if !ok {
+		r.fail(check, "the subscribe entry declares no input object with properties", nil)
+		return
+	}
+	compiled, err := compileInputSchema(input)
+	if err != nil {
+		r.fail(check, "compile the served subscribe schema: "+err.Error(), nil)
+		return
+	}
+	validate := func(request string) error {
+		arguments, err := jsonschema.UnmarshalJSON(strings.NewReader(request))
+		if err != nil {
+			return err
+		}
+		return compiled.Validate(arguments)
+	}
+
+	// Pick one numeric and one string field from the live catalog, so the
+	// per-type derivation is checked against the catalog the gateway serves.
+	numericPath, stringPath := "", ""
+	stringEnum := ""
+	for _, field := range fields {
+		hasNumber, hasString := false, false
+		switch field.Type {
+		case "number", "integer":
+			hasNumber = true
+		case "string":
+			hasString = true
+		}
+		if numericPath == "" && hasNumber {
+			numericPath = field.Path
+		}
+		// Prefer a string field whose value stays open; an enum field's eq value
+		// must come from its own enum.
+		if hasString && (stringPath == "" || (stringEnum != "" && len(field.Enum) == 0)) {
+			stringPath = field.Path
+			stringEnum = ""
+			if len(field.Enum) > 0 {
+				stringEnum = string(field.Enum[0])
+			}
+		}
+	}
+	evidence := map[string]any{"numeric_path": numericPath, "string_path": stringPath, "string_enum": stringEnum}
+	if numericPath == "" || stringPath == "" {
+		r.fail(check, fmt.Sprintf("the served github catalog declares no numeric/string filter field (numeric=%q string=%q)", numericPath, stringPath), evidence)
+		return
+	}
+	stringEq, stringIn := `"x"`, `["x"]`
+	if stringEnum != "" {
+		stringEq, stringIn = stringEnum, "["+stringEnum+"]"
+	}
+	values := map[string]string{
+		"eq":     `"x"`,
+		"in":     `["x"]`,
+		"exists": `true`,
+		"gte":    `2`,
+		"lte":    `10`,
+		"prefix": `"x"`,
+	}
+	// A numeric field holds eq/in/exists/gte/lte; a string field holds
+	// eq/in/exists/prefix. Every registry operator is exercised on both.
+	for _, op := range model.ConditionOperatorNames() {
+		numericValue := values[op]
+		switch op {
+		case "eq":
+			numericValue = `2`
+		case "in":
+			numericValue = `[2]`
+		}
+		numericRequest := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, numericPath, op, numericValue)
+		expectNumeric := op != "prefix"
+		if expectNumeric && validate(numericRequest) != nil {
+			r.fail(check, fmt.Sprintf("the served schema does not accept %s on the numeric field %s", op, numericPath), evidence)
+			return
+		}
+		if !expectNumeric && validate(numericRequest) == nil {
+			r.fail(check, fmt.Sprintf("the served schema accepts prefix on the numeric field %s", numericPath), evidence)
+			return
+		}
+		stringValue := values[op]
+		switch op {
+		case "eq":
+			stringValue = stringEq
+		case "in":
+			stringValue = stringIn
+		}
+		stringRequest := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, stringPath, op, stringValue)
+		expectString := op != "gte" && op != "lte"
+		if expectString && validate(stringRequest) != nil {
+			r.fail(check, fmt.Sprintf("the served schema does not accept %s on the string field %s", op, stringPath), evidence)
+			return
+		}
+		if !expectString && validate(stringRequest) == nil {
+			r.fail(check, fmt.Sprintf("the served schema accepts %s on the string field %s", op, stringPath), evidence)
+			return
+		}
+	}
+	// The app-independent filters property is the base every app branch narrows,
+	// so it must publish the whole registry with each operator's value shape.
+	properties, _ := input["properties"].(map[string]any)
+	genericFilters, ok := properties["filters"]
+	if !ok {
+		r.fail(check, "the served subscribe schema declares no app-independent filters property", evidence)
+		return
+	}
+	genericRaw, err := json.Marshal(genericFilters)
+	if err != nil {
+		r.fail(check, "serialize the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	genericDocument, err := jsonschema.UnmarshalJSON(bytes.NewReader(genericRaw))
+	if err != nil {
+		r.fail(check, "decode the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	genericCompiler := jsonschema.NewCompiler()
+	if err := genericCompiler.AddResource("filters.json", genericDocument); err != nil {
+		r.fail(check, "load the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	generic, err := genericCompiler.Compile("filters.json")
+	if err != nil {
+		r.fail(check, "compile the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	validateFilters := func(filters string) error {
+		value, err := jsonschema.UnmarshalJSON(strings.NewReader(filters))
+		if err != nil {
+			return err
+		}
+		return generic.Validate(value)
+	}
+	for _, op := range model.ConditionOperatorNames() {
+		item := fmt.Sprintf(`[{"path":"data.anything","op":%q,"value":%s}]`, op, values[op])
+		if err := validateFilters(item); err != nil {
+			r.fail(check, fmt.Sprintf("the app-independent filter schema does not accept %s: %v", op, err), evidence)
+			return
+		}
+	}
+	badTypes := map[string]string{
+		"gte with a string bound":  `[{"path":"data.anything","op":"gte","value":"2"}]`,
+		"prefix with a number":     `[{"path":"data.anything","op":"prefix","value":2}]`,
+		"exists with a string":     `[{"path":"data.anything","op":"exists","value":"yes"}]`,
+		"an unregistered operator": `[{"path":"data.anything","op":"contains","value":1}]`,
+	}
+	for description, filters := range badTypes {
+		if validateFilters(filters) == nil {
+			r.fail(check, "the app-independent filter schema accepted "+description, evidence)
+			return
+		}
+	}
+	// A prefix value must also satisfy the field's own enum, exactly as the
+	// runtime validator requires: the github event type is an enum, so a prefix
+	// that is a declared type stays usable while a prefix outside the enum is
+	// refused by both surfaces.
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issues.opened"}]}`) != nil {
+		r.fail(check, "the served schema rejects a prefix that is a declared event type", evidence)
+		return
+	}
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issue."}]}`) == nil {
+		r.fail(check, "the served schema accepts a prefix outside the declared event type enum, which the runtime refuses", evidence)
+		return
+	}
+	r.pass(check, fmt.Sprintf("the served filter schema accepts every runtime operator on the fields that can satisfy it (gte/lte on %s, prefix on %s) and rejects the operators and value shapes the runtime refuses", numericPath, stringPath), evidence)
+}
+
+// toolInputSchema returns the input object of one served tool definition.
+func toolInputSchema(entry map[string]any) (map[string]any, bool) {
+	for _, key := range []string{"inputSchema", "input_schema", "schema"} {
+		candidate, ok := entry[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := candidate["properties"].(map[string]any); ok {
+			return candidate, true
+		}
+	}
+	return nil, false
+}
+
+// compileInputSchema compiles one served input schema with the real JSON Schema
+// library a consumer host uses, so a check can validate request documents against
+// the contract the gateway publishes.
+func compileInputSchema(input map[string]any) (*jsonschema.Schema, error) {
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("tool.json", document); err != nil {
+		return nil, err
+	}
+	return compiler.Compile("tool.json")
 }

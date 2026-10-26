@@ -147,6 +147,16 @@ func testAppSchema() map[string]any {
 	}
 }
 
+// testAppDelivery is the explicit delivery declaration every App must now carry. The
+// vault tests are about credentials, so these modes only need to be valid.
+func testAppDelivery() map[string]any {
+	return map[string]any{
+		"modes":          []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+		"default_mode":   model.SubscriptionModeInSession,
+		"default_notify": true,
+	}
+}
+
 // TestManifestVaultDeclarationValidation covers the install-time refusals: a reserved or
 // malformed environment name, a name claimed twice, and a declaration that would shadow a
 // plaintext manifest variable.
@@ -345,7 +355,7 @@ func TestVaultDeclarationsReportPresentAndOrphaned(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
+			"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testAppDelivery(),
 			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true, "help": "App Secret"}},
 			"settings":    []any{map[string]any{"name": "base_url", "env": "FEISHU_BASE_URL", "default": "https://open.feishu.cn"}},
 		}},
@@ -431,7 +441,7 @@ func TestVaultWritesRequireDeclarationAndManagement(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
+			"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testAppDelivery(),
 			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET"}},
 		}},
 	})
@@ -475,7 +485,7 @@ func TestVaultChangeStopsOnlyTheDeclaringProcess(t *testing.T) {
 	ctx := model.WithAccessContext(context.Background(), model.AccessContext{Management: true})
 
 	app := func(id string) map[string]any {
-		return map[string]any{"id": id, "name": id, "schema": testAppSchema(),
+		return map[string]any{"id": id, "name": id, "schema": testAppSchema(), "delivery": testAppDelivery(),
 			"credentials": []any{map[string]any{"name": "token", "env": strings.ToUpper(id) + "_TOKEN"}}}
 	}
 	for _, id := range []string{"feishu", "buildkite"} {
@@ -620,7 +630,7 @@ func writeVaultDynamicFixture(t *testing.T, pidFile, dynamicFile string) string 
 			"VAULT_FIXTURE_DYNAMIC_APP_FILE": dynamicFile,
 		},
 		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
+			"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testAppDelivery(),
 			"credentials": []any{map[string]any{"name": "token", "env": "FEISHU_TOKEN", "required": true}},
 		}},
 	}

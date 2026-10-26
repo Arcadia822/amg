@@ -140,6 +140,11 @@ func buildSmokePlugin(t *testing.T, dir, endpoint string) string {
 					"type": map[string]any{"type": "string", "enum": []string{"smoke.ping"}},
 				},
 			},
+			"delivery": map[string]any{
+				"modes":          []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+				"default_mode":   model.SubscriptionModeInSession,
+				"default_notify": true,
+			},
 			"credentials": []any{map[string]any{
 				"name": "api_token", "env": "SMOKE_API_TOKEN", "required": true,
 				"help": "Bearer token for the owned endpoint",

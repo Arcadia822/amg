@@ -208,3 +208,32 @@ func captureStdout(t *testing.T, fn func()) string {
 	}
 	return string(out)
 }
+
+// TestConfigurationRefusesNullLaunchBudget pins the configuration entry against
+// the tool surface: an explicit null budget or window is a stated invalid
+// budget, not an omitted one, so a configuration file cannot silently widen it
+// to the default at startup.
+func TestConfigurationRefusesNullLaunchBudget(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{
+			"null budget",
+			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","launch-budget":null}]}`,
+			"launch-budget must be a JSON object",
+		},
+		{
+			"null window",
+			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","launch-budget":{"limit":1,"window":null}}]}`,
+			"launch-budget.window must be a string",
+		},
+		{
+			"case-variant null budget",
+			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","Launch-Budget":null}]}`,
+			"launch-budget must be a JSON object",
+		},
+	} {
+		var cfg configuration
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("the configuration entry must refuse %s with %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}
