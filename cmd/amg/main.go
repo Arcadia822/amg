@@ -477,11 +477,14 @@ func serve(args []string) error {
 		Catalog:    registry,
 		GatewayURL: gatewayURL,
 		// The plugin registry is also the generic App capability provider: it
-		// authorizes App access and composes App-owned messages. Both are wired
-		// explicitly rather than derived, so a protected App stays closed and an
-		// App-targeted send is never silently re-interpreted locally.
+		// authorizes App access, composes App-owned messages and relays questions to
+		// channel Apps that declared the ask capability. All are wired explicitly
+		// rather than derived, so a protected App stays closed, an App-targeted send
+		// is never silently re-interpreted locally, and the ask tool has no channel
+		// unless a plugin actually provides one.
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
+		Asker:           registry,
 		Runtimes:        registry,
 	})
 	if err != nil {

@@ -143,6 +143,10 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			return fmt.Errorf("failed to commit recovered event seq %d: %w", seq, err)
 		}
 
+		// Settling the question an answer belongs to is local state, so both an
+		// admission gap and a restart recovery finish it here; it wakes nothing and
+		// launches nothing, which is what recovery forbids anyway.
+		s.resolveAskOnEvent(ctx, event)
 		if mode == modeRecovery {
 			// Completing an admission restores local state only: no external side
 			// effect is re-run. Recovery must not wake in-memory waiters either, because
@@ -1002,6 +1006,11 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 		s.notifyWaiters(task.sessionID, &task.notification)
 	}
 
+	// The answer is already durable and the caller's notification is already in
+	// place; settling the question it answers is local state after that commit, so
+	// a failure here can only leave a question to be settled by its deadline.
+	s.resolveAskOnEvent(ctx, event)
+
 	s.runBehaviors(ctx, dispatchTasks)
 	s.deliverRuntimeRequests(runtimeTasks)
 
@@ -1557,6 +1566,26 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	_, err = tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE mode = ? AND owner_id = ?`, model.SubscriptionModeInSession, id)
 	if err != nil {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
+	}
+
+	// A question ends with the session that asked it. The answer is still stored as
+	// the channel's own event when it arrives - no subscription, no notification and
+	// no new session - so the wait itself is what ends here: the question leaves the
+	// caller's one-outstanding-question slot and its deadline stops firing.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, resolved_at = ?, updated_at = ?
+		WHERE caller_session_id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusEnded, endedAt, endedAt, id, model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown); err != nil {
+		return fmt.Errorf("failed to end pending questions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ?
+		WHERE enabled = 1 AND owner_id = ? AND id IN (
+			SELECT schedule_id FROM ask_requests
+			WHERE caller_session_id = ? AND status = ? AND schedule_id IS NOT NULL
+		)
+	`, endedAt, endedAt, askScheduleOwner, id, model.AskStatusEnded); err != nil {
+		return fmt.Errorf("failed to cancel pending question deadlines: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2215,11 +2244,29 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
-		return fmt.Errorf("failed to delete subscription revisions: %w", err)
+	if err := deleteSubscriptionRowsTx(ctx, tx, id); err != nil {
+		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
-		return fmt.Errorf("failed to delete subscription: %w", err)
+
+	// The forced subscription of a question is that question's wait made visible and
+	// cancellable, so cancelling it ends the question: nothing is left waiting for
+	// the answer and its deadline no longer fires. Only rows pointing at exactly this
+	// subscription move; no other owner's rules are touched.
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, resolved_at = ?, updated_at = ?
+		WHERE subscription_id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusEnded, now, now, id, model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown); err != nil {
+		return fmt.Errorf("failed to end the question of subscription %s: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ?
+		WHERE enabled = 1 AND owner_id = ? AND id IN (
+			SELECT schedule_id FROM ask_requests
+			WHERE subscription_id = ? AND schedule_id IS NOT NULL
+		)
+	`, now, now, askScheduleOwner, id); err != nil {
+		return fmt.Errorf("failed to cancel the question deadlines of subscription %s: %w", id, err)
 	}
 	return tx.Commit()
 }

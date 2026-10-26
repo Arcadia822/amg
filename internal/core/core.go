@@ -41,6 +41,12 @@ var (
 	// request: the original registration stands, and the caller must not treat
 	// its changed payload as registered.
 	ErrScheduleConflict = errors.New("schedule operation conflict")
+	// ErrAskPending reports a second outstanding question for one session: the
+	// forced subscription of the first question still owns its notification.
+	ErrAskPending = errors.New("a question is already pending for this session")
+	// ErrAskConflict reports one operation id resubmitted with a different
+	// question: the original question stands and is never sent twice.
+	ErrAskConflict = errors.New("ask operation conflict")
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).
@@ -68,7 +74,11 @@ type Options struct {
 	// MessageComposer composes a message an App owns. A send that names an App
 	// without a composer is rejected rather than re-interpreted locally.
 	MessageComposer model.AppMessageComposer
-	Runtimes        model.RuntimeDirectory
+	// Asker delivers one question to the channel App that declared the ask
+	// capability. Without it the ask tool is closed rather than answering a
+	// question no channel can send.
+	Asker    model.AppAsker
+	Runtimes model.RuntimeDirectory
 	// DocumentEngine replaces the default App document engine. It must already be
 	// open; ownership passes to New, so a failed New closes it too. A nil engine
 	// opens the file snapshot engine under <DataDir>/appstate.
@@ -97,6 +107,7 @@ type Service struct {
 	catalog    model.Catalog
 	apps       model.AppAuthorizer
 	composer   model.AppMessageComposer
+	asker      model.AppAsker
 	runtimes   model.RuntimeDirectory
 	engine     storage.Engine
 	retention  time.Duration
@@ -299,6 +310,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		scheduleMaxPerOwner: scheduleMaxPerOwner,
 		scheduleMinInterval: scheduleMinInterval,
 		schedulerStartedAt:  time.Now().UTC(),
+		asker:               opts.Asker,
 		ctx:                 svcCtx,
 		cancel:              cancel,
 		engine:              stateEngine,
@@ -317,6 +329,23 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// exactly as recorded, no new creation request is issued, and an outcome the
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
+
+	// A question left mid-send by the previous process is an unknown outcome: the
+	// channel may already have delivered it, so it is recorded as such and never
+	// resent.
+	if err := svc.reconcileStaleAsks(ctx); err != nil {
+		_ = svc.Close()
+		return nil, err
+	}
+
+	// Question deadlines are claimed only while their owner has a bound handler,
+	// so Core binds its own before the scheduler loop starts: a deadline that came
+	// due while the process was down is settled by the first scan instead of
+	// waiting for a handler that never attaches.
+	if err := svc.SetScheduleHandler(WithAppScope(ctx, askScheduleOwner), svc.handleAskDeadline); err != nil {
+		_ = svc.Close()
+		return nil, err
+	}
 
 	engineOwned = true
 

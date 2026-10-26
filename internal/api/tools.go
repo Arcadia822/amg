@@ -88,6 +88,15 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"content": str("消息正文"),
 			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
 		}, []string{"format", "target", "content"}, nil, nil},
+		{"amg_ask", "经渠道 App 向人提问并等待答案事件，或读取一个问题当前状态。创建用 app/target/question（options/deadline 可选），只有声明提问能力的渠道 App 可用；读取用 ask_id 或 correlation_id。问题发出后不重发：相同操作重放返回原状态。答案以渠道 App 自己的事件到达，状态见 answered；到期未答为 expired；提问会话结束后答案照常保存但不新开会话。", map[string]any{
+			"app":            str("渠道 App 标识，必须声明提问能力"),
+			"target":         str("该渠道自身的接收地址"),
+			"question":       str("问题正文"),
+			"options":        map[string]any{"type": "array", "maxItems": 20, "items": map[string]any{"type": "object", "properties": map[string]any{"id": str("选项标识，答案回传该值"), "label": str("选项展示文本")}, "required": []string{"id", "label"}, "additionalProperties": false}, "description": "可选选项，最多 20 个，标识不得重复"},
+			"deadline":       str("可选绝对截止时间（RFC3339）；到期未答时问题状态为 expired"),
+			"ask_id":         str("读取该问题状态；与 correlation_id 二选一，不能与新问题参数同用"),
+			"correlation_id": str("按 correlation_id 读取问题状态；与 ask_id 二选一"),
+		}, nil, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
@@ -597,6 +606,8 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			return nil, err
 		}
 		return publishAdmission(t.Catalog, ctx, event), nil
+	case "amg_ask":
+		return t.ask(ctx, sessionID, args)
 	case "amg_catalog":
 		var p struct {
 			AppID string `json:"app_id"`

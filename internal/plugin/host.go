@@ -917,6 +917,66 @@ func (h *ExternalPluginHost) Normalize(ctx context.Context, appID string, event 
 	return resp.Event, nil
 }
 
+// Ask hands one question to this plugin's channel App. One round trip is the
+// channel's send: a result is its receipt and carries the platform message id,
+// while an error is its structured refusal. A transport failure reports whether
+// the frame may have reached the plugin at all, so Core can tell a send that
+// certainly did not happen from an outcome nobody knows and must never resend.
+func (h *ExternalPluginHost) Ask(ctx context.Context, app, caller string, req model.AskRequest) (model.AskReceipt, error) {
+	h.mu.Lock()
+	enabled, hasCmd := h.enabled, h.manifest.Command != ""
+	h.mu.Unlock()
+	if !enabled || !hasCmd {
+		return model.AskReceipt{}, &model.AskError{Code: "channel_unavailable", Message: fmt.Sprintf("plugin %s is not running", h.manifest.ID)}
+	}
+
+	var resp struct {
+		Receipt model.AskReceipt `json:"receipt"`
+	}
+	dispatched, err := h.callDispatched(ctx, "ask", map[string]any{
+		"app_id":  app,
+		"caller":  caller,
+		"request": req,
+	}, &resp)
+	if err != nil {
+		return model.AskReceipt{}, askRPCError(err, dispatched)
+	}
+	if strings.TrimSpace(resp.Receipt.MessageID) == "" {
+		// A success without a platform message id would claim a send nobody can
+		// reconcile, so it is an unknown outcome rather than a receipt.
+		return model.AskReceipt{}, &model.AskError{
+			Code:       "invalid_receipt",
+			Message:    fmt.Sprintf("plugin %s returned no message id for the question", h.manifest.ID),
+			Dispatched: true,
+		}
+	}
+	return resp.Receipt, nil
+}
+
+// askRPCError maps one failed exchange to the structured shape Core acts on. An
+// error response is the plugin's own statement and is definitive unless it says
+// it dispatched; a transport failure stays unknown exactly while the frame may
+// have reached the plugin.
+func askRPCError(err error, dispatched bool) error {
+	var rpcErr *JSONRPCError
+	if errors.As(err, &rpcErr) {
+		askErr := &model.AskError{Code: "channel_error", Message: rpcErr.Message}
+		if data, ok := rpcErr.Data.(map[string]any); ok {
+			if code, ok := data["code"].(string); ok && strings.TrimSpace(code) != "" {
+				askErr.Code = strings.TrimSpace(code)
+			}
+			if message, ok := data["message"].(string); ok && strings.TrimSpace(message) != "" {
+				askErr.Message = strings.TrimSpace(message)
+			}
+			if flag, ok := data["dispatched"].(bool); ok {
+				askErr.Dispatched = flag
+			}
+		}
+		return askErr
+	}
+	return &model.AskError{Code: "transport", Message: err.Error(), Dispatched: dispatched}
+}
+
 // Dispatch executes a downstream behavior within its execution boundary.
 func (h *ExternalPluginHost) Dispatch(ctx context.Context, event model.BehaviorEvent) error {
 	h.mu.Lock()

@@ -546,21 +546,25 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 }
 
 type App struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	Icon            string          `json:"icon,omitempty"`
-	PluginID        string          `json:"plugin_id"`
-	Enabled         bool            `json:"enabled"`
-	Protected       bool            `json:"protected,omitempty"`
-	RetainedHistory bool            `json:"retained_history,omitempty"`
-	Delivery        AppDelivery     `json:"delivery"`
-	Schema          json.RawMessage `json:"schema"`
-	EventTypes      []string        `json:"event_types"`
-	Fields          []Field         `json:"fields"`
-	Templates       []RuleTemplate  `json:"templates"`
-	TitleTemplate   string          `json:"title_template,omitempty"`
-	BodyTemplate    string          `json:"body_template,omitempty"`
-	Resources       []AppResource   `json:"resources,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Icon            string `json:"icon,omitempty"`
+	PluginID        string `json:"plugin_id"`
+	Enabled         bool   `json:"enabled"`
+	Protected       bool   `json:"protected,omitempty"`
+	RetainedHistory bool   `json:"retained_history,omitempty"`
+	// Ask declares the channel's question capability: the App accepts questions
+	// from Core's ask tool and emits exactly that answer event type back. Only a
+	// channel App declares it; Core refuses every other App.
+	Ask           *AppAsk         `json:"ask,omitempty"`
+	Delivery      AppDelivery     `json:"delivery"`
+	Schema        json.RawMessage `json:"schema"`
+	EventTypes    []string        `json:"event_types"`
+	Fields        []Field         `json:"fields"`
+	Templates     []RuleTemplate  `json:"templates"`
+	TitleTemplate string          `json:"title_template,omitempty"`
+	BodyTemplate  string          `json:"body_template,omitempty"`
+	Resources     []AppResource   `json:"resources,omitempty"`
 }
 
 type PluginInfo struct {
