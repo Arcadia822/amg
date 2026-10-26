@@ -96,7 +96,7 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 					t.Fatalf("a canceled request context must refuse the subscription, got %v", err)
 				}
 			default:
-				if !errors.Is(err, ErrToolCallEnded) {
+				if !errors.Is(err, model.ErrToolCallEnded) {
 					t.Fatalf("a scope that ended while authorization was deciding must refuse the subscription, got %v", err)
 				}
 			}
