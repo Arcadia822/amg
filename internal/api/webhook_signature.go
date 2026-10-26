@@ -60,6 +60,19 @@ func (s *Server) signatureRules() []declaredSignature {
 	return rules
 }
 
+// declaredSignatureHeaders names the headers the gateway itself consumes as
+// signatures. They are stripped from everything a plugin or a stored event could
+// observe, so a declaration naming an unusual header is honoured by the boundary
+// instead of relying on the fixed credential markers.
+func (s *Server) declaredSignatureHeaders() []string {
+	rules := s.signatureRules()
+	out := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		out = append(out, rule.header)
+	}
+	return out
+}
+
 // verifyWebhookSignature executes the declared rules against the raw request. It
 // returns the App ids whose signature verified.
 //

@@ -174,14 +174,22 @@ func reply(w http.ResponseWriter, value any, err error) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func sanitizeWebhookHeaders(header http.Header) map[string]string {
+// sanitizeWebhookHeaders drops every credential-bearing header before plugin
+// recognition and event persistence. The fixed markers are the fallback; a declared
+// signature header is dropped by declaration, so an App may name any header it needs
+// without depending on that list. The declaration decides which header carries the
+// signature, so stripping it can never be a keyword guess.
+func sanitizeWebhookHeaders(header http.Header, declaredSignatures []string) map[string]string {
+	declared := make(map[string]bool, len(declaredSignatures))
+	for _, name := range declaredSignatures {
+		declared[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+	}
 	headers := make(map[string]string, len(header))
 	for k := range header {
-		if credentialHeader(k) {
+		if credentialHeader(k) || declared[http.CanonicalHeaderKey(k)] {
 			continue
 		}
-		val := header.Get(k)
-		headers[k] = val
+		headers[k] = header.Get(k)
 	}
 	return headers
 }
@@ -246,7 +254,7 @@ func (s *Server) routes() error {
 			reply(w, nil, errors.New("webhook body must be JSON"))
 			return
 		}
-		headers := sanitizeWebhookHeaders(r.Header)
+		headers := sanitizeWebhookHeaders(r.Header, s.declaredSignatureHeaders())
 		event, err := s.Plugins.Recognize(r.Context(), headers, body)
 		if err != nil {
 			reply(w, nil, err)
