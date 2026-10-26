@@ -49,6 +49,7 @@ const schemaTables = `
 		behaviors_json TEXT,
 		enabled INTEGER NOT NULL DEFAULT 1,
 		created_at TIMESTAMP NOT NULL,
+		generation TEXT NOT NULL DEFAULT '',
 		enabled_at TIMESTAMP NOT NULL,
 		revision INTEGER NOT NULL DEFAULT 1,
 		setup_json TEXT,
@@ -238,10 +239,17 @@ func initSchema(db *sql.DB) error {
 		{"triggers", "batch_id", "TEXT"},
 		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"app_schedules", "canceled_at", "TIMESTAMP"},
+		{"subscriptions", "generation", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
 		}
+	}
+	// Every subscription lifetime owns one server-generated window generation.
+	// Backfill rows written before the column existed; the value is never taken
+	// from a request field, so a client cannot replay it onto a re-created id.
+	if _, err := db.Exec(`UPDATE subscriptions SET generation = lower(hex(randomblob(12))) WHERE generation = ''`); err != nil {
+		return fmt.Errorf("failed to backfill subscription generations: %w", err)
 	}
 	if err := migrateEventStatesBadgeCleared(context.Background(), db); err != nil {
 		return err

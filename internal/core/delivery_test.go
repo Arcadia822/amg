@@ -750,15 +750,28 @@ func TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow(t *testing.T) {
 	sub := subscribeInSession(t, svc, session.ID, model.Subscription{
 		App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
 	})
+	var firstGeneration string
+	if err := svc.db.QueryRow(`SELECT generation FROM subscriptions WHERE id = ?`, sub.ID).Scan(&firstGeneration); err != nil || firstGeneration == "" {
+		t.Fatalf("the subscription must own a server generation, got %q (err %v)", firstGeneration, err)
+	}
 	cancelledIDs := ingestDeliveryEvents(t, svc, 1)
 	if err := svc.Unsubscribe(ctx, session.ID, sub.ID); err != nil {
 		t.Fatalf("failed to cancel the subscription: %v", err)
 	}
+	// The management API accepts and preserves the public created_at, so a caller
+	// can replay it on a re-created id. The generation must not follow it.
 	recreated := subscribeInSession(t, svc, session.ID, model.Subscription{
-		ID: sub.ID, App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+		ID: sub.ID, CreatedAt: sub.CreatedAt, App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
 	})
 	if recreated.ID != sub.ID {
 		t.Fatalf("expected the same subscription id, got %q", recreated.ID)
+	}
+	var secondGeneration string
+	if err := svc.db.QueryRow(`SELECT generation FROM subscriptions WHERE id = ?`, sub.ID).Scan(&secondGeneration); err != nil || secondGeneration == "" {
+		t.Fatalf("the re-created subscription must own a generation, got %q (err %v)", secondGeneration, err)
+	}
+	if secondGeneration == firstGeneration {
+		t.Fatalf("a re-created id must not reuse the cancelled generation %q", firstGeneration)
 	}
 	deliveredIDs := ingestDeliveryEvents(t, svc, 1)
 

@@ -163,6 +163,16 @@ func TestDeliveryPolicyHTTPStrictness(t *testing.T) {
 			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1.5}}`,
 			"delivery-policy.window-seconds must be an integer",
 		},
+		{
+			"rounded fraction",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1.0000000000000001}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"underflow exponent",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
 	} {
 		status, body := post(tc.body)
 		if status != http.StatusBadRequest {
@@ -286,6 +296,16 @@ func TestDeliveryPolicyToolStrictness(t *testing.T) {
 		{
 			"fractional window",
 			`{"app":"github","delivery-policy":{"window-seconds":1.5}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"rounded fraction",
+			`{"app":"github","delivery-policy":{"window-seconds":1.0000000000000001}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"underflow exponent",
+			`{"app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
 			"delivery-policy.window-seconds must be an integer",
 		},
 	} {
@@ -425,10 +445,15 @@ func TestDeliveryPolicySchemaMatchesRuntime(t *testing.T) {
 			t.Fatalf("the schema accepts %s but the runtime refused it: %v", request, err)
 		}
 	}
-	fractional := `{"app":"github","delivery-policy":{"window-seconds":1.5}}`
-	schema.rejects(t, fractional)
-	if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(fractional)); err == nil {
-		t.Fatalf("the schema refuses %s but the runtime accepted it", fractional)
+	for _, request := range []string{
+		`{"app":"github","delivery-policy":{"window-seconds":1.5}}`,
+		`{"app":"github","delivery-policy":{"window-seconds":1.0000000000000001}}`,
+		`{"app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
+	} {
+		schema.rejects(t, request)
+		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(request)); err == nil {
+			t.Fatalf("the schema refuses %s but the runtime accepted it", request)
+		}
 	}
 }
 

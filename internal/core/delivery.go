@@ -51,7 +51,7 @@ type deliverySubscription struct {
 	// Generation distinguishes a re-created subscription that reuses the same ID:
 	// cancellation removes the revision history, so (ID, revision) alone would let
 	// a new subscription inherit the blocked window of the one before it.
-	Generation int64
+	Generation string
 	Mode       string
 	OwnerID    string
 	AppID      string
@@ -230,7 +230,7 @@ func appendDeliveryEventTx(ctx context.Context, tx *sql.Tx, sub deliverySubscrip
 	}
 	window := time.Duration(sub.Policy.WindowSeconds) * time.Second
 	start, end, key := deliveryWindow(event.ReceivedAt, window)
-	key = key + ":" + strconv.FormatInt(sub.Generation, 10)
+	key = key + ":" + sub.Generation
 	now := time.Now().UTC()
 
 	var batchID, state, idsJSON string

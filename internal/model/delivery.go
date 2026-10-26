@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -89,11 +91,12 @@ func (p *DeliveryPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// decodeDeliveryWindowSeconds accepts any JSON number that is mathematically an
-// integer, which is exactly what the published `integer` schema says: a stated
-// `1.0` is a legal integer and must not be refused by a stricter decoder than
-// the schema the caller was handed. Non-integral numbers and non-numbers stay
-// refused, and fractional values are never rounded.
+// decodeDeliveryWindowSeconds accepts any JSON number literal that is
+// mathematically an integer, which is exactly what the published `integer`
+// schema says: 1.0 and 1e2 are legal integers and must not be refused by a
+// stricter decoder than the schema the caller was handed. The decision uses the
+// literal's digits and exponent, never a float64, so a value such as
+// 1.0000000000000001 is not rounded into 1 and 1e-9999 is not underflowed into 0.
 func decodeDeliveryWindowSeconds(raw json.RawMessage) (int, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
@@ -103,17 +106,110 @@ func decodeDeliveryWindowSeconds(raw json.RawMessage) (int, error) {
 	if err := json.Unmarshal(trimmed, &number); err != nil {
 		return 0, fmt.Errorf("delivery-policy.window-seconds must be an integer: %w", err)
 	}
-	if value, err := number.Int64(); err == nil {
-		return int(value), nil
-	}
-	value, err := number.Float64()
+	value, err := exactIntegralValue(number.String())
 	if err != nil {
-		return 0, fmt.Errorf("delivery-policy.window-seconds must be an integer: %w", err)
+		return 0, fmt.Errorf("delivery-policy.window-seconds %s", err)
 	}
-	if value != math.Trunc(value) || value < math.MinInt || value > math.MaxInt {
-		return 0, errors.New("delivery-policy.window-seconds must be an integer")
+	return value, nil
+}
+
+// exactIntegralValue reads one JSON number literal as an int without any float
+// conversion. digits * 10^(exponent-fractionLength) is an integer exactly when
+// the exponent scale is non-negative or the trailing fraction digits cover the
+// negative scale; anything else is refused instead of rounded.
+func exactIntegralValue(literal string) (int, error) {
+	unsigned := strings.TrimPrefix(literal, "-")
+	negative := len(unsigned) != len(literal)
+	mantissa, exponent := unsigned, int64(0)
+	if index := strings.IndexAny(unsigned, "eE"); index >= 0 {
+		mantissa = unsigned[:index]
+		parsed, ok := parseJSONExponent(unsigned[index+1:])
+		if !ok {
+			if mantissaDigits(mantissa) == "" {
+				return 0, nil
+			}
+			if strings.HasPrefix(unsigned[index+1:], "-") {
+				return 0, errors.New("must be an integer")
+			}
+			return 0, errors.New("is outside the supported integer range")
+		}
+		exponent = parsed
+	}
+	intPart, fracPart := mantissa, ""
+	if index := strings.IndexByte(mantissa, '.'); index >= 0 {
+		intPart, fracPart = mantissa[:index], mantissa[index+1:]
+	}
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return 0, nil
+	}
+	scale := exponent - int64(len(fracPart))
+	if scale < 0 {
+		required := -scale
+		if required > int64(len(digits)) {
+			return 0, errors.New("must be an integer")
+		}
+		tail := digits[int64(len(digits))-required:]
+		if strings.Trim(tail, "0") != "" {
+			return 0, errors.New("must be an integer")
+		}
+		digits = digits[:int64(len(digits))-required]
+		if digits == "" {
+			return 0, nil
+		}
+		scale = 0
+	}
+	if scale > 18 || int64(len(digits))+scale > 18 {
+		return 0, errors.New("is outside the supported integer range")
+	}
+	value, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, errors.New("is outside the supported integer range")
+	}
+	for ; scale > 0; scale-- {
+		if value > uint64(math.MaxInt)/10 {
+			return 0, errors.New("is outside the supported integer range")
+		}
+		value *= 10
+	}
+	if value > uint64(math.MaxInt) {
+		return 0, errors.New("is outside the supported integer range")
+	}
+	if negative {
+		return -int(value), nil
 	}
 	return int(value), nil
+}
+
+func mantissaDigits(mantissa string) string {
+	return strings.TrimLeft(strings.ReplaceAll(mantissa, ".", ""), "0")
+}
+
+// parseJSONExponent reads a JSON exponent exactly; an exponent too large for int64
+// is reported as unknown instead of being clamped.
+func parseJSONExponent(text string) (int64, bool) {
+	if text == "" {
+		return 0, false
+	}
+	negative := false
+	switch text[0] {
+	case '+':
+		text = text[1:]
+	case '-':
+		negative = true
+		text = text[1:]
+	}
+	if text == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	if negative {
+		value = -value
+	}
+	return value, true
 }
 
 // UnmarshalJSON decodes the three fields a quiet period may state and refuses

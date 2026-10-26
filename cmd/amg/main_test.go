@@ -267,6 +267,8 @@ func TestConfigurationRefusesInvalidDeliveryPolicy(t *testing.T) {
 		{"signed clock", `{"dnd":{"start":"+1:00","end":"08:00","tz":"UTC"}}`, "delivery-policy.dnd.start"},
 		{"host local zone", `{"dnd":{"start":"22:00","end":"08:00","tz":"Local"}}`, "explicit IANA zone"},
 		{"fractional window", `{"window-seconds":1.5}`, "delivery-policy.window-seconds must be an integer"},
+		{"rounded fraction", `{"window-seconds":1.0000000000000001}`, "delivery-policy.window-seconds must be an integer"},
+		{"underflow exponent", `{"window-seconds":1e-9999}`, "delivery-policy.window-seconds must be an integer"},
 	} {
 		config := `{"subscriptions":[{"id":"sub_config_delivery","owner_id":"sess_config_delivery","app":"github","mode":"in-session","delivery-policy":` + tc.policy + `}]}`
 		path := filepath.Join(t.TempDir(), "amg.json")

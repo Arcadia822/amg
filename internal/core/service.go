@@ -480,7 +480,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	type subRow struct {
 		id         string
 		revision   int
-		generation int64
+		generation string
 		channel    string
 		conditions []model.Condition
 		notify     bool
@@ -499,7 +499,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT s.id, s.created_at, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json
+			SELECT s.id, s.generation, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json
 			FROM subscriptions s
 			JOIN subscription_revisions rv ON rv.subscription_id = s.id
 			WHERE s.mode = ?
@@ -521,9 +521,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			var subID string
 			var ch, delivery sql.NullString
 			var condJSON, behavJSON string
-			var createdAt time.Time
+			var generation string
 			var revision, notifyInt int
-			if err := qRows.Scan(&subID, &createdAt, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery); err != nil {
+			if err := qRows.Scan(&subID, &generation, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery); err != nil {
 				qRows.Close()
 				return nil, nil, nil, fmt.Errorf("failed to scan subscription: %w", err)
 			}
@@ -541,7 +541,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			subs = append(subs, subRow{
 				id:         subID,
 				revision:   revision,
-				generation: createdAt.UnixNano(),
+				generation: generation,
 				channel:    ch.String,
 				conditions: conds,
 				notify:     notifyInt != 0,
@@ -683,7 +683,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	type newSessionRow struct {
 		id          string
 		revision    int
-		generation  int64
+		generation  string
 		ownerID     string
 		filters     []model.Condition
 		instruction string
@@ -698,7 +698,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	// retroactively to an older event. The launch configuration is read from that
 	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, s.created_at, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json, rv.delivery_json
+		SELECT rv.subscription_id, s.generation, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json, rv.delivery_json
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -719,9 +719,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var row newSessionRow
 		var filtersJSON string
 		var setupJSON, budgetJSON, delivery sql.NullString
-		var createdAt time.Time
+		var generation string
 		var notifyInt int
-		if err := nRows.Scan(&row.id, &createdAt, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON, &delivery); err != nil {
+		if err := nRows.Scan(&row.id, &generation, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON, &delivery); err != nil {
 			nRows.Close()
 			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
@@ -737,7 +737,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				row.policy = &parsed
 			}
 		}
-		row.generation = createdAt.UnixNano()
+		row.generation = generation
 		row.notify = notifyInt != 0
 		pending = append(pending, row)
 	}
@@ -2170,6 +2170,10 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		}
 		deliveryJSON = string(raw)
 	}
+	// The window generation belongs to this subscription lifetime and is minted
+	// here, never read from a request field: a re-created id with a replayed
+	// created_at still gets a different generation and its own windows.
+	generation := generateID("gen")
 	enabledInt := 0
 	if sub.Enabled {
 		enabledInt = 1
@@ -2266,8 +2270,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, budget_json, delivery_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, generation, enabled_at, revision, setup_json, instruction, budget_json, delivery_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2280,9 +2284,10 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			setup_json = excluded.setup_json,
 			instruction = excluded.instruction,
 			budget_json = excluded.budget_json,
-			delivery_json = excluded.delivery_json
+			delivery_json = excluded.delivery_json,
+			generation = CASE WHEN subscriptions.generation = '' THEN excluded.generation ELSE subscriptions.generation END
 	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
-		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, budgetArg, deliveryArg)
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, generation, now, rev, setupArg, instruction, budgetArg, deliveryArg)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
 	}
