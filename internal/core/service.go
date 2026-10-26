@@ -898,11 +898,12 @@ func (s *Service) publishScoped(ctx context.Context, appID string, event model.E
 // advances strictly in stream order.
 //
 // Only that pipeline holds the lock. The external work an admission selects - waiter
-// wakeups, behavior dispatches and runtime creation requests - runs after the lock is
-// released, because a behavior may publish through an App context and that
-// publication needs the same lock. Wait counters and the dispatch turn are registered
-// while the lock is still held, so turn order equals stream order and Close drains the
-// pipeline before waiting on work that can no longer grow.
+// wakeups, behavior dispatches and runtime creation requests - is queued as one turn
+// while the lock is still held, so the queue is in stream order, and a single worker
+// drains it after the lock is released. A behavior may therefore publish through an
+// App context: that publication queues its own turn behind the events already queued
+// and returns its admission result, so it can neither overtake them nor wait for a
+// turn only it could dispatch.
 func (s *Service) ingest(ctx context.Context, event model.Event, afterNormalize func(model.Event) (model.Event, error)) (model.Event, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -913,38 +914,71 @@ func (s *Service) ingest(ctx context.Context, event model.Event, afterNormalize 
 
 	s.pipelineMu.Lock()
 	admitted, batches, err := s.admitLocked(ctx, event, afterNormalize)
+	var turn *dispatchTurn
 	if len(batches) > 0 {
 		s.deliveryWG.Add(dispatchRuntimeCount(batches))
-	}
-	var prev <-chan struct{}
-	var next chan struct{}
-	if len(batches) > 0 && !inDispatchTurn(ctx) {
-		// Register this admission's turn while the pipeline lock is still held: turns
-		// are therefore handed off in stream order, and a later event's dispatch can
-		// never overtake an earlier event's unfinished dispatch.
+		turn = &dispatchTurn{ctx: ctx, batches: batches, done: make(chan struct{})}
 		s.dispatchMu.Lock()
-		prev = s.dispatchDone
-		next = make(chan struct{})
-		s.dispatchDone = next
+		s.dispatchQ = append(s.dispatchQ, turn)
 		s.dispatchMu.Unlock()
 		s.dispatchWG.Add(1)
+		s.wakeDispatch()
 	}
 	s.pipelineMu.Unlock()
 
-	if len(batches) == 0 {
+	if turn == nil {
 		return admitted, err
 	}
-	if next == nil {
-		// A publication made from inside a behavior belongs to the dispatch turn it
-		// is already running in; waiting for that turn would wait on itself.
-		s.dispatchBatches(ctx, batches)
+	if inDispatchTurn(ctx) {
+		// A publication made from inside a behavior owns its admission, not the turn
+		// it is already running in: it is queued after the events that were already
+		// queued and returns now, so it can neither overtake them nor wait on itself.
 		return admitted, err
 	}
-	<-prev
-	defer close(next)
-	defer s.dispatchWG.Done()
-	s.dispatchBatches(ctx, batches)
+	<-turn.done
 	return admitted, err
+}
+
+// dispatchTurn is the external work one committed sequence selected, waiting to be
+// drained in stream order by the dispatch worker.
+type dispatchTurn struct {
+	ctx     context.Context
+	batches []dispatchBatch
+	done    chan struct{}
+}
+
+// wakeDispatch nudges the worker without ever blocking an admission.
+func (s *Service) wakeDispatch() {
+	select {
+	case s.dispatchWake <- struct{}{}:
+	default:
+	}
+}
+
+// dispatchLoop drains queued turns one at a time. It stops only when Close has
+// stopped new work and every registered turn has been dispatched, which is what
+// keeps Close from closing the database under a live dispatch.
+func (s *Service) dispatchLoop() {
+	for {
+		s.dispatchMu.Lock()
+		if len(s.dispatchQ) == 0 {
+			s.dispatchMu.Unlock()
+			select {
+			case <-s.dispatchWake:
+				continue
+			case <-s.dispatchStop:
+				return
+			}
+		}
+		turn := s.dispatchQ[0]
+		s.dispatchQ[0] = nil
+		s.dispatchQ = s.dispatchQ[1:]
+		s.dispatchMu.Unlock()
+
+		s.dispatchBatches(turn.ctx, turn.batches)
+		close(turn.done)
+		s.dispatchWG.Done()
+	}
 }
 
 // dispatchBatch is the external work one committed sequence selected. Keeping one
@@ -957,7 +991,7 @@ type dispatchBatch struct {
 }
 
 // dispatchTurnKey marks the context a behavior dispatch runs with, so a publication
-// made from that behavior stays inside the same turn instead of waiting for it.
+// made from that behavior is recognised as nested and is queued instead of waited on.
 type dispatchTurnKey struct{}
 
 func inDispatchTurn(ctx context.Context) bool {
@@ -965,10 +999,10 @@ func inDispatchTurn(ctx context.Context) bool {
 	return turn
 }
 
-// dispatchBatches runs one admission's external work in strict sequence order. The
-// turn handoff in ingest guarantees it never runs alongside another admission's
-// batches, and no pipeline lock is held here, so a behavior may publish again
-// through an App scope. Results are still recorded synchronously and in order.
+// dispatchBatches runs one admitted event's external work in sequence order. The
+// worker is the only caller, so batches never run alongside another admission's, no
+// pipeline lock is held, and a behavior may publish again through an App scope.
+// Results are still recorded synchronously and in order.
 func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) {
 	turnCtx := context.WithValue(ctx, dispatchTurnKey{}, true)
 	for _, batch := range batches {
