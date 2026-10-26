@@ -439,7 +439,6 @@ func (s *Service) Close() error {
 	// delivered anywhere afterwards. Facts already enqueued stay drainable and
 	// everything remains readable through SessionFact/SessionFacts.
 	s.closeSessionFactSubs()
-
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()

@@ -598,6 +598,13 @@ func serve(args []string) error {
 		return err
 	}
 	defer service.Close()
+	// In-process Apps that own durable scheduled work bind their long-lived scope
+	// and due handler once, then reconcile what they stored before the restart.
+	// The handler is bound first so no occurrence is claimed by an App that is
+	// not yet ready to act on it.
+	if err = bindBackgroundApps(ctx, service, registry); err != nil {
+		return err
+	}
 	// A host becoming ready again is the only moment a lost outcome may be
 	// settled: Core queries the original request ids of the runtimes that came
 	// back and never re-issues a creation.
@@ -650,4 +657,33 @@ func isLoopback(addr string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// backgroundAppCatalog is the catalog slice of the registry the binding loop
+// needs; the loop itself names no App.
+type backgroundAppCatalog interface {
+	BackgroundApps() []model.BackgroundApp
+}
+
+// bindBackgroundApps attaches every in-process App that owns durable scheduled
+// work: the App binds its long-lived scope, the host binds the App's due handler
+// for that scope, and only then does the App reconcile the records it stored
+// before the restart.
+func bindBackgroundApps(ctx context.Context, service *core.Service, catalog backgroundAppCatalog) error {
+	for _, app := range catalog.BackgroundApps() {
+		handler, err := app.Attach(ctx, service)
+		if err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+		if handler != nil {
+			bound := core.WithAppScope(ctx, app.AppID())
+			if err := service.SetScheduleHandler(bound, core.ModelScheduleHandler(handler)); err != nil {
+				return fmt.Errorf("app %s: %w", app.AppID(), err)
+			}
+		}
+		if err := app.Recover(ctx); err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+	}
+	return nil
 }
