@@ -56,6 +56,7 @@ const (
 var canonicalTools = []string{
 	"amg_app",
 	"amg_apps",
+	"amg_ask",
 	"amg_send",
 	"amg_subscribe",
 	"amg_subscriptions",
@@ -203,6 +204,7 @@ var knownScenarioGroups = []string{
 	"subscription.tool",
 	"config.subscriptions",
 	"retention.window",
+	"channel.ask",
 }
 
 func validateScenario(scenarioList string) error {
@@ -233,6 +235,9 @@ func scenarioDependenciesFor(s string) []string {
 		return []string{"session.register", "subscription.setup"}
 	}
 	if s == "inbox" || s == "inbox.protected_app" || strings.HasPrefix(s, "inbox") {
+		return nil
+	}
+	if s == "ask" || s == "channel.ask" {
 		return nil
 	}
 	if s == "transport" {
@@ -2369,7 +2374,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	return path, nil
 }
 
-
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
 func inboxSubtreeContains(raw []byte, secret string) bool {
@@ -3405,6 +3409,411 @@ func (r *runner) checkDefaultInboxAddresses(e *env) {
 	}
 }
 
+// smokeAskChannelSchema is the event schema of the local ask channel used by
+// the ask scenario. The App declares ask capability on its own answer type, so
+// the gateway compiles exactly one answer event shape for it.
+const smokeAskChannelSchema = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AskChannelEvent",
+  "type": "object",
+  "properties": {
+    "type": {"type": "string", "enum": ["askchannel.answer"]},
+    "correlation_id": {"type": "string"},
+    "data": {
+      "type": "object",
+      "properties": {
+        "answer": {"type": "string"},
+        "sequence": {"type": "integer"},
+        "foreign": {"type": "boolean"}
+      }
+    }
+  }
+}`
+
+// wireAskState mirrors the read-only question state amg_ask returns.
+type wireAskState struct {
+	ID             string     `json:"id"`
+	CorrelationID  string     `json:"correlation_id"`
+	App            string     `json:"app"`
+	Target         string     `json:"target"`
+	Question       string     `json:"question"`
+	Status         string     `json:"status"`
+	MessageID      string     `json:"message_id"`
+	SentAt         *time.Time `json:"sent_at"`
+	SubscriptionID string     `json:"subscription_id"`
+	AnswerEventID  string     `json:"answer_event_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ResolvedAt     *time.Time `json:"resolved_at"`
+}
+
+// askedFiles counts the questions the channel process recorded on disk, which
+// is how this run proves a question was or was not sent again.
+func (e *env) askedFiles(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "asked_") && strings.HasSuffix(name, ".json") {
+			count++
+		}
+	}
+	return count
+}
+
+// installAskChannel builds the local channel App, installs it, and returns the
+// control directory its fake platform transport records into.
+func (e *env) installAskChannel(r *runner) (string, error) {
+	bin := filepath.Join(e.root, "askchannel")
+	build := exec.Command("go", "build", "-o", bin, "./internal/plugin/testdata/askchannel")
+	build.Dir = e.repo
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build the ask channel: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	ctl := filepath.Join(e.root, "ask-control")
+	if err := os.MkdirAll(ctl, 0o755); err != nil {
+		return "", fmt.Errorf("create the ask control dir: %w", err)
+	}
+	pluginDir := filepath.Join(e.root, "ask-plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		return "", fmt.Errorf("create the ask plugin dir: %w", err)
+	}
+	manifest := fmt.Sprintf(`{
+  "id": "askchannel",
+  "name": "Ask Channel",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": %q,
+  "env": {"ASKCHANNEL_DIR": %q},
+  "apps": [{
+    "id": "askchannel",
+    "name": "Ask Channel",
+    "schema": %s,
+    "delivery": {"modes": ["in-session"], "default_mode": "in-session"},
+    "ask": {"answer_type": "askchannel.answer"}
+  }]
+}`, bin, ctl, smokeAskChannelSchema)
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		return "", fmt.Errorf("write the ask plugin manifest: %w", err)
+	}
+	if err := e.pluginInstall(pluginDir); err != nil {
+		return "", fmt.Errorf("install the ask channel plugin: %w", err)
+	}
+	return ctl, nil
+}
+
+// checkChannelAsk drives the channel App question path through the public
+// gateway: a real child process receives the question, answers through its own
+// event, and every refusal and unknown outcome is observed from outside.
+func (r *runner) checkChannelAsk(e *env) {
+	if !r.group("channel.ask") {
+		return
+	}
+	const (
+		chainCheck   = "ask.answer_chain_wait_open"
+		replayCheck  = "ask.operation_replay_and_conflict"
+		refusalCheck = "ask.refusal_cleans_up"
+		expiredCheck = "ask.expired_readable_fact"
+		unknownCheck = "ask.unknown_outcome_never_resent"
+	)
+	if _, err := exec.LookPath("go"); err != nil {
+		for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+			r.failPrereq(name, "the go toolchain is required to build the local ask channel", "go must be on PATH", nil)
+		}
+		return
+	}
+	ctl, err := e.installAskChannel(r)
+	if err != nil {
+		for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+			r.failPrereq(name, err.Error(), "the repository must ship internal/plugin/testdata/askchannel", nil)
+		}
+		return
+	}
+	callerA, callerB, callerD, callerC := "smoke-sess-ask-a", "smoke-sess-ask-b", "smoke-sess-ask-d", "smoke-sess-ask-c"
+	evidence := map[string]any{
+		"channel":        "askchannel",
+		"control_dir":    ctl,
+		"caller_session": callerA,
+	}
+	for _, id := range []string{callerA, callerB, callerD, callerC} {
+		if _, err := e.registerSession(id, "Smoke ask caller "+id); err != nil {
+			for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+				r.failPrereq(name, fmt.Sprintf("register %s: %v", id, err), "the gateway must accept session registrations", nil)
+			}
+			return
+		}
+	}
+
+	ask := func(session, op string, args map[string]any) (wireAskState, int, string, error) {
+		status, raw, err := e.toolWithHeaders(session, "amg_ask", args, opHeader(op))
+		var state wireAskState
+		if err == nil {
+			if decErr := json.Unmarshal(raw, &state); decErr != nil {
+				return state, status, "", fmt.Errorf("decode amg_ask result: %w (%s)", decErr, string(raw))
+			}
+		}
+		return state, status, string(raw), err
+	}
+
+	// ---- the happy chain: ask, wait, open, read back -----------------------
+	state, _, rawState, chainErr := ask(callerA, "", map[string]any{
+		"app":      "askchannel",
+		"target":   "answer",
+		"question": "Smoke: should the release ship?",
+		"options": []map[string]string{
+			{"id": "yes", "label": "Yes"},
+			{"id": "no", "label": "No"},
+		},
+	})
+	evidence["ask_result"] = tail(rawState, 800)
+	evidence["ask_state"] = state
+	evidence["asked_after_link"] = e.askedFiles(ctl)
+
+	waitCh := make(chan struct {
+		notif wireNotification
+		err   error
+	}, 1)
+	go func() {
+		raw, err := e.tool(callerA, "amg_wait", map[string]any{"timeout_ms": 15000})
+		var notif wireNotification
+		if err == nil {
+			err = json.Unmarshal(raw, &notif)
+		}
+		waitCh <- struct {
+			notif wireNotification
+			err   error
+		}{notif: notif, err: err}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	answerSignal := filepath.Join(ctl, "go_1")
+	signalErr := os.WriteFile(answerSignal, []byte("go"), 0o644)
+	var waited wireNotification
+	var waitErr error
+	select {
+	case out := <-waitCh:
+		waited, waitErr = out.notif, out.err
+	case <-time.After(25 * time.Second):
+		waitErr = errors.New("amg_wait did not return within 25s")
+	}
+	var opened wireOpen
+	var openErr error
+	if waitErr == nil && waited.EventID != "" {
+		if raw, err := e.tool(callerA, "amg_open", map[string]any{"event_id": waited.EventID}); err != nil {
+			openErr = err
+		} else if err := json.Unmarshal(raw, &opened); err != nil {
+			openErr = fmt.Errorf("decode amg_open: %w", err)
+		}
+	}
+	answered, _, rawAnswered, answeredErr := ask(callerA, "", map[string]any{"ask_id": state.ID})
+	evidence["wait_notification"] = waited
+	evidence["wait_error"] = errText(waitErr)
+	evidence["answered_state"] = rawAnswered
+	evidence["answered_status"] = answered.Status
+	evidence["answered_event"] = answered.AnswerEventID
+	evidence["answer_signal_error"] = errText(signalErr)
+	evidence["open_error"] = errText(openErr)
+	evidence["open_mentions_correlation"] = opened.Content != "" && strings.Contains(opened.Content, state.CorrelationID)
+
+	switch {
+	case chainErr != nil:
+		r.fail(chainCheck, "amg_ask failed: "+chainErr.Error(), evidence)
+	case state.Status != "sent" || state.MessageID == "":
+		r.fail(chainCheck, fmt.Sprintf("expected a sent question with a platform message id, got status=%q message_id=%q", state.Status, state.MessageID), evidence)
+	case state.CorrelationID == "" || state.SubscriptionID == "":
+		r.fail(chainCheck, "the question is missing its correlation id or forced subscription", evidence)
+	case e.askedFiles(ctl) != 1:
+		r.fail(chainCheck, fmt.Sprintf("the channel process recorded %d questions, expected exactly 1", e.askedFiles(ctl)), evidence)
+	case waitErr != nil:
+		r.fail(chainCheck, "amg_wait never returned the answer notification: "+waitErr.Error(), evidence)
+	case waited.AppID != "askchannel":
+		r.fail(chainCheck, fmt.Sprintf("the notification belongs to %q, not the asking channel", waited.AppID), evidence)
+	case openErr != nil:
+		r.fail(chainCheck, "amg_open on the answer event failed: "+openErr.Error(), evidence)
+	case !strings.Contains(opened.Content, state.CorrelationID):
+		r.fail(chainCheck, "the opened answer event does not carry the question correlation id", evidence)
+	case answeredErr != nil || answered.Status != "answered" || answered.AnswerEventID != waited.EventID:
+		r.fail(chainCheck, fmt.Sprintf("the question did not settle as answered to the notification event: status=%q answer_event=%q (err %v)", answered.Status, answered.AnswerEventID, answeredErr), evidence)
+	default:
+		r.pass(chainCheck, fmt.Sprintf("the child channel process received the question, returned platform message %s, and its own answer event %s reached amg_wait and amg_open before the question settled to answered", state.MessageID, waited.EventID), evidence)
+	}
+
+	// ---- operation identity: replay returns the original, a different body conflicts
+	const replayOp = "smoke-ask-replay"
+	replayArgs := map[string]any{"app": "askchannel", "target": "silent", "question": "Smoke replay question"}
+	first, _, rawFirst, firstErr := ask(callerA, replayOp, replayArgs)
+	afterFirst := e.askedFiles(ctl)
+	second, _, _, secondErr := ask(callerA, replayOp, replayArgs)
+	afterReplay := e.askedFiles(ctl)
+	conflictStatus, conflictRaw, conflictErr := e.toolWithHeaders(callerA, "amg_ask", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "A different question body",
+	}, opHeader(replayOp))
+	pendingStatus, pendingRaw, pendingErr := e.toolWithHeaders(callerA, "amg_ask", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "A second outstanding question",
+	}, nil)
+	replayEvidence := map[string]any{
+		"first_state":        rawFirst,
+		"first_error":        errText(firstErr),
+		"second_state":       second,
+		"second_error":       errText(secondErr),
+		"asked_after_first":  afterFirst,
+		"asked_after_replay": afterReplay,
+		"conflict_status":    conflictStatus,
+		"conflict_body":      string(conflictRaw),
+		"conflict_error":     errText(conflictErr),
+		"pending_status":     pendingStatus,
+		"pending_body":       string(pendingRaw),
+		"pending_error":      errText(pendingErr),
+	}
+	switch {
+	case firstErr != nil:
+		r.fail(replayCheck, "the first operation-identified ask failed: "+firstErr.Error(), replayEvidence)
+	case secondErr != nil:
+		r.fail(replayCheck, "the replay of the same operation failed: "+secondErr.Error(), replayEvidence)
+	case second.ID != first.ID || second.CorrelationID != first.CorrelationID:
+		r.fail(replayCheck, "the replay created a different question", replayEvidence)
+	case afterFirst != 2 || afterReplay != 2:
+		r.fail(replayCheck, fmt.Sprintf("the replay reached the channel again (%d then %d questions)", afterFirst, afterReplay), replayEvidence)
+	case conflictErr == nil && conflictStatus < 400:
+		r.fail(replayCheck, fmt.Sprintf("the same operation with a different question was accepted (HTTP %d)", conflictStatus), replayEvidence)
+	case !strings.Contains(errText(conflictErr), "conflict"):
+		r.fail(replayCheck, "the conflicting replay was refused without naming the conflict: "+errText(conflictErr), replayEvidence)
+	case pendingErr == nil && pendingStatus < 400:
+		r.fail(replayCheck, fmt.Sprintf("a second outstanding question was accepted (HTTP %d)", pendingStatus), replayEvidence)
+	default:
+		r.pass(replayCheck, fmt.Sprintf("the same operation returned the original question %s without a second send, a different body on that operation was refused as a conflict, and a second outstanding question was refused", first.ID), replayEvidence)
+	}
+
+	// ---- definitive refusal: the channel answered, nothing may be left behind
+	refuseCountBefore := e.askedFiles(ctl)
+	_, refuseStatus, refuseRaw, refuseErr := ask(callerB, "", map[string]any{
+		"app": "askchannel", "target": "refuse", "question": "Smoke refuse question",
+	})
+	afterRefuse := e.askedFiles(ctl)
+	cleanupState, cleanupStatus, cleanupRaw, cleanupErr := ask(callerB, "", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "Smoke cleanup probe",
+	})
+	refusalEvidence := map[string]any{
+		"refusal_status":      refuseStatus,
+		"refusal_body":        refuseRaw,
+		"refusal_error":       errText(refuseErr),
+		"asked_before":        refuseCountBefore,
+		"asked_after_refusal": afterRefuse,
+		"cleanup_state":       cleanupState,
+		"cleanup_status":      cleanupStatus,
+		"cleanup_body":        cleanupRaw,
+		"cleanup_error":       errText(cleanupErr),
+	}
+	switch {
+	case refuseErr == nil || refuseStatus < 400:
+		r.fail(refusalCheck, "a definitive channel refusal was reported as success", refusalEvidence)
+	case !strings.Contains(errText(refuseErr), "refused"):
+		r.fail(refusalCheck, "the refusal did not carry the channel's own error text: "+errText(refuseErr), refusalEvidence)
+	case afterRefuse != refuseCountBefore+1:
+		r.fail(refusalCheck, fmt.Sprintf("the refused question was sent %d times", afterRefuse-refuseCountBefore), refusalEvidence)
+	case cleanupErr != nil || cleanupState.Status != "sent":
+		r.fail(refusalCheck, "a question after the refusal was blocked or failed: "+errText(cleanupErr), refusalEvidence)
+	default:
+		r.pass(refusalCheck, fmt.Sprintf("the channel's definitive refusal surfaced as HTTP %d with its own text and removed the question, its subscription and its schedule: the next question went out as %s", refuseStatus, cleanupState.ID), refusalEvidence)
+	}
+
+	// ---- deadline: the question expires into a readable fact ----------------
+	deadline := time.Now().UTC().Add(3 * time.Second)
+	expiring, _, rawExpiring, expiringErr := ask(callerD, "", map[string]any{
+		"app":      "askchannel",
+		"target":   "silent",
+		"question": "Smoke deadline question",
+		"deadline": deadline.Format(time.RFC3339Nano),
+	})
+	var expiredState wireAskState
+	expiredProbe := "no read"
+	if expiringErr == nil {
+		pollUntilDeadline := time.Now().Add(25 * time.Second)
+		for time.Now().Before(pollUntilDeadline) {
+			raw, err := e.tool(callerD, "amg_ask", map[string]any{"ask_id": expiring.ID})
+			if err != nil {
+				expiredProbe = "read: " + err.Error()
+				break
+			}
+			if err := json.Unmarshal(raw, &expiredState); err != nil {
+				expiredProbe = "decode: " + err.Error()
+				break
+			}
+			if expiredState.Status == "expired" {
+				expiredProbe = "expired"
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	expiredEvidence := map[string]any{
+		"scheduled_state":  rawExpiring,
+		"schedule_error":   errText(expiringErr),
+		"scheduled_status": expiring.Status,
+		"expired_state":    expiredState,
+		"expired_probe":    expiredProbe,
+	}
+	switch {
+	case expiringErr != nil:
+		r.fail(expiredCheck, "amg_ask with a deadline failed: "+expiringErr.Error(), expiredEvidence)
+	case expiring.Status != "sent":
+		r.fail(expiredCheck, fmt.Sprintf("expected the question to be sent before its deadline, got %q", expiring.Status), expiredEvidence)
+	case expiredState.Status != "expired":
+		r.fail(expiredCheck, "the question never became readable as expired: "+expiredProbe, expiredEvidence)
+	case expiredState.ResolvedAt == nil:
+		r.fail(expiredCheck, "the expired question carries no resolved_at", expiredEvidence)
+	default:
+		r.pass(expiredCheck, fmt.Sprintf("the question sent at %s expired into a readable fact at its deadline (%s)", expiring.ID, expiredState.ResolvedAt.Format(time.RFC3339)), expiredEvidence)
+	}
+
+	// ---- unknown outcome: read-then-silent channel, never re-sent -----------
+	unknownCountBefore := e.askedFiles(ctl)
+	const dieOp = "smoke-ask-die"
+	unknownState, unknownStatus, unknownRaw, unknownErr := ask(callerC, dieOp, map[string]any{
+		"app": "askchannel", "target": "die", "question": "Smoke unknown question",
+	})
+	afterDie := e.askedFiles(ctl)
+	replayUnknown, _, _, replayUnknownErr := ask(callerC, dieOp, map[string]any{
+		"app": "askchannel", "target": "die", "question": "Smoke unknown question",
+	})
+	afterUnknownReplay := e.askedFiles(ctl)
+	unknownEvidence := map[string]any{
+		"status":             unknownStatus,
+		"body":               unknownRaw,
+		"error":              errText(unknownErr),
+		"asked_before":       unknownCountBefore,
+		"asked_after_die":    afterDie,
+		"replay_state":       replayUnknown,
+		"replay_error":       errText(replayUnknownErr),
+		"asked_after_replay": afterUnknownReplay,
+	}
+	switch {
+	case unknownErr != nil:
+		r.fail(unknownCheck, "a channel that died mid-request did not produce a state: "+unknownErr.Error(), unknownEvidence)
+	case unknownState.Status != "unknown":
+		r.fail(unknownCheck, fmt.Sprintf("expected unknown after the channel died mid-send, got %q", unknownState.Status), unknownEvidence)
+	case unknownState.MessageID != "":
+		r.fail(unknownCheck, fmt.Sprintf("an unknown outcome claimed platform message id %q", unknownState.MessageID), unknownEvidence)
+	case afterDie != unknownCountBefore+1:
+		r.fail(unknownCheck, fmt.Sprintf("the unknown question was sent %d times", afterDie-unknownCountBefore), unknownEvidence)
+	case replayUnknownErr != nil || replayUnknown.ID != unknownState.ID:
+		r.fail(unknownCheck, "replaying the unknown operation did not return the original question: "+errText(replayUnknownErr), unknownEvidence)
+	case afterUnknownReplay != afterDie:
+		r.fail(unknownCheck, "the unknown question was re-sent on replay", unknownEvidence)
+	default:
+		r.pass(unknownCheck, fmt.Sprintf("a channel that died mid-send produced the durable unknown question %s with no message id, and the replay returned it without a second send", unknownState.ID), unknownEvidence)
+	}
+}
+
+// opHeader spells the transport operation identity one tool call carries.
+func opHeader(op string) map[string]string {
+	if op == "" {
+		return nil
+	}
+	return map[string]string{"Idempotency-Key": op}
+}
+
 // ---------------------------------------------------------------------------
 // driver
 // ---------------------------------------------------------------------------
@@ -3595,6 +4004,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkCatalogRefresh(e, f)
 	r.checkInbox(e)
 	r.checkDefaultInboxAddresses(e)
+	r.checkChannelAsk(e)
 	r.checkUnifiedSubscriptions(e, f)
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)

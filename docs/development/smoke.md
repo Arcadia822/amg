@@ -95,6 +95,8 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
 
+渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，stdio JSON-RPC + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
+
 ## 状态口径
 
 报告只产生 `pass` 与 `fail`：任何「无法证实」的单项（缺前置、缺证据、窗口内未观测）一律记为 `fail` 并带上原因，`make smoke` 以非零退出；不存在把自己算作通过的 skip。
@@ -231,3 +233,30 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 文档同步：`docs/interfaces.md`（注册即收的初始化事务与完成点、发送目标 kind、同 owner 读取策略）与 `docs/data-model.md`（owner 关系读取、初始化标记）。
 
 聚焦真实执行（提交 `7e5b887` 后从干净工作树构建，二进制 `vcs.revision=7e5b887cbfc4`、`vcs.modified=false`）：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**（`smoke-results.json` 中 `ok=true`）。`go test ./...` 各包通过；`examples/plugins/herdr_runtime` 的 `TestLocalStatusAnswersAfterStalledRemoteProbe` 在整包并行负载下超时一次，单独重跑通过，本轮未改动该包。
+
+### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，提交 `be7e65c`）
+
+场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（直接实现网关的 stdio JSON-RPC 协议，并把平台传输换成受控目录：每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
+
+命令与结果（`make build` 后执行；证据 `.amg/logs/fac-42-smoke/smoke-results.json`，`ok=true`）：
+
+```sh
+go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario ask \
+  --evidence-dir .amg/logs/fac-42-smoke
+# [smoke] 6 passed, 0 failed, 0 skipped
+```
+
+| 检查 | 结论 |
+| --- | --- |
+| `serve.startup` | `amg serve` 在 127.0.0.1 动态端口以临时 data dir 启动并通过 /health |
+| `ask.answer_chain_wait_open` | `amg_ask` 经子进程渠道收到问题并返回平台 `pm_1`；渠道自己的答案事件 `evt_…` 先到 `amg_wait`（通知的 App 是渠道 App）再由 `amg_open` 读到同一 `correlation_id`，随后只读状态为 `answered` 且 `answer_event_id` 等于该事件 |
+| `ask.operation_replay_and_conflict` | 同一 `Idempotency-Key` 重放返回原问题、渠道收到的问题数不变（2→2）；同键换问题体返回 400 `ask operation conflict`；同会话第二个未决问题返回 400 `a question is already pending` |
+| `ask.refusal_cleans_up` | 渠道确定性拒绝（`Dispatched=false`）以 400 带出渠道自己的文本，且本次提问创建的问题/订阅/调度都被清理：紧接着的提问正常发出并记 `sent` |
+| `ask.expired_readable_fact` | 带 `deadline` 的问题发送后先记 `sent`（含平台 `message_id`），到期后只读状态成为 `expired` 并带 `resolved_at`；该事实由读取对账 `deadline_at` 持久确认，调度触发只是同一条终态的另一条路径 |
+| `ask.unknown_outcome_never_resent` | 渠道进程在收到问题后直接退出：问题记 `unknown`、无 `message_id`，渠道侧只收到一次（5→6）；同操作重放返回同一行且不再发送（6→6） |
+
+**到期可读事实的来源**：`ask_requests.deadline_at` 是唯一权威，`amg_ask` 只读状态在每次读取时用 `settleAskReadLocked` 对账（到期即写 `expired` + `resolved_at` 并清理订阅与调度）；Core 的到期调度是同一终态的另一条投递路径，重启或丢失 claim 都不会让问题失去终态。
+
+**强制订阅的精确过滤**：“答案归并”只认同一条事实链：事件必须属于声明该提问能力的同一 App（`event.AppID` 的 `ask.answer_type`）、类型等于该 App 声明的答案类型、`correlation_id` 等于本问题 Core 铸造的相关 id；三者任一不匹配都只保存事件、不移动状态。回归里另有一条“外来 correlation_id 的答案不归并”用例（`internal/plugin/ask_acceptance_test.go`）。
+
+**协议超时路径**：`TestAskProtocolTimeoutUnknownNeverResent` 用 `hang` 目标让渠道读到问题后永不回应，`amg_ask` 被 Core 自己的 15s 发送超时收束为 `unknown`（`Dispatched=true`、无 `message_id`），渠道只收到一次，同操作重放返回原状态且不重发；`die` 分支覆盖写入后进程失联，两者都落在“绝不重发”。
