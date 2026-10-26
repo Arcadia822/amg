@@ -288,8 +288,13 @@ type Subscription struct {
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
 	Enabled         bool             `json:"enabled"`
-	Behaviors       []string         `json:"behaviors,omitempty"`
-	CreatedAt       time.Time        `json:"created_at"`
+	// CleanupRef is minted only when an App tool call created the subscription
+	// on its caller's behalf, and it stays bound to that App, caller, step and
+	// this id. It is a transient handle for background cleanup, never a stored
+	// row field and never authority over another owner's subscriptions.
+	CleanupRef CleanupRef `json:"-"`
+	Behaviors  []string   `json:"behaviors,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // SubscriptionRequest is the management and configuration body of one

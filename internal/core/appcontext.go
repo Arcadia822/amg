@@ -176,7 +176,16 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 	sub.CreatedByApp = t.appID
 	sub.Enabled = true
 	sub.CreatedAt = time.Time{}
-	return t.svc.CreateSubscription(ctx, sub)
+	created, err := t.svc.CreateSubscription(ctx, sub)
+	if err != nil {
+		return model.Subscription{}, err
+	}
+	// The subscription's own id is the stable preparation step the caller chose
+	// (for Task, task.rcpt.<task_id>): the ref binds this App, that step, the
+	// resolved owner and the created row, so background cleanup can cancel this
+	// exact resource and nothing wider.
+	created.CleanupRef = mintCleanupRef(t.appID, cleanupKindSubscription, created.ID, created.OwnerID, created.ID)
+	return created, nil
 }
 
 // Store returns the bound document store behind a liveness guard, so a store

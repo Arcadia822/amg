@@ -21,6 +21,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/taskapp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -478,6 +479,9 @@ func serve(args []string) error {
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err
 	}
+	if err = wireTaskApp(ctx, service, registry); err != nil {
+		return err
+	}
 	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr))
 	if err != nil {
 		return err
@@ -518,4 +522,32 @@ func isLoopback(addr string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// wireTaskApp binds the Task App to Core: its long-lived scope, its tool
+// dispatch, its deadline callback and its lifecycle-fact channel. None of these
+// is optional: without the scope the tools cannot run, without the handler the
+// scheduler's due occurrences wait, and without the fact channel an explicit
+// end only reaches Task through the next sweep.
+func wireTaskApp(ctx context.Context, service *core.Service, registry *plugin.Registry) error {
+	bg, err := service.AppContext(taskapp.AppID)
+	if err != nil {
+		return fmt.Errorf("task app scope: %w", err)
+	}
+	task := taskapp.New(bg, taskapp.DefaultOptions())
+	registry.SetTaskApp(task)
+	if err := service.SetAppScheduleHandler(ctx, taskapp.AppID, task.HandleDeadlineFire); err != nil {
+		return fmt.Errorf("task app deadline handler: %w", err)
+	}
+	go task.Run(ctx, func(err error) {
+		fmt.Fprintf(os.Stderr, "task reconciliation: %v\n", err)
+	})
+	facts, detach := service.SubscribeSessionFacts(taskapp.AppID)
+	go func() {
+		defer detach()
+		for update := range facts {
+			task.HandleSessionFact(ctx, update)
+		}
+	}()
+	return nil
 }

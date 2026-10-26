@@ -20,14 +20,14 @@ import (
 )
 
 type Server struct {
-	Core      *core.Service
-	Plugins   *plugin.Registry
-	Tools     *Tools
-	Mode      string
-	Loopback  bool
-	Version   string
-	Protocol  string
-	mux       *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	mux      *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher

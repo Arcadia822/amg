@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/taskapp"
 )
 
 // Options configuration for Plugin Registry.
@@ -33,6 +34,10 @@ type Registry struct {
 	// owns its instances, addresses and tokens, and because no external plugin may
 	// claim the inbox app id.
 	inbox *InboxStore
+	// tasks is the Task App's domain instance. It is bound by the host after
+	// Core starts, because its background scope comes from Core; until then the
+	// task tools are neither discoverable nor dispatchable.
+	tasks *taskapp.App
 
 	// closed is set once Close has begun. A registry never publishes a host
 	// afterwards, so a child started by an install that raced the shutdown is
@@ -108,6 +113,12 @@ func New(ctx context.Context, opts Options) (*Registry, error) {
 		return nil, fmt.Errorf("build linear app: %w", err)
 	}
 	reg.compiled[ln.App.ID] = ln
+
+	if taskBuiltin, err := BuildTaskApp(); err != nil {
+		return nil, fmt.Errorf("build task app: %w", err)
+	} else {
+		reg.compiled[taskBuiltin.App.ID] = taskBuiltin
+	}
 
 	if opts.DataDir != "" {
 		if err := os.MkdirAll(opts.DataDir, 0755); err != nil {
@@ -731,7 +742,7 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 // names the App that owns it, so dispatch can check that a call was bound to the
 // same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
-	return []model.AppToolDefinition{
+	definitions := []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
@@ -748,6 +759,24 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 			},
 		},
 	}
+	r.mu.RLock()
+	tasks := r.tasks
+	r.mu.RUnlock()
+	if tasks != nil {
+		for _, definition := range taskapp.ToolDefinitions() {
+			definition.App = taskapp.AppID
+			definitions = append(definitions, definition)
+		}
+	}
+	return definitions
+}
+
+// SetTaskApp binds the Task App's domain instance. The host wires it once Core
+// has started, so the task tools appear only when their backend exists.
+func (r *Registry) SetTaskApp(app *taskapp.App) {
+	r.mu.Lock()
+	r.tasks = app
+	r.mu.Unlock()
 }
 
 // appToolOwner reports the App that owns one tool, and whether the tool exists.
@@ -776,6 +805,14 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	switch name {
 	case "amg_inbox_create":
 		return r.callInboxCreate(call.Scope.Caller(), args)
+	case taskapp.ToolCreate, taskapp.ToolUpdate:
+		r.mu.RLock()
+		tasks := r.tasks
+		r.mu.RUnlock()
+		if tasks == nil {
+			return nil, fmt.Errorf("task app is unavailable")
+		}
+		return tasks.Call(ctx, name, call.Scope, args)
 	default:
 		return nil, fmt.Errorf("unknown app tool %q", name)
 	}

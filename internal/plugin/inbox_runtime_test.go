@@ -516,6 +516,22 @@ func (c fixtureToolCall) Caller() model.CallerRef    { return c.caller }
 func (c fixtureToolCall) Subscribe(context.Context, model.SubscriptionRequest) (model.Subscription, error) {
 	return model.Subscription{}, nil
 }
+func (c fixtureToolCall) SessionFacts(context.Context, []string) ([]model.SessionFact, error) {
+	return nil, nil
+}
+func (c fixtureToolCall) MatchReceiverRules(context.Context, model.ReceiverTarget, model.Event) ([]model.ReceiverRuleFact, error) {
+	return nil, nil
+}
+func (c fixtureToolCall) Deliveries(context.Context, string, model.ReceiverTarget) (model.DeliveryFacts, error) {
+	return model.DeliveryFacts{}, nil
+}
+func (c fixtureToolCall) Schedule(context.Context, model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	return model.ScheduleReceipt{}, nil
+}
+func (c fixtureToolCall) CancelSchedule(context.Context, string) error { return nil }
+func (c fixtureToolCall) Cleanup(context.Context, model.CleanupRef) error {
+	return nil
+}
 func (c fixtureToolCall) Release() {}
 
 func TestInboxAppToolsAndManagement(t *testing.T) {

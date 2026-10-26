@@ -2,16 +2,134 @@ package model
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 )
 
-// AppContext is the long-lived, identity-bound surface Core exposes to one App.
-// The App publishes only its own events and reads only its own named documents.
-// It carries no caller, so it can never create a subscription on someone's
-// behalf: a background connection, webhook forwarder or worker holds this scope.
+// The M7 narrow query surface (FAC-33). Every method answers only facts about
+// the App the scope is bound to; no parameter restates an identity the host
+// already fixed, and no result exposes another App's rows or Core's tables.
+
+// ReceiverTarget is one typed dispatch target an App resolves from its own
+// tool arguments. Kind names the addressing form ("session" routes into a
+// running session, "agent" launches through that Agent identity's rules); the
+// ID is the registered identity, never an address the model invented.
+type ReceiverTarget struct {
+	Kind string
+	ID   string
+}
+
+// ReceiverRuleFact is one receiver rule of the bound App that the draft event
+// would actually match for the named target. Zero facts means no configured
+// receiver; more than one is an ambiguity the caller must reject instead of
+// resolving by first acceptance.
+type ReceiverRuleFact struct {
+	SubscriptionID string `json:"subscription_id"`
+	OwnerID        string `json:"owner_id"`
+	Mode           string `json:"mode"`
+	Enabled        bool   `json:"enabled"`
+}
+
+// DeliveryLaunch is one recorded delivery of the effect event: a launch trigger
+// with its registered session for an agent target, or the plain receive fact of
+// the named session for a session target. Status is the stored lifecycle state,
+// never a guess about whether work happened.
+type DeliveryLaunch struct {
+	TriggerID      string `json:"trigger_id,omitempty"`
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	RuntimeRef     string `json:"runtime_ref,omitempty"`
+	Status         string `json:"status"`
+}
+
+// DeliveryFacts answers whether this App's event with the given dedup key was
+// admitted and what its dispatch actually recorded. It is the only admission
+// check an App gets: an unadmitted effect stays unknown rather than being
+// blindly re-fired.
+type DeliveryFacts struct {
+	Admitted   bool             `json:"admitted"`
+	EventID    string           `json:"event_id,omitempty"`
+	OccurredAt time.Time        `json:"occurred_at,omitempty"`
+	Launches   []DeliveryLaunch `json:"launches,omitempty"`
+}
+
+// ScheduleKind selects how a registered schedule produces occurrences. The
+// values match Core's scheduler one for one: this is the shared vocabulary,
+// not a second dialect.
+type ScheduleKind string
+
+const (
+	ScheduleKindAt       ScheduleKind = "at"
+	ScheduleKindInterval ScheduleKind = "interval"
+	ScheduleKindCron     ScheduleKind = "cron"
+)
+
+// ScheduleRequest is one durable registration for the bound App. Exactly the
+// fields the kind names are meaningful: At and In are the absolute and relative
+// forms of one kind and are mutually exclusive; Every belongs to interval; Cron
+// belongs to cron. Payload reaches the due callback unchanged. OperationID is
+// the App's own stable business step identity (an App-internal generation, not
+// a transport retry key): replaying the identical request under the same App
+// owner and operation id recovers the original registration, and any byte
+// difference reports a conflict instead of a second schedule.
+type ScheduleRequest struct {
+	Kind        ScheduleKind
+	At          time.Time
+	In          time.Duration
+	Every       time.Duration
+	Cron        string
+	Payload     json.RawMessage
+	OperationID string
+}
+
+// ScheduleReceipt is the durable registration fact of one schedule.
+type ScheduleReceipt struct {
+	ID         string
+	CleanupRef CleanupRef
+	NextFireAt time.Time
+}
+
+// ScheduleFire is one due occurrence handed to the App's handler. Delivery is
+// at most once: the App must reconcile its own durable deadlines, because a
+// callback that dies is never redelivered.
+type ScheduleFire struct {
+	ScheduleID string
+	DueAt      time.Time
+	Late       bool
+	Payload    json.RawMessage
+}
+
+// CleanupRef is an opaque credential Core mints when a tool call creates a
+// preparative resource. It binds the App, the caller, the stable preparation
+// step and the resource id, so only the App that created the resource for that
+// exact step can ever cancel it; carrying a ref never widens to arbitrary
+// subscription or schedule authority.
+type CleanupRef string
+
+// ScheduleHandler receives one App's due fires. Delivery is at most once per
+// occurrence: the claim commits before the callback runs, so the App owns the
+// commit of any business result and reconciles unfinished work against its own
+// durable deadlines.
+type ScheduleHandler func(context.Context, ScheduleFire)
+
+// SchedulerContext is the one shared scheduling surface every App consumes.
+// Scope decides which kinds are open: a tool-call scope registers one-shot
+// at/in entries only, because interval and cron outlive the call that created
+// them; recurring registrations require the background App scope.
+type SchedulerContext interface {
+	Schedule(ctx context.Context, req ScheduleRequest) (ScheduleReceipt, error)
+	CancelSchedule(ctx context.Context, id string) error
+}
+
 type AppContext interface {
 	AppID() string
 	Publish(context.Context, Event) (Event, error)
 	Store() DocumentStore
+	SchedulerContext
+	SessionFacts(ctx context.Context, ids []string) ([]SessionFact, error)
+	MatchReceiverRules(ctx context.Context, target ReceiverTarget, event Event) ([]ReceiverRuleFact, error)
+	Deliveries(ctx context.Context, dedupKey string, target ReceiverTarget) (DeliveryFacts, error)
+	Cleanup(ctx context.Context, ref CleanupRef) error
 }
 
 // CallerRef is the real transport identity of one tool call: the registered
