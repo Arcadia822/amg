@@ -218,4 +218,4 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 本节记录的是聚焦验证与新场景，不构成完整套件通过。`scripts/smoke.go` 新增场景组 `inbox.default_addresses`（默认包含在完整 `make smoke` 内，可用 `--scenario inbox` 或 `--scenario inbox.default_addresses` 单独执行），含检查 `inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session`，断言范围即上文「覆盖的命名检查」中的描述。
 
-本轮未运行 `make smoke`。新增场景必须由集成方在合并后执行一次完整 `make smoke`，以 `.amg/logs/smoke-results.json` 的 `passed`/`failed` 计数为准；本文不预填该结果。
+新增场景组已单独真实执行：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**，`inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session` 均为 pass，证据在该目录的 `smoke-results.json`。本轮未运行完整 `make smoke`；完整套件仍须由集成方在合并后执行一次，以其 `passed`/`failed` 计数为准，本文不预填该结果。
