@@ -132,6 +132,10 @@ func (c *conn) serve() error {
 		}
 		if err != nil {
 			c.fail(fmt.Errorf("%s: %w", ErrProcessExited, err))
+			if errors.Is(err, io.EOF) {
+				// The gateway closed stdin: a normal end of this process.
+				return nil
+			}
 			return err
 		}
 	}
@@ -160,8 +164,9 @@ func (c *conn) readLine() (string, error) {
 func (c *conn) route(line string) {
 	var frame wireFrame
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &frame); err != nil {
-		// A frame that cannot be parsed carries no id to answer; it is
-		// dropped rather than guessed at.
+		// A frame that cannot be parsed has no id to answer, but the gateway
+		// still learns the line was rejected instead of waiting on silence.
+		c.respondParseError(err)
 		return
 	}
 	switch {
@@ -173,6 +178,19 @@ func (c *conn) route(line string) {
 		c.complete(*frame.ID, rpcReply{frame: &frame})
 	default:
 	}
+}
+
+// respondParseError answers one unparsable line with the standard parse error.
+func (c *conn) respondParseError(err error) {
+	frame := wireFrame{
+		JSONRPC: "2.0",
+		Error:   &WireError{Code: CodeParseError, Message: fmt.Sprintf("parse error: %v", err)},
+	}
+	line, marshalErr := json.Marshal(frame)
+	if marshalErr != nil {
+		return
+	}
+	_ = c.write(append(line, '\n'))
 }
 
 func (c *conn) complete(id int64, reply rpcReply) {

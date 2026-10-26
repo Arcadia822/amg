@@ -26,7 +26,9 @@ func (c *conn) serveInbound(frame wireFrame) {
 			ProtocolVersion int `json:"protocol_version"`
 		}
 		_ = json.Unmarshal(frame.Params, &params)
-		if params.ProtocolVersion != ProtocolVersion {
+		// An omitted version means "whatever this SDK speaks"; a different
+		// explicit version is a contract mismatch the gateway must see.
+		if params.ProtocolVersion != 0 && params.ProtocolVersion != ProtocolVersion {
 			c.respond(id, nil, &WireError{
 				Code:    CodeInvalidRequest,
 				Message: fmt.Sprintf("protocol version %d not supported, this SDK speaks %d", params.ProtocolVersion, ProtocolVersion),
@@ -37,7 +39,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			"protocol_version": ProtocolVersion,
 			"capabilities":     map[string]any{"cancel": true},
 		}, nil)
-
 	case "apps":
 		apps := make([]map[string]any, 0, len(c.handlers.Apps))
 		for i := range c.handlers.Apps {

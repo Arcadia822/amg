@@ -159,6 +159,9 @@ func (g *generation) route(line string) {
 		g.handleNotification(frame)
 	case frame.ID != nil:
 		g.complete(*frame.ID, rpcReply{frame: &frame})
+	case frame.Error != nil:
+		// A peer's parse-error report names no request of ours; it is a
+		// diagnostic, not a protocol violation.
 	default:
 		g.host.recordErr(errors.New("rpc frame carries neither method nor id"))
 	}
