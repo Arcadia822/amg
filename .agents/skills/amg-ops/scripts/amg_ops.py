@@ -13,8 +13,18 @@ real plugin state file, after the owned `amg serve` process has stopped.
 Credential rule: `apps/inbox.json` carries receiver tokens and must be archived
 for a faithful restore, but its contents are never printed, logged or copied to
 stdout. The archive itself is written 0600.
+
+Exclusion rule: `amg serve` and this helper share one stable lifetime lock,
+`<data-dir>/appstate/LOCK`, the same file and flock the Core App engine takes.
+Backup takes it for the whole archive and restore holds it while it replaces the
+data dir in place, so the lock inode at the canonical path never changes owner
+behind a running instance's back. A `ps` scan is a diagnostic, not the proof; a
+binary old enough to hold no lock is covered by the scan alone, which cannot
+exclude a process started mid-operation.
 """
 import argparse
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -24,6 +34,7 @@ import shlex
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -32,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -45,6 +56,16 @@ HELLO_SCHEMA = "amg.ops.hello.v1"
 SMOKE_SCHEMA = "amg.ops.smoke.v1"
 DOCTOR_SCHEMA = "amg.doctor.v1"
 STATUS_SCHEMA = "amg.status.v1"
+
+# The Core App engine's lifetime lock: `<data-dir>/appstate/LOCK`, flocked
+# LOCK_EX|LOCK_NB while the engine is open. Backup and restore take the same
+# file so exclusion does not depend on `ps` alone.
+APPSTATE_DIR = "appstate"
+LOCK_NAME = "LOCK"
+# `amg serve`'s own default, resolved against that process's cwd.
+SERVE_DEFAULT_DATA_DIR = ".amg/data"
+SUPPORTED_HELLO_PROTOCOL = "1"
+TOP_LEVEL_MEMBERS = ("data", "config", "manifest.json")
 
 REPO = Path(__file__).resolve().parents[4]
 DEFAULT_BINARY = REPO / "bin" / "amg"
@@ -68,8 +89,10 @@ def emit(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def fail(message, code=EXIT_FAIL):
-    print(json.dumps({"ok": False, "error": message}, ensure_ascii=False, indent=2))
+def fail(message, code=EXIT_FAIL, **details):
+    payload = {"ok": False, "error": message}
+    payload.update(details)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return code
 
 
@@ -162,21 +185,61 @@ def is_serve_argv(argv):
     return executable == "amg" or executable.startswith("amg")
 
 
-def argv_data_dir(argv):
+def serve_flag_value(argv, name):
+    """Last value of `-name`/`--name` in argv, as Go's flag package reads it."""
+    value = None
     for index, token in enumerate(argv):
-        if token == "--data-dir" and index + 1 < len(argv):
-            return os.path.realpath(argv[index + 1])
-        if token.startswith("--data-dir="):
-            return os.path.realpath(token.split("=", 1)[1])
+        if token in ("-" + name, "--" + name) and index + 1 < len(argv):
+            value = argv[index + 1]
+        elif token.startswith("-" + name + "="):
+            value = token.split("=", 1)[1]
+    return value
+
+
+def process_cwd(pid):
+    """The process's own working directory, or None when it cannot be read."""
+    try:
+        return os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
+    except OSError:
+        pass
+    try:
+        result = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True)
+    except OSError:
+        return None
+    for line in result.stdout.splitlines():
+        if line.startswith("n") and len(line) > 1:
+            return os.path.realpath(line[1:])
     return None
 
 
-def serve_pids_for(data_dir):
-    """Find `amg serve` processes whose --data-dir resolves to this tree."""
+def argv_data_dir(argv, pid=None):
+    """Resolve a serve process's data dir the way that process resolves it.
+
+    `-data-dir`/`--data-dir` (Go accepts either) wins; a relative value and the
+    default `.amg/data` are resolved against the process's own cwd, not ours.
+    None means the value exists but could not be resolved to a real path.
+    """
+    raw = serve_flag_value(argv, "data-dir") or SERVE_DEFAULT_DATA_DIR
+    if os.path.isabs(raw):
+        return os.path.realpath(raw)
+    cwd = process_cwd(pid) if pid is not None else None
+    if cwd is None:
+        return None
+    return os.path.realpath(os.path.join(cwd, raw))
+
+
+def scan_serve_processes(data_dir):
+    """Split `amg serve` processes into owners and unresolvable ones.
+
+    An unresolvable process is never read as 'not ours'; the caller must stop it
+    or resolve its data dir before trusting a cold-backup claim.
+    """
     target = os.path.realpath(data_dir)
     result = subprocess.run(
         ["ps", "-axo", "pid=,command="], capture_output=True, text=True)
-    pids = []
+    owned, unresolved = [], []
     for line in result.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -186,9 +249,14 @@ def serve_pids_for(data_dir):
             continue
         pid = int(fields[0])
         argv = split_command(fields[1])
-        if is_serve_argv(argv) and argv_data_dir(argv) == target:
-            pids.append(pid)
-    return sorted(pids)
+        if not is_serve_argv(argv):
+            continue
+        resolved = argv_data_dir(argv, pid)
+        if resolved is None:
+            unresolved.append(pid)
+        elif resolved == target:
+            owned.append(pid)
+    return sorted(owned), sorted(unresolved)
 
 
 def verify_owned(pid, data_dir):
@@ -198,7 +266,11 @@ def verify_owned(pid, data_dir):
     argv = split_command(command)
     if not is_serve_argv(argv):
         raise RuntimeError(f"PID {pid} is not an 'amg serve' process")
-    if argv_data_dir(argv) != os.path.realpath(data_dir):
+    resolved = argv_data_dir(argv, pid)
+    if resolved is None:
+        raise RuntimeError(
+            f"cannot resolve PID {pid}'s data dir (its cwd is unreadable); refusing to stop it")
+    if resolved != os.path.realpath(data_dir):
         raise RuntimeError(
             f"PID {pid} was not started with --data-dir {data_dir}; refusing to stop it")
 
@@ -219,22 +291,104 @@ def stop_owned(pid, data_dir, timeout):
 
 
 def require_stopped(data_dir, pid, stop_timeout, apply_changes):
-    """Stop the owned PID (apply only) or prove nothing else owns this data dir."""
-    if pid is not None:
-        if process_alive(pid):
-            verify_owned(pid, data_dir)
-            if apply_changes:
-                stop_owned(pid, data_dir, stop_timeout)
-        # A stale PID is not an authority to touch anything else; the scan below
-        # still proves whether some other process owns this data dir.
-    running = serve_pids_for(data_dir)
-    if running:
+    """Stop the owned PID (apply only) and refuse any remaining `amg serve` owner.
+
+    This is the `ps` diagnostic. The exclusion proof is `InstanceLock.acquire`,
+    taken for the whole archive or swap; neither one alone is claimed as enough.
+    """
+    if pid is not None and process_alive(pid):
+        verify_owned(pid, data_dir)
+        if apply_changes:
+            stop_owned(pid, data_dir, stop_timeout)
+    owned, unresolved = scan_serve_processes(data_dir)
+    if unresolved:
+        raise RuntimeError(
+            "cannot prove these 'amg serve' processes are not using this data dir: their "
+            "cwd is unreadable, so a relative or default --data-dir cannot be resolved "
+            "(pids: " + ", ".join(str(item) for item in unresolved) + "); stop them first")
+    if owned:
         if pid is None:
             raise RuntimeError(
                 "an 'amg serve' process still owns this data dir (pids: "
-                + ", ".join(str(item) for item in running)
+                + ", ".join(str(item) for item in owned)
                 + "); pass --pid <pid> to stop the process you own, or stop it first")
-        raise RuntimeError("data dir is still in use by pids: " + ", ".join(str(item) for item in running))
+        raise RuntimeError("data dir is still in use by pids: " + ", ".join(str(item) for item in owned))
+
+
+class OpsError(RuntimeError):
+    """A refusal whose JSON receipt carries extra recovery facts."""
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
+
+
+class InstanceLock:
+    """The Core App engine's lifetime lock: `<data-dir>/appstate/LOCK`.
+
+    Same file, flags and flock as `storage.OpenFileEngine`, so an engine that is
+    running makes `acquire` fail and this helper holds the same inode across the
+    archive or swap. That stable identity is what a `ps` scan cannot provide.
+    """
+
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.state_dir = self.data_dir / APPSTATE_DIR
+        self.path = self.state_dir / LOCK_NAME
+        self.fd = None
+
+    def acquire(self):
+        for path in (self.data_dir, self.state_dir):
+            if path.is_symlink():
+                raise OpsError(f"{path} is a symlink; refusing to lock through it")
+        try:
+            self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            raise OpsError(f"cannot open the instance lock {self.path}: {error}") from error
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(fd)
+            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise OpsError(
+                    f"{self.path} is held by a running instance; stop that Core App "
+                    "engine before touching this data dir") from error
+            raise OpsError(f"cannot lock {self.path}: {error}") from error
+        self.fd = fd
+        return self
+
+    def release(self):
+        if self.fd is None:
+            return
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+
+
+def probe_instance_lock(data_dir):
+    """Read-only lock state for a dry run. Never creates the lock file."""
+    path = Path(data_dir) / APPSTATE_DIR / LOCK_NAME
+    state = {"path": str(path), "present": path.exists(), "held": None}
+    if not state["present"]:
+        return state
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return state
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        state["held"] = error.errno in (errno.EWOULDBLOCK, errno.EAGAIN)
+    else:
+        state["held"] = False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return state
 
 
 def owner_facts(path):
@@ -254,22 +408,40 @@ def guard_owner(path, allow_foreign):
 
 
 def inventory(root):
+    """List regular files under root, refusing anything a restore cannot rebuild.
+
+    Symlinks, hardlinks and special files are outside the backup contract: the
+    archive is restored into a different directory, so a link either dangles or
+    points somewhere that no longer means the same thing.
+    """
     items = []
     total = 0
-    for directory, _, filenames in os.walk(root):
+    for directory, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise RuntimeError(
+                    f"{path} is a symlink; the data dir must contain real files and "
+                    "directories so the archive can be restored faithfully")
         for name in sorted(filenames):
             path = Path(directory) / name
             try:
-                stat = path.stat()
+                facts = path.stat()
             except OSError as error:
                 raise RuntimeError(f"cannot stat {path}: {error}") from error
+            if not stat.S_ISREG(facts.st_mode):
+                raise RuntimeError(f"{path} is not a regular file; refusing to archive it")
+            if facts.st_nlink > 1:
+                raise RuntimeError(
+                    f"{path} has {facts.st_nlink} hard links; the archive stores independent "
+                    "files, so a hard-linked data dir cannot be restored faithfully")
             relative = path.relative_to(root).as_posix()
             items.append({
                 "path": relative,
-                "size": stat.st_size,
-                "mode": oct(stat.st_mode & 0o777),
+                "size": facts.st_size,
+                "mode": oct(facts.st_mode & 0o777),
             })
-            total += stat.st_size
+            total += facts.st_size
     items.sort(key=lambda entry: entry["path"])
     return items, total
 
@@ -325,108 +497,352 @@ def build_manifest(data_dir, config, files, total):
     return manifest
 
 
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def archive_member(info):
+    """Refuse link and special members while the archive is being written."""
+    if info.issym() or info.islnk():
+        raise RuntimeError(f"refusing to archive link member {info.name}")
+    if not (info.isdir() or info.isreg()):
+        raise RuntimeError(f"refusing to archive special member {info.name}")
+    return info
+
+
+def write_private_file(path, write):
+    """Create `path` exclusive and 0600, fill it through `write`, then fsync."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchmod(fd, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            write(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def create_archive(archive, data_dir, config, manifest):
     archive = Path(archive)
     archive.parent.mkdir(parents=True, exist_ok=True)
     partial = archive.with_name(archive.name + ".partial")
-    if partial.exists():
+    if partial.is_symlink() or partial.exists():
         partial.unlink()
-    with tarfile.open(partial, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        tar.add(data_dir, arcname="data", recursive=True)
-        if config:
-            tar.add(config, arcname="config/" + Path(config).name)
-        payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
-        info = tarfile.TarInfo("manifest.json")
-        info.size = len(payload)
-        info.mode = 0o600
-        info.mtime = int(time.time())
-        tar.addfile(info, io.BytesIO(payload))
-    with open(partial, "rb") as handle:
-        os.fsync(handle.fileno())
+
+    def write(handle):
+        with tarfile.open(fileobj=handle, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(data_dir, arcname="data", recursive=True, filter=archive_member)
+            if config:
+                tar.add(config, arcname="config/" + Path(config).name, filter=archive_member)
+            payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(payload)
+            info.mode = 0o600
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(payload))
+
+    write_private_file(partial, write)
     os.replace(partial, archive)
-    os.chmod(archive, 0o600)
+    fsync_dir(archive.parent)
     digest = sha256_file(archive)
     sidecar = archive.with_name(archive.name + ".sha256")
     sidecar_partial = sidecar.with_name(sidecar.name + ".partial")
-    sidecar_partial.write_text(f"{digest}  {archive.name}\n")
-    os.chmod(sidecar_partial, 0o600)
+    if sidecar_partial.is_symlink() or sidecar_partial.exists():
+        sidecar_partial.unlink()
+    write_private_file(sidecar_partial, lambda handle: handle.write(
+        f"{digest}  {archive.name}\n".encode()))
     os.replace(sidecar_partial, sidecar)
+    fsync_dir(sidecar.parent)
     return digest
 
 
+def archive_config_member(manifest):
+    """The one config member the manifest names, with a strict basename check."""
+    entry = manifest.get("config")
+    if not entry:
+        return None, None
+    name = entry.get("name")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or name != os.path.basename(name) or "/" in name or "\\" in name):
+        raise RuntimeError(
+            f"archive manifest config name {name!r} is not a plain basename; refusing it")
+    return name, entry
+
+
 def verify_archive(archive, skip_checksum=False):
+    """Prove the archive is restorable before anything is replaced.
+
+    The checksum only proves the bytes did not change. This also proves the
+    members, the manifest file list, the counts, the sizes and the config hash
+    all describe one tree, and that nothing escapes the final data root.
+    """
     archive = Path(archive)
-    if not archive.is_file():
+    if archive.is_symlink() or not archive.is_file():
         raise RuntimeError(f"archive not found: {archive}")
     sidecar = archive.with_name(archive.name + ".sha256")
     if sidecar.is_file():
         expected = sidecar.read_text().split()[0]
-        actual = sha256_file(archive)
-        if expected != actual:
+        if expected != sha256_file(archive):
             raise RuntimeError("archive checksum does not match its .sha256 sidecar")
     elif not skip_checksum:
         raise RuntimeError(
             "archive has no .sha256 sidecar; pass --skip-checksum only after verifying it yourself")
     with tarfile.open(archive, "r:gz") as tar:
-        names = tar.getnames()
-        if not any(name == "data" or name.startswith("data/") for name in names):
-            raise RuntimeError("archive does not contain a data/ tree")
-        try:
-            manifest_file = tar.extractfile("manifest.json")
-            manifest = json.loads(manifest_file.read()) if manifest_file else None
-        except KeyError:
+        members = tar.getmembers()
+        names = [member.name for member in members]
+        by_name = {member.name: member for member in members}
+        for member in members:
+            parts = PurePosixPath(member.name).parts
+            if not parts or parts[0] not in TOP_LEVEL_MEMBERS:
+                raise RuntimeError(
+                    f"archive member {member.name!r} is outside the agreed top level "
+                    "(data/, config/, manifest.json)")
+            if ".." in parts:
+                raise RuntimeError(f"archive member {member.name!r} escapes the restore root")
+            if member.issym() or member.islnk():
+                raise RuntimeError(
+                    f"archive member {member.name!r} is a link; restore rebuilds regular files only")
+            if not (member.isdir() or member.isreg()):
+                raise RuntimeError(f"archive member {member.name!r} is neither a file nor a directory")
+        if "manifest.json" not in by_name:
             raise RuntimeError("archive has no manifest.json")
+        manifest_file = tar.extractfile(by_name["manifest.json"])
+        if manifest_file is None:
+            raise RuntimeError("archive manifest.json is not a regular file")
+        try:
+            manifest = json.loads(manifest_file.read())
         except ValueError as error:
             raise RuntimeError(f"archive manifest is not valid JSON: {error}") from error
-    if not manifest or manifest.get("schema") != BACKUP_SCHEMA:
-        raise RuntimeError("archive manifest is not an amg.ops backup manifest")
+        if not isinstance(manifest, dict) or manifest.get("schema") != BACKUP_SCHEMA:
+            raise RuntimeError("archive manifest is not an amg.ops backup manifest")
+        data_files = {
+            name[len("data/"):]: member for name, member in by_name.items()
+            if member.isreg() and name.startswith("data/")
+        }
+        files = manifest.get("files")
+        if not isinstance(files, list) or not files:
+            raise RuntimeError("archive manifest lists no files; refusing an empty backup")
+        listed = {}
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise RuntimeError("archive manifest has a file entry that is not an object")
+            relative = entry.get("path")
+            size = entry.get("size")
+            if (not isinstance(relative, str) or not relative or os.path.isabs(relative)
+                    or ".." in PurePosixPath(relative).parts):
+                raise RuntimeError(f"archive manifest lists an invalid path {relative!r}")
+            if not isinstance(size, int) or size < 0:
+                raise RuntimeError(f"archive manifest lists an invalid size for {relative!r}")
+            if relative in listed and listed[relative] != size:
+                raise RuntimeError(f"archive manifest lists {relative!r} twice with different sizes")
+            listed[relative] = size
+        if manifest.get("file_count") != len(files):
+            raise RuntimeError("archive manifest file_count does not match its file list")
+        if manifest.get("total_bytes") != sum(listed.values()):
+            raise RuntimeError("archive manifest total_bytes does not match its file list")
+        if set(listed) != set(data_files):
+            missing = sorted(set(listed) - set(data_files))
+            extra = sorted(set(data_files) - set(listed))
+            raise RuntimeError(
+                "archive members do not match the manifest file list"
+                + (f"; missing: {missing}" if missing else "")
+                + (f"; unlisted: {extra}" if extra else ""))
+        for relative, size in listed.items():
+            member = data_files[relative]
+            if member.size != size:
+                raise RuntimeError(
+                    f"archive member data/{relative} is {member.size} bytes, the manifest says {size}")
+        config_members = [
+            name for name, member in by_name.items()
+            if member.isreg() and name.startswith("config/")
+        ]
+        config_name, config_entry = archive_config_member(manifest)
+        if config_entry:
+            if config_members != ["config/" + config_name]:
+                raise RuntimeError(
+                    "archive config members do not match the manifest's single config file")
+            config_file = tar.extractfile("config/" + config_name)
+            content = config_file.read() if config_file else b""
+            if len(content) != config_entry.get("size"):
+                raise RuntimeError("archive config file size does not match the manifest")
+            if hashlib.sha256(content).hexdigest() != config_entry.get("sha256"):
+                raise RuntimeError("archive config file hash does not match the manifest")
+        elif config_members:
+            raise RuntimeError("archive carries config members but its manifest has no config")
     return manifest, names
 
 
+def verify_extracted(root, manifest):
+    """The extracted tree must be exactly the manifest's file list."""
+    actual = {}
+    for directory, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise RuntimeError(f"{path} is a symlink after extraction")
+        for name in filenames:
+            path = Path(directory) / name
+            facts = path.lstat()
+            if not stat.S_ISREG(facts.st_mode):
+                raise RuntimeError(f"{path} is not a regular file after extraction")
+            actual[path.relative_to(root).as_posix()] = facts.st_size
+    expected = {entry["path"]: entry["size"] for entry in manifest["files"]}
+    if actual != expected:
+        raise RuntimeError("extracted tree does not match the archive manifest")
+
+
 def set_permissions(root):
+    """Restore owner-only modes, keeping only the owner execute bit.
+
+    A plugin command inside the data dir must stay executable (0700); everything
+    else, including the secret files, is 0600.
+    """
+    root = Path(root)
     for directory, _, filenames in os.walk(root):
         os.chmod(directory, 0o700)
         for name in filenames:
-            os.chmod(Path(directory) / name, 0o600)
+            path = Path(directory) / name
+            executable = bool(path.stat().st_mode & 0o111)
+            relative = path.relative_to(root).as_posix()
+            os.chmod(path, 0o700 if executable and relative not in SECRET_DATA_FILES else 0o600)
+
+
+def rollback_restore(moved_in, moved_out):
+    """Undo phase B, then phase A, in reverse; raise the first failure."""
+    for installed, source in reversed(moved_in):
+        if installed.exists() or installed.is_symlink():
+            os.replace(installed, source)
+    for held, original in reversed(moved_out):
+        if held.exists() or held.is_symlink():
+            os.replace(held, original)
 
 
 def apply_restore(archive, data_dir, config_out, manifest):
+    """Replace a stopped data dir in place while holding the instance lock.
+
+    The target directory and `<target>/appstate/LOCK` stay where they are; only
+    the entries around them are swapped. One lock inode therefore guards the
+    canonical path across the whole operation, so an instance starting mid-restore
+    is refused by Core's own flock instead of acquiring a second lock on a new
+    inode. Every failure after the old entries move is rolled back together.
+    """
     target = Path(data_dir)
+    if target.is_symlink():
+        raise OpsError(f"{target} is a symlink; restore needs a real directory")
+    if target.exists() and not target.is_dir():
+        raise OpsError(f"{target} is not a directory")
+    target_existed = target.exists()
+    state_existed = (target / APPSTATE_DIR).exists()
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
+    lock = InstanceLock(target).acquire()
     temp = Path(tempfile.mkdtemp(prefix=".amg-ops-restore-", dir=str(parent)))
+    rollback = parent / (target.name + ".pre-restore-" + stamp())
+    config_partial = None
+    destination = None
+    moved_in = []
+    moved_out = []
     try:
         with tarfile.open(archive, "r:gz") as tar:
             tar.extractall(temp, filter="data")
         extracted = temp / "data"
         if not extracted.is_dir():
-            raise RuntimeError("archive did not extract a data/ directory")
+            raise OpsError("archive did not extract a data/ directory")
+        verify_extracted(extracted, manifest)
         set_permissions(extracted)
-        rollback = None
-        if target.exists():
-            rollback = target.with_name(target.name + ".pre-restore-" + stamp())
-            os.replace(target, rollback)
-        try:
-            os.replace(extracted, target)
-        except OSError:
-            if rollback is not None and not target.exists():
-                os.replace(rollback, target)
-            raise
+
+        # Everything the config step needs is proven before the live tree moves.
         if config_out:
             if not manifest.get("config"):
-                raise RuntimeError("archive has no config file to restore")
-            source = temp / "config" / manifest["config"]["name"]
+                raise OpsError("archive has no config file to restore")
+            name, _ = archive_config_member(manifest)
+            source = temp / "config" / name
             if not source.is_file():
-                raise RuntimeError("archive manifest names a config file that is missing")
+                raise OpsError("archive manifest names a config file that is missing")
             destination = Path(config_out)
+            if destination.is_symlink() or destination.is_dir():
+                raise OpsError(f"{destination} is not a replaceable file")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            partial = destination.with_name(destination.name + ".partial")
-            shutil.copyfile(source, partial)
-            os.chmod(partial, 0o600)
-            os.replace(partial, destination)
-        return {"rolled_back_from": str(rollback) if rollback else None}
+            fd, config_partial = tempfile.mkstemp(
+                prefix="." + destination.name + ".", suffix=".partial",
+                dir=str(destination.parent))
+            with os.fdopen(fd, "wb") as handle, open(source, "rb") as body:
+                shutil.copyfileobj(body, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+        # Phase A: move the old tree aside, keeping appstate/LOCK in place.
+        rollback.mkdir(mode=0o700)
+        state_dir = target / APPSTATE_DIR
+        for entry in sorted(target.iterdir(), key=lambda item: item.name):
+            if entry.name == APPSTATE_DIR:
+                continue
+            os.replace(entry, rollback / entry.name)
+            moved_out.append((rollback / entry.name, entry))
+        if state_dir.is_dir():
+            rollback_state = rollback / APPSTATE_DIR
+            rollback_state.mkdir(mode=0o700)
+            for entry in sorted(state_dir.iterdir(), key=lambda item: item.name):
+                if entry.name == LOCK_NAME:
+                    continue
+                os.replace(entry, rollback_state / entry.name)
+                moved_out.append((rollback_state / entry.name, entry))
+
+        # Phase B: move the archived tree in around the live lock file.
+        for entry in sorted(extracted.iterdir(), key=lambda item: item.name):
+            if entry.name == APPSTATE_DIR:
+                continue
+            os.replace(entry, target / entry.name)
+            moved_in.append((target / entry.name, entry))
+        archived_state = extracted / APPSTATE_DIR
+        if archived_state.is_dir():
+            state_dir.mkdir(mode=0o700, exist_ok=True)
+            for entry in sorted(archived_state.iterdir(), key=lambda item: item.name):
+                if entry.name == LOCK_NAME:
+                    entry.unlink()
+                    continue
+                os.replace(entry, state_dir / entry.name)
+                moved_in.append((state_dir / entry.name, entry))
+        fsync_dir(target)
+        fsync_dir(parent)
+
+        if config_partial is not None:
+            os.replace(config_partial, destination)
+            fsync_dir(destination.parent)
+            config_partial = None
+    except BaseException as error:
+        try:
+            rollback_restore(moved_in, moved_out)
+        except OSError as rollback_error:
+            raise OpsError(
+                f"{error}; rollback failed: {rollback_error}",
+                recovery=str(rollback)) from error
+        if moved_out:
+            shutil.rmtree(rollback, ignore_errors=True)
+        if not target_existed:
+            shutil.rmtree(target, ignore_errors=True)
+        elif not state_existed:
+            shutil.rmtree(target / APPSTATE_DIR, ignore_errors=True)
+        raise
+    else:
+        if not moved_out:
+            shutil.rmtree(rollback, ignore_errors=True)
+        return {"rolled_back_from": str(rollback) if moved_out else None}
     finally:
+        if config_partial is not None:
+            try:
+                os.unlink(config_partial)
+            except OSError:
+                pass
         shutil.rmtree(temp, ignore_errors=True)
+        lock.release()
 
 
 def cmd_health(args):
@@ -449,8 +865,14 @@ def cmd_hello(args):
     warnings = []
     if body.get("name") != "amg":
         warnings.append(f"hello identifies as {body.get('name')!r}, not an AMG gateway")
-    if not body.get("protocol"):
-        warnings.append("hello carries no protocol value")
+    protocol = body.get("protocol")
+    if protocol != SUPPORTED_HELLO_PROTOCOL:
+        if protocol:
+            warnings.append(
+                f"hello protocol {protocol!r} is not the supported protocol "
+                f"{SUPPORTED_HELLO_PROTOCOL!r}; that gateway and this CLI need matching binaries")
+        else:
+            warnings.append("hello carries no protocol value")
     mode = body.get("mode")
     loopback = is_loopback_url(args.url)
     if mode == "hub" and loopback:
@@ -464,13 +886,14 @@ def cmd_hello(args):
         "url": args.url,
         "loopback": loopback,
         "mode": mode,
-        "protocol": body.get("protocol"),
+        "protocol": protocol,
         "version": body.get("version"),
         "trusted_network": body.get("trusted_network"),
         "response": body,
         "warnings": warnings,
     })
-    return EXIT_OK if body.get("name") == "amg" and body.get("protocol") else EXIT_FAIL
+    compatible = body.get("name") == "amg" and protocol == SUPPORTED_HELLO_PROTOCOL
+    return EXIT_OK if compatible else EXIT_FAIL
 
 
 def run_gateway_command(binary, argv, timeout):
@@ -567,52 +990,81 @@ def cmd_status(args):
                 result.returncode or EXIT_FAIL)
 
 
-def cmd_backup(args):
-    data_dir = Path(args.data_dir)
+def check_backup_sources(data_dir, config):
+    """Refuse sources whose link identity the archive cannot carry."""
+    if data_dir.is_symlink():
+        raise RuntimeError(
+            f"data dir {data_dir} is a symlink; pass the real tree so the archive holds its data")
     if not data_dir.is_dir():
-        return fail(f"data dir is not a directory: {data_dir}")
-    archive = Path(args.archive)
-    config = Path(args.config) if args.config else None
-    if config is not None and not config.is_file():
-        return fail(f"config file not found: {config}")
-    files, total = inventory(data_dir)
-    manifest = build_manifest(data_dir, config, files, total)
-    running = serve_pids_for(data_dir)
-    owner = owner_facts(data_dir)
-    plan = {
-        "schema": BACKUP_SCHEMA,
-        "dry_run": not args.apply,
-        "data_dir": str(data_dir.resolve()),
-        "config": str(config.resolve()) if config else None,
-        "archive": str(archive.resolve()),
-        "file_count": len(files),
-        "total_bytes": total,
-        "plugin_state_present": manifest["plugins"]["present"],
-        "secret_files": manifest["secret_files"],
-        "archive_is_secret": True,
-        "owner": owner,
-        "running_pids": running,
-    }
-    if not args.apply:
-        emit(plan)
-        return EXIT_OK
+        raise RuntimeError(f"data dir is not a directory: {data_dir}")
+    if config is not None:
+        if config.is_symlink():
+            raise RuntimeError(f"config {config} is a symlink; pass the real file")
+        if not config.is_file():
+            raise RuntimeError(f"config file not found: {config}")
+
+
+def perform_backup(data_dir, config, archive, pid, stop_timeout=15.0, allow_foreign=False):
+    """The real backup path, reused by `cmd_backup` and `smoke`."""
+    guard_owner(data_dir, allow_foreign)
+    require_stopped(data_dir, pid, stop_timeout, apply_changes=True)
+    lock = InstanceLock(data_dir).acquire()
     try:
-        guard_owner(data_dir, args.allow_foreign)
-        require_stopped(data_dir, args.pid, args.stop_timeout, apply_changes=True)
-        # Re-read the inventory after the server stopped: WAL/checkpoint files are
-        # only stable once the process has exited.
         files, total = inventory(data_dir)
         manifest = build_manifest(data_dir, config, files, total)
         digest = create_archive(archive, data_dir, config, manifest)
         verify_archive(archive)
+    finally:
+        lock.release()
+    return {
+        "sha256": digest,
+        "file_count": len(files),
+        "total_bytes": total,
+        "archive_mode": oct(Path(archive).stat().st_mode & 0o777),
+        "secret_files": manifest["secret_files"],
+    }
+
+
+def cmd_backup(args):
+    data_dir = Path(args.data_dir)
+    archive = Path(args.archive)
+    config = Path(args.config) if args.config else None
+    try:
+        check_backup_sources(data_dir, config)
+        files, total = inventory(data_dir)
+        manifest = build_manifest(data_dir, config, files, total)
+        owned, unresolved = scan_serve_processes(data_dir)
+        plan = {
+            "schema": BACKUP_SCHEMA,
+            "dry_run": not args.apply,
+            "data_dir": str(data_dir.resolve()),
+            "config": str(config.resolve()) if config else None,
+            "archive": str(archive.resolve()),
+            "file_count": len(files),
+            "total_bytes": total,
+            "plugin_state_present": manifest["plugins"]["present"],
+            "secret_files": manifest["secret_files"],
+            "archive_is_secret": True,
+            "owner": owner_facts(data_dir),
+            "running_pids": owned,
+            "unresolved_pids": unresolved,
+            "instance_lock": probe_instance_lock(data_dir),
+        }
+        if not args.apply:
+            emit(plan)
+            return EXIT_OK
+        result = perform_backup(
+            data_dir, config, archive, args.pid, args.stop_timeout, args.allow_foreign)
+    except OpsError as error:
+        return fail(str(error), **error.details)
     except (RuntimeError, OSError) as error:
         return fail(str(error))
     plan.update({
         "dry_run": False,
-        "file_count": len(files),
-        "total_bytes": total,
-        "sha256": digest,
-        "archive_mode": oct(archive.stat().st_mode & 0o777),
+        "sha256": result["sha256"],
+        "file_count": result["file_count"],
+        "total_bytes": result["total_bytes"],
+        "archive_mode": result["archive_mode"],
         "sidecar": str(archive.resolve()) + ".sha256",
     })
     emit(plan)
@@ -625,8 +1077,13 @@ def cmd_restore(args):
         manifest, names = verify_archive(archive, args.skip_checksum)
     except RuntimeError as error:
         return fail(str(error))
+    if args.config_out and not manifest.get("config"):
+        return fail("archive has no config file to restore; drop --config-out or use an archive that includes it")
     target = Path(args.data_dir)
-    running = serve_pids_for(target) if target.exists() else []
+    try:
+        owned, unresolved = scan_serve_processes(target) if target.exists() else ([], [])
+    except OSError as error:
+        return fail(str(error))
     plan = {
         "schema": BACKUP_SCHEMA,
         "dry_run": not args.apply,
@@ -639,7 +1096,9 @@ def cmd_restore(args):
         "config_out": str(Path(args.config_out).resolve()) if args.config_out else None,
         "secret_files": manifest.get("secret_files", []),
         "archive_is_secret": manifest.get("archive_is_secret", True),
-        "running_pids": running,
+        "running_pids": owned,
+        "unresolved_pids": unresolved,
+        "instance_lock": probe_instance_lock(target) if target.exists() else None,
         "note": "restore does not start the gateway and never republishes stored events",
     }
     if not args.apply:
@@ -650,6 +1109,8 @@ def cmd_restore(args):
             guard_owner(target, args.allow_foreign)
         require_stopped(target, args.pid, args.stop_timeout, apply_changes=True)
         result = apply_restore(archive, target, args.config_out, manifest)
+    except OpsError as error:
+        return fail(str(error), **error.details)
     except (RuntimeError, OSError) as error:
         return fail(str(error))
     plan.update({"dry_run": False, "rolled_back_from": result["rolled_back_from"]})
@@ -703,6 +1164,15 @@ def tool_call(base, session, name, body, token=None, timeout=10):
         headers["Authorization"] = "Bearer " + token
     return http_json(base, "/api/v1/tools/" + name, method="POST",
                      body=body, headers=headers, timeout=timeout)
+
+
+def refused(action):
+    """True when `action` refuses with a reported error instead of succeeding."""
+    try:
+        action()
+    except (RuntimeError, OSError):
+        return True
+    return False
 
 
 def cmd_smoke(args):
@@ -778,6 +1248,8 @@ def cmd_smoke(args):
             status, subscribers = http_json(url, "/api/v1/subscribers")
             before_ids = sorted(entry["id"] for entry in subscribers if entry.get("kind") == "session")
             report["subscribers_before"] = before_ids
+            report["checks"]["running_instance_refused"] = refused(
+                lambda: perform_backup(data_a, None, scratch / "running-instance.tar.gz", None))
         finally:
             terminate(child)
             log.close()
@@ -794,6 +1266,25 @@ def cmd_smoke(args):
             "reason": "FAC-34 vault.key secret-handling contract; this base does not create it",
             "sha256_prefix": redact(vault_sentinel)["sha256_prefix"],
         }
+
+        # A plugin command inside the data dir must still be executable after a
+        # restore; only the owner execute bit survives.
+        provider = data_a / "plugins" / "demo" / "provider"
+        provider.parent.mkdir(parents=True)
+        provider.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(provider, 0o755)
+
+        # The instance lock, not `ps`, is the exclusion proof: with Core's own
+        # LOCK file held and no serve process alive, the backup must still refuse.
+        state_dir = data_a / APPSTATE_DIR
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        held = os.open(state_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            report["checks"]["instance_lock_refused"] = refused(
+                lambda: perform_backup(data_a, None, scratch / "lock-held.tar.gz", None))
+        finally:
+            os.close(held)
 
         archive = evidence / "backup.tar.gz"
         backup_plan = run_backup_apply(data_a, None, archive, None)
@@ -825,6 +1316,11 @@ def cmd_smoke(args):
             vault_ok = vault.is_file() and vault.read_text() == vault_sentinel
             vault_ok = vault_ok and (vault.stat().st_mode & 0o777) == 0o600
             report["checks"]["vault_key_secret_roundtrip"] = vault_ok
+            restored_provider = restored / "plugins" / "demo" / "provider"
+            report["checks"]["exec_bit_preserved"] = (
+                restored_provider.is_file()
+                and (restored_provider.stat().st_mode & 0o777) == 0o700
+                and os.access(restored_provider, os.X_OK))
             report["checks"]["archive_is_secret"] = backup_plan.get("archive_mode") == "0o600"
             manifest_secrets = backup_plan.get("secret_files", [])
             report["checks"]["secret_files_manifested"] = (
@@ -849,9 +1345,10 @@ def cmd_smoke(args):
 
         required = [
             "health_before", "hello_before", "token_before", "retained_before",
+            "running_instance_refused", "instance_lock_refused",
             "health_after", "hello_after", "subscribers_preserved", "token_after", "retained_after",
-            "vault_key_secret_roundtrip", "archive_is_secret", "secret_files_manifested",
-            "token_not_in_report",
+            "vault_key_secret_roundtrip", "exec_bit_preserved", "archive_is_secret",
+            "secret_files_manifested", "token_not_in_report",
         ]
         report["ok"] = all(report["checks"].get(name) for name in required)
         report["ended_at"] = iso(now())
@@ -875,19 +1372,9 @@ def cmd_smoke(args):
 
 def run_backup_apply(data_dir, config, archive, pid):
     """Reuse the real backup path from smoke without parsing its stdout."""
-    require_stopped(data_dir, pid, 15, apply_changes=True)
-    files, total = inventory(data_dir)
-    manifest = build_manifest(data_dir, config, files, total)
-    digest = create_archive(archive, data_dir, config, manifest)
-    verify_archive(archive)
-    return {
-        "archive": str(archive),
-        "sha256": digest,
-        "file_count": len(files),
-        "total_bytes": total,
-        "archive_mode": oct(archive.stat().st_mode & 0o777),
-        "secret_files": manifest["secret_files"],
-    }
+    result = perform_backup(data_dir, config, archive, pid)
+    result["archive"] = str(archive)
+    return result
 
 
 def run_restore_apply(archive, data_dir):

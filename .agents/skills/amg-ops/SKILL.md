@@ -55,8 +55,9 @@ python3 $H doctor --url http://127.0.0.1:17890 --session <session-id> \
 - `hello` reads `GET /api/v1/hello`: `name`, `version`, `protocol`, `mode`,
   `trusted_network`. It reports `loopback` from the URL and warns when a hub runs
   on a loopback URL or a non-loopback listener has no authentication.
-  `protocol` must be `"1"` for this build; a different protocol is a version
-  boundary, not a tuning knob.
+  `protocol` must be exactly `"1"` for this build: a missing or different value
+  makes `hello` exit nonzero with a warning, because it is a version boundary,
+  not a tuning knob.
 - `status` delegates to `amg status --json` and reports this caller's identity and
   the runtime counts. It says `no_identity`/`not_registered` instead of guessing.
 - `doctor` delegates to `amg doctor --json` and returns the stable
@@ -101,15 +102,24 @@ AMG's data directory contains every authority needed to resume:
 | `jetstream/` | Authoritative event bodies and sequence state | Yes, whole tree |
 | `plugins.json` | Installed plugin paths and enabled bits | Yes |
 | `apps/` (including `apps/inbox.json`) | App-owned state and receiver tokens | Yes; `inbox.json` is 0600 |
+| `appstate/` (FAC-56) | Core App documents (`docs/`) and the lifetime `LOCK` | Yes, whole tree; `LOCK` is 0600 |
+| `vault/` (FAC-34) | App vault metadata (`vault/vault.json`) | Yes, whole tree |
 | `vault.key` (FAC-34) | App data key | Yes; 0600, treat the archive as a secret |
 
 Also back up the `--config` file. Never back up only `amg.db`: the event bodies
 and their sequence live in JetStream, and a SQLite-only restore loses them.
 
-The helper archives `data/`, optional `config/`, and `manifest.json`, writes the
-archive atomically (`.partial` then rename), sets it 0600, writes a `.sha256`
-sidecar, and reads file contents only to hash the config. It never prints
-`vault.key` or any token.
+The helper archives that tree recursively as `data/`, plus optional `config/`
+and `manifest.json`. There is no file allowlist, so new state directories are
+covered automatically. It refuses a symlinked data dir or config and any
+symlink, hardlink or special file inside the tree: a link cannot be restored
+into a different directory without changing what it points at.
+
+The archive is created as `<name>.tar.gz.partial` with O_EXCL and mode 0600 from
+the moment it exists, then fsynced, renamed, and its parent directory fsynced,
+so an interrupted run never leaves a readable partial. A `.sha256` sidecar is
+written by the same rules, and file contents are read only to hash the config.
+It never prints `vault.key` or any token.
 
 ### 5.1 Backup
 
@@ -125,8 +135,19 @@ python3 $H backup --data-dir /var/lib/amg --config /etc/amg/amg.json \
 ```
 
 - `--pid` is required when a gateway still owns that `--data-dir`. The helper
-  reads `ps` and refuses to signal a PID whose command is not `amg serve` with
-  that exact `--data-dir`. Without `--pid`, a running owner is a hard error.
+  reads `ps`, resolves each `amg serve` process's `-data-dir`/`--data-dir`
+  (including the default `.amg/data`) against that process's own cwd, and
+  refuses to signal a PID that is not `amg serve` for this exact tree. Without
+  `--pid`, a running owner is a hard error.
+- A `ps` scan is not the cold proof by itself. Before archiving, the helper takes
+  an exclusive `flock` on `<data-dir>/appstate/LOCK` — the same file the Core App
+  engine locks for its lifetime — and holds it for the whole archive. A running
+  engine makes that fail, even when its command line uses the default or a
+  relative data dir. A process whose cwd cannot be read is refused as
+  unresolved, never counted as stopped.
+- A binary that predates `appstate/LOCK` holds no lifetime lock, so for it the
+  `ps` scan is the only guard and cannot exclude a process started mid-archive.
+  Keep the instance stopped for the whole command.
 - It sends `SIGTERM` and waits; it never force-kills. Stop the unit/container
   yourself first when the service manager owns the process.
 - The archive is a secret: it contains `vault.key` and `apps/inbox.json`. Store it
@@ -142,14 +163,29 @@ python3 $H backup --data-dir /var/lib/amg --config /etc/amg/amg.json \
 python3 $H restore --archive /secure/amg-backup-....tar.gz --data-dir /var/lib/amg \
   --config-out /etc/amg/amg.json
 
-# Apply: atomic swap, keeps the old tree as <data-dir>.pre-restore-<stamp>.
+# Apply: in-place swap under the instance lock; keeps the old entries as
+# <data-dir>.pre-restore-<stamp>.
 python3 $H restore --archive /secure/amg-backup-....tar.gz --data-dir /var/lib/amg \
   --config-out /etc/amg/amg.json --pid <owned-serve-pid> --apply
 ```
 
-- Restore extracts into a sibling temp directory, applies 0700/0600 permissions,
-  then renames the old tree aside and the new tree into place. A failed second
-  rename rolls the old tree back.
+- Verification finishes before anything moves: checksum, top-level members
+  (`data/`, `config/`, `manifest.json` only), no link members, the manifest file
+  list against the actual members by path and size, `file_count`/`total_bytes`,
+  and the single config member's basename, size and hash. An empty, incomplete
+  or link-bearing archive is refused, as is one whose config is only named by
+  the manifest and missing from the archive.
+- Apply extracts into a sibling temp directory, re-checks the extracted tree
+  against the manifest, and sets 0700/0600 modes — only the owner execute bit
+  survives, so plugin commands inside the data dir stay runnable. It then swaps
+  the data dir's *contents* in place while holding the instance lock:
+  `<data-dir>` and `<data-dir>/appstate/LOCK` keep their inodes, so an instance
+  started mid-restore is refused by Core's own flock instead of acquiring a
+  second lock on a new inode.
+- `--config-out` is staged (0600, fsynced) before the swap. Any failure after
+  the data starts moving rolls the data and the staged config back together; a
+  failure that cannot be rolled back names the preserved tree under `recovery`
+  in the error receipt, and success is not reported unless every step passed.
 - Restore **does not start the gateway** and **calls no gateway API**. It never
   republishes stored events. Starting the gateway afterwards is a separate,
   explicit step: startup recovery indexes unindexed JetStream messages but records
@@ -252,8 +288,22 @@ The deployment contract this skill relies on:
 
 ## 10. Verification and evidence
 
-Run the helper's disposable smoke after changing the helper, the gateway
-lifecycle or the backup format:
+Run the helper's own tests first; they use only throwaway temp directories:
+
+```sh
+python3 -m unittest discover -s .agents/skills/amg-ops/scripts -p 'amg_ops_test.py'
+```
+
+They cover a real cold backup/restore round trip (data, modes, config, stable
+`appstate/LOCK` inode), refusal of a running instance with an explicit and with
+the default `--data-dir`, refusal while Core's `LOCK` is held, symlinked sources,
+config preflight and post-swap rollback, partial-archive mode, malicious archive
+members (links, absolute and traversal names, unexpected top-level members),
+incomplete or empty manifests, config name/hash mismatch, and the hello protocol
+boundary.
+
+Then run the disposable smoke after changing the helper, the gateway lifecycle
+or the backup format:
 
 ```sh
 make build
@@ -264,12 +314,13 @@ python3 .agents/skills/amg-ops/scripts/amg_ops.py smoke \
 It starts two ephemeral loopback gateways on OS-assigned ports and separate temp
 data directories, never the user's instance. It proves: `/health` and hello
 before and after, a real Inbox token and retained event survive a stop → whole-
-group backup → restore → start cycle, the subscriber set is preserved, the archive
-is 0600, `vault.key` and `apps/inbox.json` are manifested as secrets and the
-restored key is 0600, and no token appears in the report. It also records whether
-`doctor`/`status` exist in the binary. Exit 0 with `"ok": true` is the pass
-condition; `doctor`/`status` unavailable is reported as a FAC-24 dependency, not
-counted as a pass.
+group backup → restore → start cycle, the subscriber set is preserved, a running
+instance and a held instance lock are both refused, an executable in the data
+dir survives as 0700, the archive is 0600, `vault.key` and `apps/inbox.json` are
+manifested as secrets and the restored key is 0600, and no token appears in the
+report. It also records whether `doctor`/`status` exist in the binary. Exit 0
+with `"ok": true` is the pass condition; `doctor`/`status` unavailable is
+reported as a FAC-24 dependency, not counted as a pass.
 
 Evidence lives in the chosen directory: `smoke.json`, `gateway-a.log`,
 `gateway-b.log`, and `backup.tar.gz` plus its `.sha256`. The archive is a secret;
