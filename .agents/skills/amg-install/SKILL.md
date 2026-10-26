@@ -1,6 +1,6 @@
 ---
 name: amg-install
-description: Install, connect, verify, or repair AMG (Agent Message Gateway) on one machine from this repository. Use when the user hands over the AMG repo URL or asks to install, set up, connect, check, or uninstall AMG, its local gateway, its MCP bridge, or a harness integration. Covers source build, local-mode gateway start, harness detection, per-harness setup, amg doctor verification, and the completion report. Excludes server/Hub deployment, subscriptions, App design, and business workflows.
+description: Install, connect, verify, or repair AMG (Agent Message Gateway) on one machine from this repository. Use when the user hands over the AMG repo URL or asks to install, set up, connect, check, or uninstall AMG, its local gateway, its MCP bridge, or a harness integration. Covers source build, local-mode gateway start, harness detection, per-harness setup, amg doctor verification, the completion report, and the deployment decision gate (local default, strong-signal question, existing-Hub client path, read-only server preflight). Excludes executing server deployments, opening listeners, subscriptions, App design, and business workflows.
 license: MIT
 ---
 
@@ -22,17 +22,50 @@ Every AMG command is non-interactive: it never prompts, so never wait for one. W
 | Write only AMG-owned entries | `amg setup` records and backs up what it writes and refuses to overwrite foreign entries. A conflict is preserved, never forced. |
 | Never invent identity | Take the host's authoritative session ID from the host. Throwaway session IDs are allowed only on the throwaway gateway used by `scripts/agent-install-check.sh`. |
 | Recover once per failure | Fix one concrete cause and retry that step once. If it fails again, stop and report raw output. |
-| Single machine only | Default is local mode on loopback. A remote URL is a Hub deployment the user owns; it is not part of this install. |
+| Single machine only | Default is local mode on loopback. A non-loopback URL is a Hub deployment the user owns: confirm its `name`, `mode`, and `protocol` through hello, connect as an existing client, and never start, redeploy, or re-listen it here. |
 
 ## Stop and ask the human
 
 1. Several harnesses are detected, the user named none, and you cannot tell which host you run in.
-2. The gateway URL is not loopback, or the target is a server or Hub deployment. The user must own it, confirm it, and supply the URL and any token file path.
+2. The deployment decision below returns `ask_user` or `stop_version_boundary`, or the gateway URL is not loopback. State the reason and proceed only on the user's answer; for a Hub they own, the URL and any token file path come from them.
 3. `amg setup` reports `conflicts[]` or exits 3, `amg unsetup` would remove something AMG does not own, or a host entry differs from what AMG wrote.
 4. `autonomy.setup` is `manual`, or the capability the step needs is `unverified` or `unsupported`.
 5. The host needs a login, a tool-permission approval, or a restart only the user can perform.
 6. A system prerequisite is missing: Go toolchain, free port, writable data directory.
 7. Creating an Inbox token would require showing the token in the conversation.
+
+## Deployment decision: local by default, ask before any server move
+
+Run the read-only preflight before you start, connect, or reuse a gateway.
+
+```sh
+bash .agents/skills/amg-install/scripts/deployment-preflight.sh
+```
+
+It prints one JSON document and writes nothing: no config, no service, no listener, no package, no file. Its `decision` is one of:
+
+| `decision` | Meaning | What you do |
+|---|---|---|
+| `local_default` | No strong signal, or the loopback URL answers AMG hello in `mode=local`. | Continue from step 0. Reuse an answering gateway instead of starting a second one. |
+| `existing_hub_client` | The configured URL answers `name=amg` with `mode=hub`, or the URL is not loopback; `mode` and `protocol` come from that hello. | The user's Hub already runs: connect as an existing client with `--url <that URL>` in step 5, then `amg doctor` in step 6. Start nothing, restart nothing, create nothing. |
+| `ask_user` | A strong signal, listed in `reasons[]`. | State the reasons and ask whether to prepare a server deployment. Stop until the user answers. |
+| `stop_version_boundary` | hello answered `name=amg` with `protocol` other than `"1"`. | Report the raw hello fields and stop; a version boundary is a stop, not a tuning knob. |
+
+Strong signals, any one means `ask_user`:
+
+- The user mentions multi-machine use, a server, or a team. The script cannot see words: merge what the user said with `signals` before acting.
+- The host is headless Linux while `tailscale status` has other online peers (`signals.headless_linux` with `signals.online_peers.count > 0`).
+- A remote runtime or gateway is already configured (`signals.remote_env_vars`, or `AMG_URL` pointing away from loopback without an answering AMG hello; an answering target is `existing_hub_client` instead).
+- Whether a Hub should be always on is at stake: several machines to serve, a laptop that would not stay powered, or a company network. That call names the server and its network, so it belongs to the user.
+
+Rules in both branches:
+
+- A confirmed hello never licenses an outward listener. Never run `amg serve` with a non-loopback `--listen`, never install a daemon or OS package, never SSH into a host to change a service, never create cloud resources. After the user explicitly chooses a deployment, this skill's part is install, start, and verify; the final `--listen` line is printed for the human to run.
+- Server candidates come from the Env source as found: `~/.config/arcadia-dev-env/machines.md` for roles and addresses and `network-access.md` for network access, or the directory the user named. Never guess an address, account, or credential and never fall back to scanning auth files; a missing source is a reported path, not permission to invent one.
+- Default binding is loopback. A non-loopback listener has no authentication by design: `hello.trusted_network` says so and `serve` prints a startup warning, so the trusted private network is the whole boundary and the address must be one the user chose.
+- Single node only: no HA, no clustering, no second broker; embedded JetStream does not replicate. Back up the whole data directory as one group with the service stopped: `vault.key`, `apps/` including `apps/inbox.json`, `plugins.json`, `jetstream/`, `amg.db` with its `-wal`/`-shm` files, and the `--config` file. `vault.key` and `apps/inbox.json` are 0600 secrets and so is the archive; `amg.db` alone loses every event body.
+
+When the user picks a server, review the commands from the FAC-37 packaging branch with them ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after that PR merges the same page lives at `docs/development/server-packaging.md`): `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz` carrying `systemd/amg.service`, `Dockerfile`, `compose.yaml`, and the [packaging script](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/scripts/package-server.sh), and the page carries the systemd install lines, the compose mapping pinned to `127.0.0.1:17890`, and the stop-first backup. Reviewing those commands with the user is this skill; running them on a real host is the human's step.
 
 ## 0. Record preflight facts
 
@@ -191,7 +224,8 @@ Report these, in order, from facts you observed.
 6. `configuration ready` and `loaded and end-to-end verified`, stated separately.
 7. Missing premises, conflicts, and the next human action.
 8. `Credentials: none printed.` plus the token file path when one is referenced, never the value.
-9. Commands actually run with their exit codes. Do not report checks you did not run.
+9. The deployment decision (`local_default`, `existing_hub_client`, `ask_user`, or `stop_version_boundary`) and the raw preflight JSON behind it.
+10. Commands actually run with their exit codes. Do not report checks you did not run.
 
 ## Rerun, resume, remove
 
@@ -210,3 +244,5 @@ bash .agents/skills/amg-install/scripts/agent-install-check.sh
 ```
 
 The script builds a throwaway binary, starts a throwaway gateway on an OS-assigned free port (`AMG_CHECK_PORT=<port>` pins it instead), and exercises hello, `connect`, `tool`, the stdio MCP handshake, and, when the build has them, `doctor`, `integrations`, `setup`, and `unsetup` against temporary config roots and a temporary state directory. It talks only to the gateway it started: the URL is read from that process's own log while the process is alive, and a pinned port that is not free fails the check before any request is sent. It never touches the `$HOME` AMG data directory or the user's harness configuration.
+
+The deployment preflight proves its own branches: `bash .agents/skills/amg-install/scripts/deployment-preflight.sh --expect local_default` with a loopback gateway running and again with every gateway stopped, `--expect existing_hub_client` with `AMG_URL` pointing at a hub-mode gateway, and `--expect ask_user` with a remote gateway variable set. A static skill validator such as the one at `~/.agents/skills/skill-writer/scripts/quick_validate.py` checks structure only; it is not evidence about those branches, and no test greps this file's text for policy.
