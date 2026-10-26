@@ -1963,3 +1963,120 @@ func TestLaunchDiagnosticsMergeWithoutErasing(t *testing.T) {
 		t.Fatalf("a repeated diagnostic must be idempotent, got %q vs %q", merged, deliveryErr)
 	}
 }
+
+// TestSubscriptionDeliveryContract pins the Core-side delivery declaration gate:
+// unknown modes and modes the App or a selected event type does not declare are
+// refused with the supported modes named, and only omitted mode/notify fields take
+// the App defaults while explicit choices stay untouched.
+func TestSubscriptionDeliveryContract(t *testing.T) {
+	alerts := model.App{
+		ID: "alerts", Name: "Alerts", Enabled: true,
+		EventTypes: []string{"alert.created", "alert.resolved"},
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: true,
+			ByEventType: map[string][]string{
+				"alert.created":  {model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+				"alert.resolved": {model.SubscriptionModeInSession},
+			},
+		},
+	}
+	inbox := model.App{ID: "inbox", Name: "Inbox", Enabled: true, Delivery: model.AppDelivery{
+		Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession,
+	}}
+	svc := newTestService(t, Options{
+		Catalog:  &stubCatalog{apps: []model.App{alerts, inbox}},
+		Runtimes: newRuntimeStub(),
+	})
+	ctx := context.Background()
+
+	sess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_delivery", Title: "Delivery"})
+	if err != nil {
+		t.Fatalf("register session: %v", err)
+	}
+
+	// An unknown mode is refused before any App logic, and the refusal names both known modes.
+	_, err = svc.CreateSubscription(ctx, model.Subscription{
+		App: "inbox", Mode: "sometimes", CreatedBySessionID: sess.ID,
+	})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), model.SubscriptionModeInSession) || !strings.Contains(err.Error(), model.SubscriptionModeNewSession) {
+		t.Fatalf("an unknown mode must be refused with the supported modes listed, got %v", err)
+	}
+
+	// The Inbox declaration is in-session only, so new-session is refused by its own contract.
+	_, err = svc.CreateSubscription(ctx, model.Subscription{
+		App: "inbox", Mode: model.SubscriptionModeNewSession, CreatedBySessionID: sess.ID,
+	})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "supported modes") {
+		t.Fatalf("inbox new-session must be refused by its declaration, got %v", err)
+	}
+
+	// An omitted mode takes the App's declared default.
+	defaulted, err := svc.CreateSubscription(ctx, model.Subscription{
+		App: "inbox", CreatedBySessionID: sess.ID, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("default-mode inbox subscription: %v", err)
+	}
+	if defaulted.Mode != model.SubscriptionModeInSession {
+		t.Fatalf("expected the app default mode %q, got %q", model.SubscriptionModeInSession, defaulted.Mode)
+	}
+
+	// A new-session mode must be supported by every event type the filters reach:
+	// selecting both types reaches alert.resolved, which declares in-session only.
+	conflictFilters := []model.Condition{{Path: "type", Op: "in", Value: json.RawMessage(`["alert.created","alert.resolved"]`)}}
+	_, err = svc.CreateSubscription(ctx, model.Subscription{
+		App: "alerts", Mode: model.SubscriptionModeNewSession, OwnerID: "agent_delivery",
+		Filters: conflictFilters, Enabled: true,
+		NewSessionSetup: &model.NewSessionSetup{Runtime: testRuntimeID, Instruction: "handle"},
+	})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "alert.resolved") {
+		t.Fatalf("a filter selecting an event type without the mode must be refused, got %v", err)
+	}
+
+	// Without a type filter the subscription reaches every declared event type, so the
+	// same conflict applies even though no filter names it.
+	_, err = svc.CreateSubscription(ctx, model.Subscription{
+		App: "alerts", Mode: model.SubscriptionModeNewSession, OwnerID: "agent_delivery",
+		Enabled:         true,
+		NewSessionSetup: &model.NewSessionSetup{Runtime: testRuntimeID, Instruction: "handle"},
+	})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "alert.resolved") {
+		t.Fatalf("an unfiltered new-session subscription must cover every event type, got %v", err)
+	}
+
+	// The event type that declares the mode is accepted.
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: "agent_delivery", Kind: "agent", Title: "Delivery Agent"}, model.AgentSettings{Harness: "omp", Workspace: "/tmp/delivery-ws"}); err != nil {
+		t.Fatalf("put agent: %v", err)
+	}
+	accepted := subscribeNewSession(t, svc, "agent_delivery", model.Subscription{
+		App:     "alerts",
+		Filters: []model.Condition{{Path: "type", Op: "eq", Value: json.RawMessage(`"alert.created"`)}},
+	})
+	if accepted.Mode != model.SubscriptionModeNewSession {
+		t.Fatalf("the declaring event type must accept the mode, got %q", accepted.Mode)
+	}
+
+	// Omitted enable-notify takes the App default; explicit choices stay untouched.
+	notified, err := svc.CreateSubscription(ctx, model.Subscription{
+		App: "alerts", CreatedBySessionID: sess.ID, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("default-notify subscription: %v", err)
+	}
+	if !notified.EnableNotify {
+		t.Fatal("an omitted enable-notify must take the app default notify=true")
+	}
+	explicitFalse := false
+	quiet, err := svc.CreateSubscription(ctx, model.Subscription{
+		App: "alerts", CreatedBySessionID: sess.ID, Enabled: true,
+		EnableNotify: false, ExplicitNotify: &explicitFalse,
+	})
+	if err != nil {
+		t.Fatalf("explicit-false subscription: %v", err)
+	}
+	if quiet.EnableNotify {
+		t.Fatal("an explicit enable-notify=false must never be overridden by the app default")
+	}
+}

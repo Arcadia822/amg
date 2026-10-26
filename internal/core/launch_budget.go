@@ -217,12 +217,14 @@ func recoverLaunchBudgetWindow(ctx context.Context, tx *sql.Tx, subscriptionID s
 	window := defaultLaunchBudgetWindow
 	recovered := false
 	for rows.Next() {
-		var budgetJSON string
+		// A revision written before budgets existed carries a NULL budget and
+		// states the documented default, exactly like an empty one.
+		var budgetJSON sql.NullString
 		var effectiveAt time.Time
 		if err := rows.Scan(&budgetJSON, &effectiveAt); err != nil {
 			return 0, fmt.Errorf("failed to scan subscription revision for launch budget recovery: %w", err)
 		}
-		_, candidate := effectiveLaunchBudget(budgetJSON)
+		_, candidate := effectiveLaunchBudget(budgetJSON.String)
 		if !effectiveAt.Before(windowStart.Add(candidate)) {
 			continue
 		}
@@ -238,6 +240,38 @@ func recoverLaunchBudgetWindow(ctx context.Context, tx *sql.Tx, subscriptionID s
 		return defaultLaunchBudgetWindow, nil
 	}
 	return window, nil
+}
+
+// persistLegacyLaunchBudgetExpiry writes the recovered expiry onto a counter
+// that still lacks one while the revision history that can state its window is
+// still there to ask. Cancellation removes that history, so the materialized
+// expiry is what keeps a re-created id from ending a window that is still
+// running; an expiry that is already stored is never touched.
+func persistLegacyLaunchBudgetExpiry(ctx context.Context, tx *sql.Tx, subscriptionID string) error {
+	var windowStart time.Time
+	var storedExpiry sql.NullTime
+	err := tx.QueryRowContext(ctx, `
+		SELECT window_start, expires_at FROM launch_budget_counters WHERE subscription_id = ?
+	`, subscriptionID).Scan(&windowStart, &storedExpiry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read launch budget counter: %w", err)
+	}
+	if storedExpiry.Valid {
+		return nil
+	}
+	window, err := recoverLaunchBudgetWindow(ctx, tx, subscriptionID, windowStart)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE launch_budget_counters SET expires_at = ? WHERE subscription_id = ? AND expires_at IS NULL
+	`, windowStart.Add(window), subscriptionID); err != nil {
+		return fmt.Errorf("failed to persist recovered launch budget expiry: %w", err)
+	}
+	return nil
 }
 
 // settleUnsentLaunch records a creation request that provably never left the

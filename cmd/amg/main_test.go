@@ -9,48 +9,33 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/arcadia/amg/internal/api"
 )
 
-// TestManagementKeyCommandPrintsPrivateKey verifies the one human command that may
-// print the operator credential: it prints exactly the value stored in the gateway
-// data directory with 0600 permissions.
-func TestManagementKeyCommandPrintsPrivateKey(t *testing.T) {
-	dataDir := t.TempDir()
-
-	out := captureStdout(t, func() {
-		if err := run([]string{"management", "key", "--data-dir", dataDir}); err != nil {
-			t.Fatalf("management key failed: %v", err)
+// TestLoopbackDetection verifies loopback addresses are recognized accurately.
+func TestLoopbackDetection(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:17890", true},
+		{"127.0.0.2:80", true},
+		{"[::1]:17890", true},
+		{"localhost:17890", true},
+		{"0.0.0.0:17890", false},
+		{":17890", false},
+		{"192.168.1.100:17890", false},
+		{"10.0.0.1:8080", false},
+	} {
+		if got := isLoopback(tc.addr); got != tc.want {
+			t.Errorf("isLoopback(%q) = %v, want %v", tc.addr, got, tc.want)
 		}
-	})
+	}
+}
 
-	printed := strings.TrimSpace(out)
-	if printed == "" {
-		t.Fatalf("management key printed nothing")
-	}
-	info, err := os.Stat(filepath.Join(dataDir, api.ManagementKeyFileName))
-	if err != nil {
-		t.Fatalf("management key file is missing: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0600 {
-		t.Fatalf("expected 0600, got %o", perm)
-	}
-	key, err := api.LoadManagementKey(dataDir)
-	if err != nil {
-		t.Fatalf("failed to load the key back: %v", err)
-	}
-	if printed != key {
-		t.Fatalf("printed %q, want the stored key", printed)
-	}
-
-	// A second invocation is stable and needs no write.
-	if again := strings.TrimSpace(captureStdout(t, func() {
-		if err := run([]string{"management", "key", "--data-dir", dataDir}); err != nil {
-			t.Fatalf("second management key failed: %v", err)
-		}
-	})); again != printed {
-		t.Fatalf("expected a stable key, got %q then %q", printed, again)
+// TestRunRejectsManagementKey verifies the removed management key subcommand is refused.
+func TestRunRejectsManagementKey(t *testing.T) {
+	if err := run([]string{"management", "key"}); err == nil {
+		t.Fatalf("expected the removed management key command to be refused")
 	}
 }
 
@@ -239,6 +224,11 @@ func TestConfigurationRefusesNullLaunchBudget(t *testing.T) {
 			"null window",
 			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","launch-budget":{"limit":1,"window":null}}]}`,
 			"launch-budget.window must be a string",
+		},
+		{
+			"case-variant null budget",
+			`{"subscriptions":[{"id":"s1","mode":"new-session","owner_id":"a","app":"github","Launch-Budget":null}]}`,
+			"launch-budget must be a JSON object",
 		},
 	} {
 		var cfg configuration

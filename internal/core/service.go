@@ -1129,6 +1129,11 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 // harness, creation time and trigger link: it can restate them, never replace them,
 // and it never revives an ended session. An absent field is not an override, so a
 // later registration that omits args keeps the recorded args.
+//
+// The first creation publishes a registered lifecycle fact to the installed App
+// hooks after the transaction commits; a reconnect publishes nothing, because the
+// session fact already exists and a reconnection never fabricates an end. Hooks
+// run outside Core's lock and their failure never affects the returned session.
 func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (model.Subscriber, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1213,6 +1218,10 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
+	// Only a freshly created row is a new lifecycle fact. A reconnect updates the
+	// existing session and publishes nothing.
+	var created bool
+
 	switch {
 	case err == nil:
 		if storedKind != "session" {
@@ -1283,6 +1292,7 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 			sub.OwnerID = ownerID
 		}
 	case errors.Is(err, sql.ErrNoRows):
+		created = true
 		sub.Kind = "session"
 		sub.Status = "active"
 		sub.Connected = true
@@ -1411,6 +1421,22 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		return sub, fmt.Errorf("failed to commit register session tx: %w", err)
 	}
 
+	if created {
+		s.publishSessionFact(model.SessionFactUpdate{
+			Event: model.SessionEventRegistered,
+			Fact: model.SessionFact{
+				SessionID:    sub.ID,
+				TriggerID:    sub.TriggerID,
+				OwnerID:      sub.OwnerID,
+				Title:        sub.Title,
+				Harness:      sub.Harness,
+				Workspace:    sub.Workspace,
+				Status:       sub.Status,
+				RegisteredAt: sub.CreatedAt,
+			},
+		})
+	}
+
 	return sub, nil
 }
 
@@ -1521,6 +1547,11 @@ func sameStrings(a, b []string) bool {
 // EndSession marks a session ended and invalidates only the subscriptions it
 // created: a new-session subscription belongs to a stable owner and keeps matching
 // and launching after its creator is gone.
+//
+// A committed end publishes an ended fact to the installed App hooks, once: a
+// repeated end is refused before any transaction and no fact is replayed. Only
+// this explicit end - or an authoritative process-exit report that calls it -
+// ends a session; a disconnect, an idle session or a hub restart never does.
 func (s *Service) EndSession(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1528,8 +1559,13 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return ErrClosed
 	}
 
-	var kind, status string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, id).Scan(&kind, &status)
+	var kind, status, title, harness, workspace string
+	var ownerID, triggerID sql.NullString
+	var registeredAt time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT kind, status, owner_id, trigger_id, title, harness, workspace, created_at
+		FROM subscribers WHERE id = ?
+	`, id).Scan(&kind, &status, &ownerID, &triggerID, &title, &harness, &workspace, &registeredAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
@@ -1549,7 +1585,8 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0 WHERE id = ?`, id)
+	endedAt := time.Now().UTC()
+	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ? WHERE id = ?`, endedAt, id)
 	if err != nil {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
@@ -1579,7 +1616,27 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit end session tx: %w", err)
+	}
+
+	// The end is durable before any App hears about it, and a hook can neither
+	// undo nor delay it.
+	s.publishSessionFact(model.SessionFactUpdate{
+		Event: model.SessionEventEnded,
+		Fact: model.SessionFact{
+			SessionID:    id,
+			TriggerID:    triggerID.String,
+			OwnerID:      ownerID.String,
+			Title:        title,
+			Harness:      harness,
+			Workspace:    workspace,
+			Status:       "ended",
+			RegisteredAt: registeredAt,
+			EndedAt:      &endedAt,
+		},
+	})
+	return nil
 }
 
 func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings model.AgentSettings) error {
@@ -1653,11 +1710,6 @@ func (s *Service) CreateSubscription(ctx context.Context, sub model.Subscription
 }
 
 func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
-	mode, err := normalizeSubscriptionMode(sub.Mode)
-	if err != nil {
-		return sub, err
-	}
-	sub.Mode = mode
 	sub.App = strings.TrimSpace(sub.App)
 	if sub.App == "" {
 		return sub, fmt.Errorf("%w: app is required", ErrInvalid)
@@ -1673,6 +1725,37 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	sub.DeliveryPolicy = policy
 
 	sub.Channel = strings.TrimSpace(sub.Channel)
+
+	app, ok := s.catalogAppLocked(sub.App)
+	if !ok {
+		app = model.App{ID: sub.App}
+	}
+
+	mode := strings.TrimSpace(sub.Mode)
+	if mode == "" && app.Delivery.DefaultMode != "" {
+		mode = app.Delivery.DefaultMode
+	}
+	if mode == "" {
+		mode = model.SubscriptionModeInSession
+	}
+	normalized, err := normalizeSubscriptionMode(mode)
+	if err != nil {
+		return sub, err
+	}
+	sub.Mode = normalized
+
+	// A request that omits enable-notify carries no explicit marker and the
+	// pre-default false, so the App's declared default fills it in; an explicit
+	// false or true (ExplicitNotify set) and a caller that set the field directly
+	// both keep the value they chose.
+	if sub.ExplicitNotify == nil && !sub.EnableNotify && len(app.Delivery.Modes) > 0 {
+		sub.EnableNotify = app.Delivery.DefaultNotify
+	}
+
+	if err := validateSubscriptionDelivery(sub, app); err != nil {
+		return sub, err
+	}
+
 	if s.catalog != nil {
 		if err := s.catalog.Validate(sub.App, sub.Filters); err != nil {
 			return sub, err
@@ -1708,7 +1791,6 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		}
 		session = &loaded
 	}
-
 	switch sub.Mode {
 	case model.SubscriptionModeInSession:
 		if sub.NewSessionSetup != nil {
@@ -1808,6 +1890,34 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	}
 
 	return s.putSubscriptionLocked(ctx, sub, nil)
+}
+
+// validateSubscriptionDelivery enforces the App's declared delivery contract:
+// the requested mode must be one the App declares, and every event type the
+// subscription's filters (or the App's whole type catalog when unfiltered) can
+// reach must declare that mode. An App whose catalog entry declares no delivery
+// contract has no restriction to enforce here; the declaration itself is
+// required when the App is compiled.
+func validateSubscriptionDelivery(sub model.Subscription, app model.App) error {
+	if len(app.Delivery.Modes) == 0 {
+		return nil
+	}
+	if !app.Delivery.SupportsMode(sub.Mode, "") {
+		return fmt.Errorf("%w: app %q does not support mode %q; supported modes: %s", ErrInvalid, app.ID, sub.Mode, strings.Join(app.Delivery.Modes, ", "))
+	}
+	if len(app.Delivery.ByEventType) == 0 {
+		return nil
+	}
+	eventTypes := model.ExtractSelectedEventTypes(sub.Filters)
+	if len(eventTypes) == 0 {
+		eventTypes = app.EventTypes
+	}
+	for _, eventType := range eventTypes {
+		if !app.Delivery.SupportsMode(sub.Mode, eventType) {
+			return fmt.Errorf("%w: mode %q is not supported for event type %q of app %q; supported modes for this event type: %s", ErrInvalid, sub.Mode, eventType, app.ID, strings.Join(app.Delivery.SupportedModes(eventType), ", "))
+		}
+	}
+	return nil
 }
 
 // subscriptionRequestHarness and subscriptionRequestWorkspace report the launch
@@ -2178,6 +2288,7 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 // the subscription stay as history, and a running session is never terminated. A
 // launch-budget window that is still running outlives the subscription, so a
 // re-created id can never refresh a budget it already spent.
+
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2197,13 +2308,20 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// A legacy counter without a stored expiry is judged by this subscription's
+	// revision history, and that history goes away below: materialize the
+	// recovered expiry now so a re-created id can never end a window that is
+	// still running.
+	if err := persistLegacyLaunchBudgetExpiry(ctx, tx, id); err != nil {
+		return err
+	}
+
 	// Cancelling stops the open windows in the same transaction that removes the
 	// subscription: a window can never dispatch after the plan it belongs to is
 	// gone, and what already dispatched stays exactly as it was.
 	if err := blockSubscriptionDeliveryTx(ctx, tx, id, deliveryCancelledReason, time.Now().UTC()); err != nil {
 		return err
 	}
-
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription revisions: %w", err)
 	}

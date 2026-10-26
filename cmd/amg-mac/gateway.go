@@ -361,9 +361,3 @@ func (gm *GatewayManager) URL() string {
 	defer gm.mu.Unlock()
 	return gm.actualURL
 }
-
-// DataDir is the data directory this host launches the gateway with. The operator
-// management key lives inside it.
-func (gm *GatewayManager) DataDir() string {
-	return gm.cfg.DataDir
-}

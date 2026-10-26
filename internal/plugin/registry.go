@@ -612,14 +612,6 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 
 	switch req.Operation {
 	case "subscribe":
-		// An Inbox subscription is in-session only, and the mode is part of what the
-		// App authorizes: a new-session launch would need a Runtime, a workspace and
-		// a receiving credential the Inbox App never holds. A blank mode is the
-		// caller's canonical in-session default, so both forms are accepted.
-		if mode := strings.TrimSpace(req.Mode); mode != "" && mode != model.SubscriptionModeInSession {
-			return model.AppAccessScope{}, fmt.Errorf("inbox subscription mode %q is not supported: %w", mode, model.ErrForbidden)
-		}
-
 		token := strings.TrimSpace(access.Token)
 		if token == "" {
 			return model.AppAccessScope{}, model.ErrUnauthorized
