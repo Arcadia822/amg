@@ -534,9 +534,10 @@ func (c *TernClient) DeployInitialInput(ctx context.Context, target TargetConfig
 }
 
 // DeployCodexMaterial writes this run's private Codex material into the
-// provider-owned, session-scoped directory on the target: the SessionStart and
-// SessionEnd hook scripts and the MCP bridge, each rendered for this run. It
-// returns the absolute path of the directory holding them.
+// provider-owned, session-scoped directory on the target: the SessionStart hook,
+// the end report the launch script runs when the Codex process exits, and the MCP
+// bridge, each rendered for this run. It returns the absolute path of the
+// directory holding them.
 //
 // None of these is a Codex configuration file: the launch script names them in
 // command-scope Codex config overrides, so neither the operator's ~/.codex

@@ -1070,8 +1070,9 @@ var codexBlockingDialogMarkers = []string{
 }
 
 // loadCodexMaterial renders this run's private Codex material from the shipped
-// scripts: the SessionStart and SessionEnd hooks and the MCP bridge, with this
-// run's gateway address and frozen launch facts baked in.
+// scripts: the SessionStart hook, the end report the launch script runs after
+// the Codex process exits, and the MCP bridge, with this run's gateway address
+// and frozen launch facts baked in.
 //
 // There is no embedded fallback. The shipped files under extensions/codex are the
 // single source, and an operator-chosen directory replaces them only explicitly.
