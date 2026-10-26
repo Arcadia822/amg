@@ -34,14 +34,14 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 ### 2026-10-26 App 存储后端（FAC-56）
 
 - Core 内新增按 App 隔离的文档存储后端：`pkg/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
-- **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）的 `pkg/plugin` 基座已并入本分支并验收（`ctx.state.read` / `ctx.state.commit` 由真实子进程覆盖），提问处理器（AskHandler）仍随 FAC-21 分支补齐前不宣称可用。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+- **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）的 `pkg/plugin` 基座已并入本分支并验收（`ctx.state.read` / `ctx.state.commit` 由真实子进程覆盖），提问处理器（AskHandler）已随 FAC-21 `a1a09aa` 并入本分支。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
 ### 2026-10-26 渠道提问（FAC-42）
 
 - 系统工具 `amg_ask` 落地：`{app, target, question, options?, deadline?}` 创建提问，`{ask_id}` 或 `{correlation_id}` 只读状态；只有声明了提问能力的渠道 App 可用，`amg_send` 的五个参数不变，也未新增独立 Ask App 或 Mac 回答界面。
 - Core 先持久化问题状态与提问会话的强制 `in-session` 通知订阅，再登记到期调度，最后才让渠道发送。答案只认「声明该能力的同一 App + 该 App 声明的答案事件类型 + 本问题的 `correlation_id`」，事件照常走发布授权。
 - 状态机为 `sending` / `sent` / `unknown` / `answered` / `expired` / `ended`：只有真实平台 `message_id` 才记 `sent`；`Dispatched=false` 的确定性拒绝会清理本次提问创建的行、订阅与调度并返回错误；超时、写入后失联、渠道进程退出与缺 `message_id` 的回执一律记 `unknown` 且绝不重发。提问会话结束后答案仍作为渠道事件保存，不新建会话、不新触发。详见 [数据模型](docs/data-model.md) 与 [接口语义](docs/interfaces.md)。
-- 验收：真实子进程渠道 App 的行为测试（`go test ./internal/plugin -run TestAsk`）与真实网关黑盒场景（`--scenario ask`），回执见 [smoke](docs/development/smoke.md)。插件 SDK 的提问处理器（AskHandler）仍随 FAC-21 分支补齐，本分支的渠道验收通过直接讲线协议的本地渠道 App 完成。
+- 验收：真实子进程渠道 App 的行为测试（`go test ./internal/plugin -run TestAsk`）与真实网关黑盒场景（`--scenario ask`），回执见 [smoke](docs/development/smoke.md)。渠道验收使用 `pkg/plugin` SDK 的 App.Ask 处理器（FAC-21 `a1a09aa` 已合入本分支）；未注册处理器的插件仍由宿主按“确定未发出”拒绝。
 
 
 ## 实现与验收状态（2026-10-16）

@@ -95,7 +95,7 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
 
-渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，stdio JSON-RPC + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
+渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，`pkg/plugin` SDK 的 App.Ask 处理器 + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
 
 ## 状态口径
 
@@ -236,7 +236,7 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 ### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，提交 `be7e65c`）
 
-场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（直接实现网关的 stdio JSON-RPC 协议，并把平台传输换成受控目录：每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
+场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（基于 `pkg/plugin` SDK：App 声明 ask 能力并由 Handlers.Ask 交付问题，SDK 负责 stdio JSON-RPC 与结果不明语义；平台传输换成受控目录，每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
 
 命令与结果（`make build` 后执行；证据 `.amg/logs/fac-42-smoke/smoke-results.json`，`ok=true`）：
 
