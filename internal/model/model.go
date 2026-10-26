@@ -1,9 +1,11 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -613,6 +615,82 @@ type NewSessionSetup struct {
 	Instruction string   `json:"instruction"`
 }
 
+// LaunchBudget caps how many sessions one new-session subscription may start per
+// fixed tumbling window. It is frozen into the subscription revision like the
+// launch snapshot, so a later edit governs only events received afterwards. A
+// subscription that states none resolves to the Core default (10 launches per 1h
+// window) when its first revision is written.
+//
+// A zero Limit means "not stated" and takes the default. The JSON boundary is
+// where an omitted limit is still distinguishable from a stated zero, so it is
+// also where a stated zero is refused: every entry point (HTTP, CLI, MCP, the
+// config file) decodes this shape, and none of them may widen a budget the caller
+// meant to narrow.
+type LaunchBudget struct {
+	Limit  int    `json:"limit"`
+	Window string `json:"window"`
+}
+
+// MarshalJSON writes only the fields the budget actually states, so an omitted
+// limit or window stays omitted across a decode/encode roundtrip: a legal
+// request that merely took the documented default is never re-encoded into the
+// stated zero the boundary then refuses.
+func (b LaunchBudget) MarshalJSON() ([]byte, error) {
+	fields := make(map[string]json.RawMessage, 2)
+	if b.Limit != 0 {
+		fields["limit"] = json.RawMessage(strconv.Itoa(b.Limit))
+	}
+	if b.Window != "" {
+		window, err := json.Marshal(b.Window)
+		if err != nil {
+			return nil, err
+		}
+		fields["window"] = window
+	}
+	return json.Marshal(fields)
+}
+
+// UnmarshalJSON decodes the two fields a launch budget may state and refuses
+// everything else: an unknown key is a configuration mistake, not a field to
+// ignore, a stated limit must be a positive integer instead of a zero that
+// would silently become the default, and an explicit null - of either field, or
+// of the whole budget at the entries that decode it as one - is a stated
+// invalid budget, never an omitted one.
+func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		switch key {
+		case "limit", "window":
+		default:
+			return fmt.Errorf("unknown argument %q", "launch-budget."+key)
+		}
+	}
+	*b = LaunchBudget{}
+	if raw, ok := fields["limit"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.limit must be an integer of at least 1, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Limit); err != nil {
+			return fmt.Errorf("launch-budget.limit must be an integer: %w", err)
+		}
+		if b.Limit < 1 {
+			return fmt.Errorf("launch-budget.limit must be at least 1, got %d", b.Limit)
+		}
+	}
+	if raw, ok := fields["window"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.window must be a string, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Window); err != nil {
+			return fmt.Errorf("launch-budget.window must be a string: %w", err)
+		}
+	}
+	return nil
+}
+
 // Subscription is the single subscription record for both modes. Mode decides the
 // lifecycle and who owns the row: an in-session record is owned by the session
 // that created it, a new-session record by a stable Agent identity (never a
@@ -628,6 +706,7 @@ type Subscription struct {
 	EnableNotify       bool             `json:"enable-notify"`
 	ExplicitNotify     *bool            `json:"-"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled            bool             `json:"enabled"`
 	Behaviors          []string         `json:"behaviors,omitempty"`
 	CreatedAt          time.Time        `json:"created_at"`
@@ -647,9 +726,38 @@ type SubscriptionRequest struct {
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       *bool            `json:"enable-notify"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
+}
+
+// UnmarshalJSON keeps the management and configuration entries as strict as the
+// tool surface: an explicit null launch-budget is a stated invalid budget, not
+// an omitted one - a pointer field alone cannot tell the two apart - and unknown
+// fields stay refused exactly as the decoding entries always refused them.
+func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		// The standard decoder matches field names case-insensitively, so every
+		// spelling of the budget key must refuse an explicit null the same way:
+		// a case variant may never widen a stated budget into the default.
+		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
+			return errors.New("launch-budget must be a JSON object, got null")
+		}
+	}
+	type plain SubscriptionRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var decoded plain
+	if err := dec.Decode(&decoded); err != nil {
+		return err
+	}
+	*r = SubscriptionRequest(decoded)
+	return nil
 }
 
 // Subscription builds the record for this request, applying the documented
@@ -676,6 +784,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		EnableNotify:       notify,
 		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
+		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,
 		CreatedAt:          r.CreatedAt,

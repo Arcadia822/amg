@@ -332,6 +332,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.payload","op":"prefix","value":"x"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","enable-notify":null}`,
 		`{"app":"github","enable-notify":false}`,
 	} {
@@ -355,6 +356,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"in-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"new-session"}`,
+		`{"app":"github","launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":""}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"channel":"ci"}`,
@@ -904,6 +906,9 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 		{"new-session with behaviors", `{"app":"github","mode":"new-session","behaviors":["b"],"new-session-setup":{"instruction":"x"}}`, "behaviors are only valid"},
 		{"setup args", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x","args":["--flag"]}}`, "unknown argument \"new-session-setup.args\""},
 		{"empty instruction", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"  "}}`, "instruction is required"},
+		{"in-session with budget", `{"app":"github","launch-budget":{"limit":2,"window":"1h"}}`, "only valid with mode=new-session"},
+		{"null budget", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":null}`, "must be a JSON object"},
+		{"negative budget limit", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":-1,"window":"1h"}}`, "limit must be at least 1"},
 	}
 	for _, tc := range cases {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
