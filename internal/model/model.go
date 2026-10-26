@@ -1048,6 +1048,23 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 	return types
 }
 
+// HistoricalAppID is the read-only archive identity the FAC-23 cutover
+// rewrites the stored events of the removed builtin messaging Apps
+// (agent_message, webhook) into. It has no catalog entry and accepts no
+// publication, subscription or normalization: it exists so the past stays
+// readable through the ordinary read paths without reviving a living App API.
+const HistoricalAppID = "historical"
+
+// HistoricalEnvelopeFormat identifies the data envelope a migrated event
+// carries. Original carries the source identity facts (app_id, type, channel)
+// and Payload the source payload verbatim, so the migration is a lossless
+// identity rewrite rather than a reinterpretation of the past.
+const (
+	HistoricalEnvelopeFormat = "amg.historical.v1"
+	HistoricalOriginalKey    = "original"
+	HistoricalPayloadKey     = "payload"
+)
+
 type App struct {
 	ID              string      `json:"id"`
 	Name            string      `json:"name"`
@@ -1110,11 +1127,24 @@ type BehaviorResult struct {
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 }
 
+// InboundFailure is why one raw inbound request was not admitted under a
+// claiming App: no installed plugin claimed it, or the claiming App refused the
+// payload. The reason vocabulary is a shared contract, so the /webhook
+// admission path that stages a rejected request and a later admission gate (for
+// example inbound signature verification) record the same result shape.
+type InboundFailure struct {
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+}
+
 type Catalog interface {
 	Apps() []App
 	Validate(appID string, conditions []Condition) error
 	Normalize(appID string, event Event) (Event, error)
-	Recognize(context.Context, map[string]string, json.RawMessage) (Event, error)
+	// RecognizeInbound probes the catalog for a claim on one raw inbound
+	// request. A claim is returned as the plugin's normalized-candidate event;
+	// nil with a failure means nothing admitted the payload.
+	RecognizeInbound(context.Context, map[string]string, []byte) (*Event, InboundFailure)
 	Dispatch(context.Context, BehaviorEvent) error
 }
 

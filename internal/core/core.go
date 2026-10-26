@@ -32,9 +32,15 @@ var (
 	ErrSessionNotFound = errors.New("session not found")
 	ErrAgentNotFound   = errors.New("agent not found")
 	ErrClosed          = errors.New("core service closed")
-	ErrUnauthorized    = model.ErrUnauthorized
-	ErrForbidden       = model.ErrForbidden
-	ErrHistoryGap      = model.ErrHistoryGap
+	// ErrAdmissionRejected marks an event the gateway refused before storing it:
+	// a failed App validation (type, field or payload content) or a refused
+	// publication. A transport that stages rejected inbound requests classifies
+	// on this sentinel instead of parsing error text, so the /webhook admission
+	// path and the later signature gate share one admission-result vocabulary.
+	ErrAdmissionRejected = errors.New("admission rejected")
+	ErrUnauthorized      = model.ErrUnauthorized
+	ErrForbidden         = model.ErrForbidden
+	ErrHistoryGap        = model.ErrHistoryGap
 	// ErrScheduleLimit reports an owner's active schedule quota as reached.
 	ErrScheduleLimit = errors.New("schedule limit reached")
 	// ErrScheduleConflict reports one operation id resubmitted with a different
@@ -379,6 +385,16 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to recover unindexed jetstream messages: %w", err)
 	}
+	// The FAC-23 cutover moves the stored facts of the removed message Apps
+	// (agent_message, webhook) into the read-only historical archive exactly
+	// once per database, after the checkpoint has caught up and before any
+	// request is served. It republishes each event so the stored row and the
+	// stream message stay consistent, keeps event states and triggers as they
+	// are, and never drops subscription configuration silently.
+	if err := svc.migrateRetiredApps(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to archive retired App facts: %w", err)
+	}
 
 	// A trigger left mid-dispatch by a restart is resolved against the original
 	// request id only. Its frozen runtime, harness, workspace and instruction stay
@@ -439,7 +455,6 @@ func (s *Service) Close() error {
 	// delivered anywhere afterwards. Facts already enqueued stay drainable and
 	// everything remains readable through SessionFact/SessionFacts.
 	s.closeSessionFactSubs()
-
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()

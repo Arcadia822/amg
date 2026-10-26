@@ -21,6 +21,10 @@ title: 数据模型与 Schema 边界
 | Runtime | 插件声明的执行目标 | 声明 ID、支持的 Harness 与环境约束；仅所属插件报告状态和创建结果。最后成功心跳、真实创建回执和 Harness 开始执行是不同事实 |
 | 调度条目（app_schedules） | App 经上下文 API 登记、持久化在 SQLite 的定时 | 单次（`at`/`in`）、固定周期（`interval`）与标准 cron 三种形态；停机期间错过的触发在恢复后只补发一次并标 `late: true`；每个 owner 有条目数与最小间隔上限；cron 按标准 crontab 语义在该表达式时区（`CRON_TZ=<zone>` 前缀，缺省为本地时区）的墙钟上求值，其下限不只按表达式字段集算出的墙钟间隔，还按真实 `Next` 走一遍未来两年的触发序列得到实测相邻间隔：注册据此拒绝低于下限的表达式并报出实测间隔（退钟重复的墙钟时间会把一天一次的间隔缩到退钟时长，进钟跳过的时刻会拉长），派发每次推进再按与上一次触发的实际间隔复核、跳过退钟重复的那次，因此时区数据后来变化也不会产生低于下限的相邻触发；工具调用 scope 只能登记单次，长期调度仅限后台 App scope，App 上下文已取消时拒绝开始登记；取消把条目留作 tombstone：停止未来触发、释放活跃配额，但保留 id 与 operation 身份，旧请求重放只返回原回执、不重新装定时；operation 幂等按请求身份判定（同 owner、同 operation 的 kind、提交时的时间字段与 payload 原始字节必须一致，payload 按提交字节取哈希，空白不同的同一份 JSON 属于不同请求；相对 `in` 不因重试时刻重算而失配），同键不同请求返回冲突，身份匹配先于时间校验，已过期的绝对 deadline 重试仍恢复原回执，身份随条目保留到数据保留期；触发历史保留最近若干次与迟到标记。到期回调是 at-most-once 的 claim：调度器在回调前持久推进状态，claim 只证明该 occurrence 已交付，不证明 App 已提交任何业务结果；回调内崩溃即丢这一次投递，漏掉的到期事实由 App/Task 按自身持久 deadline 与未终结状态对账补齐 |
 
+内置 Timer App（`timer`）的状态只有一个根文档 `timers`，放在 App 私有文档存储里（格式 `amg.timer.store.v1`）；上限为 timers ≤ 128、operation 记录 ≤ 512、单条 note ≤ 4 KiB、单条 data ≤ 64 KiB，且整文档不超过存储层的文档上限。达到任一上限（含单条 note/data 超限）都报 `timer_store_full`，不删除 armed/pending 条目；满额时先按 30 天保留期清理已终结条目，只清理到刚好腾出位置为止，armed 条目永不因容量被删。每个 timer 保存 caller（session、稳定 owner、operation 身份，全部来自传输而不是工具参数）、原样提交的 schedule、`due_at`、准备步骤、最近一次 `fire` 事实（`pending` 在发布前落盘，`confirmed` 表示已准入）以及 operation 回执。同一 operation、同一请求字节的重放先于任何输入与时间校验返回已提交的回执，因此已过期的绝对 `at` 不会把重试变成错误；请求字节不同报 `timer_conflict`。到期事件使用 `dedup_key = timer.fired:<timer_id>:<due RFC3339Nano>`；重启对账只在调度器已经越过持久 `due_at` 时补发一次并标 `late`，停机错过多次也只补一次。
+
+取消只停止未来触发。Core 目前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此带 `subscription_retained=true`：`timer.sub.<timer_id>` 订阅行仍会出现在 `amg_subscriptions` 中，只是不会再收到该 timer 的事件，创建会话结束后才随 `in-session` 订阅一起失效。不新增退订 API，也不把该行伪装成已退订。
+
 Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `correlation_id`（由拥有请求-回答关系的工具填写）/ `reply_to`（Core 按已登记发送会话填成 `session.<sender_id>`）/ `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
 
 Event 是应用归属和内容的唯一全局记录，会话事件状态与事件触发记录是接收与触发视角。实现方式是：事件正文唯一保存在内嵌 JetStream 流中，SQLite 的 `events` 表只保存信封索引（含 `js_seq` 与概要/来源元数据），不为每个接收会话或新启动的 Session 复制全局事件；`event_states`、`triggers`、`behavior_results`、`notifications` 分别保存各会话的消费状态、触发关联与失败原因、行为执行结果与通知列表。订阅、迁移前的持久订阅规则及其修订在迁移时按事务与幂等要求合并为一张统一订阅表，保留 ID、启用与创建（含生效）时间、owner 归属与 `trigger.rule_id` 引用及唯一性；迁移代码可以解析旧列，但不保留旧的导出运行期类型或长期兼容层。
@@ -74,9 +78,9 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 ## 来源与授权
 
-Webhook 入口收到的请求先交给已安装插件识别：识别成功的归入对应三方应用，识别失败的留在内置 Webhook 应用。来源状态为未验证。事件已有的 owner、触发者与 installation 按原值提取，缺失保持未知，不等于授权账户，不自动选择操作凭据。
+`POST /webhook` 是 server 自带的入站 endpoint，没有账户凭据门禁。请求先交给已安装插件识别：识别成功的归入对应三方应用；无认领、或认领后被 App 规范化拒绝（类型/字段/内容不合法）时，请求以 `unrecognized.received` 事件暂存在内置 Unrecognized App：信封为 `{format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`（`reason` 为 `no_plugin_claimed` / `schema_invalid`，预留 `signature_invalid`）。原始字节无损保存（JSON 原样、文本 JSON 字符串、其余 base64），凭据类头部不落库；该 App 只声明 in-session 且默认不通知，所以暂存永不唤醒会话；只有真实 provider 投递身份（如 `X-GitHub-Delivery`）才作为去重键，无身份的同内容请求各自独立。来源状态一律 `verified=false`；信任判定留给后续入站签名环节。
 
-Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
+退役 App 的历史（`agent_message` 的 `direct`/`channel` 事件与旧 `webhook` 事件）由一次性迁移重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、`summary`、`source` 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息，索引行与流检查点在同一事务内切换；`event_states`、triggers 与更早的检查点进度不变。归档没有 catalog 条目，只授予读权限（未看徽标、按原 ID `amg_open`、`scope=retained` 分页），拒绝发布、订阅与规范化。`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在原载荷内保留。
 
 Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 

@@ -116,6 +116,37 @@ func (g *demoGateway) toolCall(t *testing.T, name string, args any, bearer strin
 	return g.request(t, http.MethodPost, "/api/v1/tools/"+name, raw, headers)
 }
 
+// fixtureInbox is an Inbox the test itself owns, so a seed subscription does not
+// have to borrow a token from the demo run it is not allowed to see.
+type fixtureInbox struct {
+	ID      string `json:"id"`
+	Channel string `json:"channel"`
+}
+
+// createFixtureInbox creates one Inbox instance for the session under test and
+// returns its address and receiver token. It is closed when the test ends.
+func (g *demoGateway) createFixtureInbox(t *testing.T, name string) (fixtureInbox, string) {
+	t.Helper()
+	status, body := g.toolCall(t, "amg_inbox_create", map[string]any{"name": name}, "")
+	if status >= 300 {
+		t.Fatalf("create fixture Inbox -> %d %s", status, body)
+	}
+	var created struct {
+		Inbox fixtureInbox `json:"inbox"`
+		Token string       `json:"token"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode fixture Inbox: %v", err)
+	}
+	if created.Inbox.ID == "" || created.Token == "" {
+		t.Fatalf("fixture Inbox is incomplete: %s", body)
+	}
+	t.Cleanup(func() {
+		g.request(t, http.MethodPost, "/api/v1/apps/inbox/resources/"+created.Inbox.ID+"/close", []byte("{}"), nil)
+	})
+	return created.Inbox, created.Token
+}
+
 // startDemo runs the driver in the background and returns its outcome channel.
 func startDemo(t *testing.T, gw *demoGateway, stateDir string, timeout time.Duration) <-chan error {
 	t.Helper()
@@ -387,13 +418,15 @@ func TestDemoRoundtripVerifiedAndCleaned(t *testing.T) {
 	stateDir := t.TempDir()
 
 	// A pre-existing subscription and an unseen event of the session under test must
-	// survive the demo untouched.
+	// survive the demo untouched. The Inbox App is protected, so the seed is
+	// authorized by the receiver token of an Inbox this test owns itself.
+	fixture, fixtureToken := gw.createFixtureInbox(t, "seed fixture inbox")
 	status, subBody := gw.request(t, http.MethodPost, "/api/v1/subscriptions", mustJSON(t, map[string]any{
 		"mode":     "in-session",
-		"app":      "agent_message",
+		"app":      "inbox",
 		"owner_id": gw.session,
-		"filters":  []map[string]any{},
-	}), map[string]string{"X-AMG-Session-ID": gw.session})
+		"filters":  []map[string]any{{"path": "data.inbox_id", "op": "eq", "value": fixture.ID}},
+	}), map[string]string{"X-AMG-Session-ID": gw.session, "Authorization": "Bearer " + fixtureToken})
 	if status >= 300 {
 		t.Fatalf("seed subscription -> %d %s", status, subBody)
 	}

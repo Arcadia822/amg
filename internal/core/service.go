@@ -481,19 +481,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	sessRows.Close()
 
-	var targetSession string
-	if event.AppID == "agent_message" && len(event.Data) > 0 {
-		var d map[string]json.RawMessage
-		if err := json.Unmarshal(event.Data, &d); err == nil {
-			if rawTarget, ok := d["target"]; ok {
-				var t string
-				if err := json.Unmarshal(rawTarget, &t); err == nil {
-					targetSession = t
-				}
-			}
-		}
-	}
-
 	type subRow struct {
 		id         string
 		channel    string
@@ -506,8 +493,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	var dispatchTasks []dispatchTask
 
 	for _, sess := range sessions {
-		isDirect := event.AppID == "agent_message" && targetSession != "" && targetSession == sess.id
-
 		// Match the subscription revision that was in effect when the event was
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
@@ -557,7 +542,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 		qRows.Close()
 
-		matched := isDirect
+		// Delivery is subscription-only: an event reaches a session through a
+		// rule the session holds, never because its payload names that session.
+		matched := false
 		notify := false
 		var matchedSubs []subRow
 
@@ -1112,7 +1099,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			return event, nil, fmt.Errorf("normalize failed: %w", err)
+			return event, nil, fmt.Errorf("%w: normalize failed: %v", ErrAdmissionRejected, err)
 		}
 		event = normalized
 	}
@@ -1145,7 +1132,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		}
 		s.mu.Unlock()
 		if publishErr != nil {
-			return event, nil, publishErr
+			return event, nil, fmt.Errorf("%w: %w", ErrAdmissionRejected, publishErr)
 		}
 	}
 
@@ -3637,9 +3624,13 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 }
 
 // Send publishes one message on behalf of a session. The target determines the
-// destination App (inbox or agent_message): the App owns its target, its payload
-// shape and message composition, and Core admits and ingests the composed event.
-// Deduplication is scoped to session + operation ID when an operation ID is present.
+// destination App: the Inbox App owns every live message address, and the App
+// owns its payload shape and message composition, while Core admits and ingests
+// the composed event. A target no App resolves - a bare session id, a
+// channel:<name> broadcast, or anything else - is refused here instead of being
+// reinterpreted locally: the old agent_message paths were cut over, and channel
+// broadcast is not part of this contract. Deduplication is scoped to session +
+// operation ID when an operation ID is present.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -3666,10 +3657,7 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
 	}
 	if strings.HasPrefix(target, "channel:") {
-		channelName := strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
-		if channelName == "" {
-			return model.Event{}, fmt.Errorf("%w: channel name cannot be empty", ErrInvalid)
-		}
+		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; address the receiver directly with session.<id>, agent.<owner> or an inbox.<id>", ErrInvalid)
 	}
 
 	app := ""
@@ -3689,39 +3677,37 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 				break
 			}
 		}
-		if app == "" {
-			if strings.HasPrefix(target, "channel:") {
-				app = "agent_message"
-			} else if model.IsDefaultAddress(target) {
-				app = "inbox"
-			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-				app = "inbox"
-			} else {
-				app = "agent_message"
-			}
+	}
+	// The Inbox App's own address spelling stays routable even for a catalog that
+	// answers no target resolver: an explicit inbox.<id> names that App, while the
+	// removed agent_message spellings (a bare session id, channel:<name>) do not.
+	if app == "" && (strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_")) {
+		app = "inbox"
+	}
+	if app == "" {
+		// A bare session id was the removed agent_message direct path; the same
+		// receiver is reached through its default address.
+		hint := ""
+		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
+			hint = fmt.Sprintf("; %q is a registered session - use %s", target, model.SessionAddress(target))
 		}
-	} else {
-		if strings.HasPrefix(target, "channel:") {
-			app = "agent_message"
-		} else if model.IsDefaultAddress(target) {
-			app = "inbox"
-		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-			app = "inbox"
-		} else {
-			app = "agent_message"
-		}
+		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use session.<id>, agent.<owner> or an inbox.<id> address%s", ErrInvalid, target, hint)
 	}
 
-	if app == "agent_message" && !strings.HasPrefix(target, "channel:") {
-		targetSub, err := s.Subscriber(ctx, target)
+	// A session default address must name the Session the gateway registered: an
+	// Agent row behind the same prefix would take the message into an address no
+	// Session can ever claim, so the wrong kind is refused. An owner without a
+	// resident session keeps its agent address instead - that address needs no
+	// row, because it holds the message for later pickup - and an ended Session's
+	// address still accepts delivery: its rules died with it, so the message
+	// waits in retained history for a replacement of that owner.
+	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
+		targetSub, err := s.Subscriber(ctx, id)
 		if err != nil {
-			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, target, err)
+			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
 		}
 		if targetSub.Kind != "session" {
 			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
-		}
-		if targetSub.Status == "ended" {
-			return model.Event{}, fmt.Errorf("%w: target session %q has ended", ErrInvalid, target)
 		}
 	}
 
@@ -3766,14 +3752,109 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	composed.ReplyTo = model.SessionAddress(sessionID)
 
 	accessCtx := model.AccessContextFrom(ctx)
-	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
-		tuple, _ := json.Marshal([]string{sessionID, opID})
-		hash := sha256.Sum256(tuple)
-		dedupKey := fmt.Sprintf("op_%x", hash)
-		if composed.DedupKey == "" {
-			composed.DedupKey = dedupKey
-		}
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
+		composed.DedupKey = operationDedupKey(sessionID, opID)
 	}
 
 	return s.Ingest(ctx, composed)
+}
+
+// operationDedupKey is the one derivation of a transport operation's persistent
+// identity. It is scoped to the calling session, so two sessions may use the same
+// operation ID without colliding, and one session + one ID always names the same
+// admitted event for the whole retention window.
+func operationDedupKey(sessionID, operationID string) string {
+	tuple, _ := json.Marshal([]string{sessionID, operationID})
+	hash := sha256.Sum256(tuple)
+	return fmt.Sprintf("op_%x", hash)
+}
+
+// OperationReceipt reports whether Core already admitted an event for this
+// caller's transport operation identity, inside the retention window that makes
+// the answer authoritative. It is the read-only counterpart of admission
+// deduplication: a publisher that lost its response can ask instead of guessing,
+// so a retry is never blind.
+//
+// The receipt never returns the stored payload and never requires the session to
+// still be active, so a crashed or ended caller can still learn what Core
+// committed. It cannot answer for an operation older than retention: where Core
+// no longer holds the fact it reports not-found rather than a stale guess, and
+// the caller must treat that outcome as unknown.
+func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID string) (model.OperationReceipt, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	operationID = strings.TrimSpace(operationID)
+	if sessionID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
+	}
+	if operationID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: operation ID is required", ErrInvalid)
+	}
+	receipt := model.OperationReceipt{
+		RetentionSeconds: int64(s.retention / time.Second),
+	}
+	if receipt.RetentionSeconds < 1 {
+		receipt.RetentionSeconds = 1
+	}
+	cutoff := time.Now().UTC().Add(-s.retention)
+	// The read scope is resolved into the statement itself, before the result set
+	// owns the single database connection. Authorizing row by row while the cursor
+	// is open would ask for a second connection the pool cannot give, the same
+	// starvation the notification path had; here it would simply time out.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return model.OperationReceipt{}, ErrClosed
+	}
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "")
+	s.mu.Unlock()
+	if err != nil {
+		return model.OperationReceipt{}, err
+	}
+	// An App that owns its dedup namespace keeps the transport key as the last
+	// segment of the stored key (for example the Inbox app scopes it to the
+	// instance), so the receipt matches the operation key itself and the same key
+	// carried as one App's final segment. A key the App replaced outright is not
+	// an admission fact this query can prove, and it reports not-found. Every
+	// match is filtered by the caller's own read authority, so holding one Inbox's
+	// token never reveals another Inbox's admission.
+	operationKey := operationDedupKey(sessionID, operationID)
+	query := `
+		SELECT id, app_id, type, channel, received_at
+		FROM events
+		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?`
+	args := []any{operationKey, "%:" + operationKey, cutoff}
+	if scopePredicate != "" {
+		query += " AND (" + scopePredicate + ")"
+		args = append(args, scopeArgs...)
+	}
+	query += `
+		ORDER BY received_at ASC, seq ASC
+		LIMIT 50
+	`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID, appID, typeName, channel string
+		var receivedAt time.Time
+		if err := rows.Scan(&eventID, &appID, &typeName, &channel, &receivedAt); err != nil {
+			return model.OperationReceipt{}, fmt.Errorf("failed to scan operation receipt: %w", err)
+		}
+		receipt.Matches++
+		if receipt.Found {
+			continue
+		}
+		receipt.Found = true
+		receipt.EventID = eventID
+		receipt.AppID = appID
+		receipt.Type = typeName
+		receipt.Channel = channel
+		receipt.ReceivedAt = receivedAt
+	}
+	if err := rows.Err(); err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	return receipt, nil
 }

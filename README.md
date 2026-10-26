@@ -53,6 +53,25 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
 - **尚未接线**：ctx（FAC-20）与插件 SDK（FAC-21）尚未暴露该能力，SDK 不得宣称已支持；不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
+### 2026-10-26 Timer App（FAC-51）
+
+- 内置应用 `timer` 让一次会话给自己（`target=session`，默认）或自身的稳定 owner（`target=agent`）安排定时，到期由 App 自己发布 `timer.fired` 事件，订阅仍是唯一交付方式：定时不会直接启动 Harness。工具只有 `amg_timer_set`（`at`/`in`/`every`/`cron` 恰一，另可带 `note`、任意 JSON `data`、`target`）与 `amg_timer_cancel`（`id`）；发现、详情和历史继续走 `amg_app`/`amg_open`，不新增 list/watch 工具。
+- 一次 `amg_timer_set` 先提交 preparing 记录与 operation，再由 caller scope 建固定身份订阅 `timer.sub.<timer_id>`（`created_by_app=timer`，filter `type eq timer.fired` + `data.timer_id eq`），最后由 App 后台 scope 持久登记调度并写入 `due_at`；同 operation 同请求重放返回首次提交的回执（不再回算，timer 之后触发或被取消也不改写），异请求报 `timer_conflict`。
+- 到期先 CAS 落 `fire{state:pending}`，再用 `dedup_key=timer.fired:<timer_id>:<due RFC3339Nano>` 发布（`data` 中的大整数等原始字节不经浮点丢失），最后置 confirmed。重启先绑回调，再用同一 operation 重放登记读取调度器当前下一次触发：若调度器已越过记录（claim 已提交而 App 未落事实），Timer 只补一次 late 并推进原节奏；停机错过多次也只补一次。取消只停未来触发并把条目留作 tombstone，已 claim 的触发不回滚。回执的 `next_fire_at` 只在 timer 仍 armed 时给出。
+- **显式限制**：Core 当前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此返回 `subscription_retained: true`；该订阅行仍会出现在 `amg_subscriptions` 中，且在本会话结束前不会收到该 timer 的任何事件，不冒充已退订。损坏的存储 failClosed；达到任一容量上限（条数或单条 note/data 字节数）报 `timer_store_full`，满额时只清理超出 30 天保留期的终结条目，active 定时不因容量被删。本节同时取代 README 其他位置“首版不做定时任务”的表述：通用工作流与集中问答仍不在交付内。
+
+
+### 2026-10-26 App 存储后端（FAC-56）
+
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- **尚未接线**：ctx（FAC-20）与插件 SDK（FAC-21）尚未暴露该能力，SDK 不得宣称已支持；不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+
+
+### 2026-10-26 客户端离线发件箱（FAC-50）
+
+- `amg tool amg_send --offline --outbox-dir DIR` 把一次显式选择的发送持久入队并回报 `delivery: "local-queued"`（不是 Hub 发送成功）；在线发送行为不变，失败不静默排队。`amg outbox status` 只读队列，`amg outbox flush` 是唯一投递入口，没有后台常驻进程。
+- 队列复用 FAC-56 的文档引擎（自有目录与跨进程锁、1 MiB 文档上限、入队预留状态转换头寸、损坏与异版本 fail closed、`amg outbox prune` 清理终态），身份与 Core 一致为 `(caller session, operation id)`，保存格式版本、payload 原文文本与覆盖重放字节的 sha256、`pending`/`unknown`/`confirmed`/`failure` 状态；排队 payload 与报告不含 bearer token，flush 时从 `--token-file` 现读。
+- Core 新增通用只读回执 `GET /api/v1/operations/receipt`：按 session + operation 身份返回 retention 内的准入元数据（不含 payload），对每条匹配事件分别授权（未授权与未准入不可区分，一个 Inbox 的 token 看不到另一个的准入）；flush 先查回执再以同一身份重放 `amg_send`，因此响应丢失或客户端崩溃不会产生第二条事件；已尝试且超 retention 报 gap 不盲重发，Core 明确拒绝保留可见 failure 且不自动重试。说明见 [离线发件箱](docs/development/offline-outbox.md) 与 [接口语义](docs/interfaces.md#传输操作身份操作回执与离线发件箱fac-50)。
 
 ## 实现与验收状态（2026-10-16）
 

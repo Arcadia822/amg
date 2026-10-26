@@ -20,6 +20,7 @@ import (
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/outbox"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -59,7 +60,8 @@ func (e exitError) Error() string {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n  outbox status [--outbox-dir DIR] | outbox flush [--outbox-dir DIR] [--url URL] [--token-file PATH] [--limit N] | outbox prune [--outbox-dir DIR]\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("  tool amg_send --offline [--outbox-dir DIR] queues durably instead of sending; amg outbox flush is the only delivery path")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -98,6 +100,9 @@ func run(args []string) error {
 	if args[0] == "config" {
 		return runConfig(args[1:])
 	}
+	if args[0] == "outbox" {
+		return runOutbox(args[1:])
+	}
 	if args[0] == "vault" {
 		return runVault(args[1:])
 	}
@@ -120,6 +125,8 @@ func run(args []string) error {
 	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
 	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
 	f.StringVar(&sessionEnv, "session-env", "", "Environment variable the host exports with the authoritative session ID (overrides --session and AMG_SESSION_ID)")
+	offline := f.Bool("offline", false, "Queue an amg_send durably instead of sending it")
+	outboxDir := f.String("outbox-dir", os.Getenv("AMG_OUTBOX_DIR"), "Outbox queue directory (default ~/.amg/outbox)")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -165,6 +172,25 @@ func run(args []string) error {
 	}
 	if !json.Valid([]byte(*raw)) {
 		return errors.New("--json/--file must contain valid JSON")
+	}
+	if !*offline {
+		explicitDir := false
+		f.Visit(func(fl *flag.Flag) {
+			if fl.Name == "outbox-dir" {
+				explicitDir = true
+			}
+		})
+		if explicitDir {
+			return errors.New("--outbox-dir applies to --offline enqueue or `amg outbox`; the outbox is opt-in")
+		}
+	}
+	if *offline {
+		// Only the top-level `tool` command may queue: a flag placed on another
+		// command must never turn that command's arguments into a queued send.
+		if args[0] != "tool" {
+			return fmt.Errorf("--offline is supported for `tool %s` only, not %q", outbox.SendTool, args[0])
+		}
+		return enqueueOffline(pos, *raw, session, operationID, *outboxDir)
 	}
 	var token string
 	if tokenFile != "" {
@@ -602,6 +628,13 @@ func serve(args []string) error {
 		return err
 	}
 	defer service.Close()
+	// In-process Apps that own durable scheduled work bind their long-lived scope
+	// and due handler once, then reconcile what they stored before the restart.
+	// The handler is bound first so no occurrence is claimed by an App that is
+	// not yet ready to act on it.
+	if err = bindBackgroundApps(ctx, service, registry); err != nil {
+		return err
+	}
 	// A host becoming ready again is the only moment a lost outcome may be
 	// settled: Core queries the original request ids of the runtimes that came
 	// back and never re-issues a creation.
@@ -654,4 +687,33 @@ func isLoopback(addr string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// backgroundAppCatalog is the catalog slice of the registry the binding loop
+// needs; the loop itself names no App.
+type backgroundAppCatalog interface {
+	BackgroundApps() []model.BackgroundApp
+}
+
+// bindBackgroundApps attaches every in-process App that owns durable scheduled
+// work: the App binds its long-lived scope, the host binds the App's due handler
+// for that scope, and only then does the App reconcile the records it stored
+// before the restart.
+func bindBackgroundApps(ctx context.Context, service *core.Service, catalog backgroundAppCatalog) error {
+	for _, app := range catalog.BackgroundApps() {
+		handler, err := app.Attach(ctx, service)
+		if err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+		if handler != nil {
+			bound := core.WithAppScope(ctx, app.AppID())
+			if err := service.SetScheduleHandler(bound, core.ModelScheduleHandler(handler)); err != nil {
+				return fmt.Errorf("app %s: %w", app.AppID(), err)
+			}
+		}
+		if err := app.Recover(ctx); err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+	}
+	return nil
 }
