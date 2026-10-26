@@ -35,6 +35,12 @@ var (
 	ErrUnauthorized    = model.ErrUnauthorized
 	ErrForbidden       = model.ErrForbidden
 	ErrHistoryGap      = model.ErrHistoryGap
+	// ErrScheduleLimit reports an owner's active schedule quota as reached.
+	ErrScheduleLimit = errors.New("schedule limit reached")
+	// ErrScheduleConflict reports one operation id resubmitted with a different
+	// request: the original registration stands, and the caller must not treat
+	// its changed payload as registered.
+	ErrScheduleConflict = errors.New("schedule operation conflict")
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).
@@ -68,6 +74,12 @@ type Options struct {
 	// process environment) opens it once and passes the same value here; Core opens
 	// its own below DataDir when this is nil.
 	Vault model.VaultAccess
+	// ScheduleMaxPerOwner caps one owner's active schedules. Zero uses
+	// DefaultScheduleMaxPerOwner.
+	ScheduleMaxPerOwner int
+	// ScheduleMinInterval floors both the lead time of a one-shot schedule and
+	// the gap of a recurring one. Zero uses DefaultScheduleMinInterval.
+	ScheduleMinInterval time.Duration
 	// DocumentEngine replaces the default App document engine. It must already be
 	// open; ownership passes to New, so a failed New closes it too. A nil engine
 	// opens the file snapshot engine under <DataDir>/appstate.
@@ -105,6 +117,14 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// scheduler state: the due-fire loop, the per-owner callback registry, and
+	// the start time a recovered fire is compared against for its late marker.
+	stopScheduler       chan struct{}
+	schedulerWG         sync.WaitGroup
+	schedulerStartedAt  time.Time
+	scheduleHandlers    map[string]ScheduleHandler
+	scheduleMaxPerOwner int
+	scheduleMinInterval time.Duration
 	// factsMu guards the per-App session fact subscriptions. Each App owns one
 	// bounded channel that Core alone creates and closes; Core never executes
 	// App code, so a stalled subscriber can neither delay a registration, an
@@ -299,27 +319,41 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 	}
 
+	scheduleMaxPerOwner := opts.ScheduleMaxPerOwner
+	if scheduleMaxPerOwner <= 0 {
+		scheduleMaxPerOwner = DefaultScheduleMaxPerOwner
+	}
+	scheduleMinInterval := opts.ScheduleMinInterval
+	if scheduleMinInterval <= 0 {
+		scheduleMinInterval = DefaultScheduleMinInterval
+	}
+
 	svcCtx, cancel := context.WithCancel(context.Background())
 	svc := &Service{
-		opts:        opts,
-		db:          db,
-		ns:          ns,
-		nc:          nc,
-		js:          js,
-		catalog:     opts.Catalog,
-		apps:        opts.AppAuthorizer,
-		composer:    opts.MessageComposer,
-		runtimes:    opts.Runtimes,
-		retention:   retention,
-		dataDir:     dataDir,
-		gatewayURL:  opts.GatewayURL,
-		waiters:     make(map[string][]chan *model.Notification),
-		stopCleanup: make(chan struct{}),
-		ctx:         svcCtx,
-		cancel:      cancel,
-		engine:      stateEngine,
-		vault:       vault,
-		factSubs:    make(map[string]*factSubscription),
+		opts:                opts,
+		db:                  db,
+		ns:                  ns,
+		nc:                  nc,
+		js:                  js,
+		catalog:             opts.Catalog,
+		apps:                opts.AppAuthorizer,
+		composer:            opts.MessageComposer,
+		runtimes:            opts.Runtimes,
+		retention:           retention,
+		dataDir:             dataDir,
+		gatewayURL:          opts.GatewayURL,
+		waiters:             make(map[string][]chan *model.Notification),
+		stopCleanup:         make(chan struct{}),
+		stopScheduler:       make(chan struct{}),
+		scheduleHandlers:    make(map[string]ScheduleHandler),
+		scheduleMaxPerOwner: scheduleMaxPerOwner,
+		scheduleMinInterval: scheduleMinInterval,
+		schedulerStartedAt:  time.Now().UTC(),
+		engine:              stateEngine,
+		vault:               vault,
+		factSubs:            make(map[string]*factSubscription),
+		ctx:                 svcCtx,
+		cancel:              cancel,
 	}
 	// The Service now owns the engine and the vault: Close releases both exactly once
 	// on every path below, so the deferred startup cleanup stops touching them.
@@ -339,6 +373,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
+	svc.schedulerWG.Add(1)
+	go svc.schedulerLoop()
 	go svc.cleanupLoop()
 
 	return svc, nil
@@ -375,7 +411,13 @@ func (s *Service) Close() error {
 		s.cancel()
 	}
 	close(s.stopCleanup)
+	close(s.stopScheduler)
 	s.mu.Unlock()
+
+	// The scheduler loop claims due fires and registers their deliveries, so it
+	// must be fully stopped before deliveryWG below is awaited; otherwise a
+	// claim could still add a delivery after that wait began.
+	s.schedulerWG.Wait()
 
 	// Closing the fact subscriptions ends delivery for good: Core closes every
 	// App channel here, so a subscriber observes the close and no fact is
@@ -524,6 +566,13 @@ func (s *Service) purgeExpiredEvents() {
 
 	_, err = tx.Exec(`
 		DELETE FROM behavior_results WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
+	`, cutoff)
+	if err != nil {
+		return
+	}
+
+	_, err = tx.Exec(`
+		DELETE FROM app_schedules WHERE enabled = 0 AND updated_at < ?;
 	`, cutoff)
 	if err != nil {
 		return
