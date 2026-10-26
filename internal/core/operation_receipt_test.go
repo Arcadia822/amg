@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/plugin"
 )
 
 // TestOperationReceiptTracksAdmissionWithoutPayload verifies the read-only
@@ -198,5 +201,108 @@ func TestOperationReceiptAuthorizesEachMatch(t *testing.T) {
 		if receipt.Found || receipt.Matches != 0 || receipt.EventID != "" {
 			t.Fatalf("receipt with token %q = %+v, want an indistinguishable not-found", token, receipt)
 		}
+	}
+}
+
+// sameOwnerSend admits one message from one session to another session of the
+// same owner under a transport operation identity, which is the shape whose
+// receipt has to resolve a same-owner read scope.
+func sameOwnerSend(t *testing.T, svc *Service, operationID string) (model.Subscriber, model.Subscriber, model.Event) {
+	t.Helper()
+	ctx := context.Background()
+	one, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_one", Title: "One", Harness: "omp", Workspace: "/tmp/ws"})
+	if err != nil {
+		t.Fatalf("register sess_one: %v", err)
+	}
+	two, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_two", Title: "Two", Harness: "omp", Workspace: "/tmp/ws"})
+	if err != nil {
+		t.Fatalf("register sess_two: %v", err)
+	}
+	if one.OwnerID == "" || one.OwnerID != two.OwnerID {
+		t.Fatalf("fixture needs one owner, got %q and %q", one.OwnerID, two.OwnerID)
+	}
+	sendCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: one.ID, OperationID: operationID})
+	event, err := svc.Send(sendCtx, one.ID, model.SendRequest{
+		Format: "amg.message.v1", Target: model.SessionAddress(two.ID), Content: "hello",
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	return one, two, event
+}
+
+// sameOwnerService wires the real plugin registry, so a session address is the
+// protected Inbox App's implicit address and its read scope carries the same-owner
+// relation - the scope shape that used to require a second database connection
+// while the receipt's cursor was open.
+func sameOwnerService(t *testing.T) *Service {
+	t.Helper()
+	reg, err := plugin.New(context.Background(), plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	return newTestService(t, Options{Catalog: reg, AppAuthorizer: reg, MessageComposer: reg})
+}
+
+// TestOperationReceiptAnswersWhileTheScopeIsInTheStatement verifies the receipt
+// resolves its authorization before the result set owns the single database
+// connection: a same-owner send's receipt must answer promptly instead of asking
+// the pool for a second connection while the cursor is open.
+func TestOperationReceiptAnswersWhileTheScopeIsInTheStatement(t *testing.T) {
+	svc := sameOwnerService(t)
+	one, two, event := sameOwnerSend(t, svc, "op-same-owner")
+
+	readCtx, cancel := context.WithTimeout(model.WithAccessContext(context.Background(), model.AccessContext{SessionID: one.ID}), time.Second)
+	defer cancel()
+	start := time.Now()
+	receipt, err := svc.OperationReceipt(readCtx, one.ID, "op-same-owner")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("receipt timed out after %s: %v", elapsed, err)
+	}
+	if !receipt.Found || receipt.Matches != 1 || receipt.EventID != event.ID {
+		t.Fatalf("receipt = %+v, want the admitted event %q", receipt, event.ID)
+	}
+	if receipt.Channel != model.SessionAddress(two.ID) {
+		t.Fatalf("receipt channel = %q, want the same-owner session address %q", receipt.Channel, model.SessionAddress(two.ID))
+	}
+	if elapsed > time.Second {
+		t.Fatalf("receipt took %s; the read scope must not be resolved row by row", elapsed)
+	}
+}
+
+// TestOperationReceiptAndRegistrationDoNotBlockEachOther runs receipts and
+// unrelated session registrations together: neither may wait on a connection the
+// other holds.
+func TestOperationReceiptAndRegistrationDoNotBlockEachOther(t *testing.T) {
+	svc := sameOwnerService(t)
+	one, _, _ := sameOwnerSend(t, svc, "op-concurrent")
+
+	var wg sync.WaitGroup
+	failures := make(chan error, 2*8)
+	for i := range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(model.WithAccessContext(context.Background(), model.AccessContext{SessionID: one.ID}), 3*time.Second)
+			defer cancel()
+			if _, err := svc.OperationReceipt(ctx, one.ID, "op-concurrent"); err != nil {
+				failures <- fmt.Errorf("receipt round blocked: %w", err)
+			}
+		}()
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: fmt.Sprintf("sess_peer_%d", i), Title: "Peer"}); err != nil {
+				failures <- fmt.Errorf("registration blocked: %w", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("%v", err)
 	}
 }

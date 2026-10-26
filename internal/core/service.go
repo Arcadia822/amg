@@ -3517,31 +3517,42 @@ func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID s
 		receipt.RetentionSeconds = 1
 	}
 	cutoff := time.Now().UTC().Add(-s.retention)
-	// An App that owns its dedup namespace keeps the transport key as the last
-	// segment of the stored key (for example the Inbox app scopes it to the
-	// instance), so the receipt matches the operation key itself and the same key
-	// carried as one App's final segment. A key the App replaced outright is not
-	// an admission fact this query can prove, and it reports not-found.
-	operationKey := operationDedupKey(sessionID, operationID)
+	// The read scope is resolved into the statement itself, before the result set
+	// owns the single database connection. Authorizing row by row while the cursor
+	// is open would ask for a second connection the pool cannot give, the same
+	// starvation the notification path had; here it would simply time out.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return model.OperationReceipt{}, ErrClosed
 	}
-	grants := s.resolveReadGrants(ctx)
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "")
 	s.mu.Unlock()
-
-	// Every match is authorized on its own event: one operation identity can only
-	// resolve to an event the caller may read. A match the caller may not read is
-	// invisible - neither its existence nor the count it would add is disclosed -
-	// so holding one Inbox's token never reveals another Inbox's admission.
-	rows, err := s.db.QueryContext(ctx, `
+	if err != nil {
+		return model.OperationReceipt{}, err
+	}
+	// An App that owns its dedup namespace keeps the transport key as the last
+	// segment of the stored key (for example the Inbox app scopes it to the
+	// instance), so the receipt matches the operation key itself and the same key
+	// carried as one App's final segment. A key the App replaced outright is not
+	// an admission fact this query can prove, and it reports not-found. Every
+	// match is filtered by the caller's own read authority, so holding one Inbox's
+	// token never reveals another Inbox's admission.
+	operationKey := operationDedupKey(sessionID, operationID)
+	query := `
 		SELECT id, app_id, type, channel, received_at
 		FROM events
-		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?
+		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?`
+	args := []any{operationKey, "%:" + operationKey, cutoff}
+	if scopePredicate != "" {
+		query += " AND (" + scopePredicate + ")"
+		args = append(args, scopeArgs...)
+	}
+	query += `
 		ORDER BY received_at ASC, seq ASC
 		LIMIT 50
-	`, operationKey, "%:"+operationKey, cutoff)
+	`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
 	}
@@ -3551,12 +3562,6 @@ func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID s
 		var receivedAt time.Time
 		if err := rows.Scan(&eventID, &appID, &typeName, &channel, &receivedAt); err != nil {
 			return model.OperationReceipt{}, fmt.Errorf("failed to scan operation receipt: %w", err)
-		}
-		s.mu.Lock()
-		allowed := s.grantAllowsChannelLocked(ctx, grants, appID, channel)
-		s.mu.Unlock()
-		if !allowed {
-			continue
 		}
 		receipt.Matches++
 		if receipt.Found {

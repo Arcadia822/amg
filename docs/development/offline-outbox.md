@@ -67,7 +67,7 @@
 - 请求：`X-AMG-Session-ID` + `Idempotency-Key`。
 - 应答：`found`、`event_id`、`app_id`、`type`、`channel`、`received_at`、`matches`、`retention_seconds`；**没有 payload**。
 - 复用与 `amg_send` 相同的去重键派生（session + operation 的 sha256），App 把该键作为自己去重键末段（Inbox 的 `<inbox_id>:` 前缀）时仍能解析；被 App 整体替换的键如实报未找到。
-- 授权：Core 对**每一条匹配事件**分别做读取授权（与列表/查询同一判定），只聚合本次请求可读的匹配，并只披露其中最早一条。受保护 App 需要本次请求携带的 App 读 token/scope；未授权与未准入不可区分，知道 operation id 不是跨 Inbox 读权，同一身份落在两个 Inbox 时各自 token 只看到自己那一条（`matches` 不会因另一 Inbox 而增加）。
+- 授权：Core 对**每一条匹配事件**分别做读取授权（与列表/查询同一判定），只聚合本次请求可读的匹配，并只披露其中最早一条。读取范围在查询执行前解析成 SQL 谓词（与列表读取相同），游标打开期间不再申请数据库连接，因此 SQLite 单连接池不会因逐条授权而饥饿（与通知路径 FAC-22 同一解法）。受保护 App 需要本次请求携带的 App 读 token/scope；未授权与未准入不可区分，知道 operation id 不是跨 Inbox 读权，同一身份落在两个 Inbox 时各自 token 只看到自己那一条（`matches` 不会因另一 Inbox 而增加）。
 - 不要求会话仍然 active：已结束的 caller 仍可读到它已经提交的事实；但**新的发送**仍会被 Core 以"会话已结束"拒绝，不会被复活，也不会伪造登记。
 
 ## 验收要点
