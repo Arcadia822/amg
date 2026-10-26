@@ -16,6 +16,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // TestVercelDeploymentSignalsThroughGateway installs the real Vercel App plugin
@@ -33,6 +34,14 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		t.Fatalf("failed to create plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+	// The runtime directory is the single owner of runtime ids on this gateway,
+	// so it is built before the plugin install claims any id.
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 
 	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "vercel_app"))
 	if err != nil {
@@ -47,7 +56,7 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)

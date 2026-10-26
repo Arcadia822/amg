@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // Options configuration for Plugin Registry.
@@ -56,9 +57,10 @@ type Registry struct {
 	// disabled.
 	unrestored *StateFile
 
-	pollCtx    context.Context
-	pollCancel context.CancelFunc
-	pollWg     sync.WaitGroup
+	// runtimeOwner is the single ownership authority once a Hub runtime
+	// directory is wired. Without one the registry keeps its local-only
+	// collision check for the host-side export view.
+	runtimeOwner runtime.Owner
 }
 
 // StateFile represents the persisted state in DataDir.
@@ -146,62 +148,12 @@ func New(ctx context.Context, opts Options) (*Registry, error) {
 			return nil, fmt.Errorf("read plugin state: %w", err)
 		}
 	}
-
-	pollCtx, pollCancel := context.WithCancel(context.Background())
-	reg.pollCtx = pollCtx
-	reg.pollCancel = pollCancel
-	reg.startRuntimePolling()
+	// Runtime status probing belongs to the runtime directory, which owns the
+	// one routable list and probes every claim it holds — local or remote.
+	// A registry without a directory performs no probing at all: the host-side
+	// export view answers the Hub's own runtime.status commands.
 
 	return reg, nil
-}
-
-func (r *Registry) startRuntimePolling() {
-	r.pollWg.Add(1)
-	go func() {
-		defer r.pollWg.Done()
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-
-		// One immediate probe makes a listing right after startup meaningful
-		// without making any read perform RPC.
-		r.pollRuntimesOnce()
-
-		for {
-			select {
-			case <-r.pollCtx.Done():
-				return
-			case <-ticker.C:
-				r.pollRuntimesOnce()
-			}
-		}
-	}()
-}
-
-func (r *Registry) pollRuntimesOnce() {
-	type target struct {
-		host *ExternalPluginHost
-		spec model.RuntimeSpec
-	}
-	r.mu.RLock()
-	var targets []target
-	for _, host := range r.hosts {
-		if !host.isEnabled() {
-			continue
-		}
-		for _, spec := range host.DeclaredRuntimes() {
-			targets = append(targets, target{host: host, spec: spec})
-		}
-	}
-	r.mu.RUnlock()
-
-	for _, t := range targets {
-		if r.pollCtx.Err() != nil {
-			return
-		}
-		probeCtx, cancel := context.WithTimeout(r.pollCtx, runtimeStatusTimeout)
-		_ = t.host.RuntimeStatus(probeCtx, t.spec)
-		cancel()
-	}
 }
 
 // restoreLocked reloads previously installed plugins without failing startup on a
@@ -320,6 +272,7 @@ func (r *Registry) demoteUnavailable(host *ExternalPluginHost, cause error) {
 	host.recordErr(cause)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.releaseRuntimeOwnershipLocked(host.manifest.ID)
 	r.unavailable[host.manifest.ID] = true
 	for _, c := range r.compiled {
 		if c.App.PluginID == host.manifest.ID {
@@ -331,21 +284,18 @@ func (r *Registry) demoteUnavailable(host *ExternalPluginHost, cause error) {
 	}
 }
 
-// revalidateRuntimeOwnership re-checks a started host's execution targets against
-// every other installed plugin. The initialize handshake replaces the declared list,
-// so the ownership check an install performs before starting is only final
-// afterwards, and a claim it introduces must never become routable.
+// revalidateRuntimeOwnership re-checks a started host's execution targets after
+// the initialize handshake replaced its declarations. The claim an install
+// publishes before starting is only final afterwards, and a claim the handshake
+// introduces must never become routable.
 func (r *Registry) revalidateRuntimeOwnership(host *ExternalPluginHost) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.runtimeConflictLocked(host)
+	return r.claimRuntimeOwnershipLocked(host)
 }
 
-// Close stops background polling and terminates all running external plugin hosts.
-// Polling is signalled first, then the hosts are stopped before waiting on the
-// polling goroutines: a probe blocked writing to a plugin that stopped reading its
-// stdin is released by the closed pipe, so shutdown cannot deadlock on that write.
-// Children are stopped outside the catalog lock so shutdown cannot stall readers.
+// Close terminates all running external plugin hosts. Children are stopped
+// outside the catalog lock so shutdown cannot stall readers.
 func (r *Registry) Close() error {
 	r.mu.Lock()
 	// The close is recorded before the snapshot: an install that publishes after
@@ -358,19 +308,11 @@ func (r *Registry) Close() error {
 	}
 	r.mu.Unlock()
 
-	if r.pollCancel != nil {
-		r.pollCancel()
-	}
-
 	var firstErr error
 	for _, h := range hosts {
 		if err := h.Stop(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-
-	if r.pollCancel != nil {
-		r.pollWg.Wait()
 	}
 	return firstErr
 }
@@ -459,37 +401,56 @@ func (r *Registry) ExpandTemplate(appID, templateID string, parameters map[strin
 	return ExpandTemplateCompiled(c, templateID, parameters)
 }
 
-// Runtime resolves one declared runtime by id. Registration is a declaration fact,
-// so this performs no I/O: being online is never a creation condition.
-func (r *Registry) Runtime(id string) (model.RuntimeSpec, bool) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return model.RuntimeSpec{}, false
+// SetRuntimeOwner wires the single ownership authority. Hosts restored before
+// the owner was set claim here too, in deterministic id order, so a refused
+// claimant never outranks a legitimate owner. A host already marked unavailable
+// is skipped: its declarations were refused, so it re-claims nothing. A plugin
+// whose ids conflict with a persisted remote owner is demoted instead of being
+// published. A registry left without an owner keeps its local-only collision
+// check for the host-side export view.
+func (r *Registry) SetRuntimeOwner(owner runtime.Owner) {
+	r.mu.Lock()
+	r.runtimeOwner = owner
+	ids := make([]string, 0, len(r.hosts))
+	for id := range r.hosts {
+		ids = append(ids, id)
 	}
-	for _, spec := range r.runtimeDirectory() {
-		if spec.ID == id {
-			return spec, true
+	sort.Strings(ids)
+	hosts := make([]*ExternalPluginHost, 0, len(ids))
+	for _, id := range ids {
+		// A host already refused keeps its declaration out of the directory: it
+		// never published a claim, so it must not re-claim here and steal an id a
+		// legitimate owner holds.
+		if r.unavailable[id] {
+			continue
+		}
+		hosts = append(hosts, r.hosts[id])
+	}
+	r.mu.Unlock()
+
+	for _, h := range hosts {
+		r.mu.RLock()
+		err := r.claimRuntimeOwnershipLocked(h)
+		r.mu.RUnlock()
+		if err != nil {
+			r.demoteUnavailable(h, err)
 		}
 	}
-	return model.RuntimeSpec{}, false
 }
 
-// Runtimes lists every execution target declared by an enabled plugin, returning
-// cached statuses kept up-to-date by background polling without blocking readers.
-func (r *Registry) Runtimes() []model.RuntimeSpec {
-	return r.runtimeSpecs()
+// RuntimeHost is one installed, enabled plugin host together with the execution
+// targets it declares. It is the host-side export view: a reverse host
+// publishes exactly these targets to its Hub and nothing else.
+type RuntimeHost struct {
+	PluginID string
+	Specs    []model.RuntimeSpec
+	Runtime  runtime.PluginRuntime
 }
 
-// runtimeDirectory lists declared runtimes, deduplicated by id in a deterministic
-// order so a duplicate declaration never resolves differently between two reads.
-func (r *Registry) runtimeDirectory() []model.RuntimeSpec {
-	return r.runtimeSpecs()
-}
-
-// runtimeSpecs joins the declared execution targets of every enabled host with the
-// status its own background probe last observed. It performs no RPC: a listing is
-// never allowed to block on a plugin, and the probe is not driven by read traffic.
-func (r *Registry) runtimeSpecs() []model.RuntimeSpec {
+// RuntimeHosts returns the installed, enabled plugin hosts and the execution
+// targets they declare. It performs no I/O and never routes: routing belongs to
+// the runtime directory.
+func (r *Registry) RuntimeHosts() []RuntimeHost {
 	r.mu.RLock()
 	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
 	for _, h := range r.hosts {
@@ -498,97 +459,37 @@ func (r *Registry) runtimeSpecs() []model.RuntimeSpec {
 		}
 	}
 	r.mu.RUnlock()
-
-	declared := make([]model.RuntimeSpec, 0, len(hosts))
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].manifest.ID < hosts[j].manifest.ID })
+	out := make([]RuntimeHost, 0, len(hosts))
 	for _, h := range hosts {
-		declared = append(declared, h.DeclaredRuntimes()...)
+		out = append(out, RuntimeHost{PluginID: h.manifest.ID, Specs: h.DeclaredRuntimes(), Runtime: h})
 	}
-	sort.Slice(declared, func(i, j int) bool {
-		if declared[i].ID != declared[j].ID {
-			return declared[i].ID < declared[j].ID
-		}
-		return declared[i].PluginID < declared[j].PluginID
-	})
-
-	// A duplicate id resolves to one deterministic owner, so two reads never
-	// disagree about which plugin a runtime id belongs to.
-	unique := make([]model.RuntimeSpec, 0, len(declared))
-	hostsByID := map[string]*ExternalPluginHost{}
-	for _, spec := range declared {
-		if _, ok := hostsByID[spec.ID]; ok {
-			continue
-		}
-		host := r.hostForRuntime(spec.ID)
-		if host == nil {
-			continue
-		}
-		hostsByID[spec.ID] = host
-		unique = append(unique, spec)
-	}
-
-	for i := range unique {
-		host := hostsByID[unique[i].ID]
-		unique[i] = host.CachedRuntimeStatus(unique[i])
-	}
-	return unique
+	return out
 }
 
-// hostForRuntime resolves the enabled host that declared a runtime id.
-func (r *Registry) hostForRuntime(id string) *ExternalPluginHost {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	ids := make([]string, 0, len(r.hosts))
-	for pluginID := range r.hosts {
-		ids = append(ids, pluginID)
+// claimRuntimeOwnershipLocked publishes one host's declarations to the
+// ownership authority. The caller holds r.mu; a rejected claim is returned so
+// the caller keeps the host unavailable instead of making refused ids routable.
+func (r *Registry) claimRuntimeOwnershipLocked(host *ExternalPluginHost) error {
+	if r.runtimeOwner == nil {
+		return r.runtimeConflictLocked(host)
 	}
-	sort.Strings(ids)
-	for _, pluginID := range ids {
-		host := r.hosts[pluginID]
-		if !host.isEnabled() {
-			continue
+	claims := make([]runtime.Claim, 0)
+	for _, spec := range host.DeclaredRuntimes() {
+		if strings.TrimSpace(spec.ID) == "" {
+			return fmt.Errorf("plugin %q declares a runtime without an id", host.manifest.ID)
 		}
-		for _, spec := range host.DeclaredRuntimes() {
-			if spec.ID == id {
-				return host
-			}
-		}
+		claims = append(claims, runtime.Claim{Spec: spec, Backend: host})
 	}
-	return nil
+	return r.runtimeOwner.ClaimLocal(host.manifest.ID, claims)
 }
 
-// CreateRuntimeSession delivers one creation request to the plugin that declared the
-// selected runtime. It performs exactly one attempt and has no gateway-local
-// fallback: an unknown, disabled or failing runtime is an error for the caller to
-// record against the trigger.
-func (r *Registry) CreateRuntimeSession(ctx context.Context, req model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
-	host := r.hostForRuntime(req.Runtime)
-	if host == nil {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", req.Runtime),
-		}
+// releaseRuntimeOwnershipLocked frees a local plugin's claims when it is
+// uninstalled or demoted. Disabling keeps them: an id outlives the enabled bit.
+func (r *Registry) releaseRuntimeOwnershipLocked(pluginID string) {
+	if r.runtimeOwner != nil {
+		r.runtimeOwner.ReleaseLocal(pluginID)
 	}
-	return host.CreateRuntimeSession(ctx, req)
-}
-
-// RuntimeRequestStatus queries status of an existing creation request on the target runtime.
-func (r *Registry) RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (model.RuntimeCreateResult, error) {
-	host := r.hostForRuntime(runtimeID)
-	if host == nil {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID),
-		}
-	}
-	spec, ok := r.Runtime(runtimeID)
-	if !ok {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID),
-		}
-	}
-	return host.RuntimeRequestStatus(ctx, spec, requestID)
 }
 
 // AuthorizeApp verifies whether a requested operation on an App is authorized.
@@ -1356,8 +1257,10 @@ func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*Comp
 		}
 		pending[app.ID] = compiled
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
-		return nil, err
+	if r.runtimeOwner == nil {
+		if err := r.runtimeConflictLocked(host); err != nil {
+			return nil, err
+		}
 	}
 	return pending, nil
 }
@@ -1448,7 +1351,7 @@ func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string
 			return fmt.Errorf("app id collision: %q was claimed by active plugin %q while starting", id, existing.App.PluginID)
 		}
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
+	if err := r.claimRuntimeOwnershipLocked(host); err != nil {
 		return err
 	}
 
@@ -1521,7 +1424,7 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 			}
 			return fmt.Errorf("plugin %q cannot be enabled: %s", id, cause)
 		}
-		if err := r.runtimeConflictLocked(host); err != nil {
+		if err := r.claimRuntimeOwnershipLocked(host); err != nil {
 			r.mu.Unlock()
 			return err
 		}
@@ -1556,6 +1459,13 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 		_ = host.Stop()
 		return fmt.Errorf("plugin %q is no longer installed", id)
 	}
+	if !enabled {
+		// A disabled plugin keeps its ids but publishes them as disabled: the
+		// claim is refreshed, never released.
+		if claimErr := r.claimRuntimeOwnershipLocked(host); claimErr != nil {
+			host.recordErr(claimErr)
+		}
+	}
 	for _, app := range host.CachedApps() {
 		if c, ok := r.compiled[app.ID]; ok {
 			c.App.Enabled = enabled
@@ -1577,6 +1487,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string) error {
 	}
 	delete(r.hosts, id)
 	delete(r.unavailable, id)
+	r.releaseRuntimeOwnershipLocked(id)
 
 	for _, app := range host.CachedApps() {
 		if c, ok := r.compiled[app.ID]; ok {

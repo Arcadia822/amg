@@ -2,13 +2,11 @@ package plugin
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -787,31 +785,9 @@ func (h *ExternalPluginHost) CreateRuntimeSession(ctx context.Context, req model
 			Err:        fmt.Errorf("runtime %q create session error: %w", req.Runtime, err),
 		}
 	}
-
-	switch result.Status {
-	case model.RuntimeStatusCreated:
-		if strings.TrimSpace(result.SessionRef) == "" {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", req.Runtime),
-			}
-		}
-		if err := validateRuntimeEntry(result.Entry); err != nil {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", req.Runtime, err),
-			}
-		}
-	case model.RuntimeStatusRejected:
-		if strings.TrimSpace(result.Error) == "" {
-			result.Error = fmt.Sprintf("runtime %q rejected the creation request", req.Runtime)
-		}
-	case model.RuntimeStatusUnknown:
-	default:
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: true,
-			Err:        fmt.Errorf("runtime %q returned unknown creation status %q", req.Runtime, result.Status),
-		}
+	result, verr := model.ValidateRuntimeCreateResult(req.Runtime, result)
+	if verr != nil {
+		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
 	}
 	return result, nil
 }
@@ -852,68 +828,11 @@ func (h *ExternalPluginHost) RuntimeRequestStatus(ctx context.Context, spec mode
 			Err:        fmt.Errorf("runtime %q request status error: %w", spec.ID, err),
 		}
 	}
-
-	switch result.Status {
-	case model.RuntimeStatusCreated:
-		if strings.TrimSpace(result.SessionRef) == "" {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", spec.ID),
-			}
-		}
-		if err := validateRuntimeEntry(result.Entry); err != nil {
-			return result, model.RuntimeDeliveryError{
-				Dispatched: true,
-				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", spec.ID, err),
-			}
-		}
-	case model.RuntimeStatusRejected:
-		if strings.TrimSpace(result.Error) == "" {
-			result.Error = fmt.Sprintf("runtime %q rejected the request", spec.ID)
-		}
-	case model.RuntimeStatusUnknown:
-	default:
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: true,
-			Err:        fmt.Errorf("runtime %q returned unknown request status %q", spec.ID, result.Status),
-		}
+	result, verr := model.ValidateRuntimeCreateResult(spec.ID, result)
+	if verr != nil {
+		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
 	}
 	return result, nil
-}
-
-func validateRuntimeEntry(raw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return fmt.Errorf("runtime entry is required")
-	}
-	var entry model.RuntimeEntry
-	if err := json.Unmarshal(trimmed, &entry); err != nil {
-		return fmt.Errorf("unmarshal runtime entry: %w", err)
-	}
-	switch entry.Kind {
-	case "url":
-		u := strings.TrimSpace(entry.URL)
-		if u == "" {
-			return fmt.Errorf("url entry requires non-empty url")
-		}
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("url entry requires valid absolute URL, got %q", u)
-		}
-		return nil
-	case "command":
-		if len(entry.Command) == 0 {
-			return fmt.Errorf("command entry requires non-empty command argv")
-		}
-		for i, arg := range entry.Command {
-			if strings.TrimSpace(arg) == "" {
-				return fmt.Errorf("command entry argv[%d] is empty", i)
-			}
-		}
-		return nil
-	default:
-		return fmt.Errorf("invalid runtime entry kind %q, must be \"url\" or \"command\"", entry.Kind)
-	}
 }
 
 // Recognize calls plugin recognize RPC if running.

@@ -15,6 +15,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -27,7 +28,11 @@ type Server struct {
 	Loopback bool
 	Version  string
 	Protocol string
-	mux      *http.ServeMux
+	// Hosts is the reverse-runtime directory. The host endpoints exist only
+	// where a directory is wired, so a local-only gateway never publishes a
+	// transport it cannot serve.
+	Hosts *runtime.Directory
+	mux   *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
@@ -50,6 +55,14 @@ func WithLoopback(loopback bool) ServerOption {
 func WithVersion(v string) ServerOption {
 	return func(s *Server) {
 		s.Version = v
+	}
+}
+
+// WithHostDirectory serves the three host transport endpoints through the one
+// runtime directory that owns local and remote runtime ids.
+func WithHostDirectory(dir *runtime.Directory) ServerOption {
+	return func(s *Server) {
+		s.Hosts = dir
 	}
 }
 
@@ -236,6 +249,14 @@ func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Hello(), nil) })
 	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, Definitions(s.Plugins), nil) })
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Core.Runtimes(), nil) })
+	if s.Hosts != nil {
+		// The reverse-runtime transport: one whole-batch registration, one
+		// command stream per generation, one result channel. They are one
+		// versioned surface and are registered together.
+		s.mux.HandleFunc("POST /api/v1/hosts/register", s.hostRegister)
+		s.mux.HandleFunc("GET /api/v1/hosts/{host_id}/commands", s.hostCommands)
+		s.mux.HandleFunc("POST /api/v1/hosts/{host_id}/results", s.hostResults)
+	}
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
 		// The raw body is read once and verified before anything parses, sanitizes or
 		// stores it: the signature covers these exact bytes, and a parsed or redacted
