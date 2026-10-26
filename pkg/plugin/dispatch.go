@@ -54,6 +54,7 @@ func (c *conn) serveInbound(frame wireFrame) {
 				"templates":        app.Templates,
 				"title_template":   app.TitleTemplate,
 				"body_template":    app.BodyTemplate,
+				"ask":              app.Ask,
 			})
 		}
 		c.respond(id, apps, nil)

@@ -43,6 +43,9 @@ type App struct {
 	TitleTemplate   string
 	BodyTemplate    string
 
+	// Ask declares this channel App's question capability (answer event type).
+	Ask *model.AppAsk
+
 	// Tools are model-dispatchable tools owned by this App. A tool call
 	// arrives with a live ToolCallScope bound to the real caller.
 	Tools []Tool
