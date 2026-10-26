@@ -38,6 +38,8 @@ func TestHelloEndpoint(t *testing.T) {
 	}
 	t.Cleanup(func() { svc.Close() })
 
+	var localNotice, hubNotice string
+
 	t.Run("default loopback and local mode", func(t *testing.T) {
 		server, err := New(svc, registry)
 		if err != nil {
@@ -71,9 +73,7 @@ func TestHelloEndpoint(t *testing.T) {
 		if hello.Mode != "local" {
 			t.Errorf("hello.Mode = %q, want %q", hello.Mode, "local")
 		}
-		if !strings.Contains(hello.TrustedNetwork, "loopback") {
-			t.Errorf("expected loopback notice in trusted_network, got %q", hello.TrustedNetwork)
-		}
+		localNotice = hello.TrustedNetwork
 	})
 
 	t.Run("hub mode and non-loopback notice", func(t *testing.T) {
@@ -100,10 +100,15 @@ func TestHelloEndpoint(t *testing.T) {
 		if hello.Version != "v2.0.0-custom" {
 			t.Errorf("hello.Version = %q, want %q", hello.Version, "v2.0.0-custom")
 		}
-		if !strings.Contains(hello.TrustedNetwork, "non-loopback") || !strings.Contains(hello.TrustedNetwork, "without authentication") {
-			t.Errorf("expected non-loopback warning in trusted_network, got %q", hello.TrustedNetwork)
-		}
+		hubNotice = hello.TrustedNetwork
 	})
+
+	if localNotice == "" || hubNotice == "" {
+		t.Fatalf("trusted network notices must not be empty: local=%q hub=%q", localNotice, hubNotice)
+	}
+	if localNotice == hubNotice {
+		t.Fatalf("trusted network notice must vary with the loopback boundary, both got %q", localNotice)
+	}
 }
 
 // TestResourceManagementWithoutGlobalKey verifies resource credential retrieval

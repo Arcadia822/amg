@@ -141,13 +141,13 @@ const S = {
   appCursor: '',
   appNextCursor: '',
   appHistoryGap: false,
-  // 管理作用域（Inbox 凭据查看与关闭）：在受信任的本地/可信网络边界下直接执行，不需要全局
-  // 管理密钥。已揭示的 token 只活在本页内存，不写 localStorage/sessionStorage，也不随页面加载恢复。
+  // 管理作用域（Inbox 凭据查看与关闭）：在受信任的本地/可信网络边界下直接执行。已揭示的 token
+  // 只活在本页内存，不写 localStorage/sessionStorage，也不随页面加载恢复。
   mgmtRevealed: {},
   mgmtBusy: false,
   mgmtError: null,
   // 由资源凭据派生出的接收方读凭据（资源 ID → token）：只用于以接收方 Bearer 读取该资源的
-  // 内容，绝不替代管理密钥，也不写入任何存储、日志或 DOM；受保护内容读取时派生。
+  // 内容，不写入任何存储、日志或 DOM；受保护内容读取时派生。
   receiverCreds: {},
   // 当前事件列表/通知里每个事件来自哪个接收资源（仅页面内存）：事件详情据此选择该资源的凭据。
   eventResource: {},
@@ -454,7 +454,7 @@ function inboxResources() {
   return appResources('inbox');
 }
 
-// 管理作用域读取：在受信任的本地/可信网络边界下直接执行，不需要全局管理密钥。
+// 管理作用域读取：在受信任的本地/可信网络边界下直接执行。
 // 原生宿主（Mac 壳）经桥接转发，桥接校验来源；普通浏览器直接调用 API。
 async function managementGet(path) {
   if (window.amgNative && typeof window.amgNative.managementRequest === 'function') {
@@ -498,10 +498,6 @@ async function managementPost(path, body = {}) {
 // 该资源的接收 token，再用该 token 作为接收方 Bearer 发起读取。token 只留在本页内存
 //（S.receiverCreds），不写入任何存储、日志或 DOM；只有人点击「查看接收凭据」时才展示。
 // 受保护应用保持服务端按接收 token 严格验证。
-
-function hasManagementAccess() {
-  return true;
-}
 
 function isProtectedApp(appId) {
   const app = S.apps.find(a => a.id === appId);
@@ -558,7 +554,7 @@ async function receiverCredential(appId, resourceId) {
   return token;
 }
 
-// 一次接收方读取：Authorization 只携带该资源的接收 token，绝不携带管理密钥。
+// 一次接收方读取：Authorization 只携带该资源的接收 token。
 async function readWithReceiver(path, appId, resourceId) {
   const token = await receiverCredential(appId, resourceId);
   return await api(path, { headers: { Authorization: `Bearer ${token}` } });
@@ -640,7 +636,7 @@ async function fetchProtectedAppEvents(subId, appId, cursorMap) {
 // 错误记进管理作用域错误，不静默丢弃受保护内容。
 async function readDeskApps(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/apps`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -671,7 +667,7 @@ async function readDeskApps(subId) {
 // 某个接收资源上）。
 async function readNotifications(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/notifications`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -690,7 +686,7 @@ async function readNotifications(subId) {
   }
 }
 
-// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定，管理密钥不是清除授权：受保护应用
+// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定：受保护应用
 // 的事件只有用该资源的接收凭据才会被标记。先做一次无凭据调用（只能触及公开作用域），再按资源
 // 各自的接收凭据逐资源调用；单事件清除只用该事件来源资源的凭据，绝不放宽到其他资源。
 async function clearRequest(body, resource) {
@@ -714,7 +710,7 @@ async function clearScoped(body) {
   if (!protectedApp) await clearRequest(body, null);
   const resources = appId
     ? (protectedApp ? readerResources(appId) : [])
-    : (hasManagementAccess() ? protectedReaderResources() : []);
+    : protectedReaderResources();
   for (const r of resources) {
     await clearRequest(body, r);
   }
@@ -1424,7 +1420,7 @@ function renderInboxPage() {
   const lockPanel = `
       <div class="rows" style="padding:14px;">
         <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行，不需要全局管理密钥。
+          查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行。
           读取受保护应用内容时，页面先经资源凭据接口取到对应资源的接收 token，再用该 token 以接收方身份读取，绝不把管理操作当作内容读取授权。
         </div>
       </div>
@@ -1620,7 +1616,7 @@ GET /api/v1/runtimes</pre>
             </div>
           `).join('')}
         </div>
-        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或经管理凭据查看。</p>
+        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或在受信任的网络边界内经管理作用域接口查看。</p>
       ` : ''}
 
       ${app.schema ? `

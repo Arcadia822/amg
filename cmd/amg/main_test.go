@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 )
+
 // TestLoopbackDetection verifies loopback addresses are recognized accurately.
 func TestLoopbackDetection(t *testing.T) {
 	for _, tc := range []struct {
@@ -31,15 +32,10 @@ func TestLoopbackDetection(t *testing.T) {
 	}
 }
 
-// TestHelpExcludesManagementKey verifies management key command is removed from CLI.
-func TestHelpExcludesManagementKey(t *testing.T) {
-	out := captureStdout(t, func() {
-		if err := run([]string{"help"}); err != nil {
-			t.Fatalf("help failed: %v", err)
-		}
-	})
-	if strings.Contains(out, "management key") {
-		t.Errorf("help output must not contain management key command: %s", out)
+// TestRunRejectsManagementKey verifies the removed management key subcommand is refused.
+func TestRunRejectsManagementKey(t *testing.T) {
+	if err := run([]string{"management", "key"}); err == nil {
+		t.Fatalf("expected the removed management key command to be refused")
 	}
 }
 
