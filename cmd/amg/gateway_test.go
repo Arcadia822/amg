@@ -91,7 +91,7 @@ func newHelloServer(t *testing.T, body map[string]any, status int) *httptest.Ser
 	return server
 }
 
-func helloBody(name, protocol, mode, trusted string) map[string]any {
+func hubHelloBody(name, protocol, mode, trusted string) map[string]any {
 	return map[string]any{
 		"name":            name,
 		"version":         "test",
@@ -106,7 +106,7 @@ func TestProbeGatewayHello(t *testing.T) {
 	client := &http.Client{}
 
 	t.Run("accepts a compatible amg gateway", func(t *testing.T) {
-		server := newHelloServer(t, helloBody("amg", supported, "hub", "WARNING: no auth"), http.StatusOK)
+		server := newHelloServer(t, hubHelloBody("amg", supported, "hub", "WARNING: no auth"), http.StatusOK)
 		identity, err := probeGatewayHello(context.Background(), client, server.URL)
 		if err != nil {
 			t.Fatalf("probe failed: %v", err)
@@ -116,13 +116,13 @@ func TestProbeGatewayHello(t *testing.T) {
 		}
 	})
 	t.Run("rejects a non-amg service", func(t *testing.T) {
-		server := newHelloServer(t, helloBody("github", supported, "local", ""), http.StatusOK)
+		server := newHelloServer(t, hubHelloBody("github", supported, "local", ""), http.StatusOK)
 		if _, err := probeGatewayHello(context.Background(), client, server.URL); err == nil || !strings.Contains(err.Error(), "not an AMG gateway") {
 			t.Fatalf("expected non-AMG rejection, got %v", err)
 		}
 	})
 	t.Run("rejects a protocol mismatch", func(t *testing.T) {
-		server := newHelloServer(t, helloBody("amg", "99", "hub", ""), http.StatusOK)
+		server := newHelloServer(t, hubHelloBody("amg", "99", "hub", ""), http.StatusOK)
 		if _, err := probeGatewayHello(context.Background(), client, server.URL); err == nil || !strings.Contains(err.Error(), "protocol") {
 			t.Fatalf("expected protocol mismatch, got %v", err)
 		}
@@ -197,7 +197,7 @@ func newRemoteSessionGateway(t *testing.T, hello map[string]any) *httptest.Serve
 
 func TestConnectAcceptsHostPortWithoutScheme(t *testing.T) {
 	supported := fmt.Sprintf("%d", plugin.SupportedProtocolVersion)
-	server := newRemoteSessionGateway(t, helloBody("amg", supported, "hub", ""))
+	server := newRemoteSessionGateway(t, hubHelloBody("amg", supported, "hub", ""))
 	hostPort := strings.TrimPrefix(server.URL, "http://")
 	outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
 
@@ -230,7 +230,7 @@ func TestConnectAcceptsHostPortWithoutScheme(t *testing.T) {
 
 func TestConnectReportsHubModeAndUntrustedNetwork(t *testing.T) {
 	supported := fmt.Sprintf("%d", plugin.SupportedProtocolVersion)
-	server := newRemoteSessionGateway(t, helloBody("amg", supported, "hub",
+	server := newRemoteSessionGateway(t, hubHelloBody("amg", supported, "hub",
 		"WARNING: AMG is running without authentication on a non-loopback interface."))
 
 	report, err := connect(context.Background(), ConnectOptions{
@@ -254,7 +254,7 @@ func TestConnectReportsHubModeAndUntrustedNetwork(t *testing.T) {
 
 func TestConnectRejectsNonAmgGateway(t *testing.T) {
 	supported := fmt.Sprintf("%d", plugin.SupportedProtocolVersion)
-	server := newHelloServer(t, helloBody("github", supported, "hub", ""), http.StatusOK)
+	server := newHelloServer(t, hubHelloBody("github", supported, "hub", ""), http.StatusOK)
 	report, err := connect(context.Background(), ConnectOptions{
 		Harness:   "claude-code",
 		Session:   "sess_wrong_gateway",
@@ -274,7 +274,7 @@ func TestConnectRejectsNonAmgGateway(t *testing.T) {
 }
 
 func TestConnectRejectsProtocolMismatch(t *testing.T) {
-	server := newHelloServer(t, helloBody("amg", "99", "hub", ""), http.StatusOK)
+	server := newHelloServer(t, hubHelloBody("amg", "99", "hub", ""), http.StatusOK)
 	_, err := connect(context.Background(), ConnectOptions{
 		Harness:   "claude-code",
 		Session:   "sess_protocol_mismatch",
