@@ -62,8 +62,7 @@
 import { readFileSync } from "node:fs";
 import { Type } from "@sinclair/typebox";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import {
-	createInitialAttentionState,
+import { createInitialAttentionState,
 	selectUnreadHint,
 	canAttachUnreadContext,
 	attachUnreadContext,
@@ -74,8 +73,7 @@ import {
 	resetAttentionOnSessionChange,
 	buildLocalCapabilitiesReport,
 	CHECK_INTERVAL_MS,
-	BADGE_QUERY_TIMEOUT_MS,
-} from "../shared/hints.js";
+	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl } from "../shared/hints.js";
 
 interface ToolSchemaItem {
 	name: string;
@@ -288,7 +286,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		return;
 	}
 
-	const gatewayUrl = rawGatewayUrl.replace(/\/+$/, "");
+	const gatewayUrl = normalizeGatewayUrl(rawGatewayUrl) ?? rawGatewayUrl.replace(/\/+$/, "");
 	const triggerId = process.env.AMG_TRIGGER_ID || "";
 	// Stable Agent identity for this process. Seeded from AMG_AGENT_ID when
 	// present, and captured from the gateway's authoritative registration

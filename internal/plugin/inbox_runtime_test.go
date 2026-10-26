@@ -305,17 +305,22 @@ func TestInboxAuthorizeApp(t *testing.T) {
 		t.Errorf("unexpected read scope channels: %+v", readScope.Channels)
 	}
 
-	// An Inbox subscription is in-session only: a new-session launch is refused by
-	// the App even with an otherwise valid token, filters and channel.
-	_, err = reg.AuthorizeApp(ctxValid, model.AppAccessRequest{
+	// The mode decision no longer lives in the App authorizer: Inbox declares
+	// in-session-only delivery and Core refuses any other mode before it ever asks
+	// for authorization. What the authorizer still guarantees is that subscribe
+	// authority answers to the token alone, regardless of the mode in the request.
+	modeScope, err := reg.AuthorizeApp(ctxValid, model.AppAccessRequest{
 		App:       InboxAppID,
 		Operation: "subscribe",
 		Channel:   inst.Channel,
 		Filters:   filters,
 		Mode:      model.SubscriptionModeNewSession,
 	})
-	if !errors.Is(err, model.ErrForbidden) {
-		t.Errorf("expected ErrForbidden for a new-session inbox subscription, got: %v", err)
+	if err != nil {
+		t.Errorf("token authority must not depend on the mode, got: %v", err)
+	}
+	if len(modeScope.Channels) != 1 || modeScope.Channels[0] != inst.Channel {
+		t.Errorf("unexpected scope channels for mode probe: %+v", modeScope.Channels)
 	}
 
 	// The canonical in-session mode stays allowed, exactly like a blank mode.
@@ -779,8 +784,9 @@ func declarativeRuntimeManifest(t *testing.T, pluginID, appID, runtimeID string)
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   appID,
-			"name": appID,
+			"id":       appID,
+			"name":     appID,
+			"delivery": map[string]any{"modes": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "default_mode": model.SubscriptionModeInSession},
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",
@@ -868,8 +874,9 @@ func TestRestoreAppliesOwnershipChecks(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"apps": []any{map[string]any{
-			"id":   "inbox",
-			"name": "Fake Inbox",
+			"id":       "inbox",
+			"name":     "Fake Inbox",
+			"delivery": map[string]any{"modes": []string{model.SubscriptionModeInSession}, "default_mode": model.SubscriptionModeInSession},
 			"schema": map[string]any{
 				"$schema": Draft202012,
 				"type":    "object",
@@ -1021,7 +1028,7 @@ func writeStallPlugin(t *testing.T) string {
 		t.Fatalf("build stall fixture: %v\n%s", err, out)
 	}
 	manifest := fmt.Sprintf(`{"id":"stall","name":"Stall","version":"1.0.0","protocol_version":1,"command":%q,`, binary) +
-		`"apps":[{"id":"stall_app","name":"Stall App","schema":` + probeSchemaJSON + `}],` +
+		`"apps":[{"id":"stall_app","name":"Stall App","delivery":{"modes":["in-session","new-session"],"default_mode":"in-session","default_notify":false},"schema":` + probeSchemaJSON + `}],` +
 		`"runtimes":[{"id":"stall_target","name":"Stall Target"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
 		t.Fatalf("write stall manifest: %v", err)

@@ -1,5 +1,7 @@
 # AMG M3 Harness 实际能力调查与 OMP 首条真实启动链路契约
 
+> **机器可读权威来源（2026-10-25 新增）**：本文的八个 Harness 能力事实已迁移到 Go 注册表 `internal/harness`（`registry.go`），通过 `amg integrations --json` 导出稳定 JSON（`schema: amg.integrations.v1`），供 `doctor`（FAC-24）与 `setup`/`unsetup`（FAC-28）共用同一份数据。实现是唯一权威，本文是渲染与历史证据记录，不再并行维护第二份字段定义。导出的每条记录包含 `capabilities`（register / notification_inject / badge_prompt / runtime_new_session / session_end_report）、`install`、`detection`、`verify`、`autonomy`（automatic / guided / manual）与带日期的 `evidence`；检测为只读、无写副作用、无网关也可列，且“已安装 binary”不等于“能注入 / 能启动”——能力状态以注册表证据为准，未验证项标 `unverified`，不支持项标 `unsupported`，不为不支持的 Harness 虚构自动安装命令。整体探测 context 结束时，尚未执行的 check 记入 `detected.not_probed`（静态条目与已解析的安装状态照常输出），不再记为该 Harness 自身的 `issues`。
+
 本文保留 2026-10-13 的 Harness 能力调查与真实调用证据，注明旧 Core 执行路径已被 Runtime 插件取代。2026-10-15 的当前边界由 [实施契约](implementation-contract.md#runtime-与-harness-接口) 定义；Runtime 提供方为独立可选插件（Herdr 与 Tern 两个实现，Core 不依赖任一具体 Runtime）。2026-10-16 的三机用户旅程属于当轮 Herdr 适配的独立证据，历史 pass 不自动继承；新增 Tern 提供方须按同一协议用新证据单独判定，未验收前不宣称通过。
 
 依据 AMG 核心约束（Standing Orders）与 `implementation-contract.md`：
@@ -119,13 +121,13 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_notifications` | — | 读通知概要，不改红点/已看 |
 | `amg_clear` | `target`* ∈ {`notifications`,`badges`}、`app_id`、`event_id` | 清除通知或红点；清红点将对应范围事件标为已读（`seen=true`），不再维护独立 `badge_cleared`；清通知不改变已看状态 |
 | `amg_wait` | `timeout_ms`（1 至 300000，默认 30000） | 有界等待下一条通知，不标已看 |
-| `amg_subscribe` | `app`*、`mode`（`in-session` 默认 / `new-session`）、`filters[]`(eq/in)、`enable-notify`、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知 |
+| `amg_subscribe` | `app`*、`mode`（省略取 App 声明的默认模式，可选值按 App 交付声明收窄：`in-session` / `new-session`）、`filters[]`（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`，按字段声明类型与枚举求交后提供可满足的操作符与 value 形状）、`enable-notify`（省略取 App 声明的默认通知，显式 `false` 保持关闭）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；未知或未声明模式被拒并列出支持模式 |
 | `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
 | `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
 | `amg_catalog` | `app_id` | 发现事件类型、字段、模板及 App 公开资源（`resources`，如已公开的 Inbox 实例，不含 token） |
 | `amg_inbox_create` | `name`* | 申请创建命名 Inbox 实例；直接返回公开资源元数据与用于接收订阅的密码学随机 Bearer token |
-| `amg_validate` | `app_id`*、`conditions[]` 或 `template_id`+`parameters`（二选一） | 校验 eq/in 或展开模板，不创建订阅；返回 `{valid, conditions}` |
+| `amg_validate` | `app_id`*、`conditions[]` 或 `template_id`+`parameters`（二选一） | 校验过滤条件（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`）或展开模板，不创建订阅；返回 `{valid, conditions}` |
 
 > `amg_validate` 的 `conditions` 与 `template_id/parameters` 二选一，`required` 仅 `app_id`；同步体现于网关动态 Schema（扩展不再维护离线 fallback 副本）。
 

@@ -90,9 +90,14 @@ func BuildInboxApp() (*CompiledApp, error) {
 		Enabled:         true,
 		Protected:       true,
 		RetainedHistory: true,
-		Schema:          inboxSchema,
-		TitleTemplate:   "Inbox",
-		BodyTemplate:    "{{data.message.content}}",
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
+		Schema:        inboxSchema,
+		TitleTemplate: "Inbox",
+		BodyTemplate:  "{{data.message.content}}",
 	})
 }
 
