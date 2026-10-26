@@ -139,6 +139,23 @@ const schemaTables = `
 		last_processed_seq INTEGER NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS app_schedules (
+		id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		spec_json TEXT NOT NULL,
+		payload_json TEXT NOT NULL DEFAULT '',
+		operation_id TEXT NOT NULL DEFAULT '',
+		request_hash TEXT NOT NULL DEFAULT '',
+		next_fire_at TIMESTAMP NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		fire_count INTEGER NOT NULL DEFAULT 0,
+		fire_history_json TEXT NOT NULL DEFAULT '[]',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL,
+		canceled_at TIMESTAMP
+	);
+
 `
 
 const schemaIndexes = `
@@ -152,6 +169,9 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_subscriptions_owner ON subscriptions(owner_id, mode);
 	CREATE INDEX IF NOT EXISTS idx_subscription_revisions_lookup ON subscription_revisions(app_id, effective_at);
 	CREATE INDEX IF NOT EXISTS idx_behavior_results_sub ON behavior_results(subscriber_id, event_id);
+	CREATE INDEX IF NOT EXISTS idx_app_schedules_due ON app_schedules(enabled, next_fire_at);
+	CREATE INDEX IF NOT EXISTS idx_app_schedules_owner ON app_schedules(owner_id, enabled);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_app_schedules_operation ON app_schedules(owner_id, operation_id) WHERE operation_id != '';
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
@@ -177,6 +197,8 @@ func initSchema(db *sql.DB) error {
 		{"triggers", "runtime_request_id", "TEXT"},
 		{"triggers", "runtime_session_ref", "TEXT"},
 		{"triggers", "runtime_entry_json", "TEXT"},
+		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"app_schedules", "canceled_at", "TIMESTAMP"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
