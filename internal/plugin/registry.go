@@ -697,12 +697,20 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 		}
 
 		// An implicit address needs no token, but it is only read by a live session
-		// that holds it: the addresses its own rules cover, plus its owner's other
-		// session addresses so a replacement can explicitly catch up what the
-		// session it replaces left unread.
+		// that holds it: the addresses its own rules cover, plus the owner relation
+		// every same-owner session address belongs to, so a replacement can
+		// explicitly catch up what the session it replaces left unread - however
+		// many siblings came after it.
 		defaultChannels := inboxDefaultReadChannels(req)
+		relation := model.SameOwnerSessions{}
+		if caller := req.Caller; caller.Registered && caller.SessionID != "" && caller.OwnerID != "" {
+			relation = model.SameOwnerSessions{Owner: caller.OwnerID, Caller: caller.SessionID}
+		}
 		if model.IsDefaultAddress(req.Channel) {
-			if !containsString(defaultChannels, req.Channel) {
+			// One addressed read is granted by the rule coverage above or by the
+			// owner relation Core resolved for that address as a fact; the scope
+			// this App returns names exactly the address it read.
+			if !containsString(defaultChannels, req.Channel) && !req.SameOwnerSessionChannel {
 				if token == "" {
 					return model.AppAccessScope{}, model.ErrUnauthorized
 				}
@@ -718,13 +726,14 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
 		channels := append(tokenChannels, defaultChannels...)
-		if len(channels) == 0 {
+		if len(channels) == 0 && relation.Owner == "" {
 			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
 		return model.AppAccessScope{
-			App:      InboxAppID,
-			Channels: channels,
-			Retained: true,
+			App:               InboxAppID,
+			Channels:          channels,
+			Retained:          true,
+			SameOwnerSessions: relation,
 		}, nil
 
 	case "publish":
@@ -837,12 +846,13 @@ func authorizeDefaultAddress(req model.AppAccessRequest, address string) (model.
 	}, nil
 }
 
-// inboxDefaultReadChannels lists the implicit addresses one registered caller may
-// read: the addresses its own active rules cover, and the session addresses of
-// its owner's other sessions, which a replacement reads explicitly to catch up on
-// what the session it replaced left. An address nobody registered holds answers
-// nothing, so retained history of a departed identity stays put until a session
-// of that owner comes back for it.
+// inboxDefaultReadChannels lists the implicit addresses one registered caller's
+// own active rules cover: its session address and its owner's. The session
+// addresses of the owner's other sessions are not materialized here - the read
+// scope carries the owner relation instead, and Core resolves it against that
+// same registration fact. An address nobody registered answers nothing, so
+// retained history of a departed identity stays put until a session of that
+// owner comes back for it.
 func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
 	caller := req.Caller
 	if !caller.Registered || caller.SessionID == "" {
@@ -860,9 +870,6 @@ func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
 		if address := model.AgentAddress(caller.OwnerID); covered[address] {
 			channels = append(channels, address)
 		}
-	}
-	for _, sessionID := range caller.SameOwnerSessions {
-		channels = append(channels, model.SessionAddress(sessionID))
 	}
 	return channels
 }

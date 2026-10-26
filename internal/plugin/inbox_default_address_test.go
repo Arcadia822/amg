@@ -192,28 +192,39 @@ func TestDefaultAddressReadAuthorization(t *testing.T) {
 	noRules := inboxAddressCaller("s1", "own1")
 
 	cases := []struct {
-		name      string
-		channel   string
-		caller    model.AppAccessCaller
-		token     string
-		wantChans []string
-		wantErr   error
+		name    string
+		channel string
+		caller  model.AppAccessCaller
+		// sameOwnerChannel is the owner-relation fact Core resolves for one
+		// addressed read; the App never resolves it itself.
+		sameOwnerChannel bool
+		token            string
+		wantChans        []string
+		wantRelation     model.SameOwnerSessions
+		wantErr          error
 	}{
 		{
-			name:      "rule covered addresses",
-			caller:    ownBoth,
-			wantChans: []string{"session.s1", "agent.own1"},
+			name:         "rule covered addresses",
+			caller:       ownBoth,
+			wantChans:    []string{"session.s1", "agent.own1"},
+			wantRelation: model.SameOwnerSessions{Owner: "own1", Caller: "s1"},
 		},
 		{
-			name:    "cancelled rules without token",
-			caller:  noRules,
+			name:         "registered caller without own rules keeps the owner relation",
+			caller:       noRules,
+			wantRelation: model.SameOwnerSessions{Owner: "own1", Caller: "s1"},
+		},
+		{
+			name:    "unregistered caller without token",
+			caller:  model.AppAccessCaller{},
 			wantErr: model.ErrUnauthorized,
 		},
 		{
-			name:      "valid named token keeps its channel",
-			caller:    noRules,
-			token:     namedToken,
-			wantChans: []string{named.Channel},
+			name:         "valid named token keeps its channel",
+			caller:       noRules,
+			token:        namedToken,
+			wantChans:    []string{named.Channel},
+			wantRelation: model.SameOwnerSessions{Owner: "own1", Caller: "s1"},
 		},
 		{
 			name:    "invalid token with default addresses",
@@ -228,10 +239,11 @@ func TestDefaultAddressReadAuthorization(t *testing.T) {
 			wantChans: []string{"session.s1"},
 		},
 		{
-			name:      "targeted sibling address",
-			channel:   "session.s2",
-			caller:    model.AppAccessCaller{Registered: true, SessionID: "s1", OwnerID: "own1", SameOwnerSessions: []string{"s2"}},
-			wantChans: []string{"session.s2"},
+			name:             "targeted same-owner address by owner fact",
+			channel:          "session.s2",
+			caller:           noRules,
+			sameOwnerChannel: true,
+			wantChans:        []string{"session.s2"},
 		},
 		{
 			name:    "targeted unrelated address",
@@ -247,10 +259,11 @@ func TestDefaultAddressReadAuthorization(t *testing.T) {
 				ctx = model.WithAccessContext(ctx, model.AccessContext{Token: tc.token})
 			}
 			scope, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{
-				App:       InboxAppID,
-				Operation: "read",
-				Channel:   tc.channel,
-				Caller:    tc.caller,
+				App:                     InboxAppID,
+				Operation:               "read",
+				Channel:                 tc.channel,
+				SameOwnerSessionChannel: tc.sameOwnerChannel,
+				Caller:                  tc.caller,
 			})
 			if tc.wantErr != nil {
 				if err == nil {
@@ -268,6 +281,9 @@ func TestDefaultAddressReadAuthorization(t *testing.T) {
 				t.Error("scope is not retained")
 			}
 			sameChannelSet(t, "read", scope.Channels, tc.wantChans)
+			if scope.SameOwnerSessions != tc.wantRelation {
+				t.Fatalf("read: same-owner relation = %+v, want %+v", scope.SameOwnerSessions, tc.wantRelation)
+			}
 		})
 	}
 }

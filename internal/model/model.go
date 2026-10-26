@@ -48,10 +48,16 @@ type AppAccessCaller struct {
 	OwnerID      string   `json:"owner_id,omitempty"`
 	Registered   bool     `json:"registered,omitempty"`
 	RuleChannels []string `json:"rule_channels,omitempty"`
-	// SameOwnerSessions are the caller's owner's other sessions, newest first and
-	// bounded, so an App can offer a replacement its predecessor's address without
-	// Core ever interpreting what an address means.
-	SameOwnerSessions []string `json:"same_owner_sessions,omitempty"`
+}
+
+// SameOwnerSessions is the owner relation an authorized scope may carry: the
+// default session addresses of every session registered under Owner except
+// Caller. Core evaluates it as a general owner-relation fact instead of a
+// materialized sibling list, so same-owner history inside the retention window
+// is never silently capped by a bound.
+type SameOwnerSessions struct {
+	Owner  string `json:"owner"`
+	Caller string `json:"caller"`
 }
 
 type AppAccessRequest struct {
@@ -63,6 +69,12 @@ type AppAccessRequest struct {
 	// (in-session or new-session). An App that authorizes only one lifecycle can
 	// therefore refuse the other without Core knowing anything App specific.
 	Mode string `json:"mode,omitempty"`
+	// SameOwnerSessionChannel is filled by Core for a read of one Channel: it
+	// reports that the Channel is the default session address of a session this
+	// caller's owner registered, other than the caller itself. Core resolves it
+	// from the owner relation in SQL, so a known older address inside retention
+	// is authorized by fact instead of a bounded list of newer siblings.
+	SameOwnerSessionChannel bool `json:"same_owner_session_channel,omitempty"`
 	// Caller is filled by Core from the registered session behind this request;
 	// a caller the gateway never registered arrives with Registered false.
 	Caller AppAccessCaller `json:"caller,omitempty"`
@@ -73,6 +85,9 @@ type AppAccessScope struct {
 	Channels     []string `json:"channels,omitempty"`
 	Unrestricted bool     `json:"unrestricted,omitempty"`
 	Retained     bool     `json:"retained,omitempty"`
+	// SameOwnerSessions extends Channels to the session addresses the owner
+	// relation resolves; an empty Owner carries no such history.
+	SameOwnerSessions SameOwnerSessions `json:"same_owner_sessions"`
 }
 
 type AppAuthorizer interface {
