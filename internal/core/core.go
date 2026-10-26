@@ -93,13 +93,13 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
-	// factsMu guards the per-App session fact hooks. factQueue carries committed
-	// facts to the single dispatch goroutine, so a hook never runs under mu and
-	// never delays a registration or an end.
-	factsMu   sync.Mutex
-	factHooks map[string]model.SessionFactHook
-	factQueue chan model.SessionFactUpdate
-	factWG    sync.WaitGroup
+	// factsMu guards the per-App session fact subscriptions. Each App owns one
+	// bounded channel that Core alone creates and closes; Core never executes
+	// App code, so a stalled subscriber can neither delay a registration, an
+	// end, nor Close.
+	factsMu        sync.Mutex
+	factSubs       map[string]*factSubscription
+	factSubsClosed bool
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -244,8 +244,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		stopCleanup: make(chan struct{}),
 		ctx:         svcCtx,
 		cancel:      cancel,
-		factHooks:   make(map[string]model.SessionFactHook),
-		factQueue:   make(chan model.SessionFactUpdate, sessionFactQueueSize),
+		factSubs:    make(map[string]*factSubscription),
 	}
 
 	// Completing a previously published-but-unindexed admission must not re-run
@@ -261,8 +260,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
-	svc.factWG.Add(1)
-	go svc.runSessionFactDispatch()
 	go svc.cleanupLoop()
 
 	return svc, nil
@@ -301,10 +298,11 @@ func (s *Service) Close() error {
 	close(s.stopCleanup)
 	s.mu.Unlock()
 
-	// The fact dispatcher exits on the cancelled service context; wait for it
-	// before anything a hook may still read through Core is torn down. Queued
-	// facts it did not reach stay readable through SessionFact/SessionFacts.
-	s.factWG.Wait()
+	// Closing the fact subscriptions ends delivery for good: Core closes every
+	// App channel here, so a subscriber observes the close and no fact is
+	// delivered anywhere afterwards. Facts already enqueued stay drainable and
+	// everything remains readable through SessionFact/SessionFacts.
+	s.closeSessionFactSubs()
 
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    delivery can be registered.

@@ -226,18 +226,14 @@ type SessionFact struct {
 	EndedAt      *time.Time `json:"ended_at,omitempty"`
 }
 
-// SessionFactUpdate is one committed lifecycle transition handed to a hook.
+// SessionFactUpdate is one committed lifecycle transition, delivered on the
+// fact subscription channel of an App. It is a notification value, not a
+// reliable log entry: delivery may be dropped when a subscriber stalls, and
+// SessionFact/SessionFacts is the source of truth an App reconciles from.
 type SessionFactUpdate struct {
 	Event string      `json:"event"`
 	Fact  SessionFact `json:"fact"`
 }
-
-// SessionFactHook observes the committed session lifecycle facts of one App. Core
-// calls it after the fact is durable, outside its own locks, from a bounded
-// dispatch queue: the hook is a notification, never a reliable event log, so a
-// failed or dropped call never blocks a registration or an end, and the App
-// reconciles from SessionFact/SessionFacts instead.
-type SessionFactHook func(ctx context.Context, update SessionFactUpdate)
 
 type Condition struct {
 	Path  string          `json:"path"`

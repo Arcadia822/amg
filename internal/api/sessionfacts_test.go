@@ -3,8 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,10 +15,13 @@ import (
 	"github.com/arcadia/amg/internal/plugin"
 )
 
-// TestSessionFactHookSeesHTTPRegisterAndEnd drives the real HTTP session routes
-// against a real gateway and observes the committed facts through an installed
-// App hook. A repeated end over the same route is refused and replayed as nothing.
-func TestSessionFactHookSeesHTTPRegisterAndEnd(t *testing.T) {
+// TestSessionFactSubscriptionSeesHTTPRegisterAndEnd is the isolated driver for
+// the fact observer contract: it serves the real gateway surface on an actual
+// loopback listener, registers and ends a session over HTTP, observes the
+// committed facts through the App subscription channel, and reads the
+// persisted facts back from Core. A repeated end over the same route is
+// refused and replayed as nothing.
+func TestSessionFactSubscriptionSeesHTTPRegisterAndEnd(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 
@@ -38,21 +42,47 @@ func TestSessionFactHookSeesHTTPRegisterAndEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = svc.Close() })
 
-	updates := make(chan model.SessionFactUpdate, 8)
-	svc.SetSessionFactHook("task", func(_ context.Context, update model.SessionFactUpdate) {
-		updates <- update
-	})
-
 	server, err := New(svc, registry)
 	if err != nil {
 		t.Fatalf("failed to build the gateway surface: %v", err)
 	}
-	handler := server.Handler()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to open an isolated listener: %v", err)
+	}
+	httpServer := &http.Server{Handler: server.Handler()}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Close() })
+	baseURL := "http://" + listener.Addr().String()
+	client := &http.Client{Timeout: 5 * time.Second}
 
+	httpCall := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("failed to build %s %s: %v", method, path, err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		payload, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read %s %s response: %v", method, path, err)
+		}
+		return resp.StatusCode, string(payload)
+	}
+
+	facts, detach := svc.SubscribeSessionFacts("task")
+	t.Cleanup(detach)
 	awaitFact := func(event string) model.SessionFactUpdate {
 		t.Helper()
 		select {
-		case update := <-updates:
+		case update, ok := <-facts:
+			if !ok {
+				t.Fatal("the fact subscription was closed while live")
+			}
 			if update.Event != event {
 				t.Fatalf("expected a %s fact, got %+v", event, update)
 			}
@@ -63,35 +93,41 @@ func TestSessionFactHookSeesHTTPRegisterAndEnd(t *testing.T) {
 		}
 	}
 
-	body := `{"id":"sess_http_fact","title":"HTTP Fact","harness":"omp","workspace":"/tmp/http-fact-ws"}`
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(body)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("session registration must succeed, got HTTP %d: %s", rec.Code, rec.Body.String())
+	status, payload := httpCall(http.MethodPost, "/api/v1/sessions", `{"id":"sess_http_fact","title":"HTTP Fact","harness":"omp","workspace":"/tmp/http-fact-ws"}`)
+	if status != http.StatusOK {
+		t.Fatalf("session registration must succeed, got HTTP %d: %s", status, payload)
 	}
 	registered := awaitFact(model.SessionEventRegistered)
 	if registered.Fact.SessionID != "sess_http_fact" || registered.Fact.Status != "active" {
 		t.Fatalf("unexpected registration fact: %+v", registered.Fact)
 	}
 
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/sess_http_fact/end", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("session end must succeed, got HTTP %d: %s", rec.Code, rec.Body.String())
+	status, payload = httpCall(http.MethodPost, "/api/v1/sessions/sess_http_fact/end", "")
+	if status != http.StatusOK {
+		t.Fatalf("session end must succeed, got HTTP %d: %s", status, payload)
 	}
 	ended := awaitFact(model.SessionEventEnded)
 	if ended.Fact.SessionID != "sess_http_fact" || ended.Fact.Status != "ended" || ended.Fact.EndedAt == nil {
 		t.Fatalf("unexpected end fact: %+v", ended.Fact)
 	}
+	recorded := *ended.Fact.EndedAt
 
-	// The persisted state the HTTP read path reports matches the fact.
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/subscribers", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("subscriber listing failed, got HTTP %d: %s", rec.Code, rec.Body.String())
+	// The persisted state Core reports matches the observed fact.
+	persisted, err := svc.SessionFact(ctx, "sess_http_fact")
+	if err != nil {
+		t.Fatalf("failed to read the persisted fact: %v", err)
+	}
+	if persisted.Status != "ended" || persisted.EndedAt == nil || !persisted.EndedAt.Equal(recorded) {
+		t.Fatalf("persisted fact must match the observed end, got %+v", persisted)
+	}
+
+	// The HTTP read path reports the same persisted end.
+	status, payload = httpCall(http.MethodGet, "/api/v1/subscribers", "")
+	if status != http.StatusOK {
+		t.Fatalf("subscriber listing failed, got HTTP %d: %s", status, payload)
 	}
 	var subscribers []model.Subscriber
-	if err := json.Unmarshal(rec.Body.Bytes(), &subscribers); err != nil {
+	if err := json.Unmarshal([]byte(payload), &subscribers); err != nil {
 		t.Fatalf("failed to decode subscribers: %v", err)
 	}
 	found := false
@@ -104,20 +140,18 @@ func TestSessionFactHookSeesHTTPRegisterAndEnd(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("the ended session is missing from the listing: %s", rec.Body.String())
+		t.Fatalf("the ended session is missing from the listing: %s", payload)
 	}
 
-	// A repeated end is refused and no fact is replayed; a new registration proves
-	// the delivery order up to that point.
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/sess_http_fact/end", nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("a repeated end must be refused, got HTTP %d: %s", rec.Code, rec.Body.String())
+	// A repeated end is refused and no fact is replayed; a new registration
+	// proves the delivery order up to that point.
+	status, payload = httpCall(http.MethodPost, "/api/v1/sessions/sess_http_fact/end", "")
+	if status != http.StatusBadRequest {
+		t.Fatalf("a repeated end must be refused, got HTTP %d: %s", status, payload)
 	}
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(`{"id":"sess_http_next","title":"Next"}`)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("the next registration must succeed, got HTTP %d: %s", rec.Code, rec.Body.String())
+	status, payload = httpCall(http.MethodPost, "/api/v1/sessions", `{"id":"sess_http_next","title":"Next"}`)
+	if status != http.StatusOK {
+		t.Fatalf("the next registration must succeed, got HTTP %d: %s", status, payload)
 	}
 	next := awaitFact(model.SessionEventRegistered)
 	if next.Fact.SessionID != "sess_http_next" {

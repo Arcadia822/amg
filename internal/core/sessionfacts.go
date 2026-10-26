@@ -10,76 +10,104 @@ import (
 	"github.com/arcadia/amg/internal/model"
 )
 
-// sessionFactQueueSize bounds the asynchronous hook dispatch. The queue is a
-// notification path, not a reliable log: a fact that finds no room is dropped and
-// stays readable through SessionFact/SessionFacts, so no App depends on its
-// delivery.
-const sessionFactQueueSize = 64
+// sessionFactSubscriptionSize bounds one App's fact mailbox. It is a
+// notification path, not a reliable log: a fact that finds no room is dropped
+// and stays readable through SessionFact/SessionFacts, so no App depends on
+// its delivery.
+const sessionFactSubscriptionSize = 64
 
 const sessionFactColumns = `id, trigger_id, owner_id, title, harness, workspace, status, created_at, ended_at`
 
-// SetSessionFactHook installs the session fact hook of one App. Each App owns at
-// most one hook: a second install replaces it and nil removes it, so unloading an
-// App releases its hook. Hooks observe committed facts asynchronously and outside
-// Core locks; a hook that fails or panics is logged and never affects Core state,
-// an end, or another App's hook.
-func (s *Service) SetSessionFactHook(appID string, hook model.SessionFactHook) {
+// factSubscription is one App's fact mailbox. Core creates and closes the
+// channel; the App only receives from it. The subscription pointer is its
+// generation identity: a detach function only removes the exact subscription
+// it was created with, so a stale detach can never silence a replacement.
+type factSubscription struct {
+	ch chan model.SessionFactUpdate
+}
+
+// SubscribeSessionFacts returns the bounded fact channel of one App together
+// with a detach function. Each App owns at most one subscription: subscribing
+// again replaces it and Core closes the replaced channel, whose already
+// enqueued facts stay drainable while no new fact enters it. The detach
+// function is idempotent, generation-scoped and safe to call after a
+// replacement. Core alone closes these channels, never the subscriber, and a
+// subscriber that stops reading only fills its own bounded mailbox: Core never
+// runs App code, so a stalled App cannot delay a registration, an end, or
+// Close. Subscribing never replays history - an App reconciles through
+// SessionFact/SessionFacts - and after Close every subscription is closed with
+// no further delivery.
+func (s *Service) SubscribeSessionFacts(appID string) (<-chan model.SessionFactUpdate, func()) {
 	s.factsMu.Lock()
 	defer s.factsMu.Unlock()
-	if hook == nil {
-		delete(s.factHooks, appID)
+	if s.factSubsClosed {
+		closed := make(chan model.SessionFactUpdate)
+		close(closed)
+		return closed, func() {}
+	}
+	sub := &factSubscription{ch: make(chan model.SessionFactUpdate, sessionFactSubscriptionSize)}
+	if old := s.factSubs[appID]; old != nil {
+		close(old.ch)
+	}
+	s.factSubs[appID] = sub
+	detach := func() {
+		s.factsMu.Lock()
+		defer s.factsMu.Unlock()
+		if current := s.factSubs[appID]; current == sub {
+			delete(s.factSubs, appID)
+			close(sub.ch)
+		}
+	}
+	return sub.ch, detach
+}
+
+// publishSessionFact hands one committed fact to every current App
+// subscription. It runs on the committing goroutine while Core's own lock is
+// held, so it must never block: the send is non-blocking, a full mailbox drops
+// the notification instead of delaying the caller, and once fact subscriptions
+// are closed nothing is delivered. Every recipient receives its own copy of
+// the update - including a fresh EndedAt - so an App mutating what it got
+// cannot affect another App or Core's persisted record.
+func (s *Service) publishSessionFact(update model.SessionFactUpdate) {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if s.factSubsClosed {
 		return
 	}
-	s.factHooks[appID] = hook
-}
-
-// publishSessionFact enqueues one committed fact for asynchronous delivery. It
-// never blocks, so it stays safe to call while Core holds its lock: the bounded
-// queue keeps registration and end commits independent of hook latency, and a
-// full queue drops the notification instead of delaying the caller.
-func (s *Service) publishSessionFact(update model.SessionFactUpdate) {
-	select {
-	case s.factQueue <- update:
-	default:
-		log.Printf("amg: session fact queue full; dropped %s fact for %s", update.Event, update.Fact.SessionID)
-	}
-}
-
-func (s *Service) runSessionFactDispatch() {
-	defer s.factWG.Done()
-	for {
+	for appID, sub := range s.factSubs {
 		select {
-		case update := <-s.factQueue:
-			s.dispatchSessionFact(update)
-		case <-s.ctx.Done():
-			return
+		case sub.ch <- copySessionFactUpdate(update):
+		default:
+			log.Printf("amg: session fact subscription of %s is full; dropped %s fact for %s", appID, update.Event, update.Fact.SessionID)
 		}
 	}
 }
 
-func (s *Service) dispatchSessionFact(update model.SessionFactUpdate) {
+// copySessionFactUpdate deep-copies the one mutable field of an update so no
+// two recipients share the time an end was recorded at.
+func copySessionFactUpdate(update model.SessionFactUpdate) model.SessionFactUpdate {
+	copied := update
+	if update.Fact.EndedAt != nil {
+		ended := *update.Fact.EndedAt
+		copied.Fact.EndedAt = &ended
+	}
+	return copied
+}
+
+// closeSessionFactSubs closes every App fact subscription exactly once. After
+// it returns no fact is delivered anywhere: publishSessionFact finds no live
+// subscription, and a subscriber observes its channel as closed.
+func (s *Service) closeSessionFactSubs() {
 	s.factsMu.Lock()
-	hooks := make([]model.SessionFactHook, 0, len(s.factHooks))
-	for _, hook := range s.factHooks {
-		hooks = append(hooks, hook)
+	defer s.factsMu.Unlock()
+	if s.factSubsClosed {
+		return
 	}
-	s.factsMu.Unlock()
-
-	for _, hook := range hooks {
-		s.callSessionFactHook(hook, update)
+	s.factSubsClosed = true
+	for appID, sub := range s.factSubs {
+		close(sub.ch)
+		delete(s.factSubs, appID)
 	}
-}
-
-// callSessionFactHook isolates one App's hook. The hook receives the service
-// context, which shutdown cancels, so a well-behaved hook returns instead of
-// delaying Close; a panic is contained here instead of ending the dispatcher.
-func (s *Service) callSessionFactHook(hook model.SessionFactHook, update model.SessionFactUpdate) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			log.Printf("amg: session fact hook panicked on %s fact for %s: %v", update.Event, update.Fact.SessionID, recovered)
-		}
-	}()
-	hook(s.ctx, update)
 }
 
 // SessionFact returns the persisted lifecycle fact of one registered session.
