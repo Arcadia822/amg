@@ -10,8 +10,16 @@ if [ -z "${ROOT:-}" ]; then
   ROOT=$(cd "$SKILL_DIR/../../.." && pwd)
 fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/amg-install-check.XXXXXX")
-PORT=${AMG_CHECK_PORT:-$((20000 + RANDOM % 20000))}
-URL="http://127.0.0.1:$PORT"
+# Default: let the OS assign a free port instead of scanning for one and
+# racing for the bind. An explicit AMG_CHECK_PORT is honored verbatim; the
+# ownership gate below fails before any request is sent if it is not free.
+if [ -n "${AMG_CHECK_PORT:-}" ]; then
+  PORT=$AMG_CHECK_PORT
+else
+  PORT=0
+fi
+LISTEN="127.0.0.1:$PORT"
+URL=""
 BIN="$TMP/amg"
 PID=""
 PASS=0
@@ -43,7 +51,7 @@ if have go; then
 else
   fail "go toolchain present (a source build needs Go 1.27 or newer)"
 fi
-printf 'port: %s\n\n' "$PORT"
+printf 'listen: %s\n' "$LISTEN"
 
 if ! have python3; then
   printf 'python3 is required for the JSON assertions; run the commands from SKILL.md directly instead.\n' >&2
@@ -64,21 +72,45 @@ else
   exit 1
 fi
 
-"$BIN" serve --data-dir "$TMP/data" --listen "127.0.0.1:$PORT" --web-dir "$ROOT/web" \
+"$BIN" serve --data-dir "$TMP/data" --listen "$LISTEN" --web-dir "$ROOT/web" \
   > "$TMP/serve.log" 2>&1 &
 PID=$!
 
+# The URL comes only from this process's own startup log, and only while the
+# process is alive. Probing a pre-selected port would accept a foreign
+# service's legitimate hello and then register a session on it.
+URL=""
 for _ in $(seq 1 40); do
-  if curl -fsS -o "$TMP/hello.json" "$URL/api/v1/hello" 2> /dev/null; then break; fi
+  if ! kill -0 "$PID" 2> /dev/null; then break; fi
+  URL=$(sed -n 's|^AMG listening \(http://[^ ]*\)$|\1|p' "$TMP/serve.log" 2> /dev/null | sed -n '1p')
+  if [ -n "$URL" ]; then break; fi
   sleep 0.25
 done
 
-if [ -s "$TMP/hello.json" ] \
+if [ -z "$URL" ] || ! kill -0 "$PID" 2> /dev/null; then
+  fail "throwaway gateway reports its own live listen URL"
+  if [ -n "${AMG_CHECK_PORT:-}" ]; then
+    printf 'AMG_CHECK_PORT=%s: this check did not take ownership of that port (it may already be in use); no request was sent.\n' "$AMG_CHECK_PORT"
+  fi
+  sed -n '1,5p' "$TMP/serve.log"
+  exit 1
+fi
+
+printf 'url: %s (owned by pid %s)\n\n' "$URL" "$PID"
+
+if curl -fsS -o "$TMP/hello.json" "$URL/api/v1/hello" 2> /dev/null \
   && is_ok "print('ok' if d.get('name')=='amg' and d.get('mode')=='local' and d.get('protocol')=='1' else 'no')" "$TMP/hello.json"; then
   pass "hello reports name=amg mode=local protocol=1"
 else
   fail "hello reports name=amg mode=local protocol=1"
   sed -n '1,5p' "$TMP/serve.log"
+fi
+
+# The session registration below must target this run's own gateway, still alive.
+if ! kill -0 "$PID" 2> /dev/null; then
+  fail "throwaway gateway alive before session registration"
+  sed -n '1,5p' "$TMP/serve.log"
+  exit 1
 fi
 
 SESSION="selfcheck-$(date +%s)-$$"
@@ -150,9 +182,30 @@ call = recv()
 proc.stdin.close()
 code = proc.wait(timeout=10)
 server = (init or {}).get("result", {}).get("serverInfo", {}).get("name")
-content = (call or {}).get("result", {}).get("content") or []
-print(f"mcp server={server} tools={len(tools)} exit={code}")
-sys.exit(0 if server == "amg" and "amg_apps" in tools and content and code == 0 else 1)
+def app_list(payload):
+    """The app list a tools/call returned, or None when it did not return one."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return None  # top-level JSON-RPC error
+    result = payload.get("result")
+    if not isinstance(result, dict) or result.get("isError") is True:
+        return None  # tool-level error: the bridge process can still exit 0
+    for item in result.get("content") or []:
+        if not isinstance(item, dict) or item.get("type") != "text":
+            continue
+        try:
+            data = json.loads(item.get("text") or "")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, list) and all(
+                isinstance(x, dict) and "app" in x for x in data):
+            return data
+    return None
+
+apps = app_list(call)
+print(f"mcp server={server} tools={len(tools)} "
+      f"apps={'invalid' if apps is None else len(apps)} exit={code}")
+ok = server == "amg" and "amg_apps" in tools and apps is not None and code == 0
+sys.exit(0 if ok else 1)
 PY
   then
     pass "stdio MCP initialize, tools/list, tools/call"

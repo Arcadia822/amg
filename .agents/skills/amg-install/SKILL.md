@@ -50,13 +50,14 @@ Record OS, architecture, Go version, and whether an AMG gateway already answers 
 No binary is released or committed at this milestone, so build from the checkout with Go 1.27 or newer.
 
 ```sh
-cd <repo>
+REPO=/absolute/path/to/checkout  # one variable, quoted at every use: the path may contain spaces
+cd "$REPO" || exit 1             # stop here; otherwise the build runs in the current directory
 make build                       # or: go build -o bin/amg ./cmd/amg
-AMG_BIN="$(pwd)/bin/amg"
+AMG_BIN="$REPO/bin/amg"
 "$AMG_BIN" help                  # must exit 0
 ```
 
-Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources from `<repo>/extensions`, and the gateway serves the UI from `<repo>/web`. If the binary lives elsewhere, pass `--extension-source <repo>/extensions` and `--web-dir <repo>/web`. If the binary later moves, rerun setup so the recorded entry points at the new path.
+Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources from `$REPO/extensions`, and the gateway serves the UI from `$REPO/web`. If the binary lives elsewhere, pass `--extension-source "$REPO/extensions"` and `--web-dir "$REPO/web"`. If the binary later moves, rerun setup so the recorded entry points at the new path.
 
 ## 2. Probe capabilities
 
@@ -67,19 +68,19 @@ Keep the checkout. `amg setup omp` and `amg setup pi` copy extension sources fro
 | Command in help | Use it for | Absent, use this fallback |
 |---|---|---|
 | `integrations` | authoritative harness detection | binary presence probe |
-| `setup`, `unsetup` | write and remove AMG's own harness entry | `amg connect` standalone config |
+| `setup`, `unsetup` | write and remove AMG's own harness entry | `amg connect` standalone config, `claude-code` only; every other harness stops in step 5 |
 | `doctor` | one-shot diagnosis | hello probe plus `amg connect` plus `amg tool` |
 | `status` | identity snapshot for the report | omit it and say so |
 | `config mcp show` | print the MCP fragment without writing | omit it and say so |
 
-The optional commands arrive with the harness-registry, setup/unsetup, and doctor milestones. A fallback still yields a working connection. Report the missing capability.
+The optional commands arrive with the harness-registry, setup/unsetup, and doctor milestones. Report the missing capability instead of presenting it as working. A fallback yields a working connection only for a harness that can consume its output; today that is `claude-code` alone, so for every other harness a missing `setup` command keeps step 5's fallback branch blocked.
 
 ## 3. Start the gateway in local mode
 
 ```sh
 mkdir -p "$HOME/.amg/data"
 nohup "$AMG_BIN" serve --data-dir "$HOME/.amg/data" \
-  --listen 127.0.0.1:17890 --web-dir "<repo>/web" \
+  --listen 127.0.0.1:17890 --web-dir "$REPO/web" \
   >"$HOME/.amg/serve.log" 2>&1 &
 ```
 
@@ -115,7 +116,7 @@ Missing harness: report it as a missing premise with the registry's own install 
 
 ## 5. Connect the harness
 
-Preview first, then commit. Show the planned changes before touching the user's real host configuration.
+Preferred, and taught only when step 2 shows `setup` in `help`: preview first, then commit. Show the planned changes before touching the user's real host configuration. When `setup` is absent, skip this block without emulating it and go to the fallback below, which stops for every harness except `claude-code`.
 
 ```sh
 "$AMG_BIN" setup <harness> --dry-run --json --url "http://127.0.0.1:17890"
@@ -141,15 +142,17 @@ Inspect without writing.
 "$AMG_BIN" config mcp show --host <harness> --json --url "http://127.0.0.1:17890"
 ```
 
-Fallback when `setup` is absent. This touches no host configuration.
+Fallback when `setup` is absent, and only for `claude-code`. This touches no host configuration.
 
 ```sh
-"$AMG_BIN" connect --harness <harness> --session <real-session-id> \
+"$AMG_BIN" connect --harness claude-code --session <real-session-id> \
   --workspace <workspace-path> --url "http://127.0.0.1:17890" \
   --output <config-path> [--token-file <path>]
 ```
 
 `connect` checks the gateway, verifies or registers the real session, probes `amg_apps`, then writes a `0600` config with `O_EXCL`. Identical config is kept; different config is refused. Carry its `binding`, `query_probe`, `missing`, and `next_steps` into the report.
+
+`connect` emits one artifact: a Claude `mcpServers` file whose `next_steps` run `claude --mcp-config … --resume …`. Claude Code is the only harness here that consumes it directly: `omp` and `pi` take an extension package, and `codex` takes `codex mcp add`. For any other harness this fallback is a blocked branch, not a connection. Treat the missing `setup` capability as the blocking premise, write nothing, report it, and stop. Never reshape the file into another host's format by hand, and never report that harness as connected.
 
 ## 6. Verify
 
@@ -174,7 +177,7 @@ Loaded is not configured. Setup or connect prepares the host's configuration. Th
 
 ## 7. Hand off
 
-When the repository ships the AMG behavior skill at `.agents/skills/amg/SKILL.md`, load it and continue there with messaging work. When it is absent, say so and stop. The tool surface is self-describing through `GET /api/v1/tool-schemas`, with `amg_apps` as the entry tool. Subscriptions, Apps, and Inbox belong to the behavior skill.
+The AMG behavior skill lives in a separate milestone, so `.agents/skills/amg/SKILL.md` may be absent from this checkout. When it is present, load it and continue there with messaging work. When it is absent, say so and stop: do not reconstruct messaging or business steps from the tool surface, and do not report them as verified. The tool surface is self-describing through `GET /api/v1/tool-schemas`, with `amg_apps` as the entry tool; it is reference material, not a substitute skill. Subscriptions, Apps, and Inbox belong to the behavior skill. Keep `configuration ready` and `loaded and end-to-end verified` as separate statements through the handoff: a host that reloaded but has not completed a real in-host `amg_apps` call is still only `configuration ready`.
 
 ## Report contract
 
@@ -206,4 +209,4 @@ From the repository root.
 bash .agents/skills/amg-install/scripts/agent-install-check.sh
 ```
 
-The script builds a throwaway binary, starts a throwaway gateway on a free port, and exercises hello, `connect`, `tool`, the stdio MCP handshake, and, when the build has them, `doctor`, `integrations`, `setup`, and `unsetup` against temporary config roots and a temporary state directory. It never touches the `$HOME` AMG data directory or the user's harness configuration.
+The script builds a throwaway binary, starts a throwaway gateway on an OS-assigned free port (`AMG_CHECK_PORT=<port>` pins it instead), and exercises hello, `connect`, `tool`, the stdio MCP handshake, and, when the build has them, `doctor`, `integrations`, `setup`, and `unsetup` against temporary config roots and a temporary state directory. It talks only to the gateway it started: the URL is read from that process's own log while the process is alive, and a pinned port that is not free fails the check before any request is sent. It never touches the `$HOME` AMG data directory or the user's harness configuration.
