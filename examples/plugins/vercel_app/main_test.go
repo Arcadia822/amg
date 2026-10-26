@@ -16,10 +16,15 @@ const officialCommit = "0123456789abcdef0123456789abcdef01234567"
 
 // officialBody renders a body with the documented Vercel webhook envelope and
 // deployment payload fields (https://vercel.com/docs/webhooks/webhooks-api#payload).
+// A nil target omits payload.target, which is what deployment.promoted carries.
 func officialBody(eventType, deliveryID string, createdAt json.RawMessage, target json.RawMessage, deploymentID string) json.RawMessage {
+	targetField := ""
+	if len(bytes.TrimSpace(target)) > 0 {
+		targetField = `,"target":` + string(target)
+	}
 	return json.RawMessage(fmt.Sprintf(
-		`{"type":%q,"id":%q,"createdAt":%s,"region":"iad1","payload":{"team":{"id":"team_1"},"user":{"id":"user_1"},"project":{"id":"prj_taco"},"target":%s,"plan":"pro","links":{"deployment":"https://vercel.com/taco/%s","project":"https://vercel.com/taco"},"regions":["iad1"],"deployment":{"id":%q,"name":"taco","url":"https://taco-abc.vercel.app","meta":{"githubCommitSha":%q}}}}`,
-		eventType, deliveryID, createdAt, target, deploymentID, deploymentID, officialCommit,
+		`{"type":%q,"id":%q,"createdAt":%s,"region":"iad1","payload":{"team":{"id":"team_1"},"user":{"id":"user_1"},"project":{"id":"prj_taco"}%s,"plan":"pro","links":{"deployment":"https://vercel.com/taco/%s","project":"https://vercel.com/taco"},"regions":["iad1"],"deployment":{"id":%q,"name":"taco","url":"https://taco-abc.vercel.app","meta":{"githubCommitSha":%q}}}}`,
+		eventType, deliveryID, createdAt, targetField, deploymentID, deploymentID, officialCommit,
 	))
 }
 
@@ -140,8 +145,13 @@ func TestRecognizeOfficialDeploymentEvents(t *testing.T) {
 			if ev.DedupKey != "vercel:wh_delivery_1" {
 				t.Fatalf("dedup key = %q, want the official delivery id", ev.DedupKey)
 			}
-			if ev.MergeKey != "vercel:deployment:prj_taco:preview" {
-				t.Fatalf("merge key = %q", ev.MergeKey)
+			wantMergeKey := "vercel:deployment:prj_taco:preview"
+			if eventType == "deployment.promoted" {
+				// The official promoted event states production traffic, not preview.
+				wantMergeKey = "vercel:deployment:prj_taco:production"
+			}
+			if ev.MergeKey != wantMergeKey {
+				t.Fatalf("merge key = %q, want %q", ev.MergeKey, wantMergeKey)
 			}
 			if !ev.OccurredAt.Equal(time.UnixMilli(1662718047744).UTC()) {
 				t.Fatalf("occurred_at = %s, want the official createdAt", ev.OccurredAt)
@@ -240,10 +250,179 @@ func TestLateOldFailureDoesNotReplaceCurrentState(t *testing.T) {
 	}
 
 	// The newer deployment keeps the slot: its own later event still merges.
-	laterReady := mustRecognize(t, nil, officialBody("deployment.promoted", "wh_newer", json.RawMessage(`1662718050000`), json.RawMessage(`null`), "dpl_new"), state)
+	laterReady := mustRecognize(t, nil, officialBody("deployment.ready", "wh_newer", json.RawMessage(`1662718050000`), json.RawMessage(`null`), "dpl_new"), state)
 	if laterReady.MergeKey != newReady.MergeKey {
 		t.Fatalf("the current deployment must keep the slot, got %q", laterReady.MergeKey)
 	}
+}
+
+// A replaced deployment can send a failure with a newer event time than the
+// ready state that replaced it. The slot remembers its occupant, so that
+// failure stays in history instead of turning the environment failed.
+func TestLateFailureFromReplacedDeploymentStaysHistory(t *testing.T) {
+	state := &orderState{}
+	const previewScope = "vercel:deployment:prj_taco:preview"
+
+	createdA := mustRecognize(t, nil, officialBody("deployment.created", "wh_a_created", json.RawMessage(`1662718008000`), json.RawMessage(`null`), "dpl_a"), state)
+	if createdA.MergeKey != previewScope {
+		t.Fatalf("created merge key = %q", createdA.MergeKey)
+	}
+	readyB := mustRecognize(t, nil, officialBody("deployment.ready", "wh_b_ready", json.RawMessage(`1662718009000`), json.RawMessage(`null`), "dpl_b"), state)
+	if readyB.MergeKey != previewScope {
+		t.Fatalf("the newer deployment must own the slot, got %q", readyB.MergeKey)
+	}
+
+	// dpl_a was replaced by dpl_b; this failure is newer than dpl_b's ready but
+	// still belongs to the replaced deployment.
+	failedA := mustRecognize(t, nil, officialBody("deployment.error", "wh_a_error", json.RawMessage(`1662718009500`), json.RawMessage(`null`), "dpl_a"), state)
+	if failedA.MergeKey != previewScope+":dpl_a" {
+		t.Fatalf("a replaced deployment's failure must go to history, got %q", failedA.MergeKey)
+	}
+	if !strings.Contains(failedA.Summary.Title, "(stale)") {
+		t.Fatalf("the history signal must say it is stale, got %q", failedA.Summary.Title)
+	}
+
+	// The state still belongs to dpl_b.
+	canceledB := mustRecognize(t, nil, officialBody("deployment.canceled", "wh_b_canceled", json.RawMessage(`1662718010000`), json.RawMessage(`null`), "dpl_b"), state)
+	if canceledB.MergeKey != previewScope {
+		t.Fatalf("the current deployment must keep the slot, got %q", canceledB.MergeKey)
+	}
+}
+
+func TestPromotedBelongsToProduction(t *testing.T) {
+	state := &orderState{}
+	ready := mustRecognize(t, nil, officialBody("deployment.ready", "wh_ready", json.RawMessage(`1662718009000`), json.RawMessage(`"production"`), "dpl_p"), state)
+	if ready.MergeKey != "vercel:deployment:prj_taco:production" {
+		t.Fatalf("production ready merge key = %q", ready.MergeKey)
+	}
+
+	// The official promoted event has no payload.target: it states that the
+	// deployment started serving production traffic, so it composes the same
+	// production state.
+	promoted := mustRecognize(t, nil, officialBody("deployment.promoted", "wh_promoted", json.RawMessage(`1662718010000`), nil, "dpl_p"), state)
+	if promoted.MergeKey != ready.MergeKey {
+		t.Fatalf("promoted must compose the production state, got %q vs %q", promoted.MergeKey, ready.MergeKey)
+	}
+	if promoted.Summary.Title != "[Vercel] promoted taco production" {
+		t.Fatalf("promoted summary = %q", promoted.Summary.Title)
+	}
+
+	// An explicit promotion of a replaced deployment with a newer event time is
+	// a new traffic statement and takes the production slot.
+	oldReady := mustRecognize(t, nil, officialBody("deployment.ready", "wh_old_ready", json.RawMessage(`1662718011000`), json.RawMessage(`"production"`), "dpl_old"), state)
+	newReady := mustRecognize(t, nil, officialBody("deployment.ready", "wh_new_ready", json.RawMessage(`1662718012000`), json.RawMessage(`"production"`), "dpl_new"), state)
+	if newReady.MergeKey != oldReady.MergeKey {
+		t.Fatalf("production deployments must share one state, got %q vs %q", newReady.MergeKey, oldReady.MergeKey)
+	}
+	rollback := mustRecognize(t, nil, officialBody("deployment.promoted", "wh_old_promoted", json.RawMessage(`1662718013000`), nil, "dpl_old"), state)
+	if rollback.MergeKey != oldReady.MergeKey {
+		t.Fatalf("a newer promotion must take the production slot, got %q", rollback.MergeKey)
+	}
+
+	// A retried promotion keeps its old createdAt, so it cannot roll the state back.
+	retried := mustRecognize(t, nil, officialBody("deployment.promoted", "wh_new_promoted_retry", json.RawMessage(`1662718012500`), nil, "dpl_new"), state)
+	if retried.MergeKey != oldReady.MergeKey+":dpl_new" {
+		t.Fatalf("an older retried promotion must stay in history, got %q", retried.MergeKey)
+	}
+	if !strings.Contains(retried.Summary.Title, "(stale)") {
+		t.Fatalf("the retried promotion must be marked stale, got %q", retried.Summary.Title)
+	}
+}
+
+func TestStaleMarkerSurvivesLongProjectName(t *testing.T) {
+	state := &orderState{}
+	current := json.RawMessage(`{"type":"deployment.ready","id":"wh_current","createdAt":1662718009000,"payload":{"project":{"id":"prj_long"},"target":null,"deployment":{"id":"dpl_current","name":"project-with-a-very-long-name-123456789","url":"https://long.vercel.app"}}}`)
+	mustRecognize(t, nil, current, state)
+
+	staleBody := json.RawMessage(`{"type":"deployment.error","id":"wh_old","createdAt":1662718008000,"payload":{"project":{"id":"prj_long"},"target":null,"deployment":{"id":"dpl_old","name":"project-with-a-very-long-name-123456789","url":"https://long.vercel.app"}}}`)
+	stale := mustRecognize(t, nil, staleBody, state)
+	if stale.MergeKey != "vercel:deployment:prj_long:preview:dpl_old" {
+		t.Fatalf("stale merge key = %q", stale.MergeKey)
+	}
+	title := stale.Summary.Title
+	if !strings.HasSuffix(title, " (stale)") {
+		t.Fatalf("a long project name must not truncate the stale marker away, got %q", title)
+	}
+	if n := len([]rune(title)); n > maxTitleRunes {
+		t.Fatalf("title has %d runes, want <= %d", n, maxTitleRunes)
+	}
+}
+
+// The plugin splices the payload into the response frame instead of re-encoding
+// it. The frame transport is newline-delimited, so a pretty-printed payload is
+// whitespace-normalized (numbers and keys untouched) while a single-line
+// payload is forwarded byte for byte.
+func TestWireFramesForwardPayloadBytes(t *testing.T) {
+	pretty := json.RawMessage("{\n  \"type\": \"deployment.ready\",\n  \"id\": \"wh_raw\",\n  \"createdAt\": 1662718009000,\n  \"payload\": {\n    \"project\": {\"id\": \"prj_taco\"},\n    \"target\": null,\n    \"deployment\": {\"id\": \"dpl_1\", \"name\": \"taco\", \"url\": \"https://taco.vercel.app\", \"meta\": {\"buildId\": 987654321098765432109876543210}}\n  }\n}")
+	prettyEvent, ok := recognize(nil, pretty, &orderState{})
+	if !ok {
+		t.Fatalf("expected the official shape to be recognized: %s", pretty)
+	}
+	prettyFrame := frameFor(11, recognizedResult(prettyEvent))
+	if bytes.Contains(prettyFrame, []byte("\n")) {
+		t.Fatal("a response frame must stay one line")
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, pretty); err != nil {
+		t.Fatalf("compact expectation: %v", err)
+	}
+	prettyData := decodedEventData(t, prettyFrame)
+	if !bytes.Equal(prettyData, compacted.Bytes()) {
+		t.Fatalf("decoded data = %s, want %s", prettyData, compacted.Bytes())
+	}
+	if !bytes.Contains(prettyData, []byte("987654321098765432109876543210")) {
+		t.Fatal("metadata numbers must not be rounded")
+	}
+
+	oneLine := json.RawMessage(`{"type":"deployment.ready","id":"wh_one","createdAt":1662718009000,"payload":{"project":{"id":"prj_taco"},"target":null,"deployment":{"id":"dpl_1","name":"taco","url":"https://taco.vercel.app"}}}`)
+	oneLineEvent := mustRecognize(t, nil, oneLine, &orderState{})
+	oneLineFrame := frameFor(13, recognizedResult(oneLineEvent))
+	if !bytes.Contains(oneLineFrame, oneLine) {
+		t.Fatalf("a single-line payload must be forwarded byte for byte:\nframe %s\nbody  %s", oneLineFrame, oneLine)
+	}
+	if !bytes.Equal(decodedEventData(t, oneLineFrame), oneLine) {
+		t.Fatal("the decoded single-line payload must equal the input bytes")
+	}
+
+	apps, err := loadApps(manifestFile)
+	if err != nil {
+		t.Fatalf("loadApps: %v", err)
+	}
+	appsFrame := frameFor(12, singleLine(apps))
+	if bytes.Contains(appsFrame, []byte("\n")) {
+		t.Fatal("the apps frame must stay one line")
+	}
+	var rawResult struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(appsFrame, &rawResult); err != nil {
+		t.Fatalf("decode apps frame: %v", err)
+	}
+	var wantApps, gotApps bytes.Buffer
+	if err := json.Compact(&wantApps, apps); err != nil {
+		t.Fatalf("compact apps: %v", err)
+	}
+	if err := json.Compact(&gotApps, rawResult.Result); err != nil {
+		t.Fatalf("compact apps result: %v", err)
+	}
+	if !bytes.Equal(wantApps.Bytes(), gotApps.Bytes()) {
+		t.Fatalf("the apps result = %s, want the manifest declaration %s", gotApps.Bytes(), wantApps.Bytes())
+	}
+}
+
+func decodedEventData(t *testing.T, frame []byte) json.RawMessage {
+	t.Helper()
+	var decoded struct {
+		Result struct {
+			Event struct {
+				Data json.RawMessage `json:"data"`
+			} `json:"event"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(frame, &decoded); err != nil {
+		t.Fatalf("decode frame: %v", err)
+	}
+	return decoded.Result.Event.Data
 }
 
 func TestUnknownTimestampHonest(t *testing.T) {

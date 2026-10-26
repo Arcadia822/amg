@@ -66,16 +66,9 @@ type jsonRPCError struct {
 	Message string `json:"message"`
 }
 
-type jsonRPCResponse struct {
-	JSONRPC string        `json:"jsonrpc"`
-	ID      int64         `json:"id"`
-	Result  any           `json:"result,omitempty"`
-	Error   *jsonRPCError `json:"error,omitempty"`
-}
-
 // wireEvent mirrors the AMG event envelope on the plugin wire. Data stays a
-// json.RawMessage so the original webhook body is never re-encoded through
-// float64 numbers: large ids and every unknown key survive byte for byte.
+// json.RawMessage so numeric ids and unknown keys are never re-encoded through
+// float64; the response encoder splices those bytes instead of re-marshaling.
 type wireEvent struct {
 	AppID      string          `json:"app_id"`
 	Type       string          `json:"type"`
@@ -146,12 +139,37 @@ type deploymentView struct {
 	TimeKnown    bool
 }
 
-// slotState is the current deployment of one project environment as observed
-// by this plugin process.
+// retiredLimit bounds how many superseded deployment ids one project
+// environment remembers. Vercel retries a delivery for at most 24 hours, so this
+// covers the window a late signal can arrive in without letting a long-lived
+// gateway accumulate deployment ids without bound.
+const retiredLimit = 64
+
+// slotState is the deployment that currently owns one project environment as
+// observed by this plugin process, plus the deployments this environment has
+// already replaced or proved older.
 type slotState struct {
 	deployment string
 	at         time.Time
 	atKnown    bool
+	superseded map[string]bool
+	retiredAt  []string
+}
+
+func (s *slotState) supersede(deployment string) {
+	if deployment == "" || s.superseded[deployment] {
+		return
+	}
+	if s.superseded == nil {
+		s.superseded = make(map[string]bool)
+	}
+	s.superseded[deployment] = true
+	s.retiredAt = append(s.retiredAt, deployment)
+	if len(s.retiredAt) > retiredLimit {
+		oldest := s.retiredAt[0]
+		s.retiredAt = s.retiredAt[1:]
+		delete(s.superseded, oldest)
+	}
 }
 
 // orderState orders events per project environment so a late delivery of an
@@ -161,18 +179,28 @@ type orderState struct {
 	slots map[string]slotState
 }
 
-func (s *orderState) decide(scope, deployment string, at time.Time, atKnown bool) (current bool) {
+// decide reports whether one event composes the current state of its project
+// environment. Only the deployment that owns the slot, or a deployment whose
+// official event time is not older than the slot's, may update it. A later
+// signal of a deployment this environment already replaced or proved older
+// stays in history, so it can never overwrite the current state.
+//
+// authoritative skips the superseded veto: deployment.promoted is an explicit
+// statement about what serves production traffic, not a late observation, so it
+// may take the slot even when its build predates the current one. It is still
+// time-ordered, which keeps a retried promotion from rolling the state back.
+func (s *orderState) decide(scope, deployment string, at time.Time, atKnown, authoritative bool) (current bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.slots == nil {
 		s.slots = make(map[string]slotState)
 	}
 	cur, tracked := s.slots[scope]
-	switch {
-	case !tracked:
+	if !tracked {
 		s.slots[scope] = slotState{deployment: deployment, at: at, atKnown: atKnown}
 		return true
-	case cur.deployment == deployment:
+	}
+	if cur.deployment == deployment {
 		// Every lifecycle event of the current deployment composes its state;
 		// remember the newest known time of that deployment.
 		if atKnown && (!cur.atKnown || at.After(cur.at)) {
@@ -181,22 +209,33 @@ func (s *orderState) decide(scope, deployment string, at time.Time, atKnown bool
 			s.slots[scope] = cur
 		}
 		return true
-	case !atKnown:
+	}
+	if cur.superseded[deployment] && !authoritative {
+		return false
+	}
+	if !atKnown {
 		// A signal without an official time cannot prove it is newer than a
 		// current state whose time is known; it stays in history instead.
 		if cur.atKnown {
 			return false
 		}
-		s.slots[scope] = slotState{deployment: deployment}
-		return true
-	case cur.atKnown && at.Before(cur.at):
-		// Older event of a different deployment: never replaces the current
-		// state. This is the late-delivery case this App exists to contain.
+		// Neither side has a time: arrival order is the only evidence left.
+	} else if cur.atKnown && at.Before(cur.at) {
+		// An old event can never replace the current state; remember the
+		// deployment as behind it so its later signals stay in history too.
+		cur.supersede(deployment)
+		s.slots[scope] = cur
 		return false
-	default:
-		s.slots[scope] = slotState{deployment: deployment, at: at, atKnown: true}
-		return true
 	}
+	cur.supersede(cur.deployment)
+	s.slots[scope] = slotState{
+		deployment: deployment,
+		at:         at,
+		atKnown:    atKnown,
+		superseded: cur.superseded,
+		retiredAt:  cur.retiredAt,
+	}
+	return true
 }
 
 func main() {
@@ -215,21 +254,20 @@ func main() {
 			continue
 		}
 
-		resp := jsonRPCResponse{JSONRPC: "2.0", ID: req.ID}
 		switch req.Method {
 		case "initialize":
-			resp.Result = map[string]any{
+			writeFrame(frameFor(req.ID, marshalField(map[string]any{
 				"protocol_version": protocolVersion,
 				"plugin_id":        pluginID,
-			}
+			})))
 
 		case "apps":
 			apps, err := loadApps(manifestFile)
 			if err != nil {
-				resp.Error = &jsonRPCError{Code: -32603, Message: err.Error()}
+				writeFrame(errorFrame(req.ID, -32603, err.Error()))
 				break
 			}
-			resp.Result = apps
+			writeFrame(frameFor(req.ID, singleLine(apps)))
 
 		case "recognize":
 			var p struct {
@@ -237,15 +275,15 @@ func main() {
 				Body    json.RawMessage   `json:"body"`
 			}
 			if err := json.Unmarshal(req.Params, &p); err != nil {
-				resp.Error = &jsonRPCError{Code: -32602, Message: "recognize params: " + err.Error()}
+				writeFrame(errorFrame(req.ID, -32602, "recognize params: "+err.Error()))
 				break
 			}
 			ev, recognized := recognize(p.Headers, p.Body, state)
 			if !recognized {
-				resp.Result = map[string]any{"recognized": false}
+				writeFrame(frameFor(req.ID, []byte(`{"recognized":false}`)))
 				break
 			}
-			resp.Result = map[string]any{"recognized": true, "event": ev}
+			writeFrame(frameFor(req.ID, recognizedResult(ev)))
 
 		case "normalize":
 			var p struct {
@@ -253,38 +291,126 @@ func main() {
 				Event wireEvent `json:"event"`
 			}
 			if err := json.Unmarshal(req.Params, &p); err != nil {
-				resp.Error = &jsonRPCError{Code: -32602, Message: "normalize params: " + err.Error()}
+				writeFrame(errorFrame(req.ID, -32602, "normalize params: "+err.Error()))
 				break
 			}
 			ev, err := normalizeEvent(p.Event, state)
 			if err != nil {
-				resp.Error = &jsonRPCError{Code: -32602, Message: err.Error()}
+				writeFrame(errorFrame(req.ID, -32602, err.Error()))
 				break
 			}
-			resp.Result = map[string]any{"event": ev}
+			writeFrame(frameFor(req.ID, normalizedResult(ev)))
 
 		case "shutdown":
-			resp.Result = map[string]any{"ok": true}
-			writeResponse(resp)
+			writeFrame(frameFor(req.ID, []byte(`{"ok":true}`)))
 			return
 
 		default:
-			resp.Error = &jsonRPCError{Code: -32601, Message: "method not found"}
+			writeFrame(errorFrame(req.ID, -32601, "method not found"))
 		}
-		writeResponse(resp)
 	}
 }
 
-func writeResponse(resp jsonRPCResponse) {
-	out, err := json.Marshal(resp)
-	if err != nil {
-		out, _ = json.Marshal(jsonRPCResponse{
-			JSONRPC: "2.0",
-			ID:      resp.ID,
-			Error:   &jsonRPCError{Code: -32603, Message: "marshal response: " + err.Error()},
-		})
+func writeFrame(frame []byte) {
+	fmt.Println(string(frame))
+}
+
+// frameFor renders one JSON-RPC response frame around an already encoded
+// result. The result is spliced, never re-marshaled, because json.Marshal
+// compacts a json.RawMessage and would rewrite the forwarded payload bytes.
+func frameFor(id int64, result []byte) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(`{"jsonrpc":"2.0","id":`)
+	buf.WriteString(strconv.FormatInt(id, 10))
+	buf.WriteString(`,"result":`)
+	buf.Write(result)
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
+func errorFrame(id int64, code int, message string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(`{"jsonrpc":"2.0","id":`)
+	buf.WriteString(strconv.FormatInt(id, 10))
+	buf.WriteString(`,"error":`)
+	buf.Write(marshalField(jsonRPCError{Code: code, Message: message}))
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
+func recognizedResult(ev wireEvent) []byte {
+	result := append([]byte(`{"recognized":true,"event":`), encodeEvent(ev)...)
+	return append(result, '}')
+}
+
+func normalizedResult(ev wireEvent) []byte {
+	result := append([]byte(`{"event":`), encodeEvent(ev)...)
+	return append(result, '}')
+}
+
+// encodeEvent renders the event envelope on the wire. data is spliced rather
+// than marshaled, so the payload bytes this process received are forwarded
+// untouched.
+func encodeEvent(ev wireEvent) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	first := true
+	field := func(name string, raw []byte) {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		buf.Write(marshalField(name))
+		buf.WriteByte(':')
+		buf.Write(raw)
 	}
-	fmt.Println(string(out))
+	field("app_id", marshalField(ev.AppID))
+	if ev.Type != "" {
+		field("type", marshalField(ev.Type))
+	}
+	if ev.Channel != "" {
+		field("channel", marshalField(ev.Channel))
+	}
+	if ev.DedupKey != "" {
+		field("dedup_key", marshalField(ev.DedupKey))
+	}
+	if ev.MergeKey != "" {
+		field("merge_key", marshalField(ev.MergeKey))
+	}
+	field("occurred_at", marshalField(ev.OccurredAt))
+	field("received_at", marshalField(ev.ReceivedAt))
+	field("summary", marshalField(ev.Summary))
+	if len(bytes.TrimSpace(ev.Data)) == 0 {
+		field("data", []byte("null"))
+	} else {
+		field("data", singleLine(ev.Data))
+	}
+	field("source", marshalField(ev.Source))
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
+func marshalField(value any) []byte {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return []byte("null")
+	}
+	return raw
+}
+
+// singleLine keeps one spliced JSON value inside one protocol line. The frame
+// transport is newline-delimited, so a raw value that carries line breaks is
+// compacted (whitespace only; numbers and keys stay untouched). A value that is
+// already one line is forwarded byte for byte.
+func singleLine(raw []byte) []byte {
+	if bytes.IndexAny(raw, "\n\r") < 0 {
+		return raw
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return []byte("null")
+	}
+	return buf.Bytes()
 }
 
 // loadApps returns the App declarations exactly as the manifest stores them, so
@@ -376,7 +502,8 @@ func normalizeEvent(ev wireEvent, state *orderState) (wireEvent, error) {
 	stale := false
 	mergeKey := ""
 	if base := mergeScope(view); base != "" {
-		if state.decide(base, view.DeploymentID, view.OccurredAt, view.TimeKnown) {
+		authoritative := view.EventType == "deployment.promoted"
+		if state.decide(base, view.DeploymentID, view.OccurredAt, view.TimeKnown, authoritative) {
 			mergeKey = base
 		} else {
 			// Keep a superseded deployment visible in history without letting it
@@ -414,6 +541,12 @@ func deriveEvent(env webhookEnvelope) (deploymentView, error) {
 		return deploymentView{}, fmt.Errorf("payload.deployment.id is required")
 	}
 
+	environmentName := environment(payload.Target)
+	if env.Type == "deployment.promoted" {
+		// The official promoted event carries no payload.target: what it states
+		// is that the deployment started serving production traffic.
+		environmentName = "production"
+	}
 	view := deploymentView{
 		EventType:    env.Type,
 		Status:       status,
@@ -421,7 +554,7 @@ func deriveEvent(env webhookEnvelope) (deploymentView, error) {
 		DeploymentID: deref(payload.Deployment.ID),
 		ProjectID:    deref(payload.Project.ID),
 		ProjectName:  deref(payload.Deployment.Name),
-		Environment:  environment(payload.Target),
+		Environment:  environmentName,
 		URL:          deref(payload.Deployment.URL),
 		Commit: firstNonEmpty(
 			deref(payload.Deployment.Meta.GitHubCommitSHA),
@@ -473,9 +606,14 @@ func buildSummary(view deploymentView, stale bool) wireSummary {
 	if project == "" {
 		project = "unknown project"
 	}
+	const staleMarker = " (stale)"
 	title := fmt.Sprintf("[Vercel] %s %s %s", view.Status, project, view.Environment)
 	if stale {
-		title += " (stale)"
+		// Reserve the marker's length before truncating the body of the title, so
+		// a long project name can never push the stale fact out of the summary.
+		title = truncateRunes(title, maxTitleRunes-len([]rune(staleMarker))) + staleMarker
+	} else {
+		title = truncateRunes(title, maxTitleRunes)
 	}
 
 	parts := make([]string, 0, 3)
@@ -490,7 +628,7 @@ func buildSummary(view deploymentView, stale bool) wireSummary {
 	}
 
 	return wireSummary{
-		Title: truncateRunes(title, maxTitleRunes),
+		Title: title,
 		Body:  truncateRunes(strings.Join(parts, " "), maxBodyRunes),
 	}
 }

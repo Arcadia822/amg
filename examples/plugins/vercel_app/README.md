@@ -79,19 +79,29 @@ the generic webhook App, so a foreign payload is never claimed as a Vercel event
 - **Merge scope** is one project environment:
   `vercel:deployment:<project>:<environment>`. `production` and `staging` keep
   their target name; a null target is `preview`. A payload without any project
-  identity claims no current state.
-- **Ordering**: an event of a different deployment whose official `createdAt` is
-  older than the current state's never replaces that state; it stays in history
-  under its own deployment key (`...:<deployment id>`) and its summary says
-  `(stale)`. This contains Vercel's up-to-24-hour retries and out-of-order
-  deliveries. A signal without a time cannot prove it is newer than a current
-  state whose time is known, so it is kept as history too.
+  identity claims no current state. `deployment.promoted` carries no target
+  because its official meaning is that the deployment started serving
+  production traffic, so it composes the `production` state.
+- **Ordering** remembers the deployment that currently owns each environment.
+  Only that deployment's later events, or a deployment whose official
+  `createdAt` is not older than the slot's, update the state. A deployment the
+  environment already replaced (or proved older) keeps its later signals in
+  history under its own key (`...:<deployment id>`) with a `(stale)` summary, so
+  a late failure can never turn a newer ready deployment into failed even when
+  its own event time is newer. This contains Vercel's up-to-24-hour retries and
+  out-of-order deliveries. A signal without a time cannot prove it is newer than
+  a current state whose time is known, so it is kept as history too.
+  `deployment.promoted` is an explicit traffic statement rather than a late
+  observation: a promotion of an older deployment with a newer event time takes
+  the production slot (a rollback), while a retried promotion keeps its old
+  `createdAt` and therefore cannot roll the state back.
 - **History**: every admitted event stays readable through the ordinary App
   event routes; merge replacement only affects the current-state notification.
 
-Ordering state lives in this plugin process, keyed by project environment. It
-rebuilds from the first event after a restart and never affects dedup or
-history; the first event after a restart defines the slot again.
+Ordering state lives in this plugin process, keyed by project environment, and
+remembers up to 64 replaced deployments per environment (enough for the 24-hour
+retry window). It rebuilds from the first event after a restart and never
+affects dedup or history.
 
 ## Signature: declared here, verified at the inbound boundary
 
@@ -112,8 +122,15 @@ statement instead of overwriting it. The plugin itself never sets it.
   schema, event types, fields and both delivery modes.
 - **Read**: `GET /api/v1/subscribers/{id}/apps/vercel/events` and
   `GET /api/v1/subscribers/{id}/events/{event}` read history and the full stored
-  payload. The stored `data` is the original webhook bytes; unknown keys and big
-  numbers are preserved.
+  payload. The stored `data` keeps every number (including ids beyond float
+  precision) and every unknown key of the webhook body. Insignificant JSON
+  whitespace is **not** guaranteed to survive: the plugin protocol is
+  newline-delimited, and the gateway marshals the payload again on the RPC,
+  storage and HTTP paths, so a pretty-printed delivery arrives normalized. The
+  plugin itself splices the value it received into its response frame (it never
+  re-encodes it), and a single-line payload is forwarded byte for byte; true
+  byte-identical end-to-end passthrough would need a length-prefixed frame in
+  the shared plugin protocol (FAC-21 scope), not this App.
 - **Subscribe**: `POST /api/v1/subscriptions` (or `amg subscription put`)
   supports both `in-session` and `new-session` delivery, with filters such as
   `type eq deployment.error` and `data.payload.target eq "production"` (or
@@ -129,13 +146,16 @@ never acts on them.
 
 - `go test ./examples/plugins/vercel_app/` covers official-shape recognition,
   wrong-shape rejection, dedup ids (including a numeric id beyond float
-  precision), deterministic summaries, merge scopes, the stale-failure ordering
-  rule, unknown timestamps and the verified-flag boundary.
+  precision), deterministic summaries, merge scopes, the replaced-deployment
+  failure sequence, the promotion-to-production merge and retried-promotion
+  ordering, the stale marker under a long project name, payload framing,
+  unknown timestamps and the verified-flag boundary.
 - `go test ./internal/api/ -run TestVercelDeploymentSignalsThroughGateway`
   installs this plugin into a real registry (spawning the actual stdio process),
   posts official-shape bodies through the gateway's `POST /webhook` route, and
   asserts the catalog, filter validation, summaries, dedup, current-state merge
-  replacement, stale handling, stored payload fidelity and history.
+  replacement (including a replaced deployment's newer-time failure and a
+  promotion composing the production state), stored payload numbers and history.
 
 No real Vercel account, project or webhook signature was used. Real-platform
 acceptance (a real preview failure plus a production ready through Vercel's own

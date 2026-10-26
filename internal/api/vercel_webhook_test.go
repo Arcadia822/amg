@@ -156,12 +156,13 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	}
 
 	const (
-		base    = 1662718000000
-		created = base + 1000
-		readyA  = base + 2000
-		lateA   = base + 3000
-		readyB  = base + 4000
-		prodC   = base + 5000
+		base      = 1662718000000
+		created   = base + 1000
+		readyA    = base + 2000
+		readyB    = base + 4000
+		lateA     = base + 4500
+		prodReady = base + 5000
+		promoted  = base + 5100
 	)
 
 	// Official-shape deliveries. The signature header must be stripped by the
@@ -199,10 +200,12 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		t.Fatalf("the newer deployment must own the current state, got %q", readyEventB.MergeKey)
 	}
 
-	// The old deployment's failure arrives after the newer deployment is ready.
+	// The replaced deployment's failure arrives after the newer deployment is
+	// ready, and with a newer event time than that ready: the slot remembers its
+	// occupant, so the failure stays in history and never becomes the state.
 	lateEvent := postVercelWebhook(t, handler, "deployment.error", "wh_late_a", lateA, "null", "dpl_a")
 	if lateEvent.MergeKey == readyEventB.MergeKey {
-		t.Fatal("a late failure of an older deployment must not replace the current state")
+		t.Fatal("a late failure of a replaced deployment must not replace the current state")
 	}
 	if lateEvent.MergeKey != "vercel:deployment:prj_taco:preview:dpl_a" {
 		t.Fatalf("stale merge key = %q", lateEvent.MergeKey)
@@ -217,12 +220,22 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		t.Fatalf("redelivery produced a new event %q, want dedup to %q", duplicate.ID, readyEventB.ID)
 	}
 
-	productionEvent := postVercelWebhook(t, handler, "deployment.error", "wh_prod_c", prodC, `"production"`, "dpl_c")
-	if productionEvent.MergeKey != "vercel:deployment:prj_taco:production" {
-		t.Fatalf("production merge key = %q", productionEvent.MergeKey)
+	productionReady := postVercelWebhook(t, handler, "deployment.ready", "wh_prod_ready", prodReady, `"production"`, "dpl_c")
+	if productionReady.MergeKey != "vercel:deployment:prj_taco:production" {
+		t.Fatalf("production merge key = %q", productionReady.MergeKey)
 	}
-	if productionEvent.Summary.Title != "[Vercel] failed taco production" {
-		t.Fatalf("production summary = %q", productionEvent.Summary.Title)
+	if productionReady.Summary.Title != "[Vercel] ready taco production" {
+		t.Fatalf("production ready summary = %q", productionReady.Summary.Title)
+	}
+
+	// The official promoted event carries no payload.target; it states that the
+	// deployment now serves production traffic and composes the same state.
+	promotedEvent := postVercelWebhook(t, handler, "deployment.promoted", "wh_prod_promoted", promoted, "", "dpl_c")
+	if promotedEvent.MergeKey != productionReady.MergeKey {
+		t.Fatalf("promoted must compose the production state, got %q vs %q", promotedEvent.MergeKey, productionReady.MergeKey)
+	}
+	if promotedEvent.Summary.Title != "[Vercel] promoted taco production" {
+		t.Fatalf("promoted summary = %q", promotedEvent.Summary.Title)
 	}
 
 	// A body outside the official deployment shape is not claimed by this App.
@@ -261,8 +274,8 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	if titles["[Vercel] failed taco preview (stale)"] != 1 {
 		t.Fatalf("stale preview failure missing from history notifications: %v", titles)
 	}
-	if titles["[Vercel] failed taco production"] != 1 {
-		t.Fatalf("production failure missing: %v", titles)
+	if titles["[Vercel] promoted taco production"] != 1 {
+		t.Fatalf("production current state must be the promotion: %v", titles)
 	}
 	if titles["[Vercel] created taco preview"] != 0 {
 		t.Fatalf("the created signal must be replaced by the ready state: %v", titles)
@@ -277,8 +290,8 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	if err := json.Unmarshal(body, &page); err != nil {
 		t.Fatalf("decode events: %v", err)
 	}
-	if len(page.Events) != 5 {
-		t.Fatalf("retained events = %d, want created/readyA/readyB/staleA/production: %s", len(page.Events), body)
+	if len(page.Events) != 6 {
+		t.Fatalf("retained events = %d, want created/readyA/readyB/staleA/prodReady/promoted: %s", len(page.Events), body)
 	}
 	if !hasEventID(page.Events, lateEvent.ID) {
 		t.Fatalf("the stale failure must stay in history: %s", body)
@@ -338,7 +351,11 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 
 func postVercelWebhook(t *testing.T, handler http.Handler, eventType, deliveryID string, createdAt int64, target, deploymentID string) model.Event {
 	t.Helper()
-	body := json.RawMessage(`{"type":"` + eventType + `","id":"` + deliveryID + `","createdAt":` + jsonInt(createdAt) + `,"region":"iad1","payload":{"team":{"id":"team_1"},"user":{"id":"user_1"},"project":{"id":"prj_taco"},"target":` + target + `,"links":{"deployment":"https://vercel.com/taco/` + deploymentID + `","project":"https://vercel.com/taco"},"deployment":{"id":"` + deploymentID + `","name":"taco","url":"https://taco-abc.vercel.app","meta":{"githubCommitSha":"0123456789abcdef0123456789abcdef01234567"}}}}`)
+	targetField := ""
+	if target != "" {
+		targetField = `,"target":` + target
+	}
+	body := json.RawMessage(`{"type":"` + eventType + `","id":"` + deliveryID + `","createdAt":` + jsonInt(createdAt) + `,"region":"iad1","payload":{"team":{"id":"team_1"},"user":{"id":"user_1"},"project":{"id":"prj_taco"}` + targetField + `,"links":{"deployment":"https://vercel.com/taco/` + deploymentID + `","project":"https://vercel.com/taco"},"deployment":{"id":"` + deploymentID + `","name":"taco","url":"https://taco-abc.vercel.app","meta":{"githubCommitSha":"0123456789abcdef0123456789abcdef01234567"}}}}`)
 	status, response := gatewayRequest(t, handler, http.MethodPost, "/webhook", body, map[string]string{
 		"x-vercel-event":     eventType,
 		"x-vercel-signature": "unverified-test-signature",
