@@ -851,11 +851,21 @@ func launchScript(envPairs [][2]string, ompPath string, args []string, extension
 
 // codexLaunchScript builds the launch script for the Codex harness.
 //
-// The hooks and the MCP bridge reach Codex as command-scope configuration
-// overrides on this invocation only. Nothing is written to the operator's
-// ~/.codex configuration and nothing to a project .codex directory: hook trust
-// stays whatever the operator had, the update check never blocks the composer,
-// and a new session starts without resuming older history.
+// Codex runs as this script's own child, never as its replacement: the script
+// is the provider's own material around a process the provider owns, and when
+// that process exits the script reports the end to the gateway. Codex 0.163.0
+// detaches the thread on a TUI quit and its embedded app-server teardown can
+// abort before the thread's SessionEnd hook runs, so the process this provider
+// launched and waited for -- not a hook Codex may never invoke -- is the end
+// authority here. The report is bounded and reported at most once per run; a
+// hard kill of the pane's whole process group is the one path with no report,
+// which leaves the session active rather than inventing an end.
+//
+// The SessionStart hook and the MCP bridge reach Codex as command-scope
+// configuration overrides on this invocation only. Nothing is written to the
+// operator's ~/.codex configuration and nothing to a project .codex directory:
+// hook trust stays whatever the operator had, the update check never blocks the
+// composer, and a new session starts without resuming older history.
 //
 // No stdin is redirected here. The Codex TUI refuses a non-terminal stdin
 // outright, so this run's instruction is typed into the pane's composer by
@@ -877,18 +887,29 @@ func codexLaunchScript(envPairs [][2]string, codexPath string, args []string, ho
 	tail = append(tail, codexConfigOverrides(hooksDir)...)
 	tail = append(tail, args...)
 
-	b.WriteString("exec")
+	quoted := make([]string, 0, len(tail))
 	for _, element := range tail {
-		b.WriteString(" ")
-		b.WriteString(shellQuote(element))
+		quoted = append(quoted, shellQuote(element))
 	}
+	b.WriteString(strings.Join(quoted, " "))
 	b.WriteString("\n")
+	// The wait status is observed here, at the moment this provider's own child
+	// exits; the reporter is told it so the reported end carries its source.
+	b.WriteString("amg_codex_status=$?\n")
+	b.WriteString("/bin/bash " + shellQuote(hooksDir+"/session_end.sh") + " \"$amg_codex_status\"\n")
+	b.WriteString("exit \"$amg_codex_status\"\n")
 	return []byte(b.String())
 }
 
 // codexConfigOverrides is the command-scope Codex configuration for one run: the
-// two lifecycle hooks and the AMG MCP bridge, all pointing at this run's own
+// SessionStart hook and the AMG MCP bridge, all pointing at this run's own
 // private material.
+//
+// SessionEnd is deliberately absent. Codex runs that hook when it tears a
+// thread down, and a TUI quit detaches the thread instead: the pane's process
+// then exits without ever dispatching it, so registering it would only describe
+// an end that never arrives. The launch script reports the end from that
+// process's own exit (see codexLaunchScript).
 //
 // The bridge is named by path only. It answers Codex's initialize/tools/list
 // immediately, because Codex snapshots the tool catalog at turn start, and it
@@ -897,11 +918,10 @@ func codexLaunchScript(envPairs [][2]string, codexPath string, args []string, ho
 // from taking the keystrokes this provider types into the composer.
 func codexConfigOverrides(hooksDir string) []string {
 	start := "/bin/bash " + shellQuote(hooksDir+"/session_start.sh")
-	end := "/bin/bash " + shellQuote(hooksDir+"/session_end.sh")
 	bridge := hooksDir + "/amg_mcp_bridge.py"
 	hooks := fmt.Sprintf(
-		"hooks={SessionStart=[{hooks=[{type=\"command\",command=%s,timeout=30}]}],SessionEnd=[{hooks=[{type=\"command\",command=%s,timeout=3}]}]}",
-		tomlQuote(start), tomlQuote(end),
+		"hooks={SessionStart=[{hooks=[{type=\"command\",command=%s,timeout=30}]}]}",
+		tomlQuote(start),
 	)
 	mcp := fmt.Sprintf(
 		"mcp_servers.amg={command=\"python3\",args=[%s],startup_timeout_sec=120,startup_readiness=\"catalog\"}",

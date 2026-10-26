@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -129,14 +130,27 @@ func TestCodexCreateDeliversTheInstructionThroughThePane(t *testing.T) {
 		"check_for_update_on_startup=false",
 		"hooks={SessionStart=",
 		"hooks={SessionStart=[{hooks=[{type=\"command\",command=\"/bin/bash ",
-		"SessionEnd=",
 		"mcp_servers.amg={command=\"python3\"",
 		filepath.Join(runDir, "codex-hooks", "amg_mcp_bridge.py"),
-		"exec /fake/codex",
+		"/fake/codex",
+		"amg_codex_status=$?",
+		"/bin/bash " + shellQuote(filepath.Join(runDir, "codex-hooks", "session_end.sh")) + " \"$amg_codex_status\"",
+		"exit \"$amg_codex_status\"",
 	} {
 		if !strings.Contains(launchText, want) {
 			t.Errorf("the launch script is missing %q:\n%s", want, launchText)
 		}
+	}
+	// A TUI quit detaches the thread, so Codex never dispatches SessionEnd; the
+	// end is reported from the exit of the process this launch script owns.
+	if strings.Contains(launchText, "SessionEnd=") {
+		t.Errorf("the launch must not register a SessionEnd hook Codex never runs on quit:\n%s", launchText)
+	}
+	codexIndex := strings.Index(launchText, "/fake/codex")
+	reportIndex := strings.Index(launchText, "amg_codex_status=$?")
+	exitIndex := strings.Index(launchText, "exit \"$amg_codex_status\"")
+	if codexIndex < 0 || reportIndex < codexIndex || exitIndex < reportIndex {
+		t.Errorf("the end report must run after the Codex process exits (codex=%d report=%d exit=%d):\n%s", codexIndex, reportIndex, exitIndex, launchText)
 	}
 	if strings.Contains(launchText, " < ") {
 		t.Errorf("a Codex TUI cannot read a redirected stdin; the launch script must not redirect one:\n%s", launchText)
@@ -247,13 +261,15 @@ func TestCodexCreateRecordsADeliveryFailureWithoutRejectingTheSession(t *testing
 	}
 }
 
-// TestCodexHookScriptsRegisterAndEndTheAuthoritativeSession proves the shipped
-// hook scripts post a gateway-acceptable Subscriber for the session id Codex
-// hands them, and report the end through the official end event.
-func TestCodexHookScriptsRegisterAndEndTheAuthoritativeSession(t *testing.T) {
+// TestCodexHookScriptsRegisterTheSessionAndReportItsEnd proves the shipped
+// SessionStart hook posts a gateway-acceptable Subscriber for the session id
+// Codex hands it, and that the end report names exactly that id once, with the
+// process-exited reason the launch script observed.
+func TestCodexHookScriptsRegisterTheSessionAndReportItsEnd(t *testing.T) {
 	var mu sync.Mutex
 	var registrations []map[string]any
 	var ended []string
+	var endBodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -270,7 +286,10 @@ func TestCodexHookScriptsRegisterAndEndTheAuthoritativeSession(t *testing.T) {
 			registrations = append(registrations, body)
 			_, _ = w.Write([]byte(`{"id":"ok"}`))
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/end"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			ended = append(ended, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/"), "/end"))
+			endBodies = append(endBodies, body)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -330,16 +349,137 @@ func TestCodexHookScriptsRegisterAndEndTheAuthoritativeSession(t *testing.T) {
 		t.Errorf("the id file must hold the authoritative session id, got %q", content)
 	}
 
-	endPayload := `{"session_id":"01a17712-cc57-70e0-b3e2-209a89d74cd5","transcript_path":"/tmp/t.jsonl","cwd":"/tmp/ws","hook_event_name":"SessionEnd","reason":"other"}`
-	endCommand := exec.Command("/bin/bash", filepath.Join(dir, "session_end.sh"))
-	endCommand.Stdin = strings.NewReader(endPayload)
-	if out, err := endCommand.CombinedOutput(); err != nil {
-		t.Fatalf("the SessionEnd hook failed: %v (%s)", err, out)
+	// The launch script reports the end once the Codex process it owns has
+	// exited, handing the reporter that process's wait status.
+	if out, err := exec.Command("/bin/bash", filepath.Join(dir, "session_end.sh"), "0").CombinedOutput(); err != nil {
+		t.Fatalf("the end report failed: %v (%s)", err, out)
+	}
+	mu.Lock()
+	if len(ended) != 1 || ended[0] != "01a17712-cc57-70e0-b3e2-209a89d74cd5" {
+		t.Fatalf("the report must end exactly the registered session, got %v", ended)
+	}
+	if endBodies[0]["reason"] != "process-exited" || endBodies[0]["exit_status"] != "0" {
+		t.Errorf("the report must name its own source and wait status, got %+v", endBodies[0])
+	}
+	mu.Unlock()
+
+	// A repeated exit is not a second end: the run's report is settled once.
+	if out, err := exec.Command("/bin/bash", filepath.Join(dir, "session_end.sh"), "0").CombinedOutput(); err != nil {
+		t.Fatalf("a repeated end report failed: %v (%s)", err, out)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(ended) != 1 || ended[0] != "01a17712-cc57-70e0-b3e2-209a89d74cd5" {
-		t.Errorf("the end hook must report the authoritative session end, got %v", ended)
+	if len(ended) != 1 {
+		t.Errorf("a repeated exit must not report the end again, got %v", ended)
+	}
+}
+
+// TestCodexLaunchScriptReportsTheEndOfTheOwnedProcess proves the end of a
+// managed Codex run is the exit of the process this provider launched: the
+// launch script reports it once, carries the wait status (a crash included),
+// reports nothing when no registration was accepted, and never repeats it for
+// the same run.
+func TestCodexLaunchScriptReportsTheEndOfTheOwnedProcess(t *testing.T) {
+	type endReport struct {
+		id   string
+		body map[string]any
+	}
+	var mu sync.Mutex
+	var reports []endReport
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, "/end") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		reports = append(reports, endReport{
+			id:   strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/"), "/end"),
+			body: body,
+		})
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	req := codexTestRequest(t.TempDir(), "instruction")
+	req.Workspace = "/tmp/ws"
+	material, err := loadCodexMaterial(req, srv.URL)
+	if err != nil {
+		t.Fatalf("failed to render the codex material: %v", err)
+	}
+	writeMaterial := func(dir string) {
+		for name, content := range material {
+			if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
+				t.Fatalf("failed to write %s: %v", name, err)
+			}
+		}
+	}
+	launchWith := func(hooksDir string, status int) string {
+		codex := filepath.Join(t.TempDir(), "codex")
+		if err := os.WriteFile(codex, []byte(fmt.Sprintf("#!/bin/sh\nexit %d\n", status)), 0o700); err != nil {
+			t.Fatalf("failed to write the fake codex: %v", err)
+		}
+		path := filepath.Join(t.TempDir(), "launch.sh")
+		if err := os.WriteFile(path, codexLaunchScript(nil, codex, nil, hooksDir, "/tmp/ws"), 0o600); err != nil {
+			t.Fatalf("failed to write the launch script: %v", err)
+		}
+		return path
+	}
+	runLaunch := func(script string) int {
+		err := exec.Command("/bin/sh", script).Run()
+		if err == nil {
+			return 0
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("the launch script could not be run: %v", err)
+		}
+		return exitErr.ExitCode()
+	}
+
+	// A registered run whose process crashes: the end still arrives, with the
+	// observed status, and the launch keeps that status as its own exit.
+	dir := t.TempDir()
+	writeMaterial(dir)
+	if err := os.WriteFile(filepath.Join(dir, "codex-session.id"), []byte("01a17712-cc57-70e0-b3e2-209a89d74cd5\n"), 0o600); err != nil {
+		t.Fatalf("failed to write the id file: %v", err)
+	}
+	script := launchWith(dir, 7)
+	if code := runLaunch(script); code != 7 {
+		t.Errorf("the launch script must carry the process exit status, got %d", code)
+	}
+	mu.Lock()
+	if len(reports) != 1 || reports[0].id != "01a17712-cc57-70e0-b3e2-209a89d74cd5" {
+		t.Fatalf("the launch must end exactly the registered session, got %+v", reports)
+	}
+	if reports[0].body["reason"] != "process-exited" || reports[0].body["exit_status"] != "7" {
+		t.Errorf("the report must carry the observed exit, got %+v", reports[0].body)
+	}
+	mu.Unlock()
+
+	// The same run exiting again reports nothing new.
+	if code := runLaunch(script); code != 7 {
+		t.Errorf("a repeated launch must still carry the exit status, got %d", code)
+	}
+	mu.Lock()
+	if len(reports) != 1 {
+		t.Errorf("a repeated exit must not report the end again, got %+v", reports)
+	}
+	mu.Unlock()
+
+	// No accepted registration means there is no end the gateway could be told.
+	unregistered := t.TempDir()
+	writeMaterial(unregistered)
+	if code := runLaunch(launchWith(unregistered, 0)); code != 0 {
+		t.Errorf("a clean exit must be carried through, got %d", code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 1 {
+		t.Errorf("a run with no registered session must not report an end, got %+v", reports)
 	}
 }
 

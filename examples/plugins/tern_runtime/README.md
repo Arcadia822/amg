@@ -31,16 +31,28 @@ A Codex session is a real interactive TUI in a Tern pane. Codex reads no
 redirected stdin (`stdin is not a terminal`), so the provider does not launch it
 with one:
 
-- The launch script execs `codex -C <workspace> --dangerously-bypass-hook-trust`
-  with three **command-scope** config overrides and nothing else:
-  - `hooks={SessionStart=[…session_start.sh],SessionEnd=[…session_end.sh]}`,
-    pointing at this run's own 0600 scripts;
+- The launch script runs `codex -C <workspace> --dangerously-bypass-hook-trust`
+  as its own child with three **command-scope** config overrides and nothing else:
+  - `hooks={SessionStart=[…session_start.sh]}`, pointing at this run's own 0600
+    script;
   - `mcp_servers.amg={command="python3",args=["…/amg_mcp_bridge.py"],…}`;
   - `check_for_update_on_startup=false`, so an update dialog can never take typed
     keystrokes.
   Nothing is written to `~/.codex`, to a project `.codex/`, or to hook trust
   state: `--dangerously-bypass-hook-trust` is the CLI's own per-invocation flag
   for automation that already vets its hook sources.
+- Session end is reported from the process this provider owns, not from a Codex
+  hook. Codex 0.163.0 accepts a `SessionEnd` handler but never dispatches it on
+  a TUI quit (the quit detaches the thread and teardown reaches its hooks only
+  on archive/delete, never on that path), which a controlled hook probe confirmed
+  for the same launch material. The launch script therefore stays the parent of
+  `codex`, and when that child exits it runs `session_end.sh` with the observed
+  wait status. The report carries `reason=process-exited` and the exit status,
+  names only the session the `SessionStart` hook registered, retries a transient
+  failure within a small bound, writes a 0600 marker so the same run reports
+  once, and treats the gateway's "already ended" as the same settled fact. A
+  hard kill of the pane's whole process group is the one exit with no report:
+  the session then stays `active` instead of being invented as ended.
 - The initial instruction is typed into the pane this provider just created:
   the provider waits for Codex's composer to be visible (or refuses to type into
   a blocking dialog), pastes, confirms the paste is in the composer, then presses
@@ -51,8 +63,10 @@ with one:
 - `extensions/codex/session_start.sh` registers the **authoritative** Codex
   session id from the SessionStart payload with `/api/v1/sessions`, carrying the
   frozen trigger id and launch settings, and writes the same id to a 0600 file
-  beside itself. `session_end.sh` reports the end through the official
-  `SessionEnd` event (the per-turn `Stop` hook is never used for that).
+  beside itself. `session_end.sh` is the end report the launch script runs after
+  the Codex process exits; it reads that file, so it can only ever end a session
+  the gateway accepted. The per-turn `Stop` hook is never used for a session
+  end.
 - `extensions/codex/amg_mcp_bridge.py` is a small stdio MCP server. It answers
   `initialize`/`tools/list` immediately from the gateway's own tool schemas
   (Codex snapshots its tool catalog at turn start, so a late bridge would be
@@ -256,6 +270,11 @@ Creation, per target (exactly one argv; remote targets run the same command line
   `@<initial-input.md>`, this run's instruction. The file argument is last and carries no
   separator of its own: the Harness reads its file arguments itself, and a `--` in that tail
   would push it through as literal message text.
+- The Codex launch script differs in one respect: it runs `codex` as its own child rather than
+  `exec`ing it, so that after that child exits it runs this run's `session_end.sh` with the
+  observed wait status and then exits with that same status. The child's exit is the end
+  authority for a Codex session, because Codex 0.163.0 never dispatches `SessionEnd` on a TUI
+  quit (see [Codex harness](#codex-harness-tern-local)).
 - Files live in this run's owned directory on the target,
   `<home>/.amg/extensions/tern_runtime/<session name>/`: `omp/index.ts` (the deployed extension),
   `shared/hints.ts` (the shared hints dependency), `amg-session.yaml` (the overlay),
