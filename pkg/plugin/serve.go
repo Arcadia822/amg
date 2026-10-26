@@ -69,6 +69,10 @@ type conn struct {
 
 	ended chan struct{}
 
+	// active holds the activated background App scopes by scope id, so an ask
+	// handler receives the App's real AppContext.
+	active map[string]*remoteApp
+
 	// stopped ends the read loop: a shutdown request closes it after its
 	// response, so Serve returns even while the gateway keeps stdin open.
 	stopped  chan struct{}
@@ -105,6 +109,15 @@ func newConn(h *Handlers, in io.Reader, out io.Writer) (*conn, error) {
 	if len(h.Behaviors) > 0 && h.Dispatch == nil {
 		return nil, errors.New("plugin: Behaviors are declared but Dispatch is nil")
 	}
+	declaresAsk, hasAskHandler := false, h.Ask != nil
+	for i := range h.Apps {
+		if h.Apps[i].Ask != nil {
+			declaresAsk = true
+		}
+	}
+	if declaresAsk != hasAskHandler {
+		return nil, errors.New("plugin: an App that declares Ask needs Handlers.Ask, and a handler needs a declared capability")
+	}
 	return &conn{
 		in:          bufio.NewReader(in),
 		out:         out,
@@ -114,6 +127,7 @@ func newConn(h *Handlers, in io.Reader, out io.Writer) (*conn, error) {
 		retired:     make(map[int64]struct{}),
 		cancels:     make(map[int64]context.CancelFunc),
 		backgrounds: make(map[string]context.CancelFunc),
+		active:      make(map[string]*remoteApp),
 		ended:       make(chan struct{}),
 		stopped:     make(chan struct{}),
 		toolLane:    make(chan struct{}, toolLane),
@@ -406,4 +420,16 @@ func (c *conn) stop() {
 
 func (c *conn) appByID(id string) *App {
 	return c.apps[id]
+}
+
+// activeApp resolves the activated background scope of one App.
+func (c *conn) activeApp(appID string) *remoteApp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, proxy := range c.active {
+		if proxy.appID == appID {
+			return proxy
+		}
+	}
+	return nil
 }

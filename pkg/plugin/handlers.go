@@ -26,6 +26,11 @@ type Handlers struct {
 	Dispatch DispatchFunc
 	// Shutdown runs once when the gateway asks the process to exit.
 	Shutdown func()
+	// Ask delivers one question through a channel App's own transport. It is
+	// required exactly when an App declares Ask, and every failure that cannot
+	// prove the question never reached the platform is reported as an unknown
+	// outcome (Dispatched=true), never as a definite failure.
+	Ask AskFunc
 }
 
 // App is one App identity provided by this plugin. ID must match the id in
@@ -99,6 +104,10 @@ type RuntimeStatus struct {
 
 // ToolHandler executes one App tool call.
 type ToolHandler func(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error)
+
+// AskFunc delivers one question through a channel App. The App context is the
+// activated background scope; the caller is the session that asked.
+type AskFunc func(ctx context.Context, app model.AppContext, caller string, req model.AskRequest) (model.AskReceipt, error)
 
 // NormalizeFunc refines one event before admission.
 type NormalizeFunc func(ctx context.Context, event model.Event) (model.Event, error)
