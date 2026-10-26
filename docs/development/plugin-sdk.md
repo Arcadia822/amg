@@ -327,6 +327,24 @@ type RuntimeDirectory interface {
 - **准入与 scope 边界**：App scope 的发布由 Core 掌握身份——Normalize 之前先置为普通 App 来源（`verified=false`，normalizer 的可信判断因此按未验证外部载荷处理，系统 `from` 一律拒绝），Normalize 之后再从真实绑定重新派生并覆盖；normalizer 只允许改 payload/type/summary，改写 App 绑定被拒绝、改写 Source 被覆盖，App 侧永远没有升级为 `agent`/verified 的通道。受信 ingress（webhook/github/linear 识别、受信 Inbox 组合与 agent compose）走 Core 侧自己的入口上下文，保留其验签后的来源标签；同一个 App（例如 webhook）经 scope 发布则按普通 App 落 `platform=app`/`verified=false`。声明 `Protected` 的 App 必须在目录侧提供根 Schema 校验能力，缺失时发布 fail closed，授权通过不能替代结构校验；未声明保护的 App 保持原有公共准入，不为其伪造结构错误。`ToolCallScope.Subscribe` 在落库边界与 `Release`/调用 context 取消原子线性化：等待外部 App 授权时不持有 scope guard，最终检查通过后才写入，先结束的 scope 不落任何订阅。下游行为在入站 pipeline 锁释放后由单一批发队列按事件序列执行：每次准入在持锁时登记自己的 turn（队列顺序=流顺序），同一事件的 notify→behavior→runtime 按序，后一事件不越位前一事件未完成的派发，补洞按事件逐条成批而非按类别聚合。非重入发布只等待自己的 turn，不等待后续事件；behavior 用其收到的 dispatch ctx 再次发布时，完成持久准入后登记自己的 turn 并立即返回（排到已排队事件之后），因此既不越过已排队事件也不会等待自身。`Close` 在 drain pipeline 后等待已登记的派发 turn 与 runtime 投递，然后停止派发 worker。
 - **M7 未暴露**：调度、取消、生命周期钩子、会话事实查询与凭据（Credential）尚无 ctx 方法。FAC-31/32/34 的后端落地前不提供空 stub，也不在 M5 接口里占位。
 
+## 7.2 提问能力：`ask` 方法与 `Handlers.Ask`
+
+渠道 App 声明 `Ask *model.AppAsk`（答案事件类型）后，网关以 `ask` 方法下发一次提问，SDK 交给 `Handlers.Ask`：
+
+```go
+// host→plugin: params {app_id, caller, request: model.AskRequest}
+//              result {receipt: model.AskReceipt}
+Ask: func(ctx context.Context, app model.AppContext, caller string, req model.AskRequest) (model.AskReceipt, error)
+```
+
+- `Serve` 启动时拒绝“声明了 `Ask` 却没有处理器”或“有处理器却没有 App 声明”的不一致配置。
+- 传入的 `app` 是该 App 已 `ctx.activate` 的后台 scope；尚未激活时返回 `AskError{channel_unavailable, Dispatched:false}`，因为请求确定没有尝试发送。
+- **结果分类只有插件能证明时才算确定**：处理器返回 `*model.AskError` 时沿用其 `Dispatched`；任何其他错误、panic、请求 context 取消都按 `AskError{channel_error, Dispatched:true}` 上报（结果不明）。Core 只在 `Dispatched:false` 时清理本次提问资源，`Dispatched:true` 永不重发。
+- 成功回执必须带非空 `message_id`；缺失时 SDK 返回 `AskError{invalid_receipt, Dispatched:true}`，因为无法证明平台已收到。
+- 未注册处理器时 SDK 回 `-32601`，网关按“确定未发出”处理。
+
+---
+
 ---
 
 ## 8. 下游行为：真实副作用与触发点
