@@ -11,7 +11,6 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
-	"github.com/arcadia/amg/internal/runtime"
 )
 
 const probeToolName = "amg_test_probe"
@@ -172,6 +171,24 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 	}
 }
 
+// RuntimeDirectory is the rest of what Core asks of the catalog. Runtime ownership
+// lives outside the plugin registry since FAC-46, so these answers belong to the
+// fixture instead of a Registry method: no execution target is declared, and a
+// creation or status request would be a test bug and says so.
+func (c *probeCatalog) Runtime(string) (model.RuntimeSpec, bool) {
+	return model.RuntimeSpec{}, false
+}
+
+func (c *probeCatalog) Runtimes() []model.RuntimeSpec { return nil }
+
+func (c *probeCatalog) CreateRuntimeSession(context.Context, model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
+	return model.RuntimeCreateResult{}, errors.New("the app context probe dispatches no runtime creation")
+}
+
+func (c *probeCatalog) RuntimeRequestStatus(context.Context, string, string) (model.RuntimeCreateResult, error) {
+	return model.RuntimeCreateResult{}, errors.New("the app context probe queries no runtime creation")
+}
+
 func probeEvent(inboxID, content string) model.Event {
 	data, _ := json.Marshal(map[string]any{
 		"format":   "amg.message.v1",
@@ -195,21 +212,13 @@ func newProbeEnv(t *testing.T) (*Tools, *core.Service, *probeCatalog, model.Subs
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
-	// Core's runtime directory is a real one: the catalog driver only stands in for
-	// the App-tool surface, and no test here invents a runtime backend.
-	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
-	if err != nil {
-		t.Fatalf("failed to create the runtime directory: %v", err)
-	}
-	t.Cleanup(func() { _ = runtimes.Close() })
-	registry.SetRuntimeOwner(runtimes)
 	catalog := &probeCatalog{Registry: registry}
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         catalog,
 		AppAuthorizer:   catalog,
 		MessageComposer: catalog,
-		Runtimes:        runtimes,
+		Runtimes:        catalog,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
@@ -591,18 +600,13 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
-	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
-	if err != nil {
-		t.Fatalf("failed to create the runtime directory: %v", err)
-	}
-	t.Cleanup(func() { _ = runtimes.Close() })
 	catalog := &forgingProbeCatalog{probeCatalog: &probeCatalog{Registry: registry}}
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         catalog,
 		AppAuthorizer:   catalog,
 		MessageComposer: catalog,
-		Runtimes:        runtimes,
+		Runtimes:        catalog,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
