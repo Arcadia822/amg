@@ -12,7 +12,7 @@
 
 Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 仅 eq/in；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
 
-SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。
+SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。已提交的 `registered` / `ended` 事实另经 App 观察者下发（见“会话生命周期事实与 App 观察者”），重连、断线与重启都不产生结束事实。
 
 EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notification_replaced 分别记录已读和通知展示状态；红点直接由 seen 推导。旧 seen 与 badge_cleared 以 OR 合并迁移后删除旧字段。持久 agent 接收者也有自己的事件引用和只读 Pad；触发新 session 再建立该 session 的独立状态。原始 Event 仅由 JetStream 保存一份，SQLite 保存引用、索引、去重和状态。去重按 (app_id,dedup_key) 在有限保留期内稳定；接收时计时，读取/重投不刷新。重启后从持久分发游标接续，恢复索引不补发通知或重发创建请求。Runtime 已创建回执与 Harness 已启动登记分开；创建结果不确定时保留原 request_id 查询，不自动重试、换目标或回退 Core 启动器。
 
@@ -20,7 +20,7 @@ EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notif
 
 `core.New(ctx, core.Options{DataDir,Retention,Catalog,GatewayURL,AppAuthorizer,MessageComposer,Runtimes}) (*core.Service,error)`；Close() error。Core 不接收 Launcher 或 Inbox 专用存储；App 与执行目标均通过共享接口协作。
 
-Service 方法均使用 context：Ingest(ctx, model.Event)；RegisterSession(ctx, model.Subscriber)（含 `owner_id`、`launch_settings`、`launch_bound`）；EndSession(ctx, id)；PutAgent(ctx, model.Subscriber, model.AgentSettings)；CreateSubscription(ctx, model.Subscription)；Subscriptions(ctx, ownerID)；SubscriptionsForSubscriber(ctx, subscriberID)；Unsubscribe(ctx, sessionID, subscriptionID)；CancelSubscription(ctx, id)；Subscriber(ctx, id)；Subscribers(ctx)；Apps(ctx, subscriberID)；Events(ctx, subscriberID, appID, cursor, limit)；EventsRetained(ctx, subscriberID, appID, cursor, limit)；Detail(ctx, subscriberID, eventID, markSeen)；Notifications(ctx, subscriberID)；Clear(ctx, subscriberID, model.ClearRequest)；Wait(ctx, subscriberID, timeout)；Triggers(ctx, subscriberID)；Send(ctx, sessionID, model.SendRequest)。Runtimes() 返回执行目标快照。统一订阅形状为 `model.Subscription` 与 `model.NewSessionSetup`，模式常量为 `SubscriptionModeInSession` / `SubscriptionModeNewSession`；Trigger 的 JSON 键为 `subscription_id`，数据库 `rule_id` 仅保留历史存储含义。
+Service 方法均使用 context：Ingest(ctx, model.Event)；RegisterSession(ctx, model.Subscriber)（含 `owner_id`、`launch_settings`、`launch_bound`）；EndSession(ctx, id)；PutAgent(ctx, model.Subscriber, model.AgentSettings)；CreateSubscription(ctx, model.Subscription)；Subscriptions(ctx, ownerID)；SubscriptionsForSubscriber(ctx, subscriberID)；Unsubscribe(ctx, sessionID, subscriptionID)；CancelSubscription(ctx, id)；Subscriber(ctx, id)；Subscribers(ctx)；Apps(ctx, subscriberID)；Events(ctx, subscriberID, appID, cursor, limit)；EventsRetained(ctx, subscriberID, appID, cursor, limit)；Detail(ctx, subscriberID, eventID, markSeen)；Notifications(ctx, subscriberID)；Clear(ctx, subscriberID, model.ClearRequest)；Wait(ctx, subscriberID, timeout)；Triggers(ctx, subscriberID)；Send(ctx, sessionID, model.SendRequest)；SessionFact(ctx, id)；SessionFacts(ctx)；SetSessionFactHook(appID, model.SessionFactHook)。Runtimes() 返回执行目标快照。统一订阅形状为 `model.Subscription` 与 `model.NewSessionSetup`，模式常量为 `SubscriptionModeInSession` / `SubscriptionModeNewSession`；Trigger 的 JSON 键为 `subscription_id`，数据库 `rule_id` 仅保留历史存储含义。
 
 Detail(false) 纯只读，人类接口只用 false；Agent amg_open 使用 true，并在 API 层进行字段投影与字符分页。Events 默认查询接收记录，按新到旧返回 next_cursor；EventsRetained 经 App 授权后按升序索引游标查询保留原文，游标绑定 app/channel，已到期断点显式返回 HistoryGap。结束会话保留历史状态至事件到期并停止新接收；历史查询不产生红点或通知。每 session 默认接收自己的 direct 消息，频道以 Channel 通配订阅，正文 @ 不作匹配。
 
@@ -72,6 +72,16 @@ CLI `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <
 回归测试 `TestEndedSessionCannotBeRevived`（ended 拒绝、历史与临时订阅不变、agent ID 交叉登记被拒且 agent 事实保留）与 `TestSessionReconnectPreservesFacts`（harness/created_at/title/workspace 保留、status active、临时订阅存活、入参 stray trigger 被清除）覆盖原有的 ended 与重连行为。
 
 **验证状态：2026-10-16 已通过（统一订阅协议）。** 上一轮（2026-10-13）ended 拒绝与重连保留行为已由 check（2.236s）与真实 HTTP 隔离复验确认（对已 ended 的 ID 再次登记返回 400 `session already ended`，原标题与 `status=ended` 保留，进程 SIGTERM 退出码 0）。新增的 `owner_id` / `launch_settings` / `launch_bound` 解析、回读与冲突拒绝已由协调者集成后的新证据确认通过。
+
+## 会话生命周期事实与 App 观察者（FAC-32，2026-10-26）
+
+Core 只把已提交的会话生命周期事实交给 App，不解释任务，也不猜测结束：
+
+- **事实**：`model.SessionFact` 含 `session_id`、`trigger_id`、`owner_id`、`title`、`harness`、`workspace`、`status`、`registered_at` 与 `ended_at`，不含凭据、传输或存储细节。`registered` 只在真实登记事务提交后产生；`ended` 只在显式结束（或权威进程退出据此上报）的事务提交后产生。重连不产生新事实（会话事实已存在），重复结束返回 `ErrAlreadyEnded` 且不重放，断线、单轮空闲与网关重启都不产生任何结束事实。
+- **持久与读取**：事实由 Core 唯一写入 `subscribers`（`status`、`ended_at`，旧库经 `ensureColumn` 补列），重启后 `status=ended` 与 `ended_at` 仍在。`SessionFact(ctx, id)` 单次读、`SessionFacts(ctx)` 批量读（按 `created_at` 升序）供 App 与后续 ctx 接入对账；Agent 行不是会话事实。
+- **观察者**：`SetSessionFactHook(appID, hook)` 为每个 App 维护唯一 hook，重复安装替换、`nil` 解除（App 卸载即释放）。事实在事务提交后经独立有界队列（容量 64）异步派发，派发不持 Core 锁；hook 失败或 panic 只记录告警，绝不阻断 `RegisterSession`/`EndSession`，也不回滚已提交状态；队列满时丢弃通知并由事实读取恢复，不提供通用可靠事件队列。`Close` 取消服务上下文并等待派发 goroutine 退出，在途 hook 收到已取消的 context。
+- **边界**：事实不解释任务，也不复制事件接收状态（红点、通知、已读仍在既有事件状态表，由后续 Task 窄查询读取）；`trigger_id` 即新会话触发登记事实，供 Task 对账使用。App 只观察所需事实，不接触传输与数据库。
+- **验证**：`internal/core/sessionfacts_test.go` 与 `internal/api/sessionfacts_test.go` 覆盖登记/结束事实、重连与重复结束不重放、hook 回读 Core 不死锁、hook 失败与 panic 不阻断且不影响其他 hook、重启后事实仍为 ended 且不回放、队列满不阻塞登记、关闭不泄漏 goroutine；隔离 CLI 烟测用真实 `amg serve` 完成登记、结束、重复结束（HTTP 400）与重启后 `status=ended`。
 
 ## Inbox 与 Runtime 设计检查点（2026-10-15，已批准实施）
 

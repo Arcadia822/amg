@@ -1014,6 +1014,11 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 // harness, creation time and trigger link: it can restate them, never replace them,
 // and it never revives an ended session. An absent field is not an override, so a
 // later registration that omits args keeps the recorded args.
+//
+// The first creation publishes a registered lifecycle fact to the installed App
+// hooks after the transaction commits; a reconnect publishes nothing, because the
+// session fact already exists and a reconnection never fabricates an end. Hooks
+// run outside Core's lock and their failure never affects the returned session.
 func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (model.Subscriber, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1098,6 +1103,10 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
+	// Only a freshly created row is a new lifecycle fact. A reconnect updates the
+	// existing session and publishes nothing.
+	var created bool
+
 	switch {
 	case err == nil:
 		if storedKind != "session" {
@@ -1168,6 +1177,7 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 			sub.OwnerID = ownerID
 		}
 	case errors.Is(err, sql.ErrNoRows):
+		created = true
 		sub.Kind = "session"
 		sub.Status = "active"
 		sub.Connected = true
@@ -1277,6 +1287,22 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 
 	if err := tx.Commit(); err != nil {
 		return sub, fmt.Errorf("failed to commit register session tx: %w", err)
+	}
+
+	if created {
+		s.publishSessionFact(model.SessionFactUpdate{
+			Event: model.SessionEventRegistered,
+			Fact: model.SessionFact{
+				SessionID:    sub.ID,
+				TriggerID:    sub.TriggerID,
+				OwnerID:      sub.OwnerID,
+				Title:        sub.Title,
+				Harness:      sub.Harness,
+				Workspace:    sub.Workspace,
+				Status:       sub.Status,
+				RegisteredAt: sub.CreatedAt,
+			},
+		})
 	}
 
 	return sub, nil
@@ -1389,6 +1415,11 @@ func sameStrings(a, b []string) bool {
 // EndSession marks a session ended and invalidates only the subscriptions it
 // created: a new-session subscription belongs to a stable owner and keeps matching
 // and launching after its creator is gone.
+//
+// A committed end publishes an ended fact to the installed App hooks, once: a
+// repeated end is refused before any transaction and no fact is replayed. Only
+// this explicit end - or an authoritative process-exit report that calls it -
+// ends a session; a disconnect, an idle session or a hub restart never does.
 func (s *Service) EndSession(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1396,8 +1427,13 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return ErrClosed
 	}
 
-	var kind, status string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, id).Scan(&kind, &status)
+	var kind, status, title, harness, workspace string
+	var ownerID, triggerID sql.NullString
+	var registeredAt time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT kind, status, owner_id, trigger_id, title, harness, workspace, created_at
+		FROM subscribers WHERE id = ?
+	`, id).Scan(&kind, &status, &ownerID, &triggerID, &title, &harness, &workspace, &registeredAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
@@ -1417,7 +1453,8 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0 WHERE id = ?`, id)
+	endedAt := time.Now().UTC()
+	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ? WHERE id = ?`, endedAt, id)
 	if err != nil {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
@@ -1434,7 +1471,27 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit end session tx: %w", err)
+	}
+
+	// The end is durable before any App hears about it, and a hook can neither
+	// undo nor delay it.
+	s.publishSessionFact(model.SessionFactUpdate{
+		Event: model.SessionEventEnded,
+		Fact: model.SessionFact{
+			SessionID:    id,
+			TriggerID:    triggerID.String,
+			OwnerID:      ownerID.String,
+			Title:        title,
+			Harness:      harness,
+			Workspace:    workspace,
+			Status:       "ended",
+			RegisteredAt: registeredAt,
+			EndedAt:      &endedAt,
+		},
+	})
+	return nil
 }
 
 func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings model.AgentSettings) error {

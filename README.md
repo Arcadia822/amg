@@ -19,6 +19,11 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 上述改动的当前验收结果另行记录，不沿用下方历史通过次数。
 
+### 2026-10-26 会话生命周期事实与 App 观察者（Core）
+
+- Core 在真实会话登记事务提交后发布 `registered` 事实，在显式结束事务提交后发布 `ended` 事实；重连不重发事实，重复结束被拒绝且不重放，断线、单轮空闲与网关重启都不猜测结束。事实只含会话标识、trigger/owner/harness/workspace 与两个时间，不含凭据或传输/存储细节。
+- 事实由 Core 唯一写入并持久（`subscribers.status` 与 `ended_at`），重启后仍可读。`SessionFact` / `SessionFacts` 提供单次与批量读，供后续 Task/ctx 接入对账；App hook 只是通知，失败或丢队列不阻断登记与结束，App 以事实读取恢复。详见 [实施契约](docs/development/implementation-contract.md#会话生命周期事实与-app-观察者fac-322026-10-26)。
+
 
 ## 实现与验收状态（2026-10-16）
 
