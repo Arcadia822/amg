@@ -52,6 +52,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [整体架构](docs/Architecture.md) | 组件职责、部署边界与已落地选型 |
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
+| [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 
 ## 已确认的核心决定
