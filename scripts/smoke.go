@@ -64,6 +64,8 @@ var canonicalTools = []string{
 	"amg_wait",
 	"amg_catalog",
 	"amg_inbox_create",
+	"amg_task_create",
+	"amg_task_update",
 	"amg_clear",
 	"amg_notifications",
 	"amg_open",
@@ -2367,7 +2369,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	}
 	return path, nil
 }
-
 
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.

@@ -299,7 +299,15 @@ func (c *appContext) Schedule(ctx context.Context, req model.ScheduleRequest) (m
 }
 
 func (c *appContext) CancelSchedule(ctx context.Context, id string) error {
-	return c.svc.CancelSchedule(WithAppScope(ctx, c.appID), id)
+	if err := c.svc.CancelSchedule(WithAppScope(ctx, c.appID), id); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// Cancelling converges on "not scheduled": an unknown or already
+			// cancelled schedule is the end state the caller wanted.
+			return model.ErrScheduleAbsent
+		}
+		return err
+	}
+	return nil
 }
 
 // Cleanup cancels one preparative resource through its opaque ref. The ref's

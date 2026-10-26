@@ -14,6 +14,9 @@ import (
 // effects whose publication is unverified, and age-based compaction. It is the
 // recovery path a scheduler callback and a lifecycle hook both fall back on.
 func (a *App) Sweep(ctx context.Context) error {
+	if a.bg == nil {
+		return errf(CodeInvalidArgument, "the task app has no background scope yet")
+	}
 	s, err := a.read(ctx, a.bg)
 	if err != nil {
 		return err
@@ -149,6 +152,9 @@ func (a *App) applyOrphan(t *TaskRecord, now time.Time) error {
 // sweep decide the transition; a lost callback is recovered by the sweep's own
 // deadline comparison.
 func (a *App) HandleDeadlineFire(ctx context.Context, fire model.ScheduleFire) {
+	if a.bg == nil {
+		return
+	}
 	taskID := ""
 	if len(fire.Payload) > 0 {
 		var payload struct {

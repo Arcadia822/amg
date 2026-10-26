@@ -530,14 +530,17 @@ func isLoopback(addr string) bool {
 // scheduler's due occurrences wait, and without the fact channel an explicit
 // end only reaches Task through the next sweep.
 func wireTaskApp(ctx context.Context, service *core.Service, registry *plugin.Registry) error {
-	bg, err := service.AppContext(taskapp.AppID)
+	task := taskapp.New(nil, taskapp.DefaultOptions())
+	handler, err := task.Attach(ctx, service)
 	if err != nil {
-		return fmt.Errorf("task app scope: %w", err)
+		return fmt.Errorf("task app attach: %w", err)
 	}
-	task := taskapp.New(bg, taskapp.DefaultOptions())
 	registry.SetTaskApp(task)
-	if err := service.SetAppScheduleHandler(ctx, taskapp.AppID, task.HandleDeadlineFire); err != nil {
+	if err := service.SetAppScheduleHandler(ctx, taskapp.AppID, handler); err != nil {
 		return fmt.Errorf("task app deadline handler: %w", err)
+	}
+	if err := task.Recover(ctx); err != nil {
+		return fmt.Errorf("task app recovery: %w", err)
 	}
 	go task.Run(ctx, func(err error) {
 		fmt.Fprintf(os.Stderr, "task reconciliation: %v\n", err)

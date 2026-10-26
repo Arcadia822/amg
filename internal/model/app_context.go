@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -106,6 +107,11 @@ type ScheduleFire struct {
 // subscription or schedule authority.
 type CleanupRef string
 
+// ErrScheduleAbsent reports a cancellation of a schedule that is unknown or
+// already cancelled. Cancelling converges on "not scheduled", so an App treats
+// this as success instead of matching error strings.
+var ErrScheduleAbsent = errors.New("schedule absent")
+
 // ScheduleHandler receives one App's due fires. Delivery is at most once per
 // occurrence: the claim commits before the callback runs, so the App owns the
 // commit of any business result and reconciles unfinished work against its own
@@ -167,6 +173,17 @@ type AppToolCall struct {
 type AppScopeProvider interface {
 	AppContext(appID string) (AppContext, error)
 	ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
+}
+
+// BackgroundApp is one in-process App's background lifecycle as the host wires
+// it: its identity, the handler attach that returns the due-fire callback, and
+// the startup recovery pass. A host can therefore attach every App without
+// naming any App id itself, and an App can never mistake another App's fires or
+// scope for its own.
+type BackgroundApp interface {
+	AppID() string
+	Attach(ctx context.Context, scopes AppScopeProvider) (ScheduleHandler, error)
+	Recover(ctx context.Context) error
 }
 
 // AppEventValidator is an optional catalog capability. It validates one complete

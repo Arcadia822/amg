@@ -116,6 +116,34 @@ func New(bg model.AppContext, opts Options) *App {
 
 func (a *App) now() time.Time { return a.opts.Now() }
 
+// AppID is this App's own identity; a host never supplies it.
+func (a *App) AppID() string { return AppID }
+
+// Attach binds the domain's due-fire handler. When no background scope was
+// supplied at construction, the host's provider resolves it, so the host wires
+// every App the same way without naming an App id or holding a scope of its
+// own.
+func (a *App) Attach(ctx context.Context, scopes model.AppScopeProvider) (model.ScheduleHandler, error) {
+	if a.bg == nil {
+		if scopes == nil {
+			return nil, errf(CodeInvalidArgument, "a background scope provider is required to attach the task app")
+		}
+		bg, err := scopes.AppContext(AppID)
+		if err != nil {
+			return nil, err
+		}
+		a.bg = bg
+	}
+	return a.HandleDeadlineFire, nil
+}
+
+// Recover is the startup reconciliation pass: missed deadlines, explicitly
+// ended execution sessions, unverified effects and compaction.
+func (a *App) Recover(ctx context.Context) error { return a.Sweep(ctx) }
+
+// BackgroundApp is the host-facing lifecycle this domain implements.
+var _ model.BackgroundApp = (*App)(nil)
+
 // maxCommitAttempts bounds the read-modify-write retry loop. A CAS conflict is
 // a normal concurrent outcome: the domain re-reads, re-applies against the
 // fresh state and commits again, so no update is ever lost or blindly replayed.
