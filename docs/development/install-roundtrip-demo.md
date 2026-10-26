@@ -174,8 +174,13 @@ runs `amg demo run` in the background.
   registered (`[AMG] session <id> registered`). The script asserts (a) the setup
   report recorded the installed `extensions/amg/lib/omp/index.ts`, (b) that
   registration line exists, and (c) the transcript shows the `amg_open`/`amg_send`
-  calls. Removing the installed package makes the receipt fail instead of silently
-  falling back to another tool source. Because a print-mode turn is busy while it
+  calls. Those two calls are not read from human-readable output: the script parses
+  the host's own session JSONL with `scripts/roundtrip-host-calls.py`, requiring an
+  `amg_open` for this run's delivered event id and an `amg_send` addressing the
+  receipt Inbox with this run's nonce. A missing or argument-mismatched call exits
+  non-zero (`--check-host-calls DIR --event ID --nonce N --reply CHANNEL` runs that
+  gate alone). Removing the installed package makes the receipt fail instead of
+  silently falling back to another tool source. Because a print-mode turn is busy while it
   polls and the host's live notification injection into a busy turn is a separate
   limitation, the script passes `--notify=false` and the host polls `amg_app`: the red
   dot is proven as the unread badge, and the notification path is not claimed for this

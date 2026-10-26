@@ -32,6 +32,10 @@ REPO=""
 KEEP=0
 NO_WAIT=0
 HARNESS=""
+CHECK_CALLS_DIR=""
+CHECK_CALLS_EVENT=""
+CHECK_CALLS_NONCE=""
+CHECK_CALLS_REPLY=""
 
 usage() {
   cat <<'EOF'
@@ -54,6 +58,12 @@ usage: install-roundtrip-demo.sh [options]
   --no-wait              manual mode: print the host steps and return; observe
                          <state-dir>/run.json and the demo process yourself
   --keep                 keep the temporary directory and the throwaway gateway
+  --check-host-calls DIR verify a host session record only (no gateway, no model):
+                         exit 0 only when amg_open/amg_send executed with
+                         --event/--nonce/--reply; used for the assertion receipt
+  --event ID             expected delivered event id for --check-host-calls
+  --nonce HEX            expected reply nonce for --check-host-calls
+  --reply CHANNEL        expected reply inbox channel for --check-host-calls
 EOF
 }
 
@@ -71,6 +81,10 @@ while [ $# -gt 0 ]; do
     --repo) REPO=$2; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --no-wait) NO_WAIT=1; shift ;;
+    --check-host-calls) CHECK_CALLS_DIR=$2; shift 2 ;;
+    --event) CHECK_CALLS_EVENT=$2; shift 2 ;;
+    --nonce) CHECK_CALLS_NONCE=$2; shift 2 ;;
+    --reply) CHECK_CALLS_REPLY=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -80,6 +94,12 @@ case "$HOST_MODE" in
   claude|omp|manual) ;;
   *) printf -- '--host must be claude, omp or manual\n' >&2; exit 2 ;;
 esac
+
+if [ -n "$CHECK_CALLS_DIR" ]; then
+  python3 "$(cd "$(dirname "$0")" && pwd)/roundtrip-host-calls.py" --session-dir "$CHECK_CALLS_DIR" \
+    --event "$CHECK_CALLS_EVENT" --nonce "$CHECK_CALLS_NONCE" --reply-target "$CHECK_CALLS_REPLY" --json
+  exit $?
+fi
 
 if [ -z "$REPO" ]; then
   REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -370,13 +390,27 @@ if [ "$HOST_MODE" = "omp" ]; then
   if ! grep -q '^\[AMG\] session .* registered' "$TMP/omp.txt" 2> /dev/null; then
     printf 'no AMG extension registration line in the host transcript; the run did not load the installed entry\n' >&2
     sed -n '1,20p' "$TMP/omp.txt" >&2
+    exit 1
   fi
-  if ! grep -q 'amg_open' "$TMP/omp.txt" 2> /dev/null || ! grep -q 'amg_send' "$TMP/omp.txt" 2> /dev/null; then
-    printf 'the host transcript does not show the amg_open/amg_send tool calls:\n' >&2
+  # The host's own structured execution record is the evidence, not its human text:
+  # both tool calls must be present with this run's event id, nonce and reply target.
+  HOST_EVENT=$(json_get "d.get('delivery_event_id','')" "$STATE_DIR/run.json" 2> /dev/null || true)
+  HOST_REPLY=$(json_get "d['receipt']['channel']" "$STATE_DIR/run.json" 2> /dev/null || true)
+  HOST_NONCE=$(json_get "d.get('expected_nonce','')" "$STATE_DIR/run.json" 2> /dev/null || true)
+  CALLS_JSON=$(python3 "$REPO/scripts/roundtrip-host-calls.py" --session-dir "$TMP/omp-sessions" \
+    --event "$HOST_EVENT" --nonce "$HOST_NONCE" --reply-target "$HOST_REPLY" --json 2> "$TMP/calls.err")
+  CALLS_STATUS=$?
+  printf 'host tool calls (structured): %s\n' "$CALLS_JSON"
+  if [ "$CALLS_STATUS" != "0" ]; then
+    printf 'the host execution record never shows the required amg_open/amg_send calls ' >&2
+    printf '(event %s, nonce %s):\n' "$HOST_EVENT" "$HOST_NONCE" >&2
+    sed -n '1,5p' "$TMP/calls.err" >&2
     sed -n '1,40p' "$TMP/omp.txt" >&2
+    exit 1
   fi
   printf 'installed entry: %s\n' "$(json_get "[c['path'] for c in d.get('changes',[]) if 'extensions/amg/lib/omp/index.ts' in c.get('path','')][0]" "$TMP/setup.json" 2> /dev/null || true)"
   printf 'host transcript: %s\n' "$TMP/omp.txt"
+  printf 'host session record: %s\n' "$TMP/omp-sessions"
 fi
 
 printf '\nfinal report:\n'
