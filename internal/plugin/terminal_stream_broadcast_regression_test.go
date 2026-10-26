@@ -63,10 +63,8 @@ func TestTerminalStreamEndFailsEveryInflightRuntimeCaller(t *testing.T) {
 		t.Fatal("expected live provider process")
 	}
 
-	// Hold the generation's single exchange slot, so every consumer below is already
-	// inside its round trip when the stream ends instead of racing the first one.
-	slot := host.exchangeSlot()
-	slot <- struct{}{}
+	// Each probe writes its own frame as soon as it runs, so a short settle puts
+	// every consumer in flight before the fixture closes its stdout.
 
 	type outcome struct {
 		id   int
@@ -85,12 +83,10 @@ func TestTerminalStreamEndFailsEveryInflightRuntimeCaller(t *testing.T) {
 		}(i)
 	}
 
-	// Bounded settle: a consumer's only work before the slot is in-memory, so all of
-	// them are queued well inside this window. Releasing the slot lets the first one
-	// reach the provider, whose stdout ends without answering that probe or any later
-	// one, which is the terminal stream event under test.
+	// Bounded settle: the consumers' only work is in-memory, so all of them reach
+	// the provider inside this window, whose stdout then ends without answering any
+	// probe: the terminal stream event under test.
 	time.Sleep(200 * time.Millisecond)
-	<-slot
 
 	returned := make(chan struct{})
 	go func() {
