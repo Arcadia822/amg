@@ -17,7 +17,18 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - `amg connect` 核对登记、探测查询并生成独立 MCP 配置。配置准备完成与宿主实际加载、授权、消息往返分别报告。接入步骤见 [Agent 接入](docs/development/agent-connect.md)。
 - OMP 与 pi 扩展在正常模型请求中附带有节流的未读提示，后台检查不单独唤醒模型。打开或清红点保持已读语义，不增加业务 ACK。及时提醒仍需开启订阅通知。
 
+### 2026-10-26 诊断与状态
+
+- `amg doctor --json` 只读诊断网关 hello/协议/模式、注册表声明的 harness 接入与检测事实、Runtime 在线状态、当前会话最近 24 小时的 failed/unknown 触发、本机 data-dir 占用。每项检查给 `ok`/`warn`/`fail`/`not_configured`/`unknown` 与稳定 `code`、事实、可执行建议；有 `fail` 时退出码 2，命令自身无法运行为 1。
+- `amg status --json` 只输出当前身份的自我快照：网关事实、身份来源与 `active`/`ended`/`not_registered`/`no_identity` 等状态、Runtime 计数。没有会话身份时不伪造 active session；统计不可得时标为未知而非 0。
+- 两者只使用已有只读接口和明确给出的本机路径；不写网关、不写用户配置、不自动执行 setup。约定见 [诊断与状态](docs/development/doctor.md)。
+
 上述改动的当前验收结果另行记录，不沿用下方历史通过次数。
+
+### 2026-10-26 会话生命周期事实与 App 观察者（Core）
+
+- Core 在真实会话登记事务提交后发布 `registered` 事实，在显式结束事务提交后发布 `ended` 事实；重连不重发事实，重复结束被拒绝且不重放，断线、单轮空闲与网关重启都不猜测结束。事实只含会话标识、trigger/owner/harness/workspace 与两个时间，不含凭据或传输/存储细节。
+- 事实由 Core 唯一写入并持久（`subscribers.status` 与 `ended_at`），重启后仍可读。`SessionFact` / `SessionFacts` 提供单次与批量读，供后续 Task/ctx 接入对账；App 经 `SubscribeSessionFacts(appID)` 的有界 channel（容量 64）只收通知，Core 从不执行 App 代码，停读或丢弃不阻断登记与结束，App 以事实读取恢复。详见 [实施契约](docs/development/implementation-contract.md#会话生命周期事实与-app-观察者fac-322026-10-26)。
 
 
 ### 2026-10-26 App 存储后端（FAC-56）
@@ -58,6 +69,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [整体架构](docs/Architecture.md) | 组件职责、部署边界与已落地选型 |
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
+| [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 
 ## 已确认的核心决定

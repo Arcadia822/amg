@@ -204,6 +204,41 @@ type Subscriber struct {
 	TriggerID      string         `json:"trigger_id,omitempty"`
 }
 
+// Session lifecycle fact kinds. A registered fact is recorded once, when a
+// session row is first created; an ended fact is recorded once, when an explicit
+// end is committed. A reconnect, a dropped connection, an idle session and a hub
+// restart are none of these: no code guesses an end.
+const (
+	SessionEventRegistered = "registered"
+	SessionEventEnded      = "ended"
+)
+
+// SessionFact is the persisted lifecycle fact of one session: its stable
+// identity, the trigger that launched it when one did, and its explicit end when
+// one has been recorded. It carries no credential, transport or storage detail.
+// Core is the only writer; an App observes the fact and never keeps its own copy
+// as the source of truth.
+type SessionFact struct {
+	SessionID    string     `json:"session_id"`
+	TriggerID    string     `json:"trigger_id,omitempty"`
+	OwnerID      string     `json:"owner_id,omitempty"`
+	Title        string     `json:"title,omitempty"`
+	Harness      string     `json:"harness,omitempty"`
+	Workspace    string     `json:"workspace,omitempty"`
+	Status       string     `json:"status"`
+	RegisteredAt time.Time  `json:"registered_at"`
+	EndedAt      *time.Time `json:"ended_at,omitempty"`
+}
+
+// SessionFactUpdate is one committed lifecycle transition, delivered on the
+// fact subscription channel of an App. It is a notification value, not a
+// reliable log entry: delivery may be dropped when a subscriber stalls, and
+// SessionFact/SessionFacts is the source of truth an App reconciles from.
+type SessionFactUpdate struct {
+	Event string      `json:"event"`
+	Fact  SessionFact `json:"fact"`
+}
+
 type Condition struct {
 	Path  string          `json:"path"`
 	Op    string          `json:"op"`
