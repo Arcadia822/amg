@@ -99,12 +99,16 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
-	// dispatchMu and dispatchDone hand the external work of admissions from one
-	// stream sequence to the next. Every admission registers its turn while it holds
-	// pipelineMu, so turn order equals stream order; dispatchWG holds a credit for
-	// each registered turn, and Close drains the pipeline before waiting on it.
+	// dispatchMu guards the serialized dispatch queue. Every admission registers its
+	// own turn, in stream order, while it still holds pipelineMu; a single worker
+	// drains that queue, so a later event can never overtake an earlier one, and a
+	// publication made from inside a behavior queues after the events already queued
+	// instead of running immediately. dispatchWG holds a credit per registered turn,
+	// and Close drains the pipeline before waiting on it.
 	dispatchMu   sync.Mutex
-	dispatchDone chan struct{}
+	dispatchQ    []*dispatchTurn
+	dispatchWake chan struct{}
+	dispatchStop chan struct{}
 	dispatchWG   sync.WaitGroup
 }
 
@@ -281,10 +285,9 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		cancel:      cancel,
 		engine:      stateEngine,
 	}
-	// The first admission has no predecessor: its turn starts already handed off.
-	handedOff := make(chan struct{})
-	close(handedOff)
-	svc.dispatchDone = handedOff
+	svc.dispatchWake = make(chan struct{}, 1)
+	svc.dispatchStop = make(chan struct{})
+	go svc.dispatchLoop()
 	// The Service now owns the engine: Close releases it exactly once on every
 	// path below, so the deferred startup cleanup stops touching it.
 	engineOwned = true
@@ -347,10 +350,13 @@ func (s *Service) Close() error {
 	s.pipelineMu.Lock()
 	s.pipelineMu.Unlock()
 
-	// 2. Wait for the registered turns and deliveries. A behavior may publish again
-	//    through an App scope; that publication sees a closed service instead of the
-	//    pipeline it would otherwise need.
+	// 2. Wait for the registered turns and deliveries, then stop the dispatch worker.
+	//    A behavior may publish again through an App scope; that publication sees a
+	//    closed service instead of the pipeline it would otherwise need. Turns already
+	//    registered are still dispatched by the worker, which is why it stops only
+	//    after dispatchWG drained.
 	s.dispatchWG.Wait()
+	close(s.dispatchStop)
 	s.deliveryWG.Wait()
 	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()

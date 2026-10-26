@@ -6,7 +6,6 @@ import (
 	"errors"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,23 +159,25 @@ func TestProtectedAppWithoutCatalogSchemaValidationFailsClosed(t *testing.T) {
 
 // reentrantCatalog publishes an event through a fresh App scope from inside one
 // behavior dispatch: the exact re-entry that deadlocked when Ingest held the
-// pipeline lock until the behavior returned. The nested admission selects the same
-// behavior again, and that inner dispatch returns instead of publishing again.
+// pipeline lock until the behavior returned. It publishes once, so the nested
+// event's own dispatch — which runs later, on the dispatch worker — does not
+// publish again.
 type reentrantCatalog struct {
 	stubCatalog
 	svc        *Service
 	app        string
 	nested     model.Event
-	inFlight   atomic.Bool
+	publish    sync.Once
 	admitted   model.Event
 	publishErr error
 }
 
 func (c *reentrantCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
-	if !c.inFlight.CompareAndSwap(false, true) {
+	first := false
+	c.publish.Do(func() { first = true })
+	if !first {
 		return nil
 	}
-	defer c.inFlight.Store(false)
 	scope, err := c.svc.AppContext(c.app)
 	if err != nil {
 		c.publishErr = err
@@ -234,27 +235,36 @@ func TestBehaviorPublishDoesNotDeadlockIngestPipeline(t *testing.T) {
 	}
 
 	if cat.publishErr != nil {
-		t.Fatalf("the nested publication must complete before the behavior returns, got %v", cat.publishErr)
+		t.Fatalf("a behavior must be able to publish while its turn runs, got %v", cat.publishErr)
 	}
 	if cat.admitted.ID == "" {
 		t.Fatal("the nested publication must be admitted")
 	}
 	var stored int
 	if err := svc.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE id = ?`, cat.admitted.ID).Scan(&stored); err != nil || stored != 1 {
-		t.Fatalf("the nested event must be indexed, got count=%d err=%v", stored, err)
+		t.Fatalf("the nested event must be indexed by the time publish returns, got count=%d err=%v", stored, err)
 	}
-	results, err := svc.BehaviorResults(ctx, sess.ID)
-	if err != nil {
-		t.Fatalf("failed to read behavior results: %v", err)
-	}
-	recorded := false
-	for _, result := range results {
-		if result.BehaviorID == "controller" && result.EventID != "" && result.Status == BehaviorSucceeded {
-			recorded = true
+	// The nested publication queues its own turn behind the current one: its result
+	// is recorded by the worker after this behavior returns, never inline.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		results, err := svc.BehaviorResults(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("failed to read behavior results: %v", err)
 		}
-	}
-	if !recorded {
-		t.Fatalf("the behavior outcome must still be recorded deterministically, got %+v", results)
+		recorded := false
+		for _, result := range results {
+			if result.BehaviorID == "controller" && result.EventID == cat.admitted.ID && result.Status == BehaviorSucceeded {
+				recorded = true
+			}
+		}
+		if recorded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the queued nested dispatch must still record its result, got %+v", results)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	closed := make(chan struct{})
@@ -583,5 +593,139 @@ func TestGapCatchUpKeepsNotificationBeforeItsOwnBehavior(t *testing.T) {
 	}
 	if !foundNext {
 		t.Fatalf("the later event's notification must still be delivered, got %v", delivered)
+	}
+}
+
+// reentrantQueueCatalog pauses the first event's first behavior, records every
+// dispatch in order, and — once the test releases it — publishes a nested event
+// through an App scope using the dispatch context it was given.
+type reentrantQueueCatalog struct {
+	stubCatalog
+	mu         sync.Mutex
+	order      []string
+	started    chan struct{}
+	startOnce  sync.Once
+	gate       chan struct{}
+	scope      model.AppContext
+	publishErr error
+}
+
+func (c *reentrantQueueCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
+	behavior := ""
+	if len(be.BehaviorIDs) > 0 {
+		behavior = be.BehaviorIDs[0]
+	}
+	c.mu.Lock()
+	c.order = append(c.order, be.Event.ID+":"+behavior)
+	c.mu.Unlock()
+	if be.Event.ID != "evt_outer" || behavior != "a" {
+		return nil
+	}
+	c.startOnce.Do(func() { close(c.started) })
+	<-c.gate
+	_, c.publishErr = c.scope.Publish(ctx, model.Event{
+		ID:    "evt_nested",
+		AppID: "inbox",
+		Type:  "inbox.nested",
+		Data:  json.RawMessage(`{"kind":"nested"}`),
+	})
+	return nil
+}
+
+func (c *reentrantQueueCatalog) snapshotOrder() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.order...)
+}
+
+// waitForIndexed confirms an admission completed its persistent indexing, which is
+// what makes it "already queued" for dispatch purposes.
+func waitForIndexed(t *testing.T, svc *Service, eventID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var count int
+		if err := svc.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM events WHERE id = ?`, eventID).Scan(&count); err == nil && count == 1 {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("event %q was never indexed", eventID)
+}
+
+// TestReentrantPublishQueuesBehindAlreadyQueuedEvents is the regression for a
+// publication made from inside a behavior overtaking events that were already
+// admitted: the outer behavior pauses, another event is admitted and queues its
+// turn, and only then the outer behavior publishes a nested event with the dispatch
+// context. The nested turn must queue behind the already queued event, while the
+// publish itself still returns immediately (it is an admission, not a dispatch).
+func TestReentrantPublishQueuesBehindAlreadyQueuedEvents(t *testing.T) {
+	ctx := context.Background()
+	cat := &reentrantQueueCatalog{started: make(chan struct{}), gate: make(chan struct{})}
+	svc := newTestService(t, Options{Catalog: cat})
+	sess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_reentrant", Title: "Reentrant"})
+	if err != nil {
+		t.Fatalf("failed to register the session: %v", err)
+	}
+	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "inbox", Behaviors: []string{"a", "b"}})
+	scope, err := svc.AppContext("inbox")
+	if err != nil {
+		t.Fatalf("failed to bind the app scope: %v", err)
+	}
+	cat.scope = scope
+
+	outerDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Ingest(ctx, model.Event{ID: "evt_outer", AppID: "inbox", Type: "inbox.outer", Data: json.RawMessage(`{"kind":"outer"}`)})
+		outerDone <- err
+	}()
+	<-cat.started
+
+	// A second event is admitted while the outer behavior is paused: its admission
+	// completes (indexed) and its dispatch turn queues behind the outer one.
+	queuedDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Ingest(ctx, model.Event{ID: "evt_queued", AppID: "inbox", Type: "inbox.queued", Data: json.RawMessage(`{"kind":"queued"}`)})
+		queuedDone <- err
+	}()
+	waitForIndexed(t, svc, "evt_queued")
+	if got := cat.snapshotOrder(); !reflect.DeepEqual(got, []string{"evt_outer:a"}) {
+		t.Fatalf("only the paused outer behavior may have dispatched so far, got %v", got)
+	}
+
+	close(cat.gate)
+	if err := <-outerDone; err != nil {
+		t.Fatalf("the outer admission must succeed: %v", err)
+	}
+	if err := <-queuedDone; err != nil {
+		t.Fatalf("the queued admission must succeed: %v", err)
+	}
+	if cat.publishErr != nil {
+		t.Fatalf("a behavior must be able to publish while its turn runs, got %v", cat.publishErr)
+	}
+
+	want := []string{"evt_outer:a", "evt_outer:b", "evt_queued:a", "evt_queued:b", "evt_nested:a", "evt_nested:b"}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := cat.snapshotOrder()
+		if reflect.DeepEqual(got, want) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a reentrant publication must queue behind already admitted events, got %v want %v", got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Close still drains the queue and must not block on the reentrant publication.
+	closed := make(chan struct{})
+	go func() {
+		_ = svc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close must not block on a queued reentrant publication")
 	}
 }
