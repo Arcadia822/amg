@@ -39,10 +39,10 @@ Every AMG command is non-interactive: it never prompts, so never wait for one. W
 Run the read-only preflight before you start, connect, or reuse a gateway.
 
 ```sh
-bash .agents/skills/amg-install/scripts/deployment-preflight.sh
+python3 .agents/skills/amg-install/scripts/deployment-preflight.py
 ```
 
-It prints one JSON document and writes nothing: no config, no service, no listener, no package, no file. Its `decision` is one of:
+It prints one JSON document that keeps the raw hello identity (`name`, `version`, `protocol`, `mode`, `trusted_network`) and writes nothing: no config, no service, no listener, no package, no temp file. Its `decision` is one of:
 
 | `decision` | Meaning | What you do |
 |---|---|---|
@@ -67,29 +67,7 @@ Rules in both branches:
 
 When the user picks a server, work from the FAC-37 packaging page ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after that PR merges, `docs/development/server-packaging.md`): `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz` with `systemd/amg.service`, `Dockerfile`, `compose.yaml`, and the [packaging script](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/scripts/package-server.sh).
 
-The review copy of the host steps, matching the FAC-37 package layout. Show it, review it line by line, and let the user run it; do not run it yourself.
-
-```sh
-# Systemd: unpack the delivery tarball, install binary/web/config, create the amg user
-mkdir -p /opt/amg && tar -xzf amg-server-linux-amd64.tar.gz -C /opt/amg
-cp /opt/amg/bin/amg /usr/local/bin/amg
-mkdir -p /usr/local/share/amg && cp -R /opt/amg/web /usr/local/share/amg/web
-mkdir -p /etc/amg && cp /opt/amg/config/amg.json /etc/amg/amg.json
-useradd -r -s /usr/sbin/nologin -d /var/lib/amg amg
-mkdir -p /var/lib/amg && chown -R amg:amg /var/lib/amg && chmod 700 /var/lib/amg
-cp /opt/amg/systemd/amg.service /etc/systemd/system/amg.service
-systemctl daemon-reload && systemctl enable --now amg
-
-# Docker: same package, host port stays on loopback (127.0.0.1:17890:17890)
-docker compose up -d
-
-# Whole-group cold backup: stop first, archive the entire data directory
-systemctl stop amg   # or: docker compose stop amg
-tar -czf "amg-backup-$(date +%Y%m%d%H%M%S).tar.gz" -C /var/lib/amg .
-systemctl start amg  # or: docker compose start amg
-```
-
-The unit's `ExecStart` already binds `127.0.0.1:17890`. Any non-loopback `--listen` is a separate, human-owned change to that unit or compose file.
+The review copy of the host steps lives in [references/server-deployment.md](references/server-deployment.md): package layout, systemd and compose install, whole-group cold backup for both branches, and restore. Show it, review it line by line, and let the user run it; do not run it yourself.
 
 ## 0. Record preflight facts
 
@@ -269,4 +247,4 @@ bash .agents/skills/amg-install/scripts/agent-install-check.sh
 
 The script builds a throwaway binary, starts a throwaway gateway on an OS-assigned free port (`AMG_CHECK_PORT=<port>` pins it instead), and exercises hello, `connect`, `tool`, the stdio MCP handshake, and, when the build has them, `doctor`, `integrations`, `setup`, and `unsetup` against temporary config roots and a temporary state directory. It talks only to the gateway it started: the URL is read from that process's own log while the process is alive, and a pinned port that is not free fails the check before any request is sent. It never touches the `$HOME` AMG data directory or the user's harness configuration.
 
-The deployment preflight proves its own branches: `bash .agents/skills/amg-install/scripts/deployment-preflight.sh --expect local_default` with a loopback gateway running and again with every gateway stopped, `--expect existing_hub_client` with `AMG_URL` pointing at a hub-mode gateway, and `--expect ask_user` with a remote gateway variable set. A static skill validator such as the one at `~/.agents/skills/skill-writer/scripts/quick_validate.py` checks structure only; it is not evidence about those branches, and no test greps this file's text for policy.
+The deployment preflight proves its own branches: `python3 .agents/skills/amg-install/scripts/deployment-preflight.py --expect local_default` with a loopback gateway running and again with every gateway stopped, `--expect existing_hub_client` with `AMG_URL` pointing at a hub-mode gateway, and `--expect ask_user` with a remote gateway variable set. A static skill validator such as the one at `~/.agents/skills/skill-writer/scripts/quick_validate.py` checks structure only; it is not evidence about those branches, and no test greps this file's text for policy.
