@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -280,7 +281,7 @@ func readTokenFile(path string) string {
 func (p *gatewayProbe) get(ctx context.Context, path string) ([]byte, *probeError) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.url, "/")+path, nil)
 	if err != nil {
-		return nil, &probeError{kind: probeUnreachable, err: err}
+		return nil, &probeError{kind: probeUnreachable, err: errors.New(redactUserinfo(err.Error()))}
 	}
 	if p.session != "" {
 		req.Header.Set("X-AMG-Session-ID", p.session)
@@ -290,7 +291,9 @@ func (p *gatewayProbe) get(ctx context.Context, path string) ([]byte, *probeErro
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, classifyTransportError(err)
+		classified := classifyTransportError(err)
+		classified.err = errors.New(redactUserinfo(err.Error()))
+		return nil, classified
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -356,7 +359,7 @@ func probeSubscribers(ctx context.Context, probe *gatewayProbe) ([]model.Subscri
 
 func gatewaySnapshot(rawURL string, hello api.HelloResponse, err *probeError) GatewaySnapshot {
 	snapshot := GatewaySnapshot{
-		URL:               rawURL,
+		URL:               redactUserinfo(rawURL),
 		SupportedProtocol: strconv.Itoa(plugin.SupportedProtocolVersion),
 	}
 	if err == nil {
@@ -681,7 +684,7 @@ func harnessCheck(ctx context.Context, opts doctorOptions, subscribers []model.S
 		check.Detail = fmt.Sprintf("harness %q is installed at %s but no active gateway session is registered for it (%d config path(s) detected, %d ended session(s))",
 			integration.ID, detected.BinaryPath, len(detected.DetectedPaths), len(facts.EndedSessions))
 		check.Suggestion = fmt.Sprintf("wire it with 'amg connect --harness %s --session <real-session-id> --workspace <workspace> --url %s --output <config-path>'; an 'amg setup --harness %s' command is planned (FAC-28) and is not available yet",
-			integration.ID, opts.URL, integration.ID)
+			integration.ID, redactUserinfo(opts.URL), integration.ID)
 	case len(detected.Issues) > 0:
 		check.Status = statusWarn
 		check.Code = "harness.issues"
@@ -899,7 +902,7 @@ func storageCheck(opts doctorOptions) DoctorCheck {
 	if !isLoopbackURL(opts.URL) {
 		check.Status = statusUnknown
 		check.Code = "storage.remote_gateway"
-		check.Detail = fmt.Sprintf("gateway %s is not loopback, so the local path %s is not necessarily its storage", opts.URL, opts.DataDir)
+		check.Detail = fmt.Sprintf("gateway %s is not loopback, so the local path %s is not necessarily its storage", redactUserinfo(opts.URL), opts.DataDir)
 		check.Suggestion = "run doctor on the gateway host with its --data-dir, or measure that host's disk there"
 		return check
 	}
@@ -962,6 +965,15 @@ func storageCheck(opts doctorOptions) DoctorCheck {
 	check.Code = "storage.ok"
 	check.Detail = fmt.Sprintf("%s holds %d file(s) totalling %d bytes", facts.Path, facts.Files, facts.Bytes)
 	return check
+}
+
+var userinfoPattern = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s"']+@`)
+
+// redactUserinfo removes URL userinfo from any text a report quotes, including a
+// malformed URL that url.Parse rejects. Transport errors and the configured --url
+// must both pass through it: neither may carry a credential into stdout.
+func redactUserinfo(text string) string {
+	return userinfoPattern.ReplaceAllString(text, "${1}redacted@")
 }
 
 func isLoopbackURL(raw string) bool {

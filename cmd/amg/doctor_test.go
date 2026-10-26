@@ -709,6 +709,27 @@ func TestDoctorNeverPrintsCredential(t *testing.T) {
 	if received != "Bearer "+secret {
 		t.Errorf("gateway received Authorization %q, want the supplied bearer credential", received)
 	}
+
+	userinfoOut := captureStdout(t, func() {
+		runErr = runDoctor([]string{"--json", "--url", "http://user:" + secret + "@" + strings.TrimPrefix(ts.URL, "http://"), "--timeout", "2s"})
+	})
+	if runErr != nil {
+		t.Fatalf("runDoctor with userinfo URL failed: %v", runErr)
+	}
+	if strings.Contains(userinfoOut, secret) {
+		t.Errorf("doctor printed a credential embedded in --url: %s", userinfoOut)
+	}
+
+	// A transport failure quotes the URL it dialled; it must be redacted too.
+	downOut := captureStdout(t, func() {
+		runErr = runDoctor([]string{"--json", "--url", "http://user:" + secret + "@" + strings.TrimPrefix(closedPort(t), "http://"), "--timeout", "1s"})
+	})
+	if !errors.As(runErr, &exitCodeError{}) {
+		t.Fatalf("runDoctor against a closed port = %v, want the failure exit code", runErr)
+	}
+	if strings.Contains(downOut, secret) {
+		t.Errorf("doctor printed a credential from an unreachable --url: %s", downOut)
+	}
 }
 
 func TestDoctorRequiresJSONFlag(t *testing.T) {
