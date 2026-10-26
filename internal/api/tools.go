@@ -270,9 +270,8 @@ func Definitions(catalog model.Catalog) []map[string]any {
 
 func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any, error) {
 	// One call authorizes as exactly one session. The caller names it explicitly, or
-	// the transport already derived it from the request; a credential that arrives
-	// with the request (the receiver token, or the verified management key) is kept
-	// as presented and never replaced by the session identity.
+	// the transport already derived it from the request; a receiver token that arrives
+	// with the request is kept as presented and never replaced by the session identity.
 	accessCtx := model.AccessContextFrom(ctx)
 	if sessionID == "" {
 		sessionID = accessCtx.SessionID

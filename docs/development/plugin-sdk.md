@@ -245,7 +245,7 @@ type AppToolCatalog interface {
     CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
 }
 
-// model.AppResourceManager 提供受保护资源的管理接口（需 Management 凭据）
+// model.AppResourceManager 提供受保护资源的管理接口（在受信任的网络边界内直接执行，无管理凭据要求）
 type AppResourceManager interface {
     ManageResource(ctx context.Context, app, resourceID, action string) (any, error)
 }
