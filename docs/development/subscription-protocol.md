@@ -8,7 +8,7 @@ Agent 通过统一 amg_subscribe 创建 in-session 或 new-session 订阅。使�
 
 必须证明以下行为：
 
-1. 默认 mode=in-session，enable-notify=false，匹配后仅当前会话累积红点。
+1. 省略 mode 取 App 交付声明的 default_mode，enable-notify 省略或为 null 取 default_notify、显式 false 保持关闭；in-session 匹配后仅当前会话累积红点。
 2. in-session 显式开启通知后可查询并交付通知；会话结束后失效。
 3. new-session 在创建者结束后仍可匹配并启动全新会话，同一事件对同一订阅不重复启动。
 4. 新会话初始输入只有概要、事件 ID 与 instruction；完整原始事件通过 amg_open 读取，初始输入不标已看。
@@ -21,11 +21,11 @@ Agent 通过统一 amg_subscribe 创建 in-session 或 new-session 订阅。使�
 
 ## 参数与数据形状
 
-- mode 可选，默认 in-session，枚举 in-session/new-session。
+- mode 可选，省略时取 App 交付声明的 default_mode（内置 App 当前为 in-session）；枚举 in-session/new-session，实际可选值受 App 声明的 modes 与 by_event_type 约束。
 - app 必填，值为 App 的稳定 ID。
 - filters 可选，空数组表示该 App 全部事件。复用 path/op/value 与严格 eq/in，全条件 AND。
 - new-session-setup 仅用于 new-session，最终解析出 harness/workspace/instruction，instruction 非空。in-session 带 setup 拒绝。（演进：当前契约还要求快照固定 `runtime`，见[接口语义](../interfaces.md)「Runtime 执行目标」。）
-- enable-notify 可选，默认 false。它控制通知，mode 控制新会话创建。
+- enable-notify 可选，省略或显式 null 时取 App 交付声明的 default_notify，显式 false 保持关闭。它控制通知，mode 控制新会话创建。
 - channel 和 behaviors 既有行为保留。
 - 对外统一 Subscription 定义，包含 id、owner_id、created_by_session_id、mode、app、filters、enable-notify、启动快照与现有扩展行为。
 - 稳定 owner 优先来自登记上下文，托管会话沿用触发订阅的 owner。未绑定的 CLI/MCP 调用方没有可用启动上下文时，网关可从显式 setup 的 harness 与规范化 workspace 派生稳定身份并持久保存；模型不能任意指定 owner。后续同一身份会话可发现并取消持久订阅。

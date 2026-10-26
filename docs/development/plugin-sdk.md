@@ -207,13 +207,12 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `protocol_version` | 是 | 当前仅 `1`；不匹配拒绝 |
 | `command` / `args` | 否 | 外部进程启动方式；缺省为纯声明式插件 |
 | `env` | 否 | 追加到子进程环境（与继承环境合并） |
-| `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` |
+| `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` 与 `delivery`（`modes`、`default_mode`、`default_notify`，可选 `by_event_type` 按事件类型收窄） |
 | `apps[].templates` | 否 | 规则模板，参数与条件都按同一份编译 schema 校验 |
-| `apps[].delivery` | 否 | 声明支持的订阅模式、默认模式/通知与按事件类型限制；字段形状见 FAC-19 的 `model.AppDelivery`，当前 base 未合并时会被忽略 |
 | `behaviors` | 否 | 下游行为标识符列表 |
 | `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
 
-App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。
+App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。`delivery` 必须显式声明：缺声明、未知模式、`default_mode` 不在 `modes`、`by_event_type` 的模式越出 `modes` 或事件类型不在 Schema 派生目录，安装/加载即失败，没有兼容默认。订阅时由 Core 按该声明统一校验，`amg_subscribe` 的工具 schema 也按它收窄可选 `mode`。
 
 声明式插件以清单 `apps` 为准；带 `command` 的进程插件以握手后 `apps` RPC 为准，清单 `apps` 只作握手前的兜底，因此一份 schema 应只维护在一处。Sentry 告警包的 `plugin.json` 用 `//go:embed` 编进插件进程并由 `apps` RPC 原样返回，是“清单即唯一来源”的参考实现。
 
