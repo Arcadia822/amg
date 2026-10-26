@@ -1,0 +1,526 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/arcadia/amg/internal/model"
+)
+
+// setSpecs replaces the declared runtime specs of the shared stub, letting a test
+// take the registered target offline between two events.
+func (s *stubRuntimes) setSpecs(specs []model.RuntimeSpec) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.specs = specs
+}
+
+// waitForCreations polls a runtime stub until it has recorded exactly the expected
+// number of creation requests. More than expected fails immediately: a refused
+// launch must never reach a Runtime.
+func waitForCreations(t *testing.T, stub *stubRuntimes, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := len(stub.creationRequests())
+		switch {
+		case got == want:
+			return
+		case got > want:
+			t.Fatalf("expected at most %d creation requests, got %d", want, got)
+		case time.Now().After(deadline):
+			t.Fatalf("expected %d creation requests, got %d before the deadline", want, got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// putBudgetAgent registers the Agent identity every budget test subscribes for,
+// with the launch settings a config-path new-session subscription resolves from.
+func putBudgetAgent(t *testing.T, svc *Service, agentID string) {
+	t.Helper()
+	if err := svc.PutAgent(context.Background(), model.Subscriber{ID: agentID, Title: "Budget Agent"}, model.AgentSettings{
+		Runtime: testRuntimeID, Harness: "omp", Workspace: "/tmp/budget-ws",
+	}); err != nil {
+		t.Fatalf("failed to put agent: %v", err)
+	}
+}
+
+// ingestGithubPush admits one matching github event. No dedup key is set, so every
+// call is a distinct event that must be matched on its own.
+func ingestGithubPush(t *testing.T, svc *Service) model.Event {
+	t.Helper()
+	event, err := svc.Ingest(context.Background(), model.Event{
+		AppID:   "github",
+		Type:    "push",
+		Summary: model.Summary{Title: "Push", Body: "launch budget"},
+		Data:    json.RawMessage(`{"action":"opened"}`),
+	})
+	if err != nil {
+		t.Fatalf("failed to ingest event: %v", err)
+	}
+	return event
+}
+
+// triggerForEvent reports the one trigger a subscription recorded for one event,
+// through the Service API an operator reads.
+func triggerForEvent(t *testing.T, svc *Service, agentID, eventID string) model.Trigger {
+	t.Helper()
+	triggers, err := svc.Triggers(context.Background(), agentID)
+	if err != nil {
+		t.Fatalf("failed to list triggers: %v", err)
+	}
+	for _, trigger := range triggers {
+		if trigger.EventID == eventID {
+			return trigger
+		}
+	}
+	t.Fatalf("no trigger recorded for event %s", eventID)
+	return model.Trigger{}
+}
+
+// unreadForApp reports the badge count one subscriber holds for one App.
+func unreadForApp(t *testing.T, svc *Service, subscriberID, appID string) int {
+	t.Helper()
+	badges, err := svc.Apps(context.Background(), subscriberID)
+	if err != nil {
+		t.Fatalf("failed to list app badges: %v", err)
+	}
+	for _, badge := range badges {
+		if badge.App.ID == appID {
+			return badge.UnreadCount
+		}
+	}
+	t.Fatalf("no badge for app %s, got %+v", appID, badges)
+	return -1
+}
+
+// TestLaunchBudgetDefaultBlocksEleventhLaunch pins the default budget: ten
+// dispatched creations per window, then a visible refusal that keeps the event an
+// unseen fact and never reaches the Runtime.
+func TestLaunchBudgetDefaultBlocksEleventhLaunch(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_default"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{App: "github"})
+
+	var events []model.Event
+	for range 11 {
+		events = append(events, ingestGithubPush(t, svc))
+	}
+
+	// Triggers are written inside the admission transaction, so the refusal is
+	// visible as soon as the eleventh ingest returned.
+	triggers, err := svc.Triggers(ctx, agentID)
+	if err != nil || len(triggers) != 11 {
+		t.Fatalf("expected 11 triggers, got %d (err %v)", len(triggers), err)
+	}
+	var blocked model.Trigger
+	blockedCount := 0
+	for _, trigger := range triggers {
+		switch trigger.Status {
+		case TriggerStatusFailed:
+			blockedCount++
+			blocked = trigger
+			if !strings.Contains(trigger.Error, "launch budget exhausted") {
+				t.Fatalf("the refused trigger must name the exhausted budget, got %q", trigger.Error)
+			}
+		case TriggerStatusLaunching:
+		default:
+			t.Fatalf("a dispatched trigger must stay launching, got %q (%s)", trigger.Status, trigger.Error)
+		}
+		if trigger.SessionID != "" {
+			t.Fatalf("no session may start for a dispatched trigger in these tests, got %q", trigger.SessionID)
+		}
+	}
+	if blockedCount != 1 {
+		t.Fatalf("expected exactly one budget refusal, got %d", blockedCount)
+	}
+	waitForCreations(t, runtimes, 10)
+
+	// The refused event is neither dropped nor marked read: it stays an unseen fact
+	// on the owner's Pad with a visible reason.
+	blockedEvent := blocked.EventID
+	found := false
+	for _, event := range events {
+		if event.ID == blockedEvent {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the refused trigger must point at one of the ingested events, got %q", blockedEvent)
+	}
+	detail, err := svc.Detail(ctx, agentID, blockedEvent, false)
+	if err != nil || detail.Event.ID != blockedEvent {
+		t.Fatalf("the refused event must stay readable (err %v)", err)
+	}
+	if detail.State.Seen {
+		t.Fatalf("a refused launch must never mark the event read, got %+v", detail.State)
+	}
+	if unread := unreadForApp(t, svc, agentID, "github"); unread != 11 {
+		t.Fatalf("expected 11 unread events on the owner's pad, got %d", unread)
+	}
+}
+
+// TestLaunchBudgetOverrideFreezesToRevision pins the per-subscription override and
+// the future-only contract: the refusal names the budget that was in effect when
+// its event arrived, and an edit governs only later events while the counter keeps
+// counting forward.
+func TestLaunchBudgetOverrideFreezesToRevision(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_override"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 2},
+	})
+
+	// The stored record carries the fully resolved, frozen budget: an omitted
+	// window became the default one.
+	subs, err := svc.Subscriptions(ctx, agentID)
+	if err != nil {
+		t.Fatalf("failed to list subscriptions: %v", err)
+	}
+	var stored model.Subscription
+	for _, sub := range subs {
+		if sub.ID == subscription.ID {
+			stored = sub
+		}
+	}
+	if stored.LaunchBudget == nil || stored.LaunchBudget.Limit != 2 || stored.LaunchBudget.Window != time.Hour.String() {
+		t.Fatalf("expected the frozen budget {2 %s}, got %+v", time.Hour.String(), stored.LaunchBudget)
+	}
+
+	ingestGithubPush(t, svc)
+	ingestGithubPush(t, svc)
+	third := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 2)
+
+	blockedThird := triggerForEvent(t, svc, agentID, third.ID)
+	if blockedThird.Status != TriggerStatusFailed ||
+		!strings.Contains(blockedThird.Error, "2 new-session launches per "+time.Hour.String()) {
+		t.Fatalf("the refusal must name the budget in effect for that event, got status=%q error=%q",
+			blockedThird.Status, blockedThird.Error)
+	}
+
+	// A later edit is a new revision: the events already matched keep exactly the
+	// refusal they were given, and no launch is replayed for them.
+	edited := subscription
+	edited.LaunchBudget = &model.LaunchBudget{Limit: 3, Window: "1h"}
+	if _, err := svc.CreateSubscription(ctx, edited); err != nil {
+		t.Fatalf("failed to revise the subscription: %v", err)
+	}
+	if after := triggerForEvent(t, svc, agentID, third.ID); after.Error != blockedThird.Error ||
+		after.Status != TriggerStatusFailed {
+		t.Fatalf("a budget edit must not rewrite an already effective snapshot, got status=%q error=%q",
+			after.Status, after.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 2 {
+		t.Fatalf("the edit must not launch the refused event, got %d creation requests", got)
+	}
+
+	fourth := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 3)
+	if launch := triggerForEvent(t, svc, agentID, fourth.ID); launch.Status != TriggerStatusLaunching {
+		t.Fatalf("the revised budget must admit the next event, got status=%q (%s)", launch.Status, launch.Error)
+	}
+
+	fifth := ingestGithubPush(t, svc)
+	blockedFifth := triggerForEvent(t, svc, agentID, fifth.ID)
+	if blockedFifth.Status != TriggerStatusFailed ||
+		!strings.Contains(blockedFifth.Error, "3 new-session launches per "+time.Hour.String()) {
+		t.Fatalf("the refusal must name the revised budget, got status=%q error=%q",
+			blockedFifth.Status, blockedFifth.Error)
+	}
+	waitForCreations(t, runtimes, 3)
+	if blockedFifth.ID == blockedThird.ID || blockedFifth.EventID == blockedThird.EventID {
+		t.Fatalf("each refused event keeps its own trigger row")
+	}
+}
+
+// TestLaunchBudgetCounterSurvivesRestart pins the crash contract: the counter and
+// its window are read back after a restart, an unexpired window keeps its charge,
+// and a restart can never hand out a fresh budget.
+func TestLaunchBudgetCounterSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "amg-core-budget-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	firstRuntimes := newRuntimeStub()
+	svc, err := New(ctx, Options{DataDir: tmpDir, Runtimes: firstRuntimes})
+	if err != nil {
+		t.Fatalf("failed to create core service: %v", err)
+	}
+	agentID := "agent_budget_restart"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+	ingestGithubPush(t, svc)
+	waitForCreations(t, firstRuntimes, 1)
+	if err := svc.Close(); err != nil {
+		t.Fatalf("failed to close service: %v", err)
+	}
+
+	secondRuntimes := newRuntimeStub()
+	restored, err := New(ctx, Options{DataDir: tmpDir, Runtimes: secondRuntimes})
+	if err != nil {
+		t.Fatalf("failed to restore core service: %v", err)
+	}
+	defer restored.Close()
+
+	second := ingestGithubPush(t, restored)
+	blocked := triggerForEvent(t, restored, agentID, second.ID)
+	if blocked.Status != TriggerStatusFailed || !strings.Contains(blocked.Error, "launch budget exhausted") {
+		t.Fatalf("the restored window must keep its charge, got status=%q error=%q", blocked.Status, blocked.Error)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(secondRuntimes.creationRequests()); got != 0 {
+		t.Fatalf("a restart must never hand out a fresh budget, got %d creation requests", got)
+	}
+	if got := len(firstRuntimes.creationRequests()); got != 1 {
+		t.Fatalf("the pre-restart window charged exactly one launch, got %d", got)
+	}
+}
+
+// TestLaunchBudgetWindowResetDoesNotReplayBlockedEvent pins the fixed tumbling
+// window: the reset admits new events only, and an event refused in an earlier
+// window is never launched afterwards.
+func TestLaunchBudgetWindowResetDoesNotReplayBlockedEvent(t *testing.T) {
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_window"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1, Window: "1s"},
+	})
+
+	// Align the first charge with the start of a fixed window, so the block and the
+	// reset land at known boundaries instead of racing the window edge.
+	start := time.Now().UTC().Truncate(time.Second).Add(time.Second)
+	time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
+
+	ingestGithubPush(t, svc)
+	blockedEvent := ingestGithubPush(t, svc)
+	blocked := triggerForEvent(t, svc, agentID, blockedEvent.ID)
+	if blocked.Status != TriggerStatusFailed ||
+		!strings.Contains(blocked.Error, "1 new-session launches per 1s") {
+		t.Fatalf("the second event must be refused inside the window, got status=%q error=%q",
+			blocked.Status, blocked.Error)
+	}
+	waitForCreations(t, runtimes, 1)
+
+	time.Sleep(time.Until(start.Add(1100 * time.Millisecond)))
+	third := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 2)
+
+	// The window reset admitted the new event, and never replays the refused one.
+	if launch := triggerForEvent(t, svc, agentID, third.ID); launch.Status == TriggerStatusFailed {
+		t.Fatalf("a new event must launch after the window reset, got %q (%s)", launch.Status, launch.Error)
+	}
+	again := triggerForEvent(t, svc, agentID, blockedEvent.ID)
+	if again.Status != TriggerStatusFailed || again.SessionID != "" {
+		t.Fatalf("a refused event must never launch after the reset, got status=%q session=%q",
+			again.Status, again.SessionID)
+	}
+	for _, request := range runtimes.creationRequests() {
+		if request.TriggerID == blocked.ID {
+			t.Fatalf("the refused trigger %s must never reach a Runtime", blocked.ID)
+		}
+	}
+}
+
+// TestLaunchBudgetChargeKeptForUnknownAndRefusedDispatches pins the no-refund rule:
+// a dispatch whose outcome nobody can state and a dispatch refused after the send
+// both keep their charge, so only new launches consume the remaining budget.
+func TestLaunchBudgetChargeKeptForUnknownAndRefusedDispatches(t *testing.T) {
+	runtimes := newRuntimeStub()
+	var mu sync.Mutex
+	calls := 0
+	runtimes.createCb = func(req model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		switch call {
+		case 1:
+			return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+				Dispatched: true, Err: errors.New("connection lost after the write"),
+			}
+		case 2:
+			return model.RuntimeCreateResult{}, errors.New("runtime refused the creation")
+		}
+		return model.RuntimeCreateResult{
+			Status:     model.RuntimeStatusCreated,
+			SessionRef: "rt-sess-" + req.TriggerID,
+			Entry:      json.RawMessage(`{"kind":"url","url":"http://127.0.0.1:1/session"}`),
+		}, nil
+	}
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_outcomes"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 3},
+	})
+
+	unknown := ingestGithubPush(t, svc)
+	waitForTrigger(t, svc, func(status, _, _, _ string) bool { return status == TriggerStatusUnknown })
+	if trigger := triggerForEvent(t, svc, agentID, unknown.ID); trigger.Status != TriggerStatusUnknown {
+		t.Fatalf("the lost answer must be recorded as unknown, got %q", trigger.Status)
+	}
+
+	refused := ingestGithubPush(t, svc)
+	waitForTrigger(t, svc, func(status, _, _, deliveryErr string) bool {
+		return status == TriggerStatusFailed && strings.Contains(deliveryErr, "runtime refused the creation")
+	})
+	if trigger := triggerForEvent(t, svc, agentID, refused.ID); trigger.Status != TriggerStatusFailed {
+		t.Fatalf("the post-send refusal must be recorded as failed, got %q", trigger.Status)
+	}
+
+	created := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 3)
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed ||
+		!strings.Contains(refusal.Error, "3 new-session launches per "+time.Hour.String()) {
+		t.Fatalf("unknown and refused dispatches must keep their charge, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	if launch := triggerForEvent(t, svc, agentID, created.ID); launch.Status != TriggerStatusLaunching {
+		t.Fatalf("the third dispatch must still launch, got %q (%s)", launch.Status, launch.Error)
+	}
+	waitForCreations(t, runtimes, 3)
+}
+
+// TestLaunchBudgetUnlaunchedEventChargesNothing pins the other side of the charge
+// rule: a matching event whose dispatch never reaches a Runtime (here: the target
+// was disabled after subscription) is a visible failure that consumes no budget.
+func TestLaunchBudgetUnlaunchedEventChargesNothing(t *testing.T) {
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_unlaunched"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 2},
+	})
+
+	runtimes.setSpecs([]model.RuntimeSpec{{ID: testRuntimeID, Name: testRuntimeID, Enabled: false}})
+	unlaunched := ingestGithubPush(t, svc)
+	refused := triggerForEvent(t, svc, agentID, unlaunched.ID)
+	if refused.Status != TriggerStatusFailed ||
+		!strings.Contains(refused.Error, "is not registered by any enabled plugin") {
+		t.Fatalf("an offline target must fail visibly, got status=%q error=%q", refused.Status, refused.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 0 {
+		t.Fatalf("an unresolvable target must dispatch nothing, got %d", got)
+	}
+
+	runtimes.setSpecs([]model.RuntimeSpec{stubRuntimeSpec(testRuntimeID)})
+	ingestGithubPush(t, svc)
+	third := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 2)
+	if launch := triggerForEvent(t, svc, agentID, third.ID); launch.Status != TriggerStatusLaunching {
+		t.Fatalf("the unlaunched event must not consume budget, got status=%q (%s)", launch.Status, launch.Error)
+	}
+
+	fourth := ingestGithubPush(t, svc)
+	blocker := triggerForEvent(t, svc, agentID, fourth.ID)
+	if blocker.Status != TriggerStatusFailed ||
+		!strings.Contains(blocker.Error, "2 new-session launches per "+time.Hour.String()) {
+		t.Fatalf("the budget must be charged from zero, got status=%q error=%q", blocker.Status, blocker.Error)
+	}
+	waitForCreations(t, runtimes, 2)
+}
+
+// TestCancelledLaunchBudgetSubscriptionStopsMatching pins the cancel contract: a
+// cancelled subscription matches no future event, while the launches it already
+// dispatched stay exactly as recorded.
+func TestCancelledLaunchBudgetSubscriptionStopsMatching(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_cancelled"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	first := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+	dispatched := triggerForEvent(t, svc, agentID, first.ID)
+
+	if err := svc.CancelSubscription(ctx, subscription.ID); err != nil {
+		t.Fatalf("failed to cancel subscription: %v", err)
+	}
+
+	ingestGithubPush(t, svc)
+	if triggers, err := svc.Triggers(ctx, agentID); err != nil || len(triggers) != 1 {
+		t.Fatalf("a cancelled subscription must match no future event, got %d triggers (err %v)", len(triggers), err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(runtimes.creationRequests()); got != 1 {
+		t.Fatalf("cancel must not withdraw or re-issue any dispatch, got %d creation requests", got)
+	}
+	after := triggerForEvent(t, svc, agentID, first.ID)
+	if after.Status != dispatched.Status || after.RuntimeRequestID != dispatched.RuntimeRequestID {
+		t.Fatalf("the dispatched launch must stay as recorded, got status=%q request=%q",
+			after.Status, after.RuntimeRequestID)
+	}
+}
+
+// TestLaunchBudgetValidation pins the field's boundaries: only new-session
+// subscriptions carry a budget, and an unusable value is rejected instead of being
+// silently clamped.
+func TestLaunchBudgetValidation(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{Runtimes: newRuntimeStub()})
+
+	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_budget_invalid", Title: "Session"})
+	if err != nil {
+		t.Fatalf("failed to register session: %v", err)
+	}
+	_, err = svc.CreateSubscription(ctx, model.Subscription{
+		Mode:               model.SubscriptionModeInSession,
+		CreatedBySessionID: session.ID,
+		App:                "github",
+		LaunchBudget:       &model.LaunchBudget{Limit: 1},
+	})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "launch-budget is only valid") {
+		t.Fatalf("an in-session budget must be refused, got %v", err)
+	}
+
+	agentID := "agent_budget_invalid"
+	putBudgetAgent(t, svc, agentID)
+	setup := &model.NewSessionSetup{Instruction: "handle event"}
+	if _, err := svc.CreateSubscription(ctx, model.Subscription{
+		Mode: model.SubscriptionModeNewSession, OwnerID: agentID, App: "github",
+		NewSessionSetup: setup, LaunchBudget: &model.LaunchBudget{Limit: -1},
+	}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "limit must be at least 1") {
+		t.Fatalf("a negative limit must be refused, got %v", err)
+	}
+	if _, err := svc.CreateSubscription(ctx, model.Subscription{
+		Mode: model.SubscriptionModeNewSession, OwnerID: agentID, App: "github",
+		NewSessionSetup: setup, LaunchBudget: &model.LaunchBudget{Window: "soon"},
+	}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "positive duration") {
+		t.Fatalf("an unparseable window must be refused, got %v", err)
+	}
+}

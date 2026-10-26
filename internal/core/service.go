@@ -617,13 +617,14 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		instruction string
 		notify      bool
 		setup       model.NewSessionSetup
+		budgetJSON  string
 	}
 	// Match the subscription revision that was in effect when the event was
 	// received, so a later filter, instruction or launch-setup change never applies
 	// retroactively to an older event. The launch configuration is read from that
 	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json
+		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -643,12 +644,13 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	for nRows.Next() {
 		var row newSessionRow
 		var filtersJSON string
-		var setupJSON sql.NullString
+		var setupJSON, budgetJSON sql.NullString
 		var notifyInt int
-		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON); err != nil {
+		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON); err != nil {
 			nRows.Close()
 			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
+		row.budgetJSON = budgetJSON.String
 		_ = json.Unmarshal([]byte(filtersJSON), &row.filters)
 		if setupJSON.Valid && setupJSON.String != "" {
 			_ = json.Unmarshal([]byte(setupJSON.String), &row.setup)
@@ -715,9 +717,24 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		case mode == modeRecovery:
 			status = "pending"
 		default:
+			// The execution target is resolved before the budget is charged: a
+			// snapshot that can never launch is a visible failure and charges nothing.
 			if targetErr := s.verifyRuntimeTarget(setup); targetErr != nil {
 				status = "failed"
 				statusError = targetErr.Error()
+				break
+			}
+			// A live dispatch charges its frozen launch budget in the same transaction
+			// that records the creation request as sent, and an exhausted budget is a
+			// visible refusal: the event keeps its unseen state, the trigger row records
+			// why nothing was started, and no creation request is delivered.
+			refusal, budgetErr := consumeLaunchBudgetTx(ctx, tx, subscription.id, subscription.budgetJSON)
+			if budgetErr != nil {
+				return nil, nil, nil, budgetErr
+			}
+			if refusal != "" {
+				status = "failed"
+				statusError = refusal
 			}
 		}
 
@@ -1563,6 +1580,9 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		if sub.NewSessionSetup != nil {
 			return sub, fmt.Errorf("%w: new-session-setup is only valid for mode=%s", ErrInvalid, model.SubscriptionModeNewSession)
 		}
+		if sub.LaunchBudget != nil {
+			return sub, fmt.Errorf("%w: launch-budget is only valid for mode=%s", ErrInvalid, model.SubscriptionModeNewSession)
+		}
 		// An in-session subscription belongs to the session that created it and ends
 		// with that session, so its owner is the session row itself.
 		if session != nil {
@@ -1588,6 +1608,14 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		if len(sub.Behaviors) > 0 {
 			return sub, fmt.Errorf("%w: behaviors are only valid for %s subscriptions", ErrInvalid, model.SubscriptionModeInSession)
 		}
+		// The budget resolves to its frozen values with the rest of the launch
+		// snapshot: a later edit is a new revision and never rewrites what an event
+		// already matched under.
+		frozenBudget, err := normalizeLaunchBudget(sub.LaunchBudget)
+		if err != nil {
+			return sub, err
+		}
+		sub.LaunchBudget = &frozenBudget
 		if session != nil {
 			// The caller's registration supplies the stable identity, and a caller can
 			// never pick a different owner for it.
@@ -1863,6 +1891,14 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		setupJSON = string(bytes)
 		instruction = sub.NewSessionSetup.Instruction
 	}
+	budgetJSON := ""
+	if sub.LaunchBudget != nil {
+		raw, err := json.Marshal(sub.LaunchBudget)
+		if err != nil {
+			return sub, fmt.Errorf("failed to marshal launch-budget: %w", err)
+		}
+		budgetJSON = string(raw)
+	}
 	enabledInt := 0
 	if sub.Enabled {
 		enabledInt = 1
@@ -1874,12 +1910,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 
 	var prevRev, prevEnabled, prevNotify int
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
-	var prevChannel, prevSetup sql.NullString
+	var prevChannel, prevSetup, prevBudget sql.NullString
 	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction
+		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, budget_json
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevBudget)
 	exists := false
 	if err == nil {
 		exists = true
@@ -1897,7 +1933,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		sameFilters := prevFilters == string(filtersJSON) || (emptyJSONList(prevFilters) && emptyJSONList(string(filtersJSON)))
 		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
 		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
-			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction {
+			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction &&
+			prevBudget.String == budgetJSON {
 			// Unchanged: keep the stored revision and effective time untouched. The
 			// record itself is already what was asked for, so only the owner
 			// bookkeeping it still owes is written.
@@ -1931,12 +1968,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		rev = prevRev + 1
 	}
 
-	var channelArg, setupArg any
+	var channelArg, setupArg, budgetArg any
 	if sub.Channel != "" {
 		channelArg = sub.Channel
 	}
 	if setupJSON != "" {
 		setupArg = setupJSON
+	}
+	if budgetJSON != "" {
+		budgetArg = budgetJSON
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1952,8 +1992,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, budget_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -1964,17 +2004,18 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			enabled_at = excluded.enabled_at,
 			revision = excluded.revision,
 			setup_json = excluded.setup_json,
-			instruction = excluded.instruction
+			instruction = excluded.instruction,
+			budget_json = excluded.budget_json
 	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
-		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction)
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, budgetArg)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, now)
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, budget_json, effective_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, budgetArg, now)
 	if err != nil {
 		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
 	}
@@ -2010,6 +2051,9 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription revisions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM launch_budget_counters WHERE subscription_id = ?`, id); err != nil {
+		return fmt.Errorf("failed to delete launch budget counter: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription: %w", err)
@@ -2059,7 +2103,7 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	return s.deleteSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, budget_json`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -2067,11 +2111,11 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	result := []model.Subscription{}
 	for rows.Next() {
 		var sub model.Subscription
-		var createdBy, channel, setup, instruction sql.NullString
+		var createdBy, channel, setup, instruction, budget sql.NullString
 		var filtersJSON, behaviorsJSON string
 		var notifyInt, enabledInt int
 		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &sub.App, &channel, &filtersJSON, &notifyInt,
-			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction); err != nil {
+			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &budget); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
@@ -2094,6 +2138,12 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 			var parsed model.NewSessionSetup
 			if json.Unmarshal([]byte(setup.String), &parsed) == nil {
 				sub.NewSessionSetup = &parsed
+			}
+		}
+		if budget.Valid && budget.String != "" {
+			var parsed model.LaunchBudget
+			if json.Unmarshal([]byte(budget.String), &parsed) == nil {
+				sub.LaunchBudget = &parsed
 			}
 		}
 		if sub.NewSessionSetup == nil && sub.Mode == model.SubscriptionModeNewSession {

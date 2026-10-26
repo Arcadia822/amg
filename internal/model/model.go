@@ -229,6 +229,16 @@ type NewSessionSetup struct {
 	Instruction string   `json:"instruction"`
 }
 
+// LaunchBudget caps how many sessions one new-session subscription may start per
+// fixed tumbling window. It is frozen into the subscription revision like the
+// launch snapshot, so a later edit governs only events received afterwards. A
+// subscription that states none resolves to the Core default (10 launches per 1h
+// window) when its first revision is written.
+type LaunchBudget struct {
+	Limit  int    `json:"limit"`
+	Window string `json:"window"`
+}
+
 // Subscription is the single subscription record for both modes. Mode decides the
 // lifecycle and who owns the row: an in-session record is owned by the session
 // that created it, a new-session record by a stable Agent identity (never a
@@ -243,6 +253,7 @@ type Subscription struct {
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       bool             `json:"enable-notify"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled            bool             `json:"enabled"`
 	Behaviors          []string         `json:"behaviors,omitempty"`
 	CreatedAt          time.Time        `json:"created_at"`
@@ -262,6 +273,7 @@ type SubscriptionRequest struct {
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       *bool            `json:"enable-notify"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget       *LaunchBudget    `json:"launch-budget"`
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
@@ -288,6 +300,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Filters:            r.Filters,
 		EnableNotify:       notify,
 		NewSessionSetup:    r.NewSessionSetup,
+		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,
 		CreatedAt:          r.CreatedAt,

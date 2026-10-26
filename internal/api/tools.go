@@ -76,8 +76,17 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"filters":           filters(),
 			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，默认 false"},
 			"new-session-setup": newSessionSetup,
-			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
-			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
+			"launch-budget": map[string]any{
+				"type":        "object",
+				"description": "new-session 启动预算，缺省每 1h 固定翻滚窗口最多 10 次启动；随订阅修订冻结，只影响之后收到的事件",
+				"properties": map[string]any{
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "description": "固定翻滚窗口内最多启动的新会话次数，至少 1"},
+					"window": map[string]any{"type": "string", "description": "固定翻滚窗口时长（Go duration，如 30m、1h），必须为正"},
+				},
+				"additionalProperties": false,
+			},
+			"channel":   str("Agent消息频道，可用NATS层级通配；仅 in-session"),
+			"behaviors": stringsArray("订阅命中时执行的行为标识；仅 in-session"),
 		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions()},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
@@ -94,8 +103,9 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 }
 
 // subscribeConditions states the mode-dependent requirements: a new-session
-// subscription needs its setup (with an instruction) and has no channel or
-// behaviors, while an in-session one never carries a setup.
+// subscription needs its setup (with an instruction) and is the only mode with a
+// launch budget, while an in-session one carries neither and owns channel and
+// behaviors.
 func subscribeConditions() []map[string]any {
 	return []map[string]any{
 		{
@@ -116,6 +126,9 @@ func subscribeConditions() []map[string]any {
 			},
 			"else": map[string]any{
 				"not": map[string]any{"required": []string{"new-session-setup"}},
+				// launch-budget only ever governs new-session launches, so an
+				// in-session request cannot carry the property at all.
+				"properties": map[string]any{"launch-budget": false},
 			},
 		},
 	}
@@ -642,8 +655,12 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	p.Mode = mode
 
 	_, hasSetup := fields["new-session-setup"]
+	_, hasBudget := fields["launch-budget"]
 	if hasSetup && p.NewSessionSetup == nil {
 		return errors.New("new-session-setup must be a JSON object")
+	}
+	if hasBudget && p.LaunchBudget == nil {
+		return errors.New("launch-budget must be a JSON object")
 	}
 	if hasSetup {
 		var setupFields map[string]json.RawMessage
@@ -673,6 +690,9 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	}
 	if hasSetup {
 		return errors.New("new-session-setup is only valid with mode=new-session")
+	}
+	if hasBudget {
+		return errors.New("launch-budget is only valid with mode=new-session")
 	}
 	return nil
 }
