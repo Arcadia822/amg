@@ -40,7 +40,10 @@
               "actor": {
                 "type": "object",
                 "properties": {
-                  "id": { "type": "string" },
+                  "id": {
+                    "type": ["string", "integer"],
+                    "description": "Sentry actor id: an integer for a user actor, a string for an application actor"
+                  },
                   "name": { "type": "string" },
                   "type": { "type": "string" }
                 }

@@ -12,7 +12,7 @@
 
 ## 统一数据形状
 
-Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 仅 eq/in；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
+Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 为 `eq`/`in`/`exists`/`gte`/`lte`/`prefix`；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
 
 SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。
 

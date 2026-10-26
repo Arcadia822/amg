@@ -11,19 +11,9 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// conditionOpList names every operator the validator and matcher implement, for
-// error text. An operator outside supportedConditionOps is rejected instead of
-// being accepted and silently matching nothing.
-const conditionOpList = "eq, in, exists, gte, lte, prefix"
-
-var supportedConditionOps = map[string]bool{
-	"eq":     true,
-	"in":     true,
-	"exists": true,
-	"gte":    true,
-	"lte":    true,
-	"prefix": true,
-}
+// The validator accepts exactly the operators model.ConditionOperators declares;
+// an operator outside it is rejected instead of being accepted and silently
+// matching nothing.
 
 // ValidateCompiledConditions validates conditions against the compiled app catalog.
 // Field values are validated by the compiled subschemas themselves, so declared
@@ -33,8 +23,8 @@ func ValidateCompiledConditions(c *CompiledApp, conditions []model.Condition) er
 	selected := selectedBranches(c, conditions)
 
 	for i, cond := range conditions {
-		if !supportedConditionOps[cond.Op] {
-			return fmt.Errorf("condition[%d]: invalid operator %q, supported operators are %s", i, cond.Op, conditionOpList)
+		if _, supported := model.SupportedConditionOp(cond.Op); !supported {
+			return fmt.Errorf("condition[%d]: invalid operator %q, supported operators are %s", i, cond.Op, model.ConditionOperatorList())
 		}
 		if cond.Path == "" {
 			return fmt.Errorf("condition[%d]: empty field path", i)

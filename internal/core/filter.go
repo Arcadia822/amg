@@ -110,19 +110,8 @@ func numbersEqual(a, b json.Number) bool {
 	return a.String() == b.String()
 }
 
-// conditionOpList names every operator the matcher implements, for error text.
-const conditionOpList = "eq, in, exists, gte, lte, prefix"
-
-// supportedConditionOps is the single allowlist: an operator outside it is
-// rejected instead of silently matching nothing.
-var supportedConditionOps = map[string]bool{
-	"eq":     true,
-	"in":     true,
-	"exists": true,
-	"gte":    true,
-	"lte":    true,
-	"prefix": true,
-}
+// The matcher accepts exactly the operators model.ConditionOperators declares,
+// so the runtime allowlist and the published tool schema cannot drift apart.
 
 // matchCondition tests a single condition against an event object.
 //
@@ -132,8 +121,8 @@ var supportedConditionOps = map[string]bool{
 // non-numeric field. prefix is string-only on both sides.
 func matchCondition(eventMap map[string]any, cond model.Condition) (bool, error) {
 	op := strings.ToLower(cond.Op)
-	if !supportedConditionOps[op] {
-		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, conditionOpList)
+	if _, supported := model.SupportedConditionOp(op); !supported {
+		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, model.ConditionOperatorList())
 	}
 
 	val, present := resolvePath(eventMap, cond.Path)
@@ -200,7 +189,7 @@ func matchCondition(eventMap map[string]any, cond model.Condition) (bool, error)
 		}
 		return strings.HasPrefix(text, prefix), nil
 	default:
-		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, conditionOpList)
+		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, model.ConditionOperatorList())
 	}
 }
 

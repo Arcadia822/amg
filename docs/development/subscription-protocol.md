@@ -23,7 +23,7 @@ Agent 通过统一 amg_subscribe 创建 in-session 或 new-session 订阅。使�
 
 - mode 可选，省略时取 App 交付声明的 default_mode（内置 App 当前为 in-session）；枚举 in-session/new-session，实际可选值受 App 声明的 modes 与 by_event_type 约束。
 - app 必填，值为 App 的稳定 ID。
-- filters 可选，空数组表示该 App 全部事件。复用 path/op/value 与严格 eq/in，全条件 AND。
+- filters 可选，空数组表示该 App 全部事件。复用 path/op/value 与严格 `eq`/`in`/`exists`/`gte`/`lte`/`prefix`（全条件 AND）；运行时校验与对外发布的 `amg_subscribe` 输入 schema 共用同一份操作符表，字段按声明类型只提供可满足的操作符。
 - new-session-setup 仅用于 new-session，最终解析出 harness/workspace/instruction，instruction 非空。in-session 带 setup 拒绝。（演进：当前契约还要求快照固定 `runtime`，见[接口语义](../interfaces.md)「Runtime 执行目标」。）
 - enable-notify 可选，省略或显式 null 时取 App 交付声明的 default_notify，显式 false 保持关闭。它控制通知，mode 控制新会话创建。
 - channel 和 behaviors 既有行为保留。

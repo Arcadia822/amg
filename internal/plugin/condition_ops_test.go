@@ -13,8 +13,9 @@ import (
 func conditionOpsApp(t *testing.T) *CompiledApp {
 	t.Helper()
 	compiled, err := CompileApp(model.App{
-		ID:   "ops_probe",
-		Name: "Ops probe",
+		ID:       "ops_probe",
+		Name:     "Ops probe",
+		Delivery: testDelivery(),
 		Schema: json.RawMessage(`{
 		  "$schema": "https://json-schema.org/draft/2020-12/schema",
 		  "title": "OpsProbe",

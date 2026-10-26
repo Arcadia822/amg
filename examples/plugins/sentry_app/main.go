@@ -224,9 +224,16 @@ func recognizeEvent(headers map[string]string, body json.RawMessage) (map[string
 // is the source's own grouping identity (the Sentry issue id): Sentry groups
 // events into issues by fingerprint, and the documented issue payload exposes no
 // raw fingerprint, so the issue id is the stable identity every state change of
-// one issue shares. The dedup key adds the transition and the occurrence
-// (lastSeen) so a replayed delivery is idempotent while a later regression is a
-// distinct event.
+// one issue shares. The dedup key is the delivery identity and never the issue
+// state: a replay of the same delivery repeats its identity and resolves to the
+// same event, while a genuine new transition (a later regression, or a
+// resolution after a manual reopen) is its own delivery and therefore its own
+// event. A request that carries no delivery identity is not deduplicated at all,
+// because every state-derived key conflates a replay with a real transition:
+// resolved, reopened and resolved again share action, substatus and lastSeen, so
+// such a key would silently drop the second resolution. The plugin prefers a
+// wrong-direction failure - storing a retried delivery twice - over losing a real
+// state change.
 func normalizeEvent(event eventEnvelope) (eventEnvelope, error) {
 	webhook, err := decodeIssue(event.Data)
 	if err != nil {
@@ -241,20 +248,35 @@ func normalizeEvent(event eventEnvelope) (eventEnvelope, error) {
 	issue := webhook.Data.Issue
 	event.MergeKey = "sentry:issue:" + issue.ID
 
-	dedup := []string{"sentry", "issue", issue.ID, webhook.Action}
-	if issue.Substatus != "" {
-		dedup = append(dedup, issue.Substatus)
+	if delivery := deliveryIdentity(event.Source.Headers); delivery != "" {
+		event.DedupKey = strings.Join([]string{"sentry", "issue", issue.ID, "delivery", delivery}, ":")
+	} else {
+		event.DedupKey = ""
 	}
-	if issue.LastSeen != "" {
-		dedup = append(dedup, issue.LastSeen)
-	}
-	event.DedupKey = strings.Join(dedup, ":")
 
 	event.Summary = eventSummary{
 		Title: truncateRunes(summaryTitle(typ, issue), maxTitleRunes),
 		Body:  truncateRunes(summaryBody(issue), maxBodyRunes),
 	}
 	return event, nil
+}
+
+// deliveryIdentity returns the identity of the webhook delivery this request
+// belongs to, read from the headers the inbound layer recorded. Sentry marks one
+// delivery with a stable delivery/request id: a replay of that delivery repeats
+// it, and a new state transition is a new delivery with its own id. The
+// documented generic webhook headers carry it as Request-ID; a dedicated
+// delivery header (Sentry-Delivery) is used first when an integration or relay
+// forwards one.
+func deliveryIdentity(headers map[string]string) string {
+	for _, name := range []string{"Sentry-Delivery", "Request-ID"} {
+		if value, ok := headerValue(headers, name); ok {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 func summaryTitle(eventType string, issue issueDetail) string {

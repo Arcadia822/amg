@@ -70,7 +70,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 只支持严格 eq/in 且全条件 AND；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
 			"app":               str("应用稳定标识"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
@@ -89,7 +89,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，省略时规范化为空对象", "additionalProperties": true},
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
-		{"amg_validate", "按应用Schema校验eq/in条件，或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
+		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
 }
 
@@ -186,17 +186,20 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 	return branches
 }
 
-// filterSchema describes one app's filters as two alternatives per declared field
-// (one for eq, one for in), coupling op and value so eq takes a scalar (or the
-// field's declared type) and in takes an array of field values. Both the accepted
-// paths and each path's declared values stay visible to the model.
+// filterSchema describes one app's filters as one alternative per declared field
+// and operator, coupling op and value so each operator publishes exactly the
+// value shape the runtime validator accepts: the field's declared value for eq,
+// an array of them for in, an explicit boolean for exists, a JSON number for
+// gte/lte and a string for prefix. Operators a field's declared type can never
+// satisfy are not published, and the accepted paths and their declared values
+// stay visible to the model.
 func filterSchema(app model.App) map[string]any {
-	alternatives := make([]map[string]any, 0, len(app.Fields)*2)
+	alternatives := make([]map[string]any, 0, len(app.Fields)*len(model.ConditionOperatorNames()))
 	for _, field := range app.Fields {
 		if field.Path == "" {
 			continue
 		}
-		for _, op := range []string{"eq", "in"} {
+		for _, op := range fieldOperators(field) {
 			alternatives = append(alternatives, map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -215,10 +218,86 @@ func filterSchema(app model.App) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"oneOf": alternatives}}
 }
 
+// fieldOperators lists the operators that can validate for one declared field:
+// eq/in and exists always, gte/lte only where the declared type family (or an
+// enum member) can hold a number, and prefix only where it can hold a string. A
+// field that declares neither a type nor an enum stays open, so it offers the
+// whole registry.
+func fieldOperators(field model.Field) []string {
+	hasNumber, hasString := false, false
+	switch {
+	case len(field.Enum) > 0:
+		hasNumber, hasString = enumHoldsNumberOrString(field.Enum)
+	default:
+		types := field.Types
+		if len(types) == 0 && field.Type != "" {
+			types = []string{field.Type}
+		}
+		if len(types) == 0 {
+			return model.ConditionOperatorNames()
+		}
+		for _, declared := range types {
+			switch declared {
+			case "number", "integer":
+				hasNumber = true
+			case "string":
+				hasString = true
+			}
+		}
+	}
+	operators := make([]string, 0, len(model.ConditionOperatorNames()))
+	for _, op := range model.ConditionOperatorNames() {
+		kind, _ := model.SupportedConditionOp(op)
+		switch kind {
+		case model.ConditionValueNumber:
+			if !hasNumber {
+				continue
+			}
+		case model.ConditionValueString:
+			if !hasString {
+				continue
+			}
+		}
+		operators = append(operators, op)
+	}
+	return operators
+}
+
+// enumHoldsNumberOrString reports which value families a declared enum holds, so
+// an enum-only field publishes only the operators its values can satisfy.
+func enumHoldsNumberOrString(values []json.RawMessage) (hasNumber, hasString bool) {
+	for _, value := range values {
+		trimmed := bytes.TrimSpace(value)
+		if len(trimmed) == 0 {
+			continue
+		}
+		switch trimmed[0] {
+		case '"':
+			hasString = true
+		case 't', 'f', 'n':
+			// A boolean or null member satisfies no ordered/prefix operator.
+		default:
+			hasNumber = true
+		}
+	}
+	return hasNumber, hasString
+}
+
 // valueSchema describes the accepted value of one filter field for the given
-// operator: a declared enum or type (scalar for normal fields, preserving array
-// for actual array-typed fields) for eq, and an array of field values for in.
+// operator. The registry names the shape: exists is a boolean, gte/lte a JSON
+// number and prefix a string for every field; eq keeps the field's declared enum
+// or type (scalar for normal fields, preserving array for actual array-typed
+// fields) and in wraps those field values in an array.
 func valueSchema(field model.Field, op string) map[string]any {
+	kind, _ := model.SupportedConditionOp(op)
+	switch kind {
+	case model.ConditionValueBool:
+		return map[string]any{"type": "boolean"}
+	case model.ConditionValueNumber:
+		return map[string]any{"type": "number"}
+	case model.ConditionValueString:
+		return map[string]any{"type": "string"}
+	}
 	base := map[string]any{}
 	switch {
 	case len(field.Enum) > 0:
@@ -240,19 +319,24 @@ func valueSchema(field model.Field, op string) map[string]any {
 	return base
 }
 
-// genericFilter is the app-independent filter item used when the catalog declares no
-// fields for an app.
+// genericFilter is the app-independent filter item used when the catalog declares
+// no fields for an app: one alternative per supported operator, each carrying the
+// value shape the runtime validator requires for that operator.
 func genericFilter() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path":  map[string]any{"type": "string"},
-			"op":    map[string]any{"type": "string", "enum": []string{"eq", "in"}},
-			"value": map[string]any{},
-		},
-		"required":             []string{"path", "op", "value"},
-		"additionalProperties": false,
+	alternatives := make([]map[string]any, 0, len(model.ConditionOperatorNames()))
+	for _, op := range model.ConditionOperatorNames() {
+		alternatives = append(alternatives, map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":  map[string]any{"type": "string"},
+				"op":    map[string]any{"type": "string", "enum": []string{op}},
+				"value": valueSchema(model.Field{}, op),
+			},
+			"required":             []string{"path", "op", "value"},
+			"additionalProperties": false,
+		})
 	}
+	return map[string]any{"oneOf": alternatives}
 }
 
 // Schema renders the JSON schema of one tool, including its app discriminator

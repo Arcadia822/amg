@@ -194,6 +194,24 @@ func TestOrderComparisons(t *testing.T) {
 	mustError(t, cond("data.count", "gte", `"3"`), evt)
 	mustError(t, cond("data.count", "lte", `null`), evt)
 	mustMatch(t, cond("data.absent", "gte", `1`), evt, false) // valid bound, absent field never matches
+
+	// A legal JSON number whose exponent is far past a fixed-size rational still
+	// compares mathematically: the matcher neither errors nor drops the event.
+	extreme := model.Event{
+		AppID: "sentry",
+		Type:  "issue",
+		Data:  json.RawMessage(`{"huge":1e1000001,"tiny":1e-1000001,"negative":-1e1000001}`),
+	}
+	mustMatch(t, cond("data.huge", "gte", `0`), extreme, true)
+	mustMatch(t, cond("data.huge", "gte", `1e1000000`), extreme, true)
+	mustMatch(t, cond("data.huge", "lte", `1e1000000`), extreme, false)
+	mustMatch(t, cond("data.huge", "eq", `10e1000000`), extreme, true)
+	mustMatch(t, cond("data.tiny", "gte", `0`), extreme, true)
+	mustMatch(t, cond("data.tiny", "lte", `0`), extreme, false)
+	mustMatch(t, cond("data.tiny", "lte", `1e-1000000`), extreme, true)
+	mustMatch(t, cond("data.tiny", "gte", `1e-1000000`), extreme, false)
+	mustMatch(t, cond("data.negative", "lte", `0`), extreme, true)
+	mustMatch(t, cond("data.negative", "gte", `-1e1000000`), extreme, false)
 }
 
 // TestPrefixOperator verifies prefix matching is string-only on both sides.
