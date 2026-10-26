@@ -102,6 +102,12 @@ type launchBudgetCharge struct {
 // a still-running window already holds; only windows that start afterwards use
 // the new length.
 //
+// A counter stored before its expiry existed is judged the same way: the window
+// that charged it is recovered from the subscription's revision history and
+// persisted, so it too can never be shortened into an early reset, and a
+// history that cannot state the window still ends it under the documented
+// default instead of holding the subscription forever.
+//
 // An outcome nobody can state and a refusal after the send keep their charge,
 // because the request was already handed to a Runtime. Only a dispatch a Runtime
 // provably never received settles its reservation back (settleUnsentLaunch). An
@@ -137,13 +143,33 @@ func consumeLaunchBudgetTx(ctx context.Context, tx *sql.Tx, subscriptionID, budg
 	case err != nil:
 		return "", nil, fmt.Errorf("failed to read launch budget counter: %w", err)
 	case !storedExpiry.Valid:
-		// A counter written before the expiry was stored is judged by the rule that
-		// wrote it: its window ran for the policy window then in effect.
-		if now.Sub(windowStart) >= window {
+		// A counter written before its expiry was stored was charged under the
+		// window its subscription froze back then, so that historical window is
+		// recovered from the revision history and persisted here: a later
+		// revision that shortens the window may never refresh usage a
+		// still-running window already holds. Recovery stays bounded - when no
+		// revision can state the window, the documented default ends it - so a
+		// legacy counter holds its subscription only for a window that could
+		// really have charged it, never forever.
+		historical, err := recoverLaunchBudgetWindow(ctx, tx, subscriptionID, windowStart)
+		if err != nil {
+			return "", nil, err
+		}
+		recoveredExpiry := windowStart.Add(historical)
+		if now.Before(recoveredExpiry) {
+			expiresAt = recoveredExpiry
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE launch_budget_counters SET expires_at = ? WHERE subscription_id = ? AND expires_at IS NULL
+			`, expiresAt, subscriptionID); err != nil {
+				return "", nil, fmt.Errorf("failed to persist recovered launch budget expiry: %w", err)
+			}
+		} else {
+			// The recovered window has already ended: the window that starts
+			// now runs under the budget of the revision this event arrived with.
 			windowStart = now.Truncate(window)
+			expiresAt = windowStart.Add(window)
 			used = 0
 		}
-		expiresAt = windowStart.Add(window)
 	case now.Before(storedExpiry.Time):
 		// The recorded window still runs: it keeps both its usage and its own
 		// expiry, so no later revision can shorten it into an early reset.
@@ -169,6 +195,49 @@ func consumeLaunchBudgetTx(ctx context.Context, tx *sql.Tx, subscriptionID, budg
 		return "", nil, fmt.Errorf("failed to charge launch budget: %w", err)
 	}
 	return "", &launchBudgetCharge{subscriptionID: subscriptionID, windowStart: windowStart, expiresAt: expiresAt}, nil
+}
+
+// recoverLaunchBudgetWindow restores the window length that charged a legacy
+// counter - one stored before its expiry existed - from the subscription's own
+// frozen revision history, and only from revisions that could really have
+// charged that window: a revision governs a charge only if it was already in
+// effect before the window it would have started could have ended. The longest
+// such window wins, so recovery can hold usage back but can never hand out an
+// allowance the charging window did not already end. A subscription whose
+// history cannot state the window falls back to the documented default, which
+// bounds the hold instead of locking the counter forever.
+func recoverLaunchBudgetWindow(ctx context.Context, tx *sql.Tx, subscriptionID string, windowStart time.Time) (time.Duration, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT budget_json, effective_at FROM subscription_revisions WHERE subscription_id = ? ORDER BY effective_at
+	`, subscriptionID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read subscription revisions for launch budget recovery: %w", err)
+	}
+	defer rows.Close()
+	window := defaultLaunchBudgetWindow
+	recovered := false
+	for rows.Next() {
+		var budgetJSON string
+		var effectiveAt time.Time
+		if err := rows.Scan(&budgetJSON, &effectiveAt); err != nil {
+			return 0, fmt.Errorf("failed to scan subscription revision for launch budget recovery: %w", err)
+		}
+		_, candidate := effectiveLaunchBudget(budgetJSON)
+		if !effectiveAt.Before(windowStart.Add(candidate)) {
+			continue
+		}
+		if !recovered || candidate > window {
+			window = candidate
+		}
+		recovered = true
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("failed to iterate subscription revisions for launch budget recovery: %w", err)
+	}
+	if !recovered {
+		return defaultLaunchBudgetWindow, nil
+	}
+	return window, nil
 }
 
 // settleUnsentLaunch records a creation request that provably never left the

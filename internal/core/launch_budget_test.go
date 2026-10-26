@@ -720,3 +720,70 @@ func TestLaunchBudgetRevisionChangeKeepsRunningWindow(t *testing.T) {
 			used, windowStart, expiresAt)
 	}
 }
+
+// TestLaunchBudgetLegacyCounterKeepsHistoricalWindow pins the migration rule
+// for a counter stored before its expiry existed: the window that charged it is
+// recovered from the subscription's revision history and persisted, so a later
+// revision that shortens the window to nothing cannot refresh the usage that
+// still-running window holds, and no new request reaches the Runtime.
+func TestLaunchBudgetLegacyCounterKeepsHistoricalWindow(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_legacy"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+
+	// A counter written before the expiry column existed carries none.
+	if _, err := svc.db.Exec(`
+		UPDATE launch_budget_counters SET expires_at = NULL WHERE subscription_id = ?
+	`, subscription.ID); err != nil {
+		t.Fatalf("failed to drop the stored expiry: %v", err)
+	}
+	edited := subscription
+	edited.LaunchBudget = &model.LaunchBudget{Limit: 1, Window: "1ns"}
+	if _, err := svc.CreateSubscription(ctx, edited); err != nil {
+		t.Fatalf("failed to revise the subscription: %v", err)
+	}
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
+		t.Fatalf("a shortened window must not refresh a legacy counter, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 1 {
+		t.Fatalf("the recovered window may not admit an event before it ended, got %d", got)
+	}
+	windowStart, expiresAt, used := budgetCounter(t, svc, subscription.ID)
+	if used != 1 || !windowStart.Add(time.Hour).Equal(expiresAt) {
+		t.Fatalf("the recovered historical window must be persisted on the counter, got %d in %s..%s",
+			used, windowStart, expiresAt)
+	}
+}
+
+// TestRecoverLaunchBudgetWindowBoundsAHistorylessCounter pins the bound on
+// recovery: a legacy counter whose subscription history cannot state the window
+// that charged it ends under the documented default, so the subscription is
+// held only for that window and never locked forever.
+func TestRecoverLaunchBudgetWindowBoundsAHistorylessCounter(t *testing.T) {
+	svc := newTestService(t, Options{Runtimes: newRuntimeStub()})
+	tx, err := svc.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("failed to begin transaction: %v", err)
+	}
+	defer tx.Rollback()
+	window, err := recoverLaunchBudgetWindow(context.Background(), tx, "missing-subscription", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("recovery must stay bounded without history: %v", err)
+	}
+	if window != defaultLaunchBudgetWindow {
+		t.Fatalf("a historyless counter must fall back to the default window, got %s", window)
+	}
+}

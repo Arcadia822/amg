@@ -286,9 +286,10 @@ func TestGatewayLaunchBudgetDegradesVisibly(t *testing.T) {
 // TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys pins the budget boundary on
 // both entry points that decode it: the tool surface (HTTP tool, stdio and
 // Streamable MCP, `amg tool`) and the management route (`amg subscription put` and
-// the HTTP API, which the config file also feeds). A stated zero is refused instead
-// of becoming the default, and a misspelled key is an error instead of a silently
-// widened limit, so no surface can relax a budget the caller meant to set.
+// the HTTP API, which the config file also feeds). A stated zero, an explicit
+// null budget or window, and a misspelled key are all refused instead of becoming
+// the default or a silently widened limit, so no surface can relax a budget the
+// caller meant to set or narrow.
 func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 	ctx := context.Background()
 	tools, svc, _, session := newBudgetGateway(t)
@@ -303,6 +304,16 @@ func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 			"misspelled limit",
 			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limt":3,"window":"1h"}}`,
 			"launch-budget.limt",
+		},
+		{
+			"null budget",
+			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":null}`,
+			"launch-budget must be a JSON object",
+		},
+		{
+			"null window",
+			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":1,"window":null}}`,
+			"launch-budget.window must be a string",
 		},
 	} {
 		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -362,10 +373,55 @@ func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
 			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limt":3,"window":"1h"}}`,
 			"launch-budget.limt",
 		},
+		{
+			"null budget",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":null}`,
+			"launch-budget must be a JSON object",
+		},
+		{
+			"null window",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":1,"window":null}}`,
+			"launch-budget.window must be a string",
+		},
 	} {
 		status, body := put(tc.body)
 		if status != http.StatusBadRequest || !strings.Contains(body, tc.want) {
 			t.Fatalf("the management route must refuse %s with %q, got %d %s", tc.name, tc.want, status, body)
+		}
+	}
+}
+
+// TestLaunchBudgetOmittedFieldsSurviveJSONRoundtrip pins the encoding side of
+// the budget boundary: a legal request that merely omitted a field stays legal
+// across a decode/encode roundtrip - the encoder omits what was not stated
+// instead of writing the zero the boundary refuses - while an explicit zero or
+// an explicit null is still refused on the way in.
+func TestLaunchBudgetOmittedFieldsSurviveJSONRoundtrip(t *testing.T) {
+	for _, raw := range []string{
+		`{"window":"30m"}`,
+		`{"limit":4}`,
+		`{"limit":2,"window":"45m"}`,
+	} {
+		var budget model.LaunchBudget
+		if err := json.Unmarshal([]byte(raw), &budget); err != nil {
+			t.Fatalf("the boundary must accept %s: %v", raw, err)
+		}
+		encoded, err := json.Marshal(budget)
+		if err != nil {
+			t.Fatalf("failed to encode %s: %v", raw, err)
+		}
+		var roundtripped model.LaunchBudget
+		if err := json.Unmarshal(encoded, &roundtripped); err != nil {
+			t.Fatalf("a legal budget must survive the roundtrip %s -> %s: %v", raw, encoded, err)
+		}
+		if roundtripped != budget {
+			t.Fatalf("the roundtrip must preserve %s, got %+v from %s", raw, roundtripped, encoded)
+		}
+	}
+	for _, raw := range []string{`{"limit":0}`, `{"window":null}`} {
+		var budget model.LaunchBudget
+		if err := json.Unmarshal([]byte(raw), &budget); err == nil {
+			t.Fatalf("the boundary must still refuse %s, got %+v", raw, budget)
 		}
 	}
 }
