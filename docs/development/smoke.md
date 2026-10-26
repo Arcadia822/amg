@@ -239,3 +239,5 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 修复：读作用域在查询前解析为 SQL 谓词（`eventScopePredicateLocked`，与 `Clear` 同一“先解析谓词、再执行”的模式，并按需限定 events 别名），通知列表一次查询内完成过滤，不再有任何逐行授权。语义不放松：跨 owner 仍读不到通知，取消自己地址规则后旧事件仍 `401`、`retained` 排除该地址、清红点不改变其状态。
 
 回归 `TestSameOwnerNotificationReadCoversOwnerRelation`：同 owner 读到前任的那一条通知；跨 owner 为空；取消自己地址后 Detail `401`、`retained` 排除、`Clear` 后 `seen` 仍为 0；并发通知读与无关注册在超时内各自成功。复验者 overlay 同一用例在同源码上由超时 FAIL 变为 PASS；`go test -race ./internal/core ./internal/api` 通过。
+
+真实 HTTP 复现（提交 `5b29d58` 后干净构建，二进制 `vcs.revision=5b29d587149a`、`vcs.modified=false`，独立网关 `127.0.0.1:18931` + 临时数据目录）：同一 owner 的 A/B，A 默认地址通知开启并向 `session.A` 投递后，带 B 的 `X-AMG-Session-ID` 读 `GET /api/v1/subscribers/A/notifications` 返回该一条（1ms 级），并发无关 `POST /api/v1/sessions` 亦在同一时刻成功，两者合计 0.059s——旧实现下二者互相阻塞。跨 owner 读通知为空、`amg_open` 401；取消 A 自己地址的全部规则后 `amg_open` 401、`retained` 排除该事件、通知列表清空。证据 `/tmp/amg-fac22-p1-http/http-receipts.json`（10/10 检查通过）。网关进程为本次一次性拉起，已停止。
