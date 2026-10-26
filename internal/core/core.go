@@ -62,6 +62,11 @@ type Options struct {
 	// without a composer is rejected rather than re-interpreted locally.
 	MessageComposer model.AppMessageComposer
 	Runtimes        model.RuntimeDirectory
+	// Vault owns this gateway's credentials and sensitive settings. A caller that
+	// composes the plugin registry first (it needs the vault to resolve a plugin
+	// process environment) opens it once and passes the same value here; Core opens
+	// its own below DataDir when this is nil.
+	Vault model.VaultAccess
 }
 
 type Service struct {
@@ -82,6 +87,7 @@ type Service struct {
 	composer   model.AppMessageComposer
 	runtimes   model.RuntimeDirectory
 	retention  time.Duration
+	vault      model.VaultAccess
 	dataDir    string
 	closed     bool
 	waitersMu  sync.Mutex
@@ -136,6 +142,20 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create data dir: %w", err)
+	}
+
+	// The vault is opened here, before anything can ask Core for a secret, and it is
+	// refused rather than repaired later: a data directory whose master key cannot be
+	// trusted yields a sealed vault that fails every secret operation loudly, while the
+	// rest of the gateway still starts. Minting a replacement key would silently orphan
+	// every stored credential, so it is never done over existing vault data.
+	vault := opts.Vault
+	if vault == nil {
+		opened, err := OpenVault(dataDir)
+		if err != nil {
+			return nil, err
+		}
+		vault = opened
 	}
 
 	retention := opts.Retention
@@ -231,6 +251,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		composer:    opts.MessageComposer,
 		runtimes:    opts.Runtimes,
 		retention:   retention,
+		vault:       vault,
 		dataDir:     dataDir,
 		gatewayURL:  opts.GatewayURL,
 		waiters:     make(map[string][]chan *model.Notification),

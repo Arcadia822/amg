@@ -198,7 +198,44 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` |
 | `behaviors` | 否 | 下游行为标识符列表 |
 | `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
+| `apps[].credentials` | 否 | 该 App 需要的秘密值声明：`{name, env, required, help}`。**值不写进清单**，只声明名称与注入变量 |
+| `apps[].settings` | 否 | 该 App 的非秘密配置声明：`{name, env, default, help}`。`default` 随清单分发，因此不得放秘密；必须保密的值声明为 credential |
 App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。
+
+凭据与设置按 **App** 声明，不按插件：一个值只属于一个 App，只注入给声明该 App 的那个插件进程，管理面、吊销与元数据都以 `(app, name)` 为单位。安装期校验以下情况并拒绝：名称为空或含非法字符、同一 App 内重复、同一插件内 env 名重复、env 名非法、env 用 `AMG_VAULT_` 前缀（主密钥命名空间）、以及 credential/setting 的 env 与清单 `env` 的明文变量重名（否则无法确定谁生效）。
+
+---
+
+## 6.1 凭据与设置存储（App vault，A3 / FAC-34 已实现）
+
+| 项 | 契约 |
+| :--- | :--- |
+| 位置 | 记录文件 `<dataDir>/vault/vault.json`（0600，目录 0700）；主密钥 `<dataDir>/vault.key`（0600） |
+| 加密 | AES-256-GCM，每条记录独立 12 字节随机 nonce；每 App 数据密钥 `HKDF-SHA256(master, info="amg/vault/v1/app/"+appID)` |
+| 绑定 | AAD 含信封版本、App、名称与种类；密文搬到别的 App、别的名称或改种类都会认证失败 |
+| 版本信封 | `{version:1, kdf:"hkdf-sha256", aead:"aes-256-gcm", entries:[{app,name,kind,nonce,ciphertext,rev,updated_at}]}`；未知版本拒绝而不是猜测 |
+| 并发 | 写入/删除按记录 `rev` compare-and-set，`rev: 0` 表示“尚无值”；不匹配返回 conflict，不覆盖 |
+| 落盘 | 同目录 temp → 写 → 文件 fsync → rename → 父目录 fsync；不写 `.bak`、不自动回退旧备份 |
+| 失败形态 | 解析/版本/认证失败 = fail-closed：拒绝该文件全部读写，不重建空库、不回退明文；主密钥缺失但存在 vault 数据时明确报错且**绝不新造密钥** |
+| 权限 | 主密钥与记录文件 0600；更宽松时收紧为 0600，无法收紧即 fail-closed |
+| 注入 | 只在 spawn 时进入子进程环境：继承环境先剔除 `AMG_VAULT_*` 与清单已声明的变量名，再追加清单 `env`、设置默认值与已解密值。缺 `required` 值时该插件进程不启动并给出明确错误（含 `app/name (ENV)`） |
+| 值不下发 | 值不进 JSON-RPC 参数/结果、工具返回、事件信封、URL、日志或插件启动命令行；管理列表只返回元数据 |
+| 变更与吊销 | 写入/替换/吊销后先落盘，再停止曾声明该 App 的插件进程；下次调用重新拉起并重新解析环境（不沿用旧值）。**只停插件进程**，不结束 Harness 会话、不改历史事件与订阅 |
+| 备份 | 主密钥随数据目录备份：一次备份即可完整恢复，代价是备份本身等价明文凭据，必须按 secret 保管。磁盘删除不保证物理擦除 |
+
+人可见的操作面（都在既有“来源”配置面内，不新增页面）：
+
+```bash
+amg vault list APP                               # 元数据：名称/种类/env/是否已保存/rev
+printf '%s' "$VALUE" | amg vault put APP NAME    # 值只从 stdin 或 --value-file 读入
+amg vault put APP NAME --value-file PATH --rev N # 替换（rev 必须匹配）
+amg vault reveal APP NAME                        # 单值显式查看，stdout 只输出该值
+amg vault revoke APP NAME --rev N                # 吊销：删记录 + 停进程
+```
+
+值**从不**作为参数、环境变量或 URL 传递：参数会出现在进程列表与 shell 历史里。等价的 HTTP 管理面是 `GET /api/v1/apps/{app}/vault`（元数据）、`PUT /api/v1/apps/{app}/vault/{name}`（body `{value, rev}`）、`DELETE …/{name}`（body `{rev}`）、`GET …/{name}/reveal`（单值）。
+
+未实现且不得宣称：OS keychain 后端、KMS/HSM、多写/HA、跨机同步、主密钥轮换工具、凭据历史版本、平台凭据有效性预检、`amg backup` 自动打包主密钥。当前范围是单机单 Core（data 目录级单写者）。非秘密配置应走 `settings` 默认值或普通 App state，不要当凭据保存。
 
 ---
 
