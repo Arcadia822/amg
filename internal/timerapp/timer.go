@@ -442,7 +442,7 @@ func responseFor(record *Record) Response {
 		SubscriptionID: record.Prepare.SubscriptionID,
 		Fire:           record.Fire.State,
 	}
-	if !record.DueAt.IsZero() {
+	if record.Status == StatusArmed && !record.DueAt.IsZero() {
 		out.NextFireAt = record.DueAt.UTC().Format(time.RFC3339)
 	}
 	if !record.TerminalAt.IsZero() {

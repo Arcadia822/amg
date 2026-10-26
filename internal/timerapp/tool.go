@@ -151,11 +151,19 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 	}
 
 	var record *Record
+	var replay json.RawMessage
 	if _, err := a.transact(ctx, func(doc *document) (bool, error) {
 		if opKey != "" {
 			if existing, ok := doc.Ops[opKey]; ok {
 				if existing.ReqHash != reqHash {
 					return false, fmt.Errorf("%w: operation %s already registered a different timer request", ErrConflict, caller.OperationID)
+				}
+				if len(existing.Result) > 0 {
+					// The operation already reported its timer. A retry gets that
+					// exact result, not a recomputed one: the timer may have fired
+					// or been cancelled since, and the call still means what it said.
+					replay = existing.Result
+					return false, nil
 				}
 				record = findTimer(doc, existing.TimerID)
 				if record == nil {
@@ -183,8 +191,10 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 			Note:      request.Note,
 			Data:      request.Data,
 			Prepare: Prepare{
-				Step:        stepCreated,
-				OperationID: scheduleOperationID(caller),
+				Step: stepCreated,
+				// The same identity Core replays the registration under, so a
+				// retried call converges instead of arming a second schedule.
+				OperationID: opKey,
 			},
 		}
 		doc.Timers[id] = record
@@ -196,6 +206,11 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 		return nil, err
 	}
 
+	// The operation record stores the result once the timer is armed, so a retry
+	// of a finished call converges on that result byte for byte.
+	if len(replay) > 0 {
+		return replay, nil
+	}
 	if record.Status != StatusPreparing {
 		return responseFor(record), nil
 	}
@@ -532,30 +547,24 @@ func opForTimer(doc *document, timerID string) *OpRecord {
 	return nil
 }
 
-// operationIdentity derives the retry identity from the real transport facts.
-// Without a transport operation id there is no key, and a retried call is a new
-// timer by design instead of a guessed duplicate.
+// operationKey is the retry identity of one tool call, and the same value is the
+// scheduler's registration identity for the timer it creates. Without a
+// transport operation id there is no key, and a retried call is a new timer by
+// design instead of a guessed duplicate.
+func operationKey(tool string, caller CallerRef) string {
+	if strings.TrimSpace(caller.OperationID) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tool + "\x00" + caller.SessionID + "\x00" + caller.OperationID))
+	return hex.EncodeToString(sum[:])
+}
+
 func operationIdentity(tool string, caller CallerRef, args json.RawMessage) (string, string, error) {
 	requestHash, err := canonicalHash(args)
 	if err != nil {
 		return "", "", err
 	}
-	if strings.TrimSpace(caller.OperationID) == "" {
-		return "", requestHash, nil
-	}
-	sum := sha256.Sum256([]byte(tool + "\x00" + caller.SessionID + "\x00" + caller.OperationID))
-	return hex.EncodeToString(sum[:]), requestHash, nil
-}
-
-// scheduleOperationID is the scheduler's operation identity for one timer
-// registration. It is empty when the transport carried no operation id, which
-// keeps Core's own replay semantics honest instead of inventing one.
-func scheduleOperationID(caller CallerRef) string {
-	if strings.TrimSpace(caller.OperationID) == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(toolSet + "\x00" + caller.SessionID + "\x00" + caller.OperationID))
-	return hex.EncodeToString(sum[:])
+	return operationKey(tool, caller), requestHash, nil
 }
 
 // canonicalHash hashes the request with object keys sorted and every opaque

@@ -8,10 +8,9 @@ import (
 )
 
 // AppContext is the long-lived, identity-bound surface Core exposes to one App.
-// The App publishes only its own events, reads only its own named documents and
-// schedules only its own work. It carries no caller, so it can never create a
-// subscription on someone's behalf or launch a session: a background
-// connection, webhook forwarder or worker holds this scope.
+// The App publishes only its own events and reads only its own named documents.
+// It carries no caller, so it can never create a subscription on someone's
+// behalf: a background connection, webhook forwarder or worker holds this scope.
 type AppContext interface {
 	SchedulerContext
 	AppID() string
@@ -56,32 +55,25 @@ type AppScopeProvider interface {
 	ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
 }
 
-// Scheduler (M7). One App-facing schedule surface serves both scopes: the
-// long-lived App scope registers durable work of any kind, while a tool-call
-// scope may register a single at/in occurrence and never a recurring one. Core
-// binds the owner identity; a request never names it, so an App cannot schedule
-// work for another App.
-
 // ScheduleKind selects how a registered schedule produces occurrences. The
-// values match the stored job kinds one for one.
+// values match Core's scheduler one for one: this is the shared vocabulary,
+// not a second dialect.
 type ScheduleKind string
 
 const (
-	// ScheduleKindAt fires once, at ScheduleRequest.At or In after registration.
-	ScheduleKindAt ScheduleKind = "at"
-	// ScheduleKindInterval fires every ScheduleRequest.Every.
+	ScheduleKindAt       ScheduleKind = "at"
 	ScheduleKindInterval ScheduleKind = "interval"
-	// ScheduleKindCron fires on the standard cron expression in ScheduleRequest.Cron.
-	ScheduleKindCron ScheduleKind = "cron"
+	ScheduleKindCron     ScheduleKind = "cron"
 )
 
-// ScheduleRequest is one registration. Exactly the fields its kind names are
-// meaningful: At and In are the absolute and relative forms of one kind and are
-// mutually exclusive; Every belongs to interval; Cron belongs to cron. Payload
-// is opaque bytes the due callback receives unchanged, and OperationID is the
-// business operation identity: repeating a registration with the same operation
-// id and the same submitted bytes returns the original receipt, while the same
-// operation id with any difference is a conflict.
+// ScheduleRequest is one durable registration for the bound App. Exactly the
+// fields the kind names are meaningful: At and In are the absolute and relative
+// forms of one kind and are mutually exclusive; Every belongs to interval; Cron
+// belongs to cron. Payload reaches the due callback unchanged. OperationID is
+// the App's own stable business step identity (an App-internal generation, not
+// a transport retry key): replaying the identical request under the same App
+// owner and operation id recovers the original registration, and any byte
+// difference reports a conflict instead of a second schedule.
 type ScheduleRequest struct {
 	Kind        ScheduleKind
 	At          time.Time
@@ -92,32 +84,16 @@ type ScheduleRequest struct {
 	OperationID string
 }
 
-// CleanupRef is an opaque, App- and caller-scoped handle for limited cleanup of
-// one resource an App created. It grants nothing beyond that resource, so a
-// background worker can retire its own prepararation leftovers without any
-// generic unsubscribe authority.
-type CleanupRef string
-
-// ScheduleReceipt is the durable registration fact: the schedule id, the next
-// occurrence the scheduler will claim, and the scoped cleanup handle. A replay
-// returns the receipt the scheduler currently holds, including an advanced next
-// occurrence, so an App can reconcile its own deadlines against it after a
-// restart.
+// ScheduleReceipt is the durable registration fact of one schedule.
 type ScheduleReceipt struct {
 	ID         string
 	CleanupRef CleanupRef
 	NextFireAt time.Time
 }
 
-// ScheduleFire is one due occurrence handed to the App's handler. The pair
-// (ScheduleID, DueAt) identifies the occurrence, and the scheduler claims it in
-// the same transaction that advances the schedule, so one occurrence invokes at
-// most one handler even across a restart. The claim records only that the
-// occurrence was delivered: no App result is durable until the App commits one
-// itself, and a crash inside the handler loses that delivery. Payload is the
-// registration payload unchanged. Late reports that the occurrence came due
-// while no scheduler was running; occurrences missed across a downtime collapse
-// into that one fire instead of replaying one by one.
+// ScheduleFire is one due occurrence handed to the App's handler. Delivery is
+// at most once: the App must reconcile its own durable deadlines, because a
+// callback that dies is never redelivered.
 type ScheduleFire struct {
 	ScheduleID string
 	DueAt      time.Time
@@ -125,32 +101,41 @@ type ScheduleFire struct {
 	Payload    json.RawMessage
 }
 
-// ScheduleHandler receives the App's due fires. It may run concurrently for
-// different occurrences and its context is cancelled when the service stops.
+// CleanupRef is an opaque credential Core mints when a tool call creates a
+// preparative resource. It binds the App, the caller, the stable preparation
+// step and the resource id, so only the App that created the resource for that
+// exact step can ever cancel it; carrying a ref never widens to arbitrary
+// subscription or schedule authority.
+type CleanupRef string
+
+// ErrScheduleAbsent reports a cancellation of a schedule that is unknown or
+// already cancelled. Cancelling converges on "not scheduled", so an App treats
+// this as success instead of matching error strings.
+var ErrScheduleAbsent = errors.New("schedule absent")
+
+// ScheduleHandler receives one App's due fires. Delivery is at most once per
+// occurrence: the claim commits before the callback runs, so the App owns the
+// commit of any business result and reconciles unfinished work against its own
+// durable deadlines.
 type ScheduleHandler func(context.Context, ScheduleFire)
 
-// SchedulerContext is the scheduling capability of one App scope.
+// SchedulerContext is the one shared scheduling surface every App consumes.
+// Scope decides which kinds are open: a tool-call scope registers one-shot
+// at/in entries only, because interval and cron outlive the call that created
+// them; recurring registrations require the background App scope.
 type SchedulerContext interface {
-	// Schedule registers one occurrence set and returns the durable receipt.
-	Schedule(context.Context, ScheduleRequest) (ScheduleReceipt, error)
-	// CancelSchedule stops every future occurrence of one of the App's own
-	// schedules. An unknown or already-cancelled id reports ErrScheduleAbsent
-	// and changes nothing; the original registration stays recoverable.
+	Schedule(ctx context.Context, req ScheduleRequest) (ScheduleReceipt, error)
 	CancelSchedule(ctx context.Context, id string) error
 }
 
-// ErrScheduleAbsent reports a schedule id the App owns neither live nor as a
-// cancelled tombstone. Cancellation treats it as already stopped.
-var ErrScheduleAbsent = errors.New("schedule not found")
-
-// BackgroundApp is an in-process App that owns durable work on the long-lived
-// App scope. Attach binds that scope and returns the handler for the App's due
-// fires; the host binds the handler before calling Recover, so an occurrence
-// that came due while nothing was running is claimed only once the App can act
-// on it. Recover reconciles the App's own durable records against that scope.
+// BackgroundApp is one in-process App's background lifecycle as the host wires
+// it: its identity, the handler attach that returns the due-fire callback, and
+// the startup recovery pass. A host can therefore attach every App without
+// naming any App id itself, and an App can never mistake another App's fires or
+// scope for its own.
 type BackgroundApp interface {
 	AppID() string
-	Attach(ctx context.Context, provider AppScopeProvider) (ScheduleHandler, error)
+	Attach(ctx context.Context, scopes AppScopeProvider) (ScheduleHandler, error)
 	Recover(ctx context.Context) error
 }
 

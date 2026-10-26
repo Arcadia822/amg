@@ -228,7 +228,9 @@ func newHarness(t *testing.T, caller model.CallerRef) *harness {
 	return &harness{app: app, scope: scope, caller: caller, t: t}
 }
 
-func (h *harness) call(name string, args string) (Response, error) {
+// raw runs one tool call and returns the result exactly as the transport would
+// encode it, so a replay can be compared byte for byte.
+func (h *harness) raw(name string, args string) (json.RawMessage, error) {
 	h.t.Helper()
 	scope, err := (&fakeProvider{scope: h.scope, tool: &fakeToolScope{fakeScope: h.scope, caller: h.caller}}).ToolCall(context.Background(), AppID)
 	if err != nil {
@@ -236,17 +238,60 @@ func (h *harness) call(name string, args string) (Response, error) {
 	}
 	result, err := h.app.Call(context.Background(), model.AppToolCall{Name: name, App: AppID, Scope: scope}, json.RawMessage(args))
 	if err != nil {
-		return Response{}, err
+		return nil, err
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		h.t.Fatalf("encode result: %v", err)
+	}
+	return encoded, nil
+}
+
+func (h *harness) call(name string, args string) (Response, error) {
+	h.t.Helper()
+	encoded, err := h.raw(name, args)
+	if err != nil {
+		return Response{}, err
 	}
 	var response Response
 	if err := json.Unmarshal(encoded, &response); err != nil {
 		h.t.Fatalf("decode result: %v", err)
 	}
 	return response, nil
+}
+
+// restart attaches a fresh App to the same store and scheduler, the way a
+// process restart preserves durable state and forgets only in-memory facts.
+func (h *harness) restart() *harness {
+	h.t.Helper()
+	app := New()
+	provider := &fakeProvider{scope: h.scope, tool: &fakeToolScope{fakeScope: h.scope, caller: h.caller}}
+	if _, err := app.Attach(context.Background(), provider); err != nil {
+		h.t.Fatalf("attach restarted timer app: %v", err)
+	}
+	return &harness{app: app, scope: h.scope, caller: h.caller, t: h.t}
+}
+
+// rewindDue moves the stored occurrence into the past, which is what downtime
+// looks like from the Timer's side: the scheduler moved on without it. It
+// returns the occurrence the Timer now believes it owes.
+func (h *harness) rewindDue(timerID string, back time.Duration) time.Time {
+	h.t.Helper()
+	var rewound time.Time
+	if _, err := h.app.transact(context.Background(), func(doc *document) (bool, error) {
+		record := findTimer(doc, timerID)
+		if record == nil || record.DueAt.IsZero() {
+			return false, fmt.Errorf("timer %s has no due occurrence to rewind", timerID)
+		}
+		record.DueAt = record.DueAt.Add(-back)
+		rewound = record.DueAt
+		record.UpdatedAt = time.Now().UTC()
+		record.Rev++
+		return true, nil
+	}); err != nil {
+		h.t.Fatalf("rewind due: %v", err)
+	}
+	return rewound
 }
 
 func (h *harness) set(args string) (Response, error) { return h.call(toolSet, args) }
@@ -608,5 +653,204 @@ func TestNormalizeEventFillsTheSummaryWithoutTouchingData(t *testing.T) {
 	}
 	if string(normalized.Data) != string(payload) {
 		t.Fatalf("normalization rewrote the payload: %s", normalized.Data)
+	}
+}
+
+// TestReplayReturnsTheCommittedResult proves a retried operation answers with
+// the result it already committed, even after the timer fired and was cancelled,
+// and that a changed request is a conflict instead of a second timer.
+func TestReplayReturnsTheCommittedResult(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OwnerID: "owner_1", OperationID: "op_1"})
+	first, err := h.raw(toolSet, `{"every":"1s","note":"tick","data":{"big":12345678901234567890}}`)
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	var created Response
+	if err := json.Unmarshal(first, &created); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	fire, ok := h.scope.claim(created.ScheduleID, time.Now().UTC().Add(2*time.Second))
+	if !ok {
+		t.Fatalf("the fake scheduler did not have a due occurrence")
+	}
+	h.app.handleFire(context.Background(), fire)
+	if _, err := h.call(toolCancel, `{"id":"`+created.TimerID+`"}`); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+
+	replayed, err := h.raw(toolSet, `{"note":"tick","data":{"big":12345678901234567890},"every":"1s"}`)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if string(replayed) != string(first) {
+		t.Fatalf("a replay returned a different result:\nfirst: %s\nreplay: %s", first, replayed)
+	}
+	if state := h.document().Timers[created.TimerID].Status; state != StatusCancelled {
+		t.Fatalf("a replayed operation changed the cancelled timer: %q", state)
+	}
+	if _, err := h.raw(toolSet, `{"every":"2s","note":"tick"}`); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected a changed request to conflict, got %v", err)
+	}
+}
+
+// TestRestartCatchesUpExactlyOneLateOccurrence covers both recurring kinds: a
+// downtime leaves the scheduler ahead of the Timer's stored deadline, and the
+// restart publishes the missed occurrence once, as late, then rejoins the
+// scheduler's rhythm instead of replaying every skipped period.
+func TestRestartCatchesUpExactlyOneLateOccurrence(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		back time.Duration
+	}{
+		{"interval", `{"every":"1s"}`, 5 * time.Second},
+		{"cron", `{"cron":"* * * * *"}`, 2 * time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, model.CallerRef{SessionID: "sess_1", OperationID: "op_1"})
+			created, err := h.set(tc.args)
+			if err != nil {
+				t.Fatalf("set: %v", err)
+			}
+			occurrence := h.rewindDue(created.TimerID, tc.back)
+
+			restarted := h.restart()
+			if err := restarted.app.Recover(context.Background()); err != nil {
+				t.Fatalf("recover: %v", err)
+			}
+			if len(h.scope.events) != 1 {
+				t.Fatalf("expected exactly one caught-up occurrence, got %d", len(h.scope.events))
+			}
+			event := h.scope.events[0]
+			if event.DedupKey != dedupKey(created.TimerID, occurrence) {
+				t.Fatalf("expected the stored occurrence %s, got %s", occurrence, event.DedupKey)
+			}
+			var envelope firedEnvelope
+			if err := json.Unmarshal(event.Data, &envelope); err != nil {
+				t.Fatalf("decode event: %v", err)
+			}
+			if !envelope.Late {
+				t.Fatalf("expected the caught-up occurrence to be late: %s", event.Data)
+			}
+			if envelope.ScheduledDue != occurrence.UTC().Format(time.RFC3339Nano) {
+				t.Fatalf("expected the stored occurrence %s, got %s", occurrence, envelope.ScheduledDue)
+			}
+			record := h.document().Timers[created.TimerID]
+			if record.Status != StatusArmed || record.Fire.State != fireConfirmed {
+				t.Fatalf("expected the recurring timer to stay armed and confirmed, got %+v", record)
+			}
+			if !record.DueAt.After(occurrence) {
+				t.Fatalf("expected the deadline to rejoin the scheduler at a later occurrence, got %s", record.DueAt)
+			}
+
+			if err := restarted.app.Recover(context.Background()); err != nil {
+				t.Fatalf("second recover: %v", err)
+			}
+			if len(h.scope.events) != 1 {
+				t.Fatalf("recovery published the caught-up occurrence twice: %d", len(h.scope.events))
+			}
+		})
+	}
+}
+
+func TestRestartLeavesAFutureOccurrenceAlone(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OperationID: "op_1"})
+	created, err := h.set(`{"every":"1h"}`)
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	planned := h.document().Timers[created.TimerID].DueAt
+	restarted := h.restart()
+	if err := restarted.app.Recover(context.Background()); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if len(h.scope.events) != 0 {
+		t.Fatalf("a restart published an occurrence that is not due yet: %d", len(h.scope.events))
+	}
+	if due := h.document().Timers[created.TimerID].DueAt; !due.Equal(planned) {
+		t.Fatalf("a restart moved a future occurrence: %s -> %s", planned, due)
+	}
+}
+
+// TestCancelAcceptsTheSameStableOwnerAndRefusesAnother fixes the ownership rule:
+// the creating session and its stable owner may cancel, and another owner learns
+// nothing at all.
+func TestCancelAcceptsTheSameStableOwnerAndRefusesAnother(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OwnerID: "owner_1"})
+	created, err := h.set(`{"every":"5m"}`)
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	peer := newHarnessFor(h, model.CallerRef{SessionID: "sess_2", OwnerID: "owner_1"})
+	peerCancelled, err := peer.call(toolCancel, `{"id":"`+created.TimerID+`"}`)
+	if err != nil {
+		t.Fatalf("the same stable owner could not cancel: %v", err)
+	}
+	if peerCancelled.Status != StatusCancelled {
+		t.Fatalf("expected a cancelled timer, got %+v", peerCancelled)
+	}
+
+	second, err := h.set(`{"in":"1h"}`)
+	if err != nil {
+		t.Fatalf("second set: %v", err)
+	}
+	stranger := newHarnessFor(h, model.CallerRef{SessionID: "sess_3", OwnerID: "owner_2"})
+	if _, err := stranger.call(toolCancel, `{"id":"`+second.TimerID+`"}`); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected a foreign owner to learn nothing, got %v", err)
+	}
+	if state := h.document().Timers[second.TimerID].Status; state != StatusArmed {
+		t.Fatalf("a refused cancel changed the timer: %q", state)
+	}
+}
+
+func TestSetRejectsPayloadsOverTheLimits(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1"})
+	note := strings.Repeat("x", maxNoteBytes+1)
+	if _, err := h.set(`{"in":"1s","note":"` + note + `"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected an oversized note to be rejected, got %v", err)
+	}
+	data := strings.Repeat("y", maxDataBytes+1)
+	if _, err := h.set(`{"in":"1s","data":"` + data + `"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected an oversized payload to be rejected, got %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	if _, err := h.set(`{"at":"` + past + `"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected a past absolute time to be rejected, got %v", err)
+	}
+	if len(h.scope.schedules) != 0 || len(h.scope.subs) != 0 {
+		t.Fatalf("a rejected call created resources: %d/%d", len(h.scope.subs), len(h.scope.schedules))
+	}
+}
+
+func TestCancelRejectsMissingIDsAndUnknownArguments(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OwnerID: "owner_1"})
+	for _, args := range []string{`{}`, `{"id":""}`, `{"id":"   "}`} {
+		if _, err := h.call(toolCancel, args); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s to report a missing id, got %v", args, err)
+		}
+	}
+	if _, err := h.call(toolCancel, `{"id":"tmr_1","owner_id":"owner_2"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected an unknown cancel argument to be rejected, got %v", err)
+	}
+	if _, err := h.set(`{"in":"1s","session_id":"sess_2"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected an unknown set argument to be rejected, got %v", err)
+	}
+}
+
+func TestToolsRefuseWithoutAnAttachedScope(t *testing.T) {
+	scope := newFakeScope()
+	tool := &fakeToolScope{fakeScope: scope, caller: model.CallerRef{SessionID: "sess_1"}}
+	app := New()
+	for _, call := range []struct{ name, args string }{
+		{toolSet, `{"in":"1s"}`},
+		{toolCancel, `{"id":"tmr_1"}`},
+	} {
+		if _, err := app.Call(context.Background(), model.AppToolCall{Name: call.name, App: AppID, Scope: tool}, json.RawMessage(call.args)); err == nil {
+			t.Fatalf("%s worked without an attached App scope", call.name)
+		}
+	}
+	if _, err := app.Call(context.Background(), model.AppToolCall{Name: toolSet}, json.RawMessage(`{"in":"1s"}`)); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected a call without a caller scope to be refused, got %v", err)
 	}
 }

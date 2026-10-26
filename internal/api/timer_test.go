@@ -76,7 +76,22 @@ func newTimerEnv(t *testing.T) *timerEnv {
 // transport operation identity, exactly as an HTTP or MCP caller supplies one.
 func (e *timerEnv) call(t *testing.T, operationID, name, args string) (map[string]any, error) {
 	t.Helper()
-	callCtx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: e.session.ID, OperationID: operationID})
+	raw, err := e.callRaw(t, e.session.ID, operationID, name, args)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("decode tool result: %v", err)
+	}
+	return result, nil
+}
+
+// callRaw runs one tool call for the named session and returns the encoded
+// result, so a replay can be compared byte for byte.
+func (e *timerEnv) callRaw(t *testing.T, sessionID, operationID, name, args string) (json.RawMessage, error) {
+	t.Helper()
+	callCtx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: sessionID, OperationID: operationID})
 	raw, err := e.tools.Call(callCtx, "", name, json.RawMessage(args))
 	if err != nil {
 		return nil, err
@@ -85,11 +100,7 @@ func (e *timerEnv) call(t *testing.T, operationID, name, args string) (map[strin
 	if err != nil {
 		t.Fatalf("encode tool result: %v", err)
 	}
-	var result map[string]any
-	if err := json.Unmarshal(encoded, &result); err != nil {
-		t.Fatalf("decode tool result: %v", err)
-	}
-	return result, nil
+	return encoded, nil
 }
 
 func (e *timerEnv) events(t *testing.T) []model.EventRow {
@@ -368,18 +379,69 @@ func TestTimerSetRejectsOverridesAndForeignScopes(t *testing.T) {
 
 func TestTimerSetReplayDoesNotArmASecondSchedule(t *testing.T) {
 	env := newTimerEnv(t)
-	first, err := env.call(t, "op_replay", "amg_timer_set", `{"every":"1h","note":"daily"}`)
+	first, err := env.callRaw(t, env.session.ID, "op_replay", "amg_timer_set", `{"every":"1h","note":"daily"}`)
 	if err != nil {
 		t.Fatalf("amg_timer_set: %v", err)
 	}
-	second, err := env.call(t, "op_replay", "amg_timer_set", `{"note":"daily","every":"1h"}`)
+	var created map[string]any
+	if err := json.Unmarshal(first, &created); err != nil {
+		t.Fatalf("decode tool result: %v", err)
+	}
+	second, err := env.callRaw(t, env.session.ID, "op_replay", "amg_timer_set", `{"note":"daily","every":"1h"}`)
 	if err != nil {
 		t.Fatalf("replayed amg_timer_set: %v", err)
 	}
-	if second["timer_id"] != first["timer_id"] {
-		t.Fatalf("a replayed operation created a second timer: %v vs %v", second["timer_id"], first["timer_id"])
+	if string(second) != string(first) {
+		t.Fatalf("a replay returned a different result:\nfirst: %s\nreplay: %s", first, second)
 	}
 	if _, err := env.call(t, "op_replay", "amg_timer_set", `{"every":"2h","note":"daily"}`); err == nil || !strings.Contains(err.Error(), "timer_conflict") {
 		t.Fatalf("expected a changed request to conflict, got %v", err)
+	}
+	if status := env.timerStatus(t, created["timer_id"].(string)); status != timerapp.StatusArmed {
+		t.Fatalf("the replayed timer is not the armed one: %q", status)
+	}
+}
+
+// TestTimerCancelChecksTheStableOwner runs the ownership rule through the real
+// gateway identity: a session of the same stable owner may cancel, another owner
+// cannot even learn the timer exists.
+func TestTimerCancelChecksTheStableOwner(t *testing.T) {
+	env := newTimerEnv(t)
+	created, err := env.call(t, "op_owner", "amg_timer_set", `{"every":"1h","note":"owned"}`)
+	if err != nil {
+		t.Fatalf("amg_timer_set: %v", err)
+	}
+	peer, err := env.svc.RegisterSession(context.Background(), model.Subscriber{
+		ID: "sess_timer_peer", Title: "Timer Peer", Harness: "omp", Workspace: "/tmp/timer-ws", OwnerID: env.session.OwnerID,
+	})
+	if err != nil {
+		t.Fatalf("register the peer session: %v", err)
+	}
+	if peer.OwnerID != env.session.OwnerID {
+		t.Fatalf("the peer session did not keep the stable owner: %q", peer.OwnerID)
+	}
+	cancelled, err := env.callRaw(t, peer.ID, "op_owner_cancel", "amg_timer_cancel", `{"id":"`+created["timer_id"].(string)+`"}`)
+	if err != nil {
+		t.Fatalf("the same stable owner could not cancel: %v", err)
+	}
+	if !strings.Contains(string(cancelled), `"subscription_retained":true`) {
+		t.Fatalf("expected the retained subscription limit in the result, got %s", cancelled)
+	}
+
+	second, err := env.call(t, "op_owner_2", "amg_timer_set", `{"every":"1h","note":"owned"}`)
+	if err != nil {
+		t.Fatalf("second amg_timer_set: %v", err)
+	}
+	stranger, err := env.svc.RegisterSession(context.Background(), model.Subscriber{
+		ID: "sess_timer_stranger", Title: "Timer Stranger", Harness: "codex", Workspace: "/tmp/other-ws",
+	})
+	if err != nil {
+		t.Fatalf("register the stranger session: %v", err)
+	}
+	if _, err := env.callRaw(t, stranger.ID, "op_stranger", "amg_timer_cancel", `{"id":"`+second["timer_id"].(string)+`"}`); err == nil || !strings.Contains(err.Error(), "timer_not_found") {
+		t.Fatalf("expected a foreign owner to learn nothing, got %v", err)
+	}
+	if status := env.timerStatus(t, second["timer_id"].(string)); status != timerapp.StatusArmed {
+		t.Fatalf("a refused cancel changed the timer: %q", status)
 	}
 }
