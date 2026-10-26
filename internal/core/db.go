@@ -138,6 +138,21 @@ const schemaTables = `
 		last_processed_seq INTEGER NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS app_schedules (
+		id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		spec_json TEXT NOT NULL,
+		payload_json TEXT NOT NULL DEFAULT '',
+		operation_id TEXT NOT NULL DEFAULT '',
+		next_fire_at TIMESTAMP NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		fire_count INTEGER NOT NULL DEFAULT 0,
+		fire_history_json TEXT NOT NULL DEFAULT '[]',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
 `
 
 const schemaIndexes = `
@@ -151,6 +166,9 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_subscriptions_owner ON subscriptions(owner_id, mode);
 	CREATE INDEX IF NOT EXISTS idx_subscription_revisions_lookup ON subscription_revisions(app_id, effective_at);
 	CREATE INDEX IF NOT EXISTS idx_behavior_results_sub ON behavior_results(subscriber_id, event_id);
+	CREATE INDEX IF NOT EXISTS idx_app_schedules_due ON app_schedules(enabled, next_fire_at);
+	CREATE INDEX IF NOT EXISTS idx_app_schedules_owner ON app_schedules(owner_id, enabled);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_app_schedules_operation ON app_schedules(owner_id, operation_id) WHERE operation_id != '';
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the

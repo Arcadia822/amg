@@ -34,6 +34,8 @@ var (
 	ErrUnauthorized    = model.ErrUnauthorized
 	ErrForbidden       = model.ErrForbidden
 	ErrHistoryGap      = model.ErrHistoryGap
+	// ErrScheduleLimit reports an owner's active schedule quota as reached.
+	ErrScheduleLimit = errors.New("schedule limit reached")
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).
@@ -62,6 +64,12 @@ type Options struct {
 	// without a composer is rejected rather than re-interpreted locally.
 	MessageComposer model.AppMessageComposer
 	Runtimes        model.RuntimeDirectory
+	// ScheduleMaxPerOwner caps one owner's active schedules. Zero uses
+	// DefaultScheduleMaxPerOwner.
+	ScheduleMaxPerOwner int
+	// ScheduleMinInterval floors both the lead time of a one-shot schedule and
+	// the gap of a recurring one. Zero uses DefaultScheduleMinInterval.
+	ScheduleMinInterval time.Duration
 }
 
 type Service struct {
@@ -93,6 +101,14 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// scheduler state: the due-fire loop, the per-owner callback registry, and
+	// the start time a recovered fire is compared against for its late marker.
+	stopScheduler       chan struct{}
+	schedulerWG         sync.WaitGroup
+	schedulerStartedAt  time.Time
+	scheduleHandlers    map[string]ScheduleHandler
+	scheduleMaxPerOwner int
+	scheduleMinInterval time.Duration
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -219,24 +235,38 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 	}
 
+	scheduleMaxPerOwner := opts.ScheduleMaxPerOwner
+	if scheduleMaxPerOwner <= 0 {
+		scheduleMaxPerOwner = DefaultScheduleMaxPerOwner
+	}
+	scheduleMinInterval := opts.ScheduleMinInterval
+	if scheduleMinInterval <= 0 {
+		scheduleMinInterval = DefaultScheduleMinInterval
+	}
+
 	svcCtx, cancel := context.WithCancel(context.Background())
 	svc := &Service{
-		opts:        opts,
-		db:          db,
-		ns:          ns,
-		nc:          nc,
-		js:          js,
-		catalog:     opts.Catalog,
-		apps:        opts.AppAuthorizer,
-		composer:    opts.MessageComposer,
-		runtimes:    opts.Runtimes,
-		retention:   retention,
-		dataDir:     dataDir,
-		gatewayURL:  opts.GatewayURL,
-		waiters:     make(map[string][]chan *model.Notification),
-		stopCleanup: make(chan struct{}),
-		ctx:         svcCtx,
-		cancel:      cancel,
+		opts:                opts,
+		db:                  db,
+		ns:                  ns,
+		nc:                  nc,
+		js:                  js,
+		catalog:             opts.Catalog,
+		apps:                opts.AppAuthorizer,
+		composer:            opts.MessageComposer,
+		runtimes:            opts.Runtimes,
+		retention:           retention,
+		dataDir:             dataDir,
+		gatewayURL:          opts.GatewayURL,
+		waiters:             make(map[string][]chan *model.Notification),
+		stopCleanup:         make(chan struct{}),
+		stopScheduler:       make(chan struct{}),
+		scheduleHandlers:    make(map[string]ScheduleHandler),
+		scheduleMaxPerOwner: scheduleMaxPerOwner,
+		scheduleMinInterval: scheduleMinInterval,
+		schedulerStartedAt:  time.Now().UTC(),
+		ctx:                 svcCtx,
+		cancel:              cancel,
 	}
 
 	// Completing a previously published-but-unindexed admission must not re-run
@@ -252,6 +282,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
+	svc.schedulerWG.Add(1)
+	go svc.schedulerLoop()
 	go svc.cleanupLoop()
 
 	return svc, nil
@@ -288,7 +320,13 @@ func (s *Service) Close() error {
 		s.cancel()
 	}
 	close(s.stopCleanup)
+	close(s.stopScheduler)
 	s.mu.Unlock()
+
+	// The scheduler loop claims due fires and registers their deliveries, so it
+	// must be fully stopped before deliveryWG below is awaited; otherwise a
+	// claim could still add a delivery after that wait began.
+	s.schedulerWG.Wait()
 
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    delivery can be registered.
@@ -422,6 +460,13 @@ func (s *Service) purgeExpiredEvents() {
 
 	_, err = tx.Exec(`
 		DELETE FROM behavior_results WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
+	`, cutoff)
+	if err != nil {
+		return
+	}
+
+	_, err = tx.Exec(`
+		DELETE FROM app_schedules WHERE enabled = 0 AND updated_at < ?;
 	`, cutoff)
 	if err != nil {
 		return
