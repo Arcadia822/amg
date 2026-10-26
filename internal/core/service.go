@@ -30,10 +30,12 @@ const (
 )
 
 // runtimeTask carries one resolved new-session launch: the trigger row already
-// recording the delivery, and the creation request a Runtime is asked to fulfil.
+// recording the delivery, the creation request a Runtime is asked to fulfil, and
+// the budget reservation that request took.
 type runtimeTask struct {
 	trigger model.Trigger
 	req     model.RuntimeCreateRequest
+	charge  launchBudgetCharge
 }
 
 type notifyTask struct {
@@ -212,11 +214,18 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 			result, err := directory.CreateRuntimeSession(s.ctx, t.req)
 			if err != nil {
 				var delivery model.RuntimeDeliveryError
-				if errors.As(err, &delivery) && delivery.Dispatched {
-					// The request reached the runtime but its answer did not come
-					// back. Whether a session exists is unknown, and only the
-					// original request id may be asked.
-					s.recordLaunchUnknown(t.trigger.ID, fmt.Sprintf("%s（%v）", unknownLaunchOutcome, err))
+				if errors.As(err, &delivery) {
+					if delivery.Dispatched {
+						// The request reached the runtime but its answer did not come
+						// back. Whether a session exists is unknown, and only the
+						// original request id may be asked.
+						s.recordLaunchUnknown(t.trigger.ID, fmt.Sprintf("%s（%v）", unknownLaunchOutcome, err))
+						return
+					}
+					// The request provably never left the gateway, so its reservation
+					// returns to the window that charged it instead of consuming budget
+					// for a launch that cannot exist.
+					s.settleUnsentLaunch(t.trigger.ID, t.charge, err.Error())
 					return
 				}
 				s.recordLaunchFailure(t.trigger.ID, err.Error())
@@ -617,13 +626,14 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		instruction string
 		notify      bool
 		setup       model.NewSessionSetup
+		budgetJSON  string
 	}
 	// Match the subscription revision that was in effect when the event was
 	// received, so a later filter, instruction or launch-setup change never applies
 	// retroactively to an older event. The launch configuration is read from that
 	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json
+		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -643,12 +653,13 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	for nRows.Next() {
 		var row newSessionRow
 		var filtersJSON string
-		var setupJSON sql.NullString
+		var setupJSON, budgetJSON sql.NullString
 		var notifyInt int
-		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON); err != nil {
+		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON); err != nil {
 			nRows.Close()
 			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
+		row.budgetJSON = budgetJSON.String
 		_ = json.Unmarshal([]byte(filtersJSON), &row.filters)
 		if setupJSON.Valid && setupJSON.String != "" {
 			_ = json.Unmarshal([]byte(setupJSON.String), &row.setup)
@@ -711,14 +722,33 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// with nothing left pending.
 		status := "launching"
 		statusError := ""
+		// Set only by a dispatch that was actually charged; a refusal or a failed
+		// target never reaches the delivery list.
+		var charge *launchBudgetCharge
 		switch {
 		case mode == modeRecovery:
 			status = "pending"
 		default:
+			// The execution target is resolved before the budget is charged: a
+			// snapshot that can never launch is a visible failure and charges nothing.
 			if targetErr := s.verifyRuntimeTarget(setup); targetErr != nil {
 				status = "failed"
 				statusError = targetErr.Error()
+				break
 			}
+			// A live dispatch charges its frozen launch budget in the same transaction
+			// that records the creation request as sent, and an exhausted budget is a
+			// visible refusal: the event keeps its unseen state, the trigger row records
+			// why nothing was started, and no creation request is delivered.
+			refusal, charged, budgetErr := consumeLaunchBudgetTx(ctx, tx, subscription.id, subscription.budgetJSON)
+			if budgetErr != nil {
+				return nil, nil, nil, budgetErr
+			}
+			if refusal != "" {
+				status = "failed"
+				statusError = refusal
+			}
+			charge = charged
 		}
 
 		trgID := generateID("trg")
@@ -738,6 +768,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 
 		runtimeTasks = append(runtimeTasks, runtimeTask{
+			charge: *charge,
 			trigger: model.Trigger{
 				ID:               trgID,
 				EventID:          event.ID,
@@ -921,6 +952,8 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 				return event, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
 			}
 			existing.Data = fullEvt.Data
+			existing.CorrelationID = fullEvt.CorrelationID
+			existing.ReplyTo = fullEvt.ReplyTo
 			return existing, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return event, fmt.Errorf("failed to query dedup: %w", err)
@@ -1014,6 +1047,11 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 // harness, creation time and trigger link: it can restate them, never replace them,
 // and it never revives an ended session. An absent field is not an override, so a
 // later registration that omits args keeps the recorded args.
+//
+// The first creation publishes a registered lifecycle fact to the installed App
+// hooks after the transaction commits; a reconnect publishes nothing, because the
+// session fact already exists and a reconnection never fabricates an end. Hooks
+// run outside Core's lock and their failure never affects the returned session.
 func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (model.Subscriber, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1083,12 +1121,12 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	var storedKind, storedStatus, storedHarness, storedTitle, storedWorkspace string
 	var storedCreatedAt time.Time
 	var storedTriggerID, storedOwnerID, storedLaunchJSON sql.NullString
-	var storedLaunchBound int
+	var storedLaunchBound, storedInboxDefaultsDone int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound
+		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound, inbox_defaults_done
 		FROM subscribers WHERE id = ?
 	`, sub.ID).Scan(&storedKind, &storedStatus, &storedHarness, &storedTitle, &storedWorkspace, &storedCreatedAt,
-		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound)
+		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound, &storedInboxDefaultsDone)
 
 	var storedLaunch *model.AgentSettings
 	if storedLaunchJSON.Valid && storedLaunchJSON.String != "" {
@@ -1098,6 +1136,13 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
+	// Whether the implicit Inbox rules still owe registration is decided by the
+	// durable completion marker read above, never by whether this call is the
+	// first: a completed registration never repeats, so a rule its owner
+	// cancelled stays cancelled, while an initialization that failed resumes.
+	// Only a freshly created row is a new lifecycle fact. A reconnect updates the
+	// existing session and publishes nothing.
+	var created bool
 	switch {
 	case err == nil:
 		if storedKind != "session" {
@@ -1168,6 +1213,7 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 			sub.OwnerID = ownerID
 		}
 	case errors.Is(err, sql.ErrNoRows):
+		created = true
 		sub.Kind = "session"
 		sub.Status = "active"
 		sub.Connected = true
@@ -1279,7 +1325,98 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		return sub, fmt.Errorf("failed to commit register session tx: %w", err)
 	}
 
+	if created {
+		s.publishSessionFact(model.SessionFactUpdate{
+			Event: model.SessionEventRegistered,
+			Fact: model.SessionFact{
+				SessionID:    sub.ID,
+				TriggerID:    sub.TriggerID,
+				OwnerID:      sub.OwnerID,
+				Title:        sub.Title,
+				Harness:      sub.Harness,
+				Workspace:    sub.Workspace,
+				Status:       sub.Status,
+				RegisteredAt: sub.CreatedAt,
+			},
+		})
+	}
+
+	// A registration completes the session's Inbox identity: its own default
+	// address and, when it has one, its owner's. Both rules are visible,
+	// cancellable in-session subscriptions owned by this session, so dispatch
+	// reaches the session through them and the end of the session removes them with
+	// everything else it owned. They are subscriptions into a protected App, which
+	// only an authorizer can admit, so a gateway wired without one has no implicit
+	// addresses rather than an unguarded Inbox.
+	//
+	// The session row commits first because the App authorizer reads it as the
+	// registration fact behind the address; the rules themselves then register
+	// and record their own completion. A failure here returns the error with the
+	// marker still unset, so the next registration - first call or reconnect -
+	// resumes the remaining rules instead of trusting this call's outcome.
+	if s.apps != nil && storedInboxDefaultsDone == 0 {
+		if err := s.ensureDefaultInboxRulesLocked(ctx, sub); err != nil {
+			return sub, err
+		}
+	}
+
 	return sub, nil
+}
+
+// ensureDefaultInboxRulesLocked completes the implicit Inbox rules a session
+// still owes. A rule is the whole authority for a default address: dispatch
+// matches events against it and Inbox checks read scope against it, so a rule
+// the session's owner cancelled is never recreated. It runs whenever the
+// session's durable completion marker is unset - a first registration or a
+// retry after a failed one - and records completion at the end, so a finished
+// initialization never runs again for a reconnect. The caller must hold s.mu.
+func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.Subscriber) error {
+	addresses := []string{model.SessionAddress(sub.ID)}
+	if sub.OwnerID != "" {
+		addresses = append(addresses, model.AgentAddress(sub.OwnerID))
+	}
+	ruleCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: sub.ID})
+	for _, address := range addresses {
+		var existing string
+		// Any stored row - enabled or left over - is the App's record for this
+		// address; only an absent one is created here.
+		err := s.db.QueryRowContext(ctx, `
+			SELECT id FROM subscriptions
+			WHERE mode = ? AND owner_id = ? AND app_id = ? AND channel = ?
+			LIMIT 1
+		`, model.SubscriptionModeInSession, sub.ID, "inbox", address).Scan(&existing)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("failed to read the default Inbox rule for %s: %w", address, err)
+		}
+		if _, err := s.createSubscriptionLocked(ruleCtx, model.Subscription{
+			Mode:               model.SubscriptionModeInSession,
+			OwnerID:            sub.ID,
+			CreatedBySessionID: sub.ID,
+			App:                "inbox",
+			Channel:            address,
+			Enabled:            true,
+		}); err != nil {
+			// The App's own answer is authoritative: a gateway whose Inbox is
+			// disabled, uninstalled or protected without an authorizer keeps the
+			// session and simply serves no implicit address here.
+			if errors.Is(err, model.ErrForbidden) || errors.Is(err, model.ErrUnauthorized) {
+				continue
+			}
+			return fmt.Errorf("failed to create the default Inbox rule for %s: %w", address, err)
+		}
+	}
+	// Every address the App admitted is now registered. Recording that point
+	// durably is what separates a failed initialization - resumed by the next
+	// registration - from a completed one, whose cancelled rules stay cancelled.
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE subscribers SET inbox_defaults_done = 1 WHERE id = ?
+	`, sub.ID); err != nil {
+		return fmt.Errorf("failed to record default Inbox rule initialization for %s: %w", sub.ID, err)
+	}
+	return nil
 }
 
 // triggerLaunchLocked reads the launch configuration a trigger froze when it was
@@ -1389,6 +1526,11 @@ func sameStrings(a, b []string) bool {
 // EndSession marks a session ended and invalidates only the subscriptions it
 // created: a new-session subscription belongs to a stable owner and keeps matching
 // and launching after its creator is gone.
+//
+// A committed end publishes an ended fact to the installed App hooks, once: a
+// repeated end is refused before any transaction and no fact is replayed. Only
+// this explicit end - or an authoritative process-exit report that calls it -
+// ends a session; a disconnect, an idle session or a hub restart never does.
 func (s *Service) EndSession(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1396,8 +1538,13 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return ErrClosed
 	}
 
-	var kind, status string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, id).Scan(&kind, &status)
+	var kind, status, title, harness, workspace string
+	var ownerID, triggerID sql.NullString
+	var registeredAt time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT kind, status, owner_id, trigger_id, title, harness, workspace, created_at
+		FROM subscribers WHERE id = ?
+	`, id).Scan(&kind, &status, &ownerID, &triggerID, &title, &harness, &workspace, &registeredAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
@@ -1417,7 +1564,8 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0 WHERE id = ?`, id)
+	endedAt := time.Now().UTC()
+	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ? WHERE id = ?`, endedAt, id)
 	if err != nil {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
@@ -1434,7 +1582,27 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit end session tx: %w", err)
+	}
+
+	// The end is durable before any App hears about it, and a hook can neither
+	// undo nor delay it.
+	s.publishSessionFact(model.SessionFactUpdate{
+		Event: model.SessionEventEnded,
+		Fact: model.SessionFact{
+			SessionID:    id,
+			TriggerID:    triggerID.String,
+			OwnerID:      ownerID.String,
+			Title:        title,
+			Harness:      harness,
+			Workspace:    workspace,
+			Status:       "ended",
+			RegisteredAt: registeredAt,
+			EndedAt:      &endedAt,
+		},
+	})
+	return nil
 }
 
 func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings model.AgentSettings) error {
@@ -1588,6 +1756,9 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		if sub.NewSessionSetup != nil {
 			return sub, fmt.Errorf("%w: new-session-setup is only valid for mode=%s", ErrInvalid, model.SubscriptionModeNewSession)
 		}
+		if sub.LaunchBudget != nil {
+			return sub, fmt.Errorf("%w: launch-budget is only valid for mode=%s", ErrInvalid, model.SubscriptionModeNewSession)
+		}
 		// An in-session subscription belongs to the session that created it and ends
 		// with that session, so its owner is the session row itself.
 		if session != nil {
@@ -1613,6 +1784,14 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		if len(sub.Behaviors) > 0 {
 			return sub, fmt.Errorf("%w: behaviors are only valid for %s subscriptions", ErrInvalid, model.SubscriptionModeInSession)
 		}
+		// The budget resolves to its frozen values with the rest of the launch
+		// snapshot: a later edit is a new revision and never rewrites what an event
+		// already matched under.
+		frozenBudget, err := normalizeLaunchBudget(sub.LaunchBudget)
+		if err != nil {
+			return sub, err
+		}
+		sub.LaunchBudget = &frozenBudget
 		if session != nil {
 			// The caller's registration supplies the stable identity, and a caller can
 			// never pick a different owner for it.
@@ -1916,6 +2095,14 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		setupJSON = string(bytes)
 		instruction = sub.NewSessionSetup.Instruction
 	}
+	budgetJSON := ""
+	if sub.LaunchBudget != nil {
+		raw, err := json.Marshal(sub.LaunchBudget)
+		if err != nil {
+			return sub, fmt.Errorf("failed to marshal launch-budget: %w", err)
+		}
+		budgetJSON = string(raw)
+	}
 	enabledInt := 0
 	if sub.Enabled {
 		enabledInt = 1
@@ -1927,12 +2114,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 
 	var prevRev, prevEnabled, prevNotify int
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
-	var prevChannel, prevSetup sql.NullString
+	var prevChannel, prevSetup, prevBudget sql.NullString
 	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction
+		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, budget_json
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevBudget)
 	exists := false
 	if err == nil {
 		exists = true
@@ -1950,7 +2137,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		sameFilters := prevFilters == string(filtersJSON) || (emptyJSONList(prevFilters) && emptyJSONList(string(filtersJSON)))
 		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
 		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
-			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction {
+			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction &&
+			prevBudget.String == budgetJSON {
 			// Unchanged: keep the stored revision and effective time untouched. The
 			// record itself is already what was asked for, so only the owner
 			// bookkeeping it still owes is written.
@@ -1984,12 +2172,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		rev = prevRev + 1
 	}
 
-	var channelArg, setupArg any
+	var channelArg, setupArg, budgetArg any
 	if sub.Channel != "" {
 		channelArg = sub.Channel
 	}
 	if setupJSON != "" {
 		setupArg = setupJSON
+	}
+	if budgetJSON != "" {
+		budgetArg = budgetJSON
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -2005,8 +2196,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, budget_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2017,17 +2208,18 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			enabled_at = excluded.enabled_at,
 			revision = excluded.revision,
 			setup_json = excluded.setup_json,
-			instruction = excluded.instruction
+			instruction = excluded.instruction,
+			budget_json = excluded.budget_json
 	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
-		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction)
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, budgetArg)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, now)
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, budget_json, effective_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, budgetArg, now)
 	if err != nil {
 		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
 	}
@@ -2041,7 +2233,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 // CancelSubscription removes one subscription and its revision history at the
 // administrative boundary. It authorizes nothing against a caller identity, so
 // session tools cancel through Unsubscribe instead. Triggers already recorded for
-// the subscription stay as history, and a running session is never terminated.
+// the subscription stay as history, and a running session is never terminated. A
+// launch-budget window that is still running outlives the subscription, so a
+// re-created id can never refresh a budget it already spent.
+//
+// A legacy counter's recovered expiry is persisted before its revision history
+// is removed, so the window it still holds survives that removal.
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2061,8 +2258,20 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// A legacy counter without a stored expiry is judged by this subscription's
+	// revision history, and that history goes away below: materialize the
+	// recovered expiry now so a re-created id can never end a window that is
+	// still running.
+	if err := persistLegacyLaunchBudgetExpiry(ctx, tx, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription revisions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM launch_budget_counters WHERE subscription_id = ? AND expires_at IS NOT NULL AND expires_at <= ?
+	`, id, time.Now().UTC()); err != nil {
+		return fmt.Errorf("failed to delete expired launch budget counter: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription: %w", err)
@@ -2112,7 +2321,7 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	return s.deleteSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, budget_json`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -2120,11 +2329,11 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	result := []model.Subscription{}
 	for rows.Next() {
 		var sub model.Subscription
-		var createdBy, channel, setup, instruction sql.NullString
+		var createdBy, channel, setup, instruction, budget sql.NullString
 		var filtersJSON, behaviorsJSON string
 		var notifyInt, enabledInt int
 		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &sub.App, &channel, &filtersJSON, &notifyInt,
-			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction); err != nil {
+			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &budget); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
@@ -2147,6 +2356,12 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 			var parsed model.NewSessionSetup
 			if json.Unmarshal([]byte(setup.String), &parsed) == nil {
 				sub.NewSessionSetup = &parsed
+			}
+		}
+		if budget.Valid && budget.String != "" {
+			var parsed model.LaunchBudget
+			if json.Unmarshal([]byte(budget.String), &parsed) == nil {
+				sub.LaunchBudget = &parsed
 			}
 		}
 		if sub.NewSessionSetup == nil && sub.Mode == model.SubscriptionModeNewSession {
@@ -2481,22 +2696,17 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 }
 
 // unreadCountLocked counts the unseen retained events of one authorized App. A
-// restricted scope counts only its own canonical channels, so a badge can never
+// restricted scope counts only the channels it authorizes, so a badge can never
 // exceed what the same credential may read. The caller must hold s.mu.
 func (s *Service) unreadCountLocked(ctx context.Context, subscriberID, appID string, cutoff time.Time, scope model.AppAccessScope) (int, error) {
+	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
 	query := `
 		SELECT count(*)
 		FROM event_states es
 		JOIN events e ON es.event_id = e.id
-		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?
+		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?` + channelPredicate + `
 	`
-	args := []any{subscriberID, appID, cutoff}
-	if !scope.Unrestricted && len(scope.Channels) > 0 {
-		query += ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
-		for _, channel := range scope.Channels {
-			args = append(args, channel)
-		}
-	}
+	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
 	var unread int
 	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&unread); err != nil {
 		return 0, fmt.Errorf("failed to count unread for app %s: %w", appID, err)
@@ -2552,16 +2762,9 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 		limit = 100
 	}
 
-	// A restricted authorized scope reads only its own canonical channels, so the
+	// A restricted authorized scope reads only the channels it authorizes, so the
 	// page can never contain an event from a resource the request does not hold.
-	channelPredicate := ""
-	var channelArgs []any
-	if !scope.Unrestricted && len(scope.Channels) > 0 {
-		channelPredicate = ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
-		for _, channel := range scope.Channels {
-			channelArgs = append(channelArgs, channel)
-		}
-	}
+	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
 
 	if !retained {
 		return s.receivedEventsLocked(ctx, subscriberID, appID, cursor, limit, cutoff, channelPredicate, channelArgs)
@@ -2573,7 +2776,7 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 	// another resource's stream.
 	cursorSeq := int64(0)
 	if cursor != "" {
-		boundSeq, err := decodeRetainedCursor(cursor, appID, scope.Channels)
+		boundSeq, err := decodeRetainedCursor(cursor, appID, scope)
 		if err != nil {
 			return model.EventPage{}, err
 		}
@@ -2645,7 +2848,7 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 
 	nextCursor := ""
 	if len(events) == limit {
-		nextCursor = encodeRetainedCursor(appID, scope.Channels, lastSeq)
+		nextCursor = encodeRetainedCursor(appID, scope, lastSeq)
 	}
 
 	return model.EventPage{
@@ -2774,6 +2977,8 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		return model.EventDetail{}, fmt.Errorf("failed to unmarshal jetstream event data: %w", err)
 	}
 	evt.Data = fullEvent.Data
+	evt.CorrelationID = fullEvent.CorrelationID
+	evt.ReplyTo = fullEvent.ReplyTo
 
 	var state model.EventState
 	var seen, notifClr, notifRep, notify int
@@ -2879,42 +3084,47 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 	}
 
 	cutoff := s.retentionCutoff()
-	grants := s.resolveReadGrants(ctx)
+	// The read scope is part of the query, resolved before any result set opens:
+	// this database serves one connection, so authorizing row by row would have to
+	// wait for the connection the listing already holds while the request keeps
+	// the core mutex. One resolved predicate keeps exactly the notifications an
+	// authorized App and channel cover - including the owner relation - without
+	// that wait.
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "e")
+	if err != nil {
+		return nil, err
+	}
+	scopeClause := ""
+	if scopePredicate != "" {
+		scopeClause = " AND (" + scopePredicate + ")"
+	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at, e.channel
+		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at
 		FROM notifications n
 		JOIN event_states es ON n.subscriber_id = es.subscriber_id AND n.event_id = es.event_id
 		JOIN events e ON n.event_id = e.id
-		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?
+		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?`+scopeClause+`
 		ORDER BY n.received_at DESC
-	`, subscriberID, cutoff)
+	`, append([]any{subscriberID, cutoff}, scopeArgs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query notifications: %w", err)
 	}
+	defer rows.Close()
 
 	var result []model.Notification
 	for rows.Next() {
 		var notif model.Notification
-		var sumJSON, channel string
-		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt, &channel); err != nil {
-			rows.Close()
+		var sumJSON string
+		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt); err != nil {
 			return nil, fmt.Errorf("failed to scan notification: %w", err)
-		}
-		// A notification is delivered and listed only for an App and channel the
-		// request currently authorizes: an entry that outlived its credential is not
-		// re-served just because its state row still exists.
-		if !grants.allows(notif.AppID, channel) {
-			continue
 		}
 		_ = json.Unmarshal([]byte(sumJSON), &notif.Summary)
 		result = append(result, notif)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, fmt.Errorf("notification rows error: %w", err)
 	}
-	rows.Close()
 
 	return result, nil
 }
@@ -3092,7 +3302,7 @@ func (s *Service) notificationAuthorized(ctx context.Context, notif *model.Notif
 	if err := s.db.QueryRowContext(ctx, `SELECT channel FROM events WHERE id = ?`, notif.EventID).Scan(&channel); err != nil {
 		return false
 	}
-	return grants.allows(notif.AppID, channel)
+	return s.grantAllowsChannelLocked(ctx, grants, notif.AppID, channel)
 }
 
 func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Trigger, error) {
@@ -3189,6 +3399,8 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		if app == "" {
 			if strings.HasPrefix(target, "channel:") {
 				app = "agent_message"
+			} else if model.IsDefaultAddress(target) {
+				app = "inbox"
 			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
 				app = "inbox"
 			} else {
@@ -3198,6 +3410,8 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	} else {
 		if strings.HasPrefix(target, "channel:") {
 			app = "agent_message"
+		} else if model.IsDefaultAddress(target) {
+			app = "inbox"
 		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
 			app = "inbox"
 		} else {
@@ -3218,6 +3432,23 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		}
 	}
 
+	// A session default address must name the Session the gateway registered: an
+	// Agent row behind the same prefix would take the message into an address no
+	// Session can ever claim, so the wrong kind is refused. An owner without a
+	// resident session keeps its agent address instead - that address needs no
+	// row, because it holds the message for later pickup - and an ended Session's
+	// address still accepts delivery: its rules died with it, so the message
+	// waits in retained history for a replacement of that owner.
+	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
+		targetSub, err := s.Subscriber(ctx, id)
+		if err != nil {
+			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
+		}
+		if targetSub.Kind != "session" {
+			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
+		}
+	}
+
 	s.mu.Lock()
 	composer := s.composer
 	closed := s.closed
@@ -3233,6 +3464,13 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	if err != nil {
 		return model.Event{}, err
 	}
+
+	// The reply address is the registered sender's own default Inbox address. Core
+	// derives it from the session it already validated, so neither the model's
+	// arguments nor the composing App can aim a reply anywhere else. Correlation
+	// ids stay empty here: the tools that own a request-and-answer relationship
+	// (Task, amg_ask) fill them on the events they publish.
+	composed.ReplyTo = model.SessionAddress(sessionID)
 
 	accessCtx := model.AccessContextFrom(ctx)
 	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
