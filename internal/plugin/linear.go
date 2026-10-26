@@ -22,6 +22,7 @@ var linearSchema = json.RawMessage(`{
       "enum": [
         "Issue.create",
         "Issue.update",
+        "Issue.assigned",
         "Issue.remove",
         "Comment.create",
         "Comment.update",
@@ -82,7 +83,9 @@ var linearSchema = json.RawMessage(`{
         "updatedFrom": {
           "type": "object",
           "properties": {
-            "stateId": { "type": ["string", "null"], "description": "Previous state ID" }
+            "stateId":    { "type": ["string", "null"], "description": "Previous state ID" },
+            "assigneeId": { "type": ["string", "null"], "description": "Previous assignee ID; present only when this update changed the assignee" },
+            "assignee":   { "type": ["object", "null"], "description": "Previous assignee; present only when this update changed the assignee" }
           }
         }
       }
@@ -104,6 +107,21 @@ func BuildLinearApp() (*CompiledApp, error) {
 			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
 			DefaultMode:   model.SubscriptionModeInSession,
 			DefaultNotify: false,
+		},
+		Credentials: []model.CredentialSpec{
+			{
+				Name: "webhook_secret",
+				Env:  "LINEAR_WEBHOOK_SECRET",
+				Help: "The signing secret shown on the Linear webhook; the gateway verifies Linear-Signature with it before an event is stored.",
+			},
+		},
+		// Linear frames the signature as bare hex HMAC-SHA256, unlike GitHub's
+		// "sha256=" prefix, so the scheme carries the framing instead of a guess.
+		Signature: &model.AppSignature{
+			Header:   "Linear-Signature",
+			Scheme:   model.AppSignatureSHA256Hex,
+			Secret:   "webhook_secret",
+			Identity: []string{"Linear-Event"},
 		},
 		Schema: linearSchema,
 		Templates: []model.RuleTemplate{
@@ -151,6 +169,17 @@ func BuildLinearApp() (*CompiledApp, error) {
 				},
 				Conditions: []model.Condition{
 					{Path: "data.type", Op: "eq", Value: json.RawMessage(`"Comment"`)},
+					{Path: "data.data.team.key", Op: "eq", Value: json.RawMessage(`"{{data.data.team.key}}"`)},
+				},
+			},
+			{
+				ID:    "issue_assigned",
+				Title: "Issue assigned in team",
+				Parameters: []model.Field{
+					{Path: "data.data.team.key", Type: "string", Description: "Team key"},
+				},
+				Conditions: []model.Condition{
+					{Path: "type", Op: "eq", Value: json.RawMessage(`"Issue.assigned"`)},
 					{Path: "data.data.team.key", Op: "eq", Value: json.RawMessage(`"{{data.data.team.key}}"`)},
 				},
 			},
@@ -233,6 +262,13 @@ func NormalizeLinear(ev model.Event) (model.Event, error) {
 	action, _ := payload["action"].(string)
 	resType, _ := payload["type"].(string)
 	data, _ := payload["data"].(map[string]any)
+	// Linear reports the fields one update changed in updatedFrom. An update that
+	// changed the assignee is an assignment, and normalizing it as its own event type
+	// is what lets a subscription require an actual assignment instead of any edit
+	// that happens to leave an assignee in place.
+	if resType == "Issue" && action == "update" && linearAssignmentChanged(payload) {
+		ev.Type = "Issue.assigned"
+	}
 
 	id, _ := data["id"].(string)
 	identifier, _ := data["identifier"].(string)
@@ -292,4 +328,22 @@ func NormalizeLinear(ev model.Event) (model.Event, error) {
 		ev.DedupKey = fmt.Sprintf("linear:%s:%s:%s:%d", resType, id, action, time.Now().UnixNano())
 	}
 	return ev, nil
+}
+
+// linearAssignmentChanged reports whether one Linear update changed the assignee.
+// The payload's updatedFrom lists the previous value of each field that changed, so
+// an assignee key there is the platform's own statement that this update assigned
+// someone - the same rule Linear's clients use to tell an assignment from an edit.
+func linearAssignmentChanged(payload map[string]any) bool {
+	updated, ok := payload["updatedFrom"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for key := range updated {
+		switch strings.ToLower(key) {
+		case "assigneeid", "assignee_id", "assignee":
+			return true
+		}
+	}
+	return false
 }

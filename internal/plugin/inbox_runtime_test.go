@@ -517,6 +517,12 @@ func (c fixtureToolCall) Subscribe(context.Context, model.SubscriptionRequest) (
 	return model.Subscription{}, nil
 }
 func (c fixtureToolCall) Release() {}
+func (c fixtureToolCall) Schedule(context.Context, model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	return model.ScheduleReceipt{}, errors.New("fixture tool call does not schedule")
+}
+func (c fixtureToolCall) CancelSchedule(context.Context, string) error {
+	return errors.New("fixture tool call does not schedule")
+}
 
 func TestInboxAppToolsAndManagement(t *testing.T) {
 	dir := t.TempDir()

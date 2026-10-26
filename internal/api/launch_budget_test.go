@@ -104,8 +104,11 @@ func newBudgetGateway(t *testing.T) (*Tools, *core.Service, *budgetRuntime, mode
 func ingestGatewayEvent(t *testing.T, svc *core.Service) model.Event {
 	t.Helper()
 	event, err := svc.Ingest(context.Background(), model.Event{
-		AppID:   "github",
-		Type:    "push",
+		AppID: "github",
+		Type:  "push",
+		// Only a verified inbound event may launch a new session, so the gateway
+		// event these tests dispatch has to carry the verification result.
+		Source:  model.Source{Platform: "github", Verified: true},
 		Summary: model.Summary{Title: "Push", Body: "gateway launch budget"},
 		Data:    json.RawMessage(`{"action":"opened"}`),
 	})

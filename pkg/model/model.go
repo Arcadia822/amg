@@ -951,6 +951,52 @@ type AppDelivery struct {
 	ByEventType   map[string][]string `json:"by_event_type,omitempty"`
 }
 
+// Inbound signature schemes the gateway executes. A scheme names one digest and its
+// exact header framing together, so a declaration either describes a complete
+// verification the gateway can perform or is refused at compile time.
+const (
+	// AppSignatureSHA256 is HMAC-SHA256 framed as "sha256=<hex>", the shape GitHub
+	// sends in X-Hub-Signature-256.
+	AppSignatureSHA256 = "sha256"
+	// AppSignatureSHA256Hex is bare lowercase hex HMAC-SHA256, the shape Linear sends
+	// in Linear-Signature.
+	AppSignatureSHA256Hex = "sha256-hex"
+	// AppSignatureSHA1 is HMAC-SHA1 framed as "sha1=<hex>", the shape Vercel sends
+	// in x-vercel-signature.
+	AppSignatureSHA1 = "sha1"
+)
+
+// AppSignatureSchemes lists the schemes the gateway can execute.
+var AppSignatureSchemes = []string{AppSignatureSHA256, AppSignatureSHA256Hex, AppSignatureSHA1}
+
+// AppSignature declares how the gateway authenticates this App's inbound webhook
+// requests. It is a declaration only: the gateway inbound boundary executes it on
+// the raw request body and headers before anything is parsed, sanitized or stored,
+// and no plugin process ever sees the signature or the secret.
+type AppSignature struct {
+	// Header carries the signature, for example "X-Hub-Signature-256".
+	Header string `json:"header"`
+	// Scheme is the digest and framing the gateway verifies.
+	Scheme string `json:"scheme"`
+	// Secret names the App vault credential holding the shared signing secret. The
+	// value never appears in the declaration.
+	Secret string `json:"secret"`
+	// Identity headers mark a request as belonging to this App. When one is present
+	// the signature header is required: a request that claims this source without
+	// proving it is refused instead of being stored as an unverified event.
+	Identity []string `json:"identity,omitempty"`
+}
+
+// SupportsSignatureScheme reports whether the gateway can execute one declared scheme.
+func SupportsSignatureScheme(scheme string) bool {
+	for _, supported := range AppSignatureSchemes {
+		if scheme == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportedModes returns the modes supported for a specific event type,
 // or the overall Modes if the event type has no specific restriction.
 func (d AppDelivery) SupportedModes(eventType string) []string {
@@ -1003,21 +1049,24 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 }
 
 type App struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	Icon            string          `json:"icon,omitempty"`
-	PluginID        string          `json:"plugin_id"`
-	Enabled         bool            `json:"enabled"`
-	Protected       bool            `json:"protected,omitempty"`
-	RetainedHistory bool            `json:"retained_history,omitempty"`
-	Delivery        AppDelivery     `json:"delivery"`
-	Schema          json.RawMessage `json:"schema"`
-	EventTypes      []string        `json:"event_types"`
-	Fields          []Field         `json:"fields"`
-	Templates       []RuleTemplate  `json:"templates"`
-	TitleTemplate   string          `json:"title_template,omitempty"`
-	BodyTemplate    string          `json:"body_template,omitempty"`
-	Resources       []AppResource   `json:"resources,omitempty"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Icon            string      `json:"icon,omitempty"`
+	PluginID        string      `json:"plugin_id"`
+	Enabled         bool        `json:"enabled"`
+	Protected       bool        `json:"protected,omitempty"`
+	RetainedHistory bool        `json:"retained_history,omitempty"`
+	Delivery        AppDelivery `json:"delivery"`
+	// Signature declares how the gateway authenticates this App's inbound webhook
+	// requests. The gateway executes it; an App never marks its own source verified.
+	Signature     *AppSignature   `json:"signature,omitempty"`
+	Schema        json.RawMessage `json:"schema"`
+	EventTypes    []string        `json:"event_types"`
+	Fields        []Field         `json:"fields"`
+	Templates     []RuleTemplate  `json:"templates"`
+	TitleTemplate string          `json:"title_template,omitempty"`
+	BodyTemplate  string          `json:"body_template,omitempty"`
+	Resources     []AppResource   `json:"resources,omitempty"`
 	// Ask declares a channel App's question capability. It is nil for an App
 	// that cannot ask a human through its own transport.
 	Ask *AppAsk `json:"ask,omitempty"`

@@ -92,11 +92,9 @@ func launchNewSessionOnce(t *testing.T, svc *Service, agentID string) {
 		t.Fatalf("failed to put agent: %v", err)
 	}
 	subscribeNewSession(t, svc, agentID, model.Subscription{App: "github"})
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
 		Summary: model.Summary{Title: "Push", Body: "lifecycle"},
-		Data:    json.RawMessage(`{"n":1}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 }

@@ -25,11 +25,8 @@ func mustMatch(t *testing.T, c model.Condition, evt model.Event, want bool) {
 // TestStrictScalarEquality verifies that different JSON types never compare equal,
 // in particular that boolean true is not equal to the string "true".
 func TestStrictScalarEquality(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "issue",
-		Data:  json.RawMessage(`{"flag":true,"word":"true","num":1,"str_num":"1","nil":null}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Data: json.RawMessage(`{"flag":true,"word":"true","num":1,"str_num":"1","nil":null}`)}
 
 	mustMatch(t, cond("data.flag", "eq", `true`), evt, true)
 	mustMatch(t, cond("data.flag", "eq", `"true"`), evt, false)
@@ -44,11 +41,8 @@ func TestStrictScalarEquality(t *testing.T) {
 // TestNumbersBeyondFloat53 verifies exact integer comparison so that large IDs
 // that collide as float64 are not falsely matched.
 func TestNumbersBeyondFloat53(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "issue",
-		Data:  json.RawMessage(`{"id":9007199254740993,"small":5}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Data: json.RawMessage(`{"id":9007199254740993,"small":5}`)}
 
 	// 9007199254740992 == 9007199254740993 as float64 (both 2^53 vs 2^53+1 round).
 	mustMatch(t, cond("data.id", "eq", `9007199254740993`), evt, true)
@@ -63,11 +57,8 @@ func TestNumbersBeyondFloat53(t *testing.T) {
 // TestNullableVersusMissing verifies that a JSON null field is distinct from a
 // missing field, and that null only matches an explicit null condition.
 func TestNullableVersusMissing(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "issue",
-		Data:  json.RawMessage(`{"present":null}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Data: json.RawMessage(`{"present":null}`)}
 
 	mustMatch(t, cond("data.present", "eq", `null`), evt, true)
 	mustMatch(t, cond("data.present", "eq", `"x"`), evt, false)
@@ -81,11 +72,8 @@ func TestNullableVersusMissing(t *testing.T) {
 // TestCompositeEquality verifies deep equality for object and array values
 // without panicking, matching Schema-defined enum composites.
 func TestCompositeEquality(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "issue",
-		Data:  json.RawMessage(`{"tags":["a","b"],"meta":{"k":1,"nested":{"z":true}}}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Data: json.RawMessage(`{"tags":["a","b"],"meta":{"k":1,"nested":{"z":true}}}`)}
 
 	mustMatch(t, cond("data.tags", "eq", `["a","b"]`), evt, true)
 	mustMatch(t, cond("data.tags", "eq", `["b","a"]`), evt, false)
@@ -97,11 +85,8 @@ func TestCompositeEquality(t *testing.T) {
 
 // TestInOperatorStrictTypes verifies `in` uses the same strict equality as `eq`.
 func TestInOperatorStrictTypes(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "pull_request",
-		Data:  json.RawMessage(`{"action":"opened","count":2}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
+		Data: json.RawMessage(`{"action":"opened","count":2}`)}
 
 	mustMatch(t, cond("data.action", "in", `["opened","reopened"]`), evt, true)
 	mustMatch(t, cond("data.action", "in", `["closed"]`), evt, false)

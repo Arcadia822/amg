@@ -169,6 +169,8 @@ func reply(w http.ResponseWriter, value any, err error) {
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
+		case errors.Is(err, ErrWebhookSignature):
+			status = http.StatusUnauthorized
 		case errors.Is(err, model.ErrVaultConflict):
 			status = http.StatusConflict
 		case errors.Is(err, model.ErrVaultUnknown):
@@ -185,14 +187,22 @@ func reply(w http.ResponseWriter, value any, err error) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func sanitizeWebhookHeaders(header http.Header) map[string]string {
+// sanitizeWebhookHeaders drops every credential-bearing header before plugin
+// recognition and event persistence. The fixed markers are the fallback; a declared
+// signature header is dropped by declaration, so an App may name any header it needs
+// without depending on that list. The declaration decides which header carries the
+// signature, so stripping it can never be a keyword guess.
+func sanitizeWebhookHeaders(header http.Header, declaredSignatures []string) map[string]string {
+	declared := make(map[string]bool, len(declaredSignatures))
+	for _, name := range declaredSignatures {
+		declared[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+	}
 	headers := make(map[string]string, len(header))
 	for k := range header {
-		if credentialHeader(k) {
+		if credentialHeader(k) || declared[http.CanonicalHeaderKey(k)] {
 			continue
 		}
-		val := header.Get(k)
-		headers[k] = val
+		headers[k] = header.Get(k)
 	}
 	return headers
 }
@@ -248,7 +258,15 @@ func (s *Server) routes() error {
 		s.mux.HandleFunc("POST /api/v1/hosts/{host_id}/results", s.hostResults)
 	}
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
+		// The raw body is read once and verified before anything parses, sanitizes or
+		// stores it: the signature covers these exact bytes, and a parsed or redacted
+		// copy would no longer be the bytes the sender signed.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		verifiedApps, err := s.verifyWebhookSignature(r.Context(), r.Header, body)
 		if err != nil {
 			reply(w, nil, err)
 			return
@@ -257,12 +275,15 @@ func (s *Server) routes() error {
 			reply(w, nil, errors.New("webhook body must be JSON"))
 			return
 		}
-		headers := sanitizeWebhookHeaders(r.Header)
+		headers := sanitizeWebhookHeaders(r.Header, s.declaredSignatureHeaders())
 		event, err := s.Plugins.Recognize(r.Context(), headers, body)
 		if err != nil {
 			reply(w, nil, err)
 			return
 		}
+		// Only the App whose declared rule verified this exact request is a verified
+		// source: a valid signature for one App proves nothing about another.
+		event.Source.Verified = verifiedApps[event.AppID]
 		admitted, err := s.Core.Ingest(r.Context(), event)
 		if err != nil {
 			reply(w, nil, err)
