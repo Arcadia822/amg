@@ -60,6 +60,14 @@ amg tool amg_subscribe --session <session> --json '{"app":"github","mode":"in-se
 
 `mode` and `enable-notify` are explicit here. Omitted values are not fixed: `mode` takes the App's declared `default_mode` (an App whose default is `new-session` also requires `new-session-setup`), and `enable-notify` takes `default_notify`, so an omitted notify on a default-notify App still wakes the session. Pass `mode: "in-session"` when the watch must end with this session, and use it only when the App declares that mode. For a silent watch, pass `enable-notify: false`; it then only raises badges. Check `amg_catalog` for the App's declaration.
 
+For a silent badge-only watch in this session, name both values explicitly:
+
+```sh
+amg tool amg_subscribe --session <session> --json '{"app":"github","mode":"in-session","filters":[{"path":"data.repository.full_name","op":"eq","value":"owner/repo"}],"enable-notify":false}'
+```
+
+Use this form only when the App declares `in-session`; the explicit `false` is preserved even when the App's `default_notify` is true.
+
 4. Wait once when idle, or let the host extension's long poll start a turn. Do one or the other, not both: every waiter on the same session receives the same notification, so a manual wait alongside the extension duplicates it.
 
 ```sh
