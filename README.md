@@ -53,6 +53,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
+| [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
 ## 已确认的核心决定
 

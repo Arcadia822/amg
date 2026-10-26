@@ -54,7 +54,7 @@ func (e exitError) Error() string {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION] [--data-dir PATH]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json] [--data-dir PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE, AMG_DEMO_STATE_DIR supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -65,6 +65,9 @@ func run(args []string) error {
 	}
 	if args[0] == "integrations" {
 		return runIntegrations(args[1:])
+	}
+	if args[0] == "demo" {
+		return runDemo(args[1:])
 	}
 	if args[0] == "setup" || args[0] == "unsetup" {
 		command := runSetup
