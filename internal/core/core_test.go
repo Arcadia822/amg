@@ -616,8 +616,8 @@ func (m *mockCatalog) Validate(appID string, conditions []model.Condition) error
 func (m *mockCatalog) Normalize(appID string, event model.Event) (model.Event, error) {
 	return event, nil
 }
-func (m *mockCatalog) Recognize(ctx context.Context, headers map[string]string, body json.RawMessage) (model.Event, error) {
-	return model.Event{}, nil
+func (m *mockCatalog) RecognizeInbound(ctx context.Context, headers map[string]string, body []byte) (*model.Event, model.InboundFailure) {
+	return nil, model.InboundFailure{Reason: "no_plugin_claimed"}
 }
 func (m *mockCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
 	m.mu.Lock()
@@ -1538,7 +1538,10 @@ func TestLegacySubscriptionStorageMigration(t *testing.T) {
 	}
 
 	// The legacy in-session subscription becomes an in-session record owned by its
-	// session, with its channel, notify flag and creation time intact.
+	// session, with its channel, notify flag and creation time intact. Its channel
+	// was a named agent_message broadcast, which has no producer after the FAC-23
+	// cutover: the row and its snapshot are kept, and a disabled revision effective
+	// now records that it can never match again.
 	ephemeral, err := svc.Subscriptions(ctx, "legacy-receiver")
 	if err != nil || len(ephemeral) != 1 {
 		t.Fatalf("expected the legacy in-session subscription to survive, got %+v (err %v)", ephemeral, err)
@@ -1549,8 +1552,18 @@ func TestLegacySubscriptionStorageMigration(t *testing.T) {
 	if ephemeral[0].App != "agent_message" || ephemeral[0].Channel != "verify.migration" || !ephemeral[0].EnableNotify {
 		t.Fatalf("expected app, channel and notify preserved, got %+v", ephemeral[0])
 	}
+	if ephemeral[0].Enabled {
+		t.Fatalf("expected the retired-channel rule to be disabled, got %+v", ephemeral[0])
+	}
 	if !ephemeral[0].CreatedAt.Equal(createdAt) {
 		t.Fatalf("expected created_at preserved: %v -> %v", createdAt, ephemeral[0].CreatedAt)
+	}
+	var retiredRevisions int
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM subscription_revisions WHERE subscription_id = ?`, "sub_legacy_ephemeral").Scan(&retiredRevisions); err != nil {
+		t.Fatalf("failed to count retired rule revisions: %v", err)
+	}
+	if retiredRevisions != 2 {
+		t.Fatalf("expected the original snapshot plus one disabled revision, got %d", retiredRevisions)
 	}
 
 	// The legacy rule becomes a new-session record owned by the same Agent identity.

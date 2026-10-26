@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,7 @@ import (
 	"github.com/arcadia/amg/internal/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -207,6 +209,7 @@ var knownScenarioGroups = []string{
 	"subscription.tool",
 	"config.subscriptions",
 	"retention.window",
+	"historical.archive",
 }
 
 func validateScenario(scenarioList string) error {
@@ -878,6 +881,7 @@ type wireEvent struct {
 	Summary    wireSummary     `json:"summary"`
 	Data       json.RawMessage `json:"data"`
 	Source     wireSource      `json:"source"`
+	ReplyTo    string          `json:"reply_to"`
 	ReceivedAt time.Time       `json:"received_at"`
 }
 
@@ -894,6 +898,7 @@ type wireEventRow struct {
 	ID         string      `json:"id"`
 	AppID      string      `json:"app_id"`
 	Type       string      `json:"type"`
+	Channel    string      `json:"channel"`
 	Summary    wireSummary `json:"summary"`
 	ReceivedAt time.Time   `json:"received_at"`
 	State      wireState   `json:"state"`
@@ -964,6 +969,11 @@ type wireApp struct {
 	EventTypes []string        `json:"event_types"`
 	Fields     []wireField     `json:"fields"`
 	Templates  []wireTemplate  `json:"templates"`
+	Delivery   struct {
+		Modes         []string `json:"modes"`
+		DefaultMode   string   `json:"default_mode"`
+		DefaultNotify bool     `json:"default_notify"`
+	} `json:"delivery"`
 }
 
 type wireField struct {
@@ -1108,6 +1118,58 @@ func (e *env) uiEventsAuthorized(session, appID string, limit int, bearer string
 		return wireEventPage{}, fmt.Errorf("decode ui events: %w (%s)", err, string(body))
 	}
 	return page, nil
+}
+
+// appEvents reads one App's delivered events as the calling session through the
+// agent tool path, which is the read that resolves Inbox default addresses and
+// the staging App (the UI route carries no session identity).
+func (e *env) appEvents(session, appID, scope string) (wireEventPage, error) {
+	args := map[string]any{"app_id": appID, "limit": 50}
+	if scope != "" {
+		args["scope"] = scope
+	}
+	raw, err := e.tool(session, "amg_app", args)
+	if err != nil {
+		return wireEventPage{}, err
+	}
+	var page wireEventPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return wireEventPage{}, fmt.Errorf("decode app events: %w (%s)", err, string(raw))
+	}
+	return page, nil
+}
+
+// openEvent reads one event through the agent amg_open path and returns the
+// event JSON it discloses, exactly as a model would see it.
+func (e *env) openEvent(session, eventID string) (wireEvent, error) {
+	raw, err := e.tool(session, "amg_open", map[string]any{"event_id": eventID})
+	if err != nil {
+		return wireEvent{}, err
+	}
+	var open wireOpen
+	if err := json.Unmarshal(raw, &open); err != nil {
+		return wireEvent{}, fmt.Errorf("decode amg_open: %w (%s)", err, string(raw))
+	}
+	var event wireEvent
+	if err := json.Unmarshal([]byte(open.Content), &event); err != nil {
+		return wireEvent{}, fmt.Errorf("decode opened event: %w (%s)", err, open.Content)
+	}
+	return event, nil
+}
+
+// appBadges reads the per-App unread counts as the calling session through the
+// agent tool path, so Inbox default addresses are authorized by the caller's
+// own registered rules instead of a UI-route credential.
+func (e *env) appBadges(session string) ([]wireAppBadge, error) {
+	raw, err := e.tool(session, "amg_apps", nil)
+	if err != nil {
+		return nil, err
+	}
+	var badges []wireAppBadge
+	if err := json.Unmarshal(raw, &badges); err != nil {
+		return nil, fmt.Errorf("decode app badges: %w (%s)", err, string(raw))
+	}
+	return badges, nil
 }
 
 // uiBadgesAuthorized reads the per-App unread counts one request may actually
@@ -1686,11 +1748,6 @@ func inSessionArgs(app string, enableNotify bool, filters []any) map[string]any 
 		args[subscribeFiltersArg] = filters
 	}
 	return args
-}
-
-// channelArgs builds an in-session channel subscription request.
-func channelArgs(app, channel string, enableNotify bool) map[string]any {
-	return map[string]any{subscribeAppArg: app, subscribeChannelArg: channel, subscribeNotifyArg: enableNotify}
 }
 
 // newSessionArgs builds a new-session subscription request with an explicit
@@ -2843,6 +2900,10 @@ func (r *runner) checkInbox(e *env) {
 	// walked forward through next_cursor. There is no unpaged legacy response.
 	const historyCheck = "inbox.history_cursor_pages_with_key"
 	retainedIDs, firstPage := []string{}, []string{}
+	// The only event this named Inbox received before the walk is the externally
+	// published message; the walk's own scope also covers the reader's default
+	// addresses, so the id below is what must never leave this resource.
+	namedInboxIDs := []string{event.ID}
 	readerSeen, found, first := false, false, true
 	pages, cursor, primaryCursor := 0, "", ""
 	historyErr, historyDecodeErr := error(nil), error(nil)
@@ -2896,7 +2957,7 @@ func (r *runner) checkInbox(e *env) {
 	}
 	readerNoKeyLeak := []string{}
 	for _, row := range readerNoKeyPage.Events {
-		if containsString(retainedIDs, row.ID) {
+		if containsString(namedInboxIDs, row.ID) {
 			readerNoKeyLeak = append(readerNoKeyLeak, row.ID)
 		}
 	}
@@ -2913,7 +2974,7 @@ func (r *runner) checkInbox(e *env) {
 	}
 	foreignLeak := []string{}
 	for _, row := range foreignPage.Events {
-		if containsString(retainedIDs, row.ID) {
+		if containsString(namedInboxIDs, row.ID) {
 			foreignLeak = append(foreignLeak, row.ID)
 		}
 	}
@@ -2953,6 +3014,7 @@ func (r *runner) checkInbox(e *env) {
 		"reader_no_key_status":  readerNoKeyStatus,
 		"reader_no_key_rows":    len(readerNoKeyPage.Events),
 		"reader_no_key_leak":    readerNoKeyLeak,
+		"named_inbox_ids":       namedInboxIDs,
 		"reader_no_key_error":   errorText(readerNoKeyBody),
 		"foreign_status":        foreignStatus,
 		"foreign_error":         errorText(foreignBody),
@@ -2997,8 +3059,8 @@ func (r *runner) checkInbox(e *env) {
 	case !reflect.DeepEqual(cliIDs, firstPage):
 		r.fail(historyCheck, fmt.Sprintf("the CLI token-file read returned %v, the tool route's first page was %v", cliIDs, firstPage), historyEvidence)
 	default:
-		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read saw none of this Inbox's events",
-			len(retainedIDs), pages), historyEvidence)
+		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read served only default-address events and none of the named Inbox's %d events",
+			len(retainedIDs), pages, len(namedInboxIDs)), historyEvidence)
 	}
 
 	// ---- full original body through amg_open -------------------------------
@@ -3702,6 +3764,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)
 	r.checkToolNewSessionLifecycle(e, f)
+	r.checkHistoricalArchive(e)
 	r.checkConfigSubscriptions(e, f)
 	r.checkRetention(e)
 
@@ -4041,12 +4104,21 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	}
 	github, hasGitHub := byID["github"]
 	linear, hasLinear := byID["linear"]
-	_, hasWebhook := byID["webhook"]
-	_, hasAgentMessage := byID["agent_message"]
+	_, hasInbox := byID["inbox"]
+	unrecognized, hasUnrecognized := byID["unrecognized"]
+	_, hasRetiredAgentMessage := byID["agent_message"]
+	_, hasRetiredWebhook := byID["webhook"]
 	evidence["apps"] = len(apps)
-	if !hasGitHub || !hasLinear || !hasWebhook || !hasAgentMessage {
+	if !hasGitHub || !hasLinear || !hasInbox || !hasUnrecognized {
 		r.fail("catalog.declared_apps_and_schemas",
-			fmt.Sprintf("catalog is missing declared apps: github=%v linear=%v webhook=%v agent_message=%v", hasGitHub, hasLinear, hasWebhook, hasAgentMessage), evidence)
+			fmt.Sprintf("catalog is missing declared apps: github=%v linear=%v inbox=%v unrecognized=%v", hasGitHub, hasLinear, hasInbox, hasUnrecognized), evidence)
+		return
+	}
+	// The FAC-23 cutover removed the agent_message and webhook Apps: they must not
+	// reappear as living catalog entries.
+	if hasRetiredAgentMessage || hasRetiredWebhook {
+		r.fail("catalog.declared_apps_and_schemas",
+			fmt.Sprintf("retired Apps must not be declared: agent_message=%v webhook=%v", hasRetiredAgentMessage, hasRetiredWebhook), evidence)
 		return
 	}
 	var schema map[string]any
@@ -4063,6 +4135,7 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	evidence["github_field_paths"] = fieldPaths
 	evidence["schema_dialect"] = dialect
 	evidence["linear_templates"] = len(linear.Templates)
+	evidence["unrecognized_delivery"] = unrecognized.Delivery
 	if !strings.Contains(dialect, "2020-12") {
 		r.fail("catalog.declared_apps_and_schemas", "github schema does not declare JSON Schema 2020-12: "+dialect, evidence)
 		return
@@ -4071,8 +4144,12 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 		r.fail("catalog.declared_apps_and_schemas", "catalog views derived from the schema are empty", evidence)
 		return
 	}
+	if len(unrecognized.Delivery.Modes) != 1 || unrecognized.Delivery.Modes[0] != "in-session" || unrecognized.Delivery.DefaultNotify {
+		r.fail("catalog.declared_apps_and_schemas", fmt.Sprintf("the unrecognized App must declare in-session-only, silent delivery, got %+v", unrecognized.Delivery), evidence)
+		return
+	}
 	r.pass("catalog.declared_apps_and_schemas",
-		fmt.Sprintf("github/linear/agent_message/webhook declare JSON Schema 2020-12 with %d github event types and %d fields", len(github.EventTypes), len(github.Fields)), evidence)
+		fmt.Sprintf("github/linear/inbox/unrecognized declare JSON Schema 2020-12 with %d github event types and %d fields; the retired Apps are gone", len(github.EventTypes), len(github.Fields)), evidence)
 
 	// The gateway schema is the single tool-definition source. The subscribe
 	// input must declare the unified parameters (including catalog-derived
@@ -4682,26 +4759,60 @@ func (r *runner) checkWebhookIngest(e *env, f *fixture) {
 		r.pass("webhook.signature_scheme", "a scheme outside the declaration is refused as unsupported", map[string]any{"status": status})
 	}
 
+	// The unclaimed payload is no longer delivered as a fallback webhook event:
+	// it is staged under the Unrecognized App with its failure reason, its bytes
+	// and an unverified source, and it wakes nothing.
 	unmatched := map[string]any{"hello": "world", "count": 3}
 	event, status, rawBody, err = e.postWebhook(unmatched, map[string]string{"X-Custom-Source": "smoke"})
 	if err != nil {
-		r.fail("webhook.unverified_fallback", fmt.Sprintf("generic webhook rejected (HTTP %d): %v", status, err), map[string]any{"response": string(rawBody)})
+		r.fail("unrecognized.staging_no_claim", fmt.Sprintf("unclaimed webhook rejected (HTTP %d): %v", status, err), map[string]any{"response": string(rawBody)})
 	} else {
-		evidence := map[string]any{"id": event.ID, "app_id": event.AppID, "type": event.Type, "source": event.Source}
-		if event.AppID == "webhook" && !event.Source.Verified {
-			r.pass("webhook.unverified_fallback", "unmatched payload fell back to the webhook app and is marked unverified", evidence)
-		} else {
-			r.fail("webhook.unverified_fallback", fmt.Sprintf("app_id=%q verified=%v", event.AppID, event.Source.Verified), evidence)
+		evidence := map[string]any{"id": event.ID, "app_id": event.AppID, "type": event.Type, "source": event.Source, "data": string(event.Data)}
+		var staged struct {
+			Reason          string          `json:"reason"`
+			ContentType     string          `json:"content_type"`
+			PayloadEncoding string          `json:"payload_encoding"`
+			Payload         json.RawMessage `json:"payload"`
+		}
+		decodeErr := json.Unmarshal(event.Data, &staged)
+		switch {
+		case staged.Reason != "no_plugin_claimed":
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("expected reason no_plugin_claimed, got %q (decode %v)", staged.Reason, decodeErr), evidence)
+		case event.AppID != "unrecognized" || event.Source.Verified:
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("app_id=%q verified=%v", event.AppID, event.Source.Verified), evidence)
+		case staged.PayloadEncoding != "json" || !bytes.Equal(staged.Payload, mustJSON(unmatched)):
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("expected the JSON payload preserved, got %q %s", staged.PayloadEncoding, staged.Payload), evidence)
+		default:
+			r.pass("unrecognized.staging_no_claim", "an unclaimed inbound request is staged under the Unrecognized App with its reason, bytes and an unverified source", evidence)
 		}
 	}
 
-	status, rawBody, err = e.do(http.MethodPost, "/webhook", []byte("this is not json"), nil)
+	// A non-JSON body is preserved for debugging instead of being rejected.
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", []byte("this is not json"), map[string]string{"Content-Type": "text/plain"})
 	if err != nil {
-		r.fail("webhook.reject_non_json", "request failed: "+err.Error(), nil)
-	} else if status < 300 {
-		r.fail("webhook.reject_non_json", fmt.Sprintf("non-JSON webhook body accepted with HTTP %d", status), map[string]any{"response": string(rawBody)})
+		r.fail("unrecognized.staging_non_json", "request failed: "+err.Error(), nil)
+	} else if status >= 300 {
+		r.fail("unrecognized.staging_non_json", fmt.Sprintf("non-JSON webhook body rejected with HTTP %d", status), map[string]any{"response": string(rawBody)})
 	} else {
-		r.pass("webhook.reject_non_json", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), nil)
+		var stagedEvent wireEvent
+		if decodeErr := json.Unmarshal(rawBody, &stagedEvent); decodeErr != nil {
+			r.fail("unrecognized.staging_non_json", "decode staged event: "+decodeErr.Error(), nil)
+		} else {
+			var staged struct {
+				Reason          string          `json:"reason"`
+				PayloadEncoding string          `json:"payload_encoding"`
+				Payload         json.RawMessage `json:"payload"`
+			}
+			decodeErr = json.Unmarshal(stagedEvent.Data, &staged)
+			switch {
+			case stagedEvent.AppID != "unrecognized" || stagedEvent.Source.Verified:
+				r.fail("unrecognized.staging_non_json", fmt.Sprintf("app_id=%q verified=%v", stagedEvent.AppID, stagedEvent.Source.Verified), map[string]any{"event": stagedEvent})
+			case staged.PayloadEncoding != "text" || string(staged.Payload) != `"this is not json"`:
+				r.fail("unrecognized.staging_non_json", fmt.Sprintf("expected the text body preserved, got %q %s (decode %v)", staged.PayloadEncoding, staged.Payload, decodeErr), map[string]any{"encoding": staged.PayloadEncoding})
+			default:
+				r.pass("unrecognized.staging_non_json", "a non-JSON inbound body is staged losslessly as text instead of being rejected", map[string]any{"event_id": stagedEvent.ID, "encoding": staged.PayloadEncoding})
+			}
+		}
 	}
 }
 
@@ -5323,7 +5434,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	}
 	if f.sessA == "" || f.sessB == "" {
 		r.unconfirmed("message.direct_cross_session", "sessions are missing")
-		r.unconfirmed("message.channel_cross_session", "sessions are missing")
+		r.unconfirmed("message.removed_targets_refused", "sessions are missing")
 		r.unconfirmed("message.schema_strict_refusal", "sessions are missing")
 		r.unconfirmed("message.business_kv_and_large_int_lossless", "sessions are missing")
 		r.unconfirmed("message.operation_id_dedup_and_repeat", "sessions are missing")
@@ -5331,10 +5442,12 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		return
 	}
 
-	// 1. message.direct_cross_session: standard direct message with 5 parameters
+	// 1. message.direct_cross_session: the five-parameter send reaches exactly the
+	// receiver's default Inbox address, carrying the gateway-stamped sender
+	// identity and reply address, and nothing is delivered to the sender.
 	directReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"title":   "Direct ping",
 		"content": "direct-ping",
 		"data":    map[string]any{"note": "hello"},
@@ -5349,113 +5462,94 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.direct_cross_session", "decode sent message: "+err.Error(), nil)
 		return
 	}
+	if direct.ID == "" {
+		r.fail("message.direct_cross_session", "the send returned no event id: "+string(raw), nil)
+		return
+	}
+	bPage, err := e.appEvents(f.sessB, "inbox", "")
+	if err != nil {
+		r.fail("message.direct_cross_session", "read session B events: "+err.Error(), nil)
+		return
+	}
+	aPage, err := e.appEvents(f.sessA, "inbox", "")
+	if err != nil {
+		r.fail("message.direct_cross_session", "read session A events: "+err.Error(), nil)
+		return
+	}
+	delivered := hasEvent(bPage, direct.ID)
+	leaked := hasEvent(aPage, direct.ID)
+	opened, openErr := e.openEvent(f.sessB, direct.ID)
 	var directData struct {
 		Format  string `json:"format"`
+		InboxID string `json:"inbox_id"`
 		From    string `json:"from"`
-		Target  string `json:"target"`
 		Message struct {
 			Title   string          `json:"title"`
 			Content string          `json:"content"`
 			Data    json.RawMessage `json:"data"`
 		} `json:"message"`
 	}
-	dataErr := json.Unmarshal(direct.Data, &directData)
-
-	bPage, err := e.uiEvents(f.sessB, "agent_message", 50)
-	if err != nil {
-		r.fail("message.direct_cross_session", "read session B messages: "+err.Error(), nil)
-		return
-	}
-	aPage, err := e.uiEvents(f.sessA, "agent_message", 50)
-	if err != nil {
-		r.fail("message.direct_cross_session", "read session A messages: "+err.Error(), nil)
-		return
-	}
-	delivered := hasEvent(bPage, direct.ID)
-	leaked := hasEvent(aPage, direct.ID)
+	dataErr := json.Unmarshal(opened.Data, &directData)
 	evidence := map[string]any{
 		"event_id":            direct.ID,
-		"app_id":              direct.AppID,
-		"channel":             direct.Channel,
+		"app_id":              opened.AppID,
+		"channel":             opened.Channel,
+		"reply_to":            opened.ReplyTo,
 		"delivered_to_b":      delivered,
 		"delivered_to_sender": leaked,
 		"format":              directData.Format,
 		"from":                directData.From,
-		"target":              directData.Target,
+		"inbox_id":            directData.InboxID,
 		"content":             directData.Message.Content,
 		"title":               directData.Message.Title,
+		"open_error":          errText(openErr),
 	}
 	switch {
+	case openErr != nil:
+		r.fail("message.direct_cross_session", "amg_open the delivered event: "+openErr.Error(), evidence)
 	case !delivered || leaked:
 		r.fail("message.direct_cross_session", fmt.Sprintf("delivered=%v leaked_to_sender=%v", delivered, leaked), evidence)
 	case dataErr != nil:
 		r.fail("message.direct_cross_session", "decode event.data envelope: "+dataErr.Error(), evidence)
+	case opened.AppID != "inbox" || opened.Channel != "session."+f.sessB:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event headers must name the default address, got app=%q channel=%q", opened.AppID, opened.Channel), evidence)
+	case opened.ReplyTo != "session."+f.sessA:
+		r.fail("message.direct_cross_session", fmt.Sprintf("reply_to must be the sender's default address, got %q", opened.ReplyTo), evidence)
 	case directData.Format != "amg.message.v1":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.format must be amg.message.v1, got %q", directData.Format), evidence)
 	case directData.From != f.sessA:
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.from must be authenticated sender %q, got %q", f.sessA, directData.From), evidence)
-	case directData.Target != f.sessB:
-		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.target must be %q, got %q", f.sessB, directData.Target), evidence)
+	case directData.InboxID != "session."+f.sessB:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.inbox_id must be %q, got %q", "session."+f.sessB, directData.InboxID), evidence)
 	case directData.Message.Content != "direct-ping":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.message.content mismatch: got %q", directData.Message.Content), evidence)
 	default:
-		r.pass("message.direct_cross_session", "a direct agent message with 5 parameters reached only the target session with immutable system from and target", evidence)
+		r.pass("message.direct_cross_session", "a five-parameter send reached only the receiver's default Inbox address with an immutable system from and reply address", evidence)
 	}
 
-	// 2. message.channel_cross_session: channel broadcast via target "channel:<name>"
-	if _, err := e.subscribe(f.sessA, channelArgs("agent_message", "smoke.>", false)); err != nil {
-		r.fail("message.channel_cross_session", "channel subscription failed: "+err.Error(), nil)
-		return
+	// 2. message.removed_targets_refused: the channel broadcast and the bare
+	// session id were removed with the agent_message App. Both are refused, and
+	// the bare-id refusal names the address that replaces it.
+	channelEvidence := map[string]any{}
+	unrefusedChannel := []string{}
+	for _, probe := range []struct{ tag, target string }{
+		{"channel broadcast", "channel:smoke.team"},
+		{"bare session id", f.sessB},
+	} {
+		if _, err := e.tool(f.sessB, "amg_send", map[string]any{"format": "amg.message.v1", "target": probe.target, "content": "channel-ping"}); err == nil {
+			unrefusedChannel = append(unrefusedChannel, probe.tag)
+			channelEvidence[probe.tag] = "unexpectedly succeeded"
+		} else {
+			channelEvidence[probe.tag] = err.Error()
+		}
 	}
-	channelSend, err := e.tool(f.sessB, "amg_send", map[string]any{
-		"format":  "amg.message.v1",
-		"target":  "channel:smoke.team",
-		"content": "channel-ping",
-	})
-	if err != nil {
-		r.fail("message.channel_cross_session", "channel send failed: "+err.Error(), nil)
-		return
+	if msg, _ := channelEvidence["bare session id"].(string); !strings.Contains(msg, "session."+f.sessB) {
+		unrefusedChannel = append(unrefusedChannel, "bare session id guidance")
 	}
-	var channelEvent wireEvent
-	if err := json.Unmarshal(channelSend, &channelEvent); err != nil {
-		r.fail("message.channel_cross_session", "decode channel message: "+err.Error(), nil)
-		return
-	}
-
-	otherSend, err := e.tool(f.sessB, "amg_send", map[string]any{
-		"format":  "amg.message.v1",
-		"target":  "channel:other.team",
-		"content": "other-channel-ping",
-	})
-	if err != nil {
-		r.fail("message.channel_cross_session", "other channel send failed: "+err.Error(), nil)
-		return
-	}
-	var otherEvent wireEvent
-	if err := json.Unmarshal(otherSend, &otherEvent); err != nil {
-		r.fail("message.channel_cross_session", "decode other channel message: "+err.Error(), nil)
-		return
-	}
-
-	aPage, err = e.uiEvents(f.sessA, "agent_message", 50)
-	if err != nil {
-		r.fail("message.channel_cross_session", "re-read session A messages: "+err.Error(), nil)
-		return
-	}
-	channelDelivered := hasEvent(aPage, channelEvent.ID)
-	otherDelivered := hasEvent(aPage, otherEvent.ID)
-	evidence = map[string]any{
-		"channel_event":     channelEvent.ID,
-		"channel_delivered": channelDelivered,
-		"other_event":       otherEvent.ID,
-		"other_delivered":   otherDelivered,
-		"subscription":      "smoke.>",
-	}
-	if channelDelivered && !otherDelivered {
-		r.pass("message.channel_cross_session",
-			"a channel subscription received smoke.team and another channel was not delivered", evidence)
+	if len(unrefusedChannel) > 0 {
+		r.fail("message.removed_targets_refused", fmt.Sprintf("the removed agent_message targets were not refused as required: %s", strings.Join(unrefusedChannel, ", ")), channelEvidence)
 	} else {
-		r.fail("message.channel_cross_session", fmt.Sprintf("channel=%v other=%v", channelDelivered, otherDelivered), evidence)
+		r.pass("message.removed_targets_refused", "channel:<name> and a bare session id are refused, and the bare-id refusal names session.<id> instead", channelEvidence)
 	}
 
 	// 3. message.schema_strict_refusal: legacy parameters and invalid data are strictly refused
@@ -5464,18 +5558,18 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		tag  string
 		args map[string]any
 	}{
-		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
-		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "app": "agent_message"}},
-		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "channel": "smoke.team"}},
-		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "dedup_key": "some-key"}},
-		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "from": f.sessA}},
-		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": 123}},
-		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": "not-an-object"}},
-		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": []any{1, 2}}},
-		{"missing_format", map[string]any{"target": f.sessB, "content": "ping"}},
-		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": f.sessB, "content": "ping"}},
+		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
+		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "app": "agent_message"}},
+		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "channel": "smoke.team"}},
+		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "dedup_key": "some-key"}},
+		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "from": f.sessA}},
+		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": 123}},
+		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": "not-an-object"}},
+		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": []any{1, 2}}},
+		{"missing_format", map[string]any{"target": "session." + f.sessB, "content": "ping"}},
+		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": "session." + f.sessB, "content": "ping"}},
 		{"missing_target", map[string]any{"format": "amg.message.v1", "content": "ping"}},
-		{"missing_content", map[string]any{"format": "amg.message.v1", "target": f.sessB}},
+		{"missing_content", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB}},
 	}
 	unrefused := []string{}
 	for _, p := range refusalProbes {
@@ -5497,7 +5591,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	const bigIntVal = 9007199254740993 // 2^53 + 1
 	bizReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"title":   "Lossless KV",
 		"content": "lossless-content",
 		"data": map[string]any{
@@ -5519,39 +5613,36 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.business_kv_and_large_int_lossless", "decode sent message: "+err.Error(), nil)
 		return
 	}
-	openRaw, openErr := e.tool(f.sessB, "amg_open", map[string]any{"event_id": bizEvent.ID})
-	var openRes wireOpen
-	openDecodeErr := error(nil)
-	if openErr == nil {
-		openDecodeErr = json.Unmarshal(openRaw, &openRes)
-	}
+	bizOpened, bizOpenErr := e.openEvent(f.sessB, bizEvent.ID)
 	var rawDataMap map[string]any
-	_ = json.Unmarshal(bizEvent.Data, &rawDataMap)
+	_ = json.Unmarshal(bizOpened.Data, &rawDataMap)
 	msgMap, _ := rawDataMap["message"].(map[string]any)
 	msgDataMap, _ := msgMap["data"].(map[string]any)
 
 	sysFrom, _ := rawDataMap["from"].(string)
-	sysTarget, _ := rawDataMap["target"].(string)
+	sysInboxID, _ := rawDataMap["inbox_id"].(string)
 	bizFrom, _ := msgDataMap["from"].(string)
 	bizTarget, _ := msgDataMap["target"].(string)
 	bizInboxID, _ := msgDataMap["inbox_id"].(string)
-	hasBigIntString := strings.Contains(string(bizEvent.Data), "9007199254740993")
+	hasBigIntString := strings.Contains(string(bizOpened.Data), "9007199254740993")
 	losslessEvidence := map[string]any{
 		"event_id":           bizEvent.ID,
 		"system_from":        sysFrom,
-		"system_target":      sysTarget,
+		"system_inbox_id":    sysInboxID,
 		"biz_from":           bizFrom,
 		"biz_target":         bizTarget,
 		"biz_inbox_id":       bizInboxID,
-		"raw_data":           string(bizEvent.Data),
+		"raw_data":           string(bizOpened.Data),
 		"has_big_int_string": hasBigIntString,
-		"open_error":         errText(openErr) + errText(openDecodeErr),
+		"open_error":         errText(bizOpenErr),
 	}
 	switch {
+	case bizOpenErr != nil:
+		r.fail("message.business_kv_and_large_int_lossless", "amg_open the business event: "+bizOpenErr.Error(), losslessEvidence)
 	case sysFrom != f.sessA:
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system from was overwritten by business data (got %q, want %q)", sysFrom, f.sessA), losslessEvidence)
-	case sysTarget != f.sessB:
-		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system target was overwritten by business data (got %q, want %q)", sysTarget, f.sessB), losslessEvidence)
+	case sysInboxID != "session."+f.sessB:
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system inbox_id was overwritten by business data (got %q, want %q)", sysInboxID, "session."+f.sessB), losslessEvidence)
 	case bizFrom != "biz-from-custom":
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business from was lost or mangled: got %q", bizFrom), losslessEvidence)
 	case bizTarget != "biz-target-custom":
@@ -5564,11 +5655,12 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.pass("message.business_kv_and_large_int_lossless", "business same-name KV fields are preserved under message.data without overwriting system fields, and >2^53 integers remain lossless", losslessEvidence)
 	}
 
-	// 5. message.operation_id_dedup_and_repeat: same content with diff op ID creates distinct events; same op ID deduplicates
+	// 5. message.operation_id_dedup_and_repeat: same content with a different
+	// operation ID creates distinct events; the same operation ID deduplicates.
 	opContent := "op-dedup-probe-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	opReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"content": opContent,
 	}
 	evOp1, errOp1 := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-1")
@@ -6473,12 +6565,12 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 				"fallback_verified":  fallback.Source.Verified,
 				"kept_sentry_events": len(history.Events),
 			}
-			if err != nil || fallback.AppID != "webhook" || len(history.Events) == 0 {
+			if err != nil || fallback.AppID != "unrecognized" || len(history.Events) == 0 {
 				r.fail("plugin.lifecycle_disable_history_preserved",
 					fmt.Sprintf("a disabled app must stop recognitions and keep history (app=%q err=%v history=%d)", fallback.AppID, err, len(history.Events)), evidence)
 			} else {
 				r.pass("plugin.lifecycle_disable_history_preserved",
-					"a disabled external app stopped recognizing events, kept its historical events and fell back to the unverified webhook app", evidence)
+					"a disabled external app stopped recognizing events, kept its historical events, and its unclaimed delivery was staged as unrecognized", evidence)
 			}
 		}
 	}
@@ -7447,10 +7539,13 @@ func (r *runner) checkUnifiedSubscriptions(e *env, f *fixture) {
 }
 
 // checkUnifiedDefaults proves the documented defaults: app plus channel alone
-// is a silent in-session subscription owned by the calling session.
+// is a silent in-session subscription owned by the calling session. After the
+// agent_message cutover the channel is the caller's Inbox default address, and
+// the probe is a send from another session to that address.
 func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	const name = "subscription.defaults_in_session_silent"
-	sub, err := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.def.>"})
+	address := "session." + ctx.sessOne
+	sub, err := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: address})
 	if err != nil {
 		r.fail(name, "amg_subscribe with only app and channel failed: "+err.Error(), nil)
 		return
@@ -7468,18 +7563,18 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 		r.fail(name, fmt.Sprintf("an in-session subscription must belong to the caller (owner=%q created_by=%q caller=%q)",
 			sub.OwnerID, sub.CreatedBySessionID, ctx.sessOne), evidence)
 		return
-	case sub.App != "agent_message" || sub.Channel != "uni.def.>":
+	case sub.App != "inbox" || sub.Channel != address:
 		r.fail(name, fmt.Sprintf("the record did not keep app=%q channel=%q", sub.App, sub.Channel), evidence)
 		return
 	}
-	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified default probe"})
+	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": address, "content": "unified default probe"})
 	if err != nil {
-		r.fail(name, "publish the channel probe: "+err.Error(), evidence)
+		r.fail(name, "publish the default-address probe: "+err.Error(), evidence)
 		return
 	}
-	page, err := e.uiEvents(ctx.sessOne, "agent_message", 50)
-	badges, badgeErr := e.uiBadges(ctx.sessOne)
-	unread, _ := badgeFor(badges, "agent_message")
+	page, err := e.appEvents(ctx.sessOne, "inbox", "")
+	badges, badgeErr := e.appBadges(ctx.sessOne)
+	unread, _ := badgeFor(badges, "inbox")
 	notifications, notifErr := e.uiNotifications(ctx.sessOne)
 	_, notified := notificationFor(notifications, event.ID)
 	evidence["event_id"] = event.ID
@@ -7490,7 +7585,7 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	case err != nil || badgeErr != nil || notifErr != nil:
 		r.fail(name, "read the receiving session state: "+evidence["probe_errors"].(string), evidence)
 	case !hasEvent(page, event.ID):
-		r.fail(name, "the default in-session channel subscription did not receive the channel event", evidence)
+		r.fail(name, "the default in-session subscription did not receive the address event", evidence)
 	case unread != 1:
 		r.fail(name, fmt.Sprintf("a silent subscription must accumulate exactly one unread event, got %d", unread), evidence)
 	case notified:
@@ -7738,8 +7833,10 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 		r.fail(name, "a cancelled subscription is still listed by the management route", evidence)
 		return
 	}
-	// A cancelled persistent subscription must not launch, and a cancelled
-	// in-session subscription must not deliver.
+	// A cancelled persistent subscription must not launch. The in-session probe
+	// watches the staging App: registration already auto-subscribes the session's
+	// Inbox address, so only the staging App proves a cancelled rule stops
+	// delivering, and a staged inbound request wakes nothing.
 	probe, probeErr := e.subscribe(ctx.boundSession,
 		newSessionArgs("linear", []any{eqCondition("data.action", "remove")}, e.runtime.id, e.runtime.harness, e.workspace, "smoke: cancelled probe", false))
 	if probeErr != nil {
@@ -7747,28 +7844,34 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 		return
 	}
 	probeCancel := e.unsubscribe(ctx.sessTwo, probe.ID)
+	stagingSub, stagingSubErr := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "unrecognized"})
+	stagingCancel := e.unsubscribe(ctx.sessOne, stagingSub.ID)
 	event, _, _, ingestErr := e.postWebhook(
 		linearPayload("remove", "Issue", "lin-uuid-uni", "TACO-UNI", "Unified cancellation probe", "TACO", "started"),
 		linearHeaders("smoke-lin-uni-cancel"))
-	channel, channelErr := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified cancellation probe"})
+	staged, _, _, stagedErr := e.postWebhook(map[string]any{"cancelled-probe": true}, nil)
 	time.Sleep(2 * time.Second)
 	triggers, triggersErr := e.uiTriggers(ctx.ownerAgent)
 	_, launched := triggerFor(triggers, event.ID, ctx.newSessionID)
 	_, probeLaunched := triggerFor(triggers, event.ID, probe.ID)
-	page, pageErr := e.uiEvents(ctx.sessOne, "agent_message", 50)
-	delivered := hasEvent(page, channel.ID)
+	page, pageErr := e.appEvents(ctx.sessOne, "unrecognized", "")
+	delivered := hasEvent(page, staged.ID)
 	evidence["probe_cancel_error"] = errText(probeCancel)
+	evidence["staging_sub_error"] = errText(stagingSubErr)
+	evidence["staging_cancel_error"] = errText(stagingCancel)
 	evidence["event_id"] = event.ID
 	evidence["cancelled_launch"] = launched
 	evidence["probe_launch"] = probeLaunched
-	evidence["channel_event"] = channel.ID
-	evidence["channel_delivered"] = delivered
-	evidence["probe_errors"] = errText(ingestErr) + errText(channelErr) + errText(triggersErr) + errText(pageErr)
+	evidence["staged_event"] = staged.ID
+	evidence["staged_delivered"] = delivered
+	evidence["probe_errors"] = errText(ingestErr) + errText(stagedErr) + errText(triggersErr) + errText(pageErr)
 	switch {
 	case probeCancel != nil:
 		r.fail(name, "cancelling the probe subscription failed: "+probeCancel.Error(), evidence)
-	case ingestErr != nil || channelErr != nil || triggersErr != nil || pageErr != nil:
+	case ingestErr != nil || stagedErr != nil || triggersErr != nil || pageErr != nil:
 		r.fail(name, "the cancellation probes could not be read: "+evidence["probe_errors"].(string), evidence)
+	case stagingSubErr != nil || stagingCancel != nil:
+		r.fail(name, "the staging cancellation probe failed: "+errText(stagingSubErr)+errText(stagingCancel), evidence)
 	case launched || probeLaunched:
 		r.fail(name, "a cancelled new-session subscription still dispatched a trigger", evidence)
 	case delivered:
@@ -7788,14 +7891,14 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		r.fail(name, "register the session to end: "+err.Error(), nil)
 		return
 	}
-	created, err := e.subscribe(endedID, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.ended.>"})
+	created, err := e.subscribe(endedID, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
 	if err != nil {
 		r.fail(name, "subscribe before the end: "+err.Error(), nil)
 		return
 	}
 	// A control subscription owned by an active sibling session proves that the
 	// id used against the ended caller was valid and cancellable.
-	control, controlErr := e.subscribe(ctx.sessTwo, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.control.>"})
+	control, controlErr := e.subscribe(ctx.sessTwo, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + ctx.sessTwo})
 	if controlErr != nil {
 		r.fail(name, "create the control subscription: "+controlErr.Error(), nil)
 		return
@@ -7805,7 +7908,7 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		return
 	}
 	status := e.sessionStatus(endedID)
-	createText := e.toolErrorText(endedID, "amg_subscribe", map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.ended.>"})
+	createText := e.toolErrorText(endedID, "amg_subscribe", map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
 	cancelText := e.toolErrorText(endedID, "amg_unsubscribe", map[string]any{subscribeIDArg: control.ID})
 	_, readErr := e.tool(endedID, "amg_apps", nil)
 	_, survivorFound, survivorErr := e.subscriptionByID(created.ID)
@@ -8222,7 +8325,7 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	// The release file this fixture's launched session waits for, in the very
 	// workspace that session runs in.
 	gate := notifyGatePath(e.ompWS)
-	instruction := ompInstruction(f.sessA, gate)
+	instruction := ompInstruction("session."+f.sessA, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke OMP Agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS, "args": []string{}},
@@ -8473,12 +8576,12 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	replied, replyDetail := false, "no launch"
 	if launched {
 		replied, replyDetail = pollUntil(time.Now().Add(30*time.Second), 2*time.Second, func() (bool, string) {
-			messages, err := e.uiEvents(f.sessA, "agent_message", 100)
+			messages, err := e.appEvents(f.sessA, "inbox", "")
 			if err != nil {
 				return false, "read acknowledgement messages: " + err.Error()
 			}
 			for _, row := range messages.Events {
-				if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-omp-ack") {
+				if row.AppID == "inbox" && strings.Contains(row.Summary.Body, "amg-omp-ack") {
 					return true, "acknowledged by " + row.ID
 				}
 			}
@@ -8488,7 +8591,7 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	if replied {
 		r.pass("trigger.runtime_agent_reply",
 			"the Runtime-hosted session also sent its controlled amg_send acknowledgement",
-			map[string]any{"target": f.sessA, "probe": replyDetail})
+			map[string]any{"target": "session." + f.sessA, "probe": replyDetail})
 	} else {
 		r.unconfirmed("trigger.runtime_agent_reply",
 			"observed no amg-omp-ack message in the bounded window; the required amg_open receipt is reported separately")
@@ -8619,7 +8722,7 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 	// The release file this fixture's launched session waits for, in the very
 	// workspace that session runs in.
 	gate := notifyGatePath(e.ompWS2)
-	instruction := toolNewSessionInstruction(f.sessA, gate)
+	instruction := toolNewSessionInstruction("session."+f.sessA, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke tool-created new-session agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS2, "args": []string{}},
@@ -8787,12 +8890,12 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 	}
 	// Optional side evidence: the launched session's own acknowledgement.
 	replied, replyDetail := pollUntil(time.Now().Add(20*time.Second), 2*time.Second, func() (bool, string) {
-		messages, err := e.uiEvents(f.sessA, "agent_message", 100)
+		messages, err := e.appEvents(f.sessA, "inbox", "")
 		if err != nil {
 			return false, "read acknowledgement messages: " + err.Error()
 		}
 		for _, row := range messages.Events {
-			if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-tool-ack") {
+			if row.AppID == "inbox" && strings.Contains(row.Summary.Body, "amg-tool-ack") {
 				return true, "acknowledged by " + row.ID
 			}
 		}
@@ -9871,6 +9974,316 @@ func (r *runner) checkRetention(e *env) {
 		r.pass("retention.read_does_not_extend",
 			"reading (and re-delivering) inside the window did not extend retention or change seen state", evidence)
 	}
+}
+
+// checkHistoricalArchive proves the FAC-23 fact move end to end on its own
+// isolated gateway pair: the first run ingests one real Inbox message (so the
+// stored row indexes a real stream message, exactly like a pre-cutover
+// database), its row is then relabelled to the removed agent_message identity
+// while the gateway is stopped, and the second run's startup migration has to
+// move that fact into the read-only "historical" archive. The archive is then
+// read by its ORIGINAL event id over HTTP (scope=retained and the detail route)
+// and over the CLI, and a third run must move nothing again.
+func (r *runner) checkHistoricalArchive(e *env) {
+	if !r.group("historical.archive") {
+		return
+	}
+	const httpCheck = "historical.archive_retained_reads"
+	const envelopeCheck = "historical.archive_original_envelope"
+	const cliCheck = "historical.archive_cli_retained"
+	const restartCheck = "historical.archive_badge_and_restart"
+	const session = "smoke-sess-archive"
+
+	dataDir := filepath.Join(e.root, "archive-data")
+	start := func() (*gateway, error) {
+		return startGateway(r, gwParams{
+			bin:       e.bin,
+			dir:       e.repo,
+			dataDir:   dataDir,
+			listen:    "127.0.0.1:0",
+			retention: 30 * 24 * time.Hour,
+			webDir:    e.webDir,
+			env:       append([]string{}, os.Environ()...),
+		})
+	}
+	stop := func(gw *gateway) {
+		if gw != nil {
+			gw.stop()
+		}
+	}
+
+	gw, err := start()
+	if err != nil {
+		r.fail(httpCheck, "the archive gateway did not start: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive gateway")
+		r.unconfirmed(cliCheck, "no archive gateway")
+		r.unconfirmed(restartCheck, "no archive gateway")
+		return
+	}
+	original := e.gw
+	e.gw = gw
+	defer func() {
+		stop(gw)
+		e.gw = original
+	}()
+
+	if _, err := e.registerOwnedSession(session, "Smoke archive session", "", "", "", false); err != nil {
+		r.fail(httpCheck, "register the archive session: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive session")
+		r.unconfirmed(cliCheck, "no archive session")
+		r.unconfirmed(restartCheck, "no archive session")
+		return
+	}
+	// The event is a real Inbox admission: its row indexes the stream message the
+	// gateway published, which is what the migration republishes.
+	sendRaw, err := e.tool(session, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "session." + session,
+		"title":   "Legacy archive proof",
+		"content": "legacy-archive-payload",
+		"data":    map[string]any{"order_id": int64(9007199254740993)},
+	})
+	if err != nil {
+		r.fail(httpCheck, "ingest the event to archive: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	var sent wireEvent
+	if err := json.Unmarshal(sendRaw, &sent); err != nil {
+		r.fail(httpCheck, "decode the ingested event: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	stop(gw)
+
+	// Relabel the stored row to the pre-cutover identity: the same row shape an
+	// old database holds, with its original stream message still in place.
+	relabelled := -1
+	db, dbErr := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "amg.db")+"?_pragma=busy_timeout(5000)")
+	if dbErr == nil {
+		res, execErr := db.Exec(`UPDATE events SET app_id = 'agent_message', type = 'direct', channel = 'direct' WHERE id = ?`, sent.ID)
+		if execErr != nil {
+			dbErr = execErr
+		} else if n, rowsErr := res.RowsAffected(); rowsErr != nil {
+			dbErr = rowsErr
+		} else {
+			relabelled = int(n)
+		}
+		_ = db.Close()
+	}
+	if dbErr != nil || relabelled != 1 {
+		detail := fmt.Sprintf("relabel %d stored rows: err=%v", relabelled, dbErr)
+		r.fail(httpCheck, "the pre-cutover row could not be prepared: "+detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+
+	// The second run migrates on startup.
+	gw, err = start()
+	if err != nil {
+		detail := "the cutover gateway did not start: " + err.Error()
+		r.fail(httpCheck, detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+	e.gw = gw
+	migrationLine := ""
+	for _, line := range strings.Split(gw.logAll(), "\n") {
+		if strings.Contains(line, "FAC-23 migration:") {
+			migrationLine = strings.TrimSpace(line)
+		}
+	}
+
+	status, body, readErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+	retained := wireEventPage{}
+	decodeErr := error(nil)
+	if readErr == nil && status < 300 {
+		decodeErr = json.Unmarshal(body, &retained)
+	}
+	evidence := map[string]any{
+		"event_id":       sent.ID,
+		"relabelled":     relabelled,
+		"migration_line": migrationLine,
+		"http_status":    status,
+		"retained_ids":   pageIDs(retained),
+		"read_error":     errText(readErr) + errText(decodeErr),
+	}
+	if readErr != nil || status >= 300 || decodeErr != nil {
+		r.fail(httpCheck, fmt.Sprintf("the HTTP retained read failed (status %d): %s", status, evidence["read_error"]), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	if migrationLine == "" {
+		r.fail(httpCheck, "the startup migration reported nothing; expected one archived event", evidence)
+		r.unconfirmed(envelopeCheck, "no migration receipt")
+		r.unconfirmed(cliCheck, "no migration receipt")
+		r.unconfirmed(restartCheck, "no migration receipt")
+		return
+	}
+	if !hasEvent(retained, sent.ID) {
+		r.fail(httpCheck, fmt.Sprintf("the original event id %s is missing from the retained archive: %v", sent.ID, pageIDs(retained)), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	r.pass(httpCheck, fmt.Sprintf("the startup migration archived the fact and the original id %s is readable through the HTTP retained read", sent.ID), evidence)
+
+	// The detail route by the original event id discloses the archive envelope.
+	detail, detailErr := e.uiDetail(session, sent.ID)
+	evidence = map[string]any{"event_id": sent.ID, "detail_error": errText(detailErr)}
+	if detailErr != nil {
+		r.fail(envelopeCheck, "reading the archived event by its original id failed: "+detailErr.Error(), evidence)
+	} else {
+		var envelope struct {
+			Format   string `json:"format"`
+			Original struct {
+				AppID   string `json:"app_id"`
+				Type    string `json:"type"`
+				Channel string `json:"channel"`
+			} `json:"original"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(detail.Event.Data))
+		decoder.UseNumber()
+		var payloadErr error
+		if err := json.Unmarshal(detail.Event.Data, &envelope); err != nil {
+			payloadErr = err
+		}
+		var payload map[string]any
+		if err := decoder.Decode(&payload); err != nil && payloadErr == nil {
+			payloadErr = err
+		}
+		evidence["app_id"] = detail.Event.AppID
+		evidence["format"] = envelope.Format
+		evidence["original"] = envelope.Original
+		evidence["payload_error"] = errText(payloadErr)
+		content := ""
+		order := ""
+		if message, ok := payload["payload"].(map[string]any); ok {
+			if body, ok := message["message"].(map[string]any); ok {
+				content, _ = body["content"].(string)
+				if data, ok := body["data"].(map[string]any); ok {
+					if number, ok := data["order_id"].(json.Number); ok {
+						order = number.String()
+					}
+				}
+			}
+		}
+		evidence["payload_content"] = content
+		evidence["payload_order_id"] = order
+		switch {
+		case payloadErr != nil:
+			r.fail(envelopeCheck, "the archived envelope could not be decoded: "+payloadErr.Error(), evidence)
+		case detail.Event.AppID != "historical":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived event reports app_id=%q, expected historical", detail.Event.AppID), evidence)
+		case envelope.Format != "amg.historical.v1":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope format is %q", envelope.Format), evidence)
+		case envelope.Original.AppID != "agent_message" || envelope.Original.Type != "direct" || envelope.Original.Channel != "direct":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope lost the original identity: %+v", envelope.Original), evidence)
+		case content != "legacy-archive-payload" || order != "9007199254740993":
+			r.fail(envelopeCheck, fmt.Sprintf("the original payload was not preserved verbatim: content=%q order=%q", content, order), evidence)
+		default:
+			r.pass(envelopeCheck, "the original event id now reads as the historical archive with its original identity and payload bytes preserved", evidence)
+		}
+	}
+
+	// The CLI reaches the same archive with the original event id.
+	cliOut, cliErr := e.cli("tool", "amg_app", "--session", session, "--json",
+		`{"app_id":"historical","scope":"retained","limit":10}`, "--url", e.gw.url)
+	cliPage := wireEventPage{}
+	cliDecodeErr := error(nil)
+	if cliErr == nil {
+		cliDecodeErr = json.Unmarshal(cliOut, &cliPage)
+	}
+	evidence = map[string]any{
+		"event_id":   sent.ID,
+		"cli_ids":    pageIDs(cliPage),
+		"cli_error":  errText(cliErr) + errText(cliDecodeErr),
+		"cli_output": tail(string(cliOut), 300),
+	}
+	switch {
+	case cliErr != nil || cliDecodeErr != nil:
+		r.fail(cliCheck, "the CLI retained read failed: "+evidence["cli_error"].(string), evidence)
+	case !hasEvent(cliPage, sent.ID):
+		r.fail(cliCheck, fmt.Sprintf("the CLI retained read does not list the original event id %s", sent.ID), evidence)
+	default:
+		r.pass(cliCheck, "the CLI reads the archive by the original event id with scope=retained", evidence)
+	}
+
+	// The unread fact follows its event, no retired App badge survives, the
+	// retired id no longer enumerates anything, and a third run moves nothing.
+	badges, badgeErr := e.uiBadges(session)
+	archiveUnread, archiveFound := badgeFor(badges, "historical")
+	_, retiredBadge := badgeFor(badges, "agent_message")
+	retiredStatus, retiredBody, retiredErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/agent_message/events?scope=retained&limit=10", nil)
+	retiredPage := wireEventPage{}
+	if retiredErr == nil && retiredStatus < 300 {
+		_ = json.Unmarshal(retiredBody, &retiredPage)
+	}
+	stop(gw)
+	gw, err = start()
+	restartIDs := []string{}
+	restartErr := err
+	if err == nil {
+		e.gw = gw
+		status, body, err := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+		if err != nil || status >= 300 {
+			restartErr = fmt.Errorf("HTTP %d: %v", status, err)
+		} else {
+			var page wireEventPage
+			if err := json.Unmarshal(body, &page); err != nil {
+				restartErr = err
+			} else {
+				restartIDs = pageIDs(page)
+			}
+		}
+	}
+	evidence = map[string]any{
+		"event_id":       sent.ID,
+		"archive_unread": archiveUnread,
+		"retired_badge":  retiredBadge,
+		"retired_status": retiredStatus,
+		"retired_ids":    pageIDs(retiredPage),
+		"restart_ids":    restartIDs,
+		"restart_error":  errText(restartErr) + errText(badgeErr),
+		"badge_error":    errText(badgeErr),
+		"first_page_ids": pageIDs(retained),
+	}
+	switch {
+	case restartErr != nil || badgeErr != nil:
+		r.fail(restartCheck, "the post-migration reads failed: "+evidence["restart_error"].(string), evidence)
+	case !archiveFound || archiveUnread != 1:
+		r.fail(restartCheck, fmt.Sprintf("expected the pre-existing unread fact to follow its event (found=%v unread=%d)", archiveFound, archiveUnread), evidence)
+	case retiredBadge:
+		r.fail(restartCheck, "a retired App badge survived the move", evidence)
+	case retiredErr != nil || retiredStatus >= 300 || len(retiredPage.Events) != 0:
+		r.fail(restartCheck, fmt.Sprintf("the retired id must keep a read grant that enumerates nothing, got status %d with %d events (%v)",
+			retiredStatus, len(retiredPage.Events), errText(retiredErr)), evidence)
+	case strings.Join(restartIDs, ",") != strings.Join(pageIDs(retained), ","):
+		r.fail(restartCheck, fmt.Sprintf("a third run changed the archive: %v -> %v", pageIDs(retained), restartIDs), evidence)
+	default:
+		r.pass(restartCheck, "the unread fact followed its event into the archive, no retired App badge or row survived, and a third run moved nothing", evidence)
+	}
+}
+
+// pageIDs lists one event page's ids for evidence and comparison.
+func pageIDs(page wireEventPage) []string {
+	ids := make([]string, 0, len(page.Events))
+	for _, row := range page.Events {
+		ids = append(ids, row.ID)
+	}
+	return ids
 }
 
 func readErr2(err error) bool {

@@ -8,9 +8,12 @@ const ICON = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
 };
 
+// 内置应用：unrecognized 是 /webhook 的排障暂存（只读、仅 in-session）；
+// historical 是已移除内置消息 App（agent_message/webhook）的只读历史归档，
+// 没有 catalog 条目，只在读到其事件时出现。
 const APP_META = {
-  agent_message: { name: 'Agent 消息', sub: '直达消息与免创建频道' },
-  webhook: { name: '通用 Webhook', sub: '/webhook 公网入口' },
+  unrecognized: { name: '未识别请求', sub: '未认领入站请求 · 排障暂存' },
+  historical: { name: '历史归档', sub: '已移除 App 的历史事件 · 只读' },
 };
 
 const TOOLS = [
@@ -23,7 +26,7 @@ const TOOLS = [
   ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知；once 首个匹配后终止，deadline 到期终止'],
   ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状），含 status/expired_at 生命周期事实'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id>、channel:<name> 或注册会话 ID；发送身份与 reply_to 由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id> 或具名 Inbox 资源 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -117,7 +120,7 @@ const S = {
   pev: null,
   sheet: false,
   nc: false,
-  page: 'agent_message',
+  page: 'unrecognized',
   savedMsg: null,
   streamStatus: 'connecting',
   lastError: null,
@@ -945,9 +948,7 @@ const ICON_FILES = ['slack', 'github', 'linear', 'vercel', 'wecom', 'twitter', '
 const AVATAR_FILES = ['omp', 'workbuddy', 'codex', 'claude-code', 'doubao', 'dsh', 'hermes', 'openclaw'];
 
 // 内置应用无 png 资产：直接使用已存在的前端内联 SVG 图标
-const BUILTIN_SVG_ICON = { webhook: 'plug' };
-// 内置应用使用的实际头像资产
-const BUILTIN_IMG_ICON = { agent_message: 'avatars/omp.png' };
+const BUILTIN_SVG_ICON = { unrecognized: 'plug', historical: 'apps' };
 
 function resolveAssetSrc(name) {
   const raw = String(name || '').trim();
@@ -968,7 +969,6 @@ function appIconSrc(appId, metaIcon) {
   // 内置应用若已声明内联 SVG 图标，其优先级高于任意 API metadata，
   // 避免 metadata 给出 webhook.png 这类并不存在的位图资产。
   if (BUILTIN_SVG_ICON[appId]) return '';
-  if (BUILTIN_IMG_ICON[appId]) return BUILTIN_IMG_ICON[appId];
   const resolved = resolveAssetSrc(metaIcon);
   if (resolved) return resolved;
   if (ICON_FILES.includes(appId)) return `icons/${appId}.png`;
@@ -1310,7 +1310,7 @@ function renderPad(subId) {
         <button class="icon" data-open-app="${escapeHtml(app.id)}">
           ${renderAppIcon(app.id, 'xl')}
           ${count > 0 ? `<span class="badge">${count}</span>` : ''}
-          <span class="lbl">${escapeHtml(app.name || app.id)}</span>
+          <span class="lbl">${escapeHtml(getAppInfo(app.id).name || app.name || app.id)}</span>
         </button>
       `;
     }).join('');
@@ -1484,16 +1484,20 @@ function renderPad(subId) {
 }
 
 function renderSourcesList() {
+  // 内置分组：入站暂存与历史归档没有第三方插件来源；inbox 存在时一并呈现
+  // （资源列表也在其中），历史归档行只在归档里确实有本会话可见事件时出现。
   const builtIn = [
-    { id: 'agent_message', name: 'Agent 消息', sub: '直达消息与免创建频道' },
-    { id: 'webhook', name: '通用 Webhook', sub: '/webhook 公网入口' },
+    { id: 'unrecognized', name: '未识别请求', sub: '未认领入站请求 · 排障暂存（只读）' },
   ];
   if (S.apps.some(a => a.id === 'inbox')) {
     builtIn.push({ id: 'inbox', name: 'Inbox', sub: `命名收件箱 · ${inboxResources().length} 个资源` });
   }
+  if (S.deskApps.some(item => (item.app || item).id === 'historical')) {
+    builtIn.push({ id: 'historical', name: '历史归档', sub: '已移除 App 的历史事件 · 只读' });
+  }
 
-  // inbox 由上面的内置分组呈现（资源列表也在其中），不再作为三方应用重复一行。
-  const appRows = S.apps.filter(a => a.id !== 'agent_message' && a.id !== 'webhook' && a.id !== 'inbox');
+  // inbox 与归档由上面的内置分组呈现，不再作为三方应用重复一行。
+  const appRows = S.apps.filter(a => a.id !== 'inbox' && a.id !== 'unrecognized');
 
   return `
     <section class="col">

@@ -160,13 +160,21 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 每个已登记会话自动拥有两个隐式地址：`session.<session_id>` 与 `agent.<owner_id>`。它们属于 Inbox App，但与具名 Inbox 不同：不需要 token、不产生 Inbox 资源记录、也不新增 Core 专属历史表，Core 仍只用通用事件表与通用 App 授权。
 
 - **注册即收**：会话首次登记时 Core 通过 Inbox 授权建立两条 `in-session` 规则，分别订阅自己的会话地址与 owner 地址。会话行先提交（授权器以它作为地址背后的登记事实），随后逐条登记规则，并在全部完成后于会话行记录持久完成标记（`inbox_defaults_done`）：首次写规则失败会返回错误，但下次登记（首次重试或重连）补齐缺失规则；已完成初始化不再重跑，所以重连不会复活已取消的规则。两条规则出现在 `amg_subscriptions` 中并可用 `amg_unsubscribe` 取消；会话结束后随其它 `in-session` 规则一并删除。该标记只记录初始化完成与否，不构成地址或历史权限，也不绕过 Inbox 授权器：未接授权器的网关仍没有隐式地址，App 拒绝时按 App 的答案不建立该地址。
-- **发送目标**：`target` 可为 `session.<id>`（该会话默认地址）或 `agent.<owner>`（owner 默认地址）。`session.<id>` 必须指向 `kind=session` 的已登记行（含已 ended：消息保留给同 owner 的 replacement 补取）；前缀之后是 Agent 行则被拒绝——该地址没有可接管的会话 owner，会变成无人可消费的成功投递。`agent.<owner>` 不要求 owner 有登记行或常驻会话。具名 Inbox 仍用 `inbox.<id>` / 裸资源 ID 与 token 规则；`channel:<name>` 与裸 session ID 仍是既有 `agent_message` 直达路径，将在 FAC-23 随 `agent_message` 一次性迁移，本轮不提供长期别名，也不同时保留两套写法。
+- **发送目标**：`target` 可为 `session.<id>`（该会话默认地址）或 `agent.<owner>`（owner 默认地址）。`session.<id>` 必须指向 `kind=session` 的已登记行（含已 ended：消息保留给同 owner 的 replacement 补取）；前缀之后是 Agent 行则被拒绝——该地址没有可接管的会话 owner，会变成无人可消费的成功投递。`agent.<owner>` 不要求 owner 有登记行或常驻会话。具名 Inbox 仍用 `inbox.<id>` / 裸资源 ID 与 token 规则。**FAC-23 已删除 `agent_message` App 与 `channel:<name>` 广播目标**：二者均被明确拒绝，裸 session ID 的拒绝信息给出 `session.<id>` 替代写法，不保留长期别名，也不存在“等 Chat App 上线再迁”的兼容层。
 - **回复地址**：Core 在投递前把 `reply_to` 填成发送会话的默认地址（`session.<sender_id>`），接收方直接向该地址回复即可回到发送方；`from`、`reply_to`、`correlation_id` 都不接受模型参数，其中 `correlation_id` 由 Task、`amg_ask` 等拥有请求-回答关系的工具填写。两个字段随事件保存在事件信封中，`amg_open` 详情与发布回执都可见。
 - **读取范围**：默认地址不看 token，只看当前已登记 caller 与其规则作用域：会话读取自己规则覆盖的地址；同一 owner 的其它会话地址按“owner 关系”这一登记事实授权（例如 replacement 补读前任会话未处理的消息），由通用查询直接在会话表上判定，不依赖也不受限于任何“最近 N 个 sibling”列表——已知旧事件 ID 与保存期内的同 owner 历史都不会被静默截断，目录列表仍按游标分页。其它 owner 的默认地址与具名 Inbox 一律拒绝；未看数、通知与清除走同一授权。该 owner 关系只扩展同一 owner 的既有会话地址，不新增账户、不跨 owner、也不绕过 Inbox 授权器。
 - **会话未常驻**：目标 owner 没有常驻会话时消息照常接收并留在保留期内，不触发任何新会话；该 owner 的会话回来后可显式 `retained` 补取。已读状态按 session 维护、不跨会话共享，重连也不回放旧通知。
 - **交付模式**：默认地址与具名 Inbox 一样只支持 `in-session`，`new-session` 订阅由统一交付声明校验拒绝。
 - **业务载荷**：`data` 是普通 KV，按 JSON 原样保存，超过 float64 范围的整数不丢精度，`mentions` 等键没有特殊语义。
 
+### 入站暂存与历史归档（2026-10-26，FAC-23 已实现）
+
+`POST /webhook` 是 server 自带的入站 endpoint，没有账户/会话凭据门禁（发布本就公开，读取才是受控动作）。已安装插件按自身协议识别请求：识别成功即归该插件的 App；无插件认领、或已认领但被该 App 的规范化拒绝（type/字段/内容不合法）时，请求进入内置 **Unrecognized** App 暂存排障，失败原因与原始字节一并保存，源恒为 `verified=false`：
+
+- **信封**：`data = {format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`；`reason` 为 `no_plugin_claimed` / `schema_invalid`（预留 `signature_invalid` 给后续入站签名校验复用同一 admission 结果）。`payload` 无损：合法 JSON 原样内嵌（大整数保精度），UTF-8 文本存为 JSON 字符串，其余字节存 base64。
+- **不唤醒、可只读排障**：Unrecognized 只声明 `in-session` 交付且默认不通知，因此暂存请求永远不会启动新会话；显式订阅它的会话可在 `amg_app` / `amg_open` 中看到原因、头部白名单与原始载荷。凭据类请求头（Authorization、Cookie、签名、API key 等）从不落库，普通业务字段不因名称类似密钥而被删。
+- **去重只按真实投递身份**：同一次 provider 重试（`X-GitHub-Delivery` / `X-Linear-Delivery` / `X-Delivery-Id` / `X-Hook-Delivery`）按该身份去重；没有投递身份的同内容请求是彼此独立的记录，不做内容哈希去重。
+- **历史归档**：一次性迁移把退役 App（`agent_message`、`webhook`）仍可见的事件与通知重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、summary、source 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息、在同一事务内切换索引行与流检查点，使详情读取（SQLite 身份 + 流正文）始终一致；`event_states` 与 triggers 不动，未取到的原消息保持原样。归档没有 catalog 条目，只授予读权限：可发现为未看徽标、可按原事件 ID `amg_open`、可 `scope=retained` 分页，但不可发布、订阅或规范化。旧订阅不静默丢弃：`in-session` 且 channel 为 `direct` 的 agent_message 规则迁到 Inbox 的 `session.<owner>` 默认地址，其余（new-session 快照、具名/通配频道）保留原行与快照并追加停用 revision，启动时输出迁移计数供排查。
 ## 平台接入契约
 
 三方应用可以通过账户连接接入，也可以识别 Webhook 入口收到的请求，一个插件可以两者都支持。
