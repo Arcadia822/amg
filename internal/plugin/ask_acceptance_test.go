@@ -93,7 +93,6 @@ func newAskEnv(t *testing.T) *askEnv {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
 		Asker:           registry,
 	})
 	if err != nil {

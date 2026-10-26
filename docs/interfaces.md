@@ -36,6 +36,16 @@ Runtime 负责创建、托管和结束会话，并提供会话的展示与交互
 
 Runtime 提供方是独立可选插件，互不依赖，Core 不依赖任一具体 Runtime。2026-10-15 批准的通用协议在 2026-10-16 当轮以 Herdr 作为临时适配执行目标，覆盖本机 OMP 与 `host-c1` / `box-c1`，并通过当轮验收；该结论不延续到新增提供方。新增 Tern Runtime Provider（`examples/plugins/tern_runtime`）正按同一通用协议实施，使用独立 Runtime ID（`tern-local` / `tern-host-c1` / `tern-box-c1`）以映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，因此不复用旧 ID，旧快照与历史保持原样。设备侧卸载仅使对应目标不可用，不等于卸载或删除插件。当轮环境基线位于 `.amg/logs/verify-amg/journey-preflight/runtime-environment-current.json`；Herdr 当轮实现与真实交互结果已于 2026-10-16 记录：本机 D、`host-c1` V6 与 `box-c1` V8 原生旅程通过自主首轮、返回入口交互、去重与取消，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/final-runtime-matrix.json`，不沿用旧 runner 的通过结论。Tern 的真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。
 
+## 部署模式与远端接入
+
+`amg serve --mode local|hub`（或 `AMG_MODE`）只声明部署语义，不引入鉴权：`local` 为默认，`hub` 表示一台常开 Hub。两种模式共用同一管理面与工具面；`hub` 只体现在 `GET /api/v1/hello` 的 `mode` 与运维告警上，本阶段不代表反向执行能力。
+
+- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `trusted_network`。`amg connect` 在登记会话前先做兼容性探测（`name = "amg"` 且协议一致），否则以 stage `connection` 失败；该探测不是身份认证，不能证明服务身份可信。`trusted_network` 在非 loopback 监听时为无鉴权告警，客户端必须原样报告。
+- 监听地址只由 `amg serve --listen` 决定，CLI 是唯一写入入口。管理 API 不提供配置导入/恢复入口，也不能改变监听地址，因此不存在经 API 远程开启对外监听的路径；需要对外监听必须在本机重启进程。
+- 非 loopback 监听时 `serve` 在 stderr 与 `hello` 同时给出无鉴权告警。`--mode hub` 却绑定 loopback、或绑定 `0.0.0.0` / `::` 通配地址时另有明确告警：远端客户端必须使用该主机的具体可达地址，而不是 loopback 或通配地址。
+- 远端客户端以同一 `AMG_URL`（或 `--url`）指向 Hub，CLI、stdio MCP、OMP/Pi 扩展与 `amg setup` / `amg doctor` 共用该地址；省略 scheme 时按 `http://` 补全，URL 不接受 userinfo 凭据（凭据只走 `AMG_TOKEN_FILE`）。
+- 本阶段验收只覆盖已有远端会话的消息收发与未读红点：`amg_send` 写入事件，接收方 `amg_apps` 的红点增加，`amg_open` 才标已读；Hub 不在远端机器上执行命令，也没有反向执行通道。只读查询不改变目标会话的已读状态。
+
 ## 红点与通知
 
 AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生成模板概要本身不触发模型，只有订阅开启通知或 `new-session` 订阅匹配事件才唤醒已有会话或启动新 Session，且主动送入上下文的都只是概要与标识，完整原始事件按需通过 `amg_open` 读取。
@@ -49,6 +59,10 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 - Harness 权威登记后，触发事件与新 Session 建立关联，并在新会话中计入未看红点。建立关联或传入初始输入不算已看；新会话的 Agent 调用 `amg_open` 或清除红点时标已看。
 - `enable-notify` 只控制通知，不控制是否启动：`false`（默认）仍然启动新会话，只是不为该触发事件建立通知；`true` 会额外为触发事件在新会话中建立一条通知。已作为初始输入传入的触发事件不会被 Harness 再注入一次。
 - Runtime 不可达、快照无效或创建被明确拒绝时，保留原事件与可见失败；发出请求后回执丢失记结果未知，不伪报成功，也不自动重试创建。
+
+- 每个 `new-session` 订阅带一个启动预算：默认每 1 小时（按时钟对齐的固定翻滚窗口）最多 10 次启动，可用 `launch-budget` 的 `limit` 与 `window` 覆盖，缺省字段取默认值。显式 `0`、显式 `null`（整个预算对象、`limit` 或 `window`）、未知字段与不可解析的窗口在 HTTP、CLI、MCP 与配置文件入口一律拒绝，不会静默夹到默认值或忽略拼错的字段；省略的字段在序列化往返中保持省略，合法的缺省请求不会被重新编码成非法请求。
+- 预算随订阅修订冻结：修改只影响之后收到的事件，已记录的触发保留自己的判断。预占发生在派发事务内、与创建请求的记录同生共死，因此重启不会凭空多出额度；只有确定未发出时（Runtime 在任何发送前就答复不可用）才把这一次退回它被预占的原窗口，发送后结果未知或发送后被拒绝都保留预占，因为那些请求可能已经创建了会话。退回按原窗口识别，窗口已结束或计数器已被替换时不会落到新窗口。升级前留下（尚无窗口期限）的旧计数器按订阅修订历史恢复计费窗口的期限并持久保存，缩短窗口永远不能刷新仍在运行的旧窗口；历史无法说明窗口时按默认窗口保守收束，不会永久锁死。
+- 超额事件保留原事件与可见失败且不补跑：窗口重置只接纳新事件，被拒事件不会在之后启动。取消订阅只停止未来匹配；尚未结束的窗口连同其用量继续保留，同一 ID 重建订阅不会刷新已经花掉的预算。
 
 ### 会话内的静默红点与通知
 
@@ -75,7 +89,7 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 | `amg_notifications` | 下拉通知中心 | 当前通知的概要列表 | 无 |
 | `amg_clear` | 清除 | 按事件、应用或全部清除通知或红点 | 清通知不标已看；清红点将对应授权范围的事件标已看 |
 | `amg_wait` | 亮屏 | 有界等待下一条通知，返回通知概要和事件标识 | 无 |
-| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）；`new-session-setup` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
+| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）；`new-session-setup` 与可选的 `launch-budget` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
 | `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为 Inbox 默认地址（`session.<id>` / `agent.<owner>`）、具名 Inbox 资源、频道广播或注册会话 ID。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task、`amg_ask` 等工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
@@ -159,7 +173,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 通用 Webhook 入口按请求头和正文交给已安装插件识别，不要求事先连接账户。识别成功的事件归入对应应用，不再出现在 Webhook 应用里；识别失败的保留为原始请求。同一事件经账户连接和 Webhook 两条路径到达时，由插件声明的去重键合并为一条。
 
-此路径不要求 secret，不验证平台签名，来源标为未验证。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
+入站边界按 App 声明的签名规则，用**原始请求体与原始请求头**先验签、再脱敏入库；`source.verified` 如实记录结果。签名 secret 取自 App 凭据保险箱（`amg vault put APP webhook_secret`，见 FAC-34），摘要比较为 constant-time。失败分类可读且不回显正文或 secret：`missing signature`、`missing secret`、`bad signature`、`unsupported scheme`。请求携带 App 身份头（GitHub `X-GitHub-Event`、Linear `Linear-Event`）却没有有效签名时整条拒绝；不匹配任何已声明签名的请求仍按原规则识别并以未验证入库。**只有已验证事件可以触发 new-session 启动**；未验证事件可以入库并在 in-session 订阅中呈现，但绝不拉起会话。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
 OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 
@@ -177,10 +191,16 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 
 订阅、红点和通知只能由 Agent 通过工具改变，界面不提供修改入口；统一订阅对所有订阅者在 Pad 内只读展示，仅 Agent 级订阅者的 Pad 提供 Agent 设定（`runtime`、`harness`、`workspace`、`args`）入口，Session 级订阅者不显示该入口。修改 Agent 设定只更新该订阅者之后新建 Session 的默认执行参数，不改动已创建订阅的启动快照、已运行 Session 的启动事实或事件状态。界面不提供一般聊天或人工发布普通事件的入口；目标场景中的集中问答（Ask User Question）是针对挂起提问的专门回答回传能力，不等于自由聊天，其 UI 与接口尚未实现。插件安装、账户连接与来源范围属于接入配置，不修改运行会话订阅；后端管理接口与 Harness 启动链路已实现（OMP 已实测登记、启动与 `amg_open`；统一订阅协议的端到端证据已于 2026-10-16 补齐并通过验收），账户连接因 OAuth 未实现而不可用；查询分页与显示偏好的保存方式待实施设计确定。
 
-插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格 eq/in 校验。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
+插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格过滤校验（`eq`/`in`/`exists`/`gte`/`lte`/`prefix`，操作符表同时驱动对外发布的工具 schema）。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
 
 管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭在受信任网络边界下直接执行，无独立管理鉴权门禁。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
 
 字段与接口的权威定义就是实现本身：Go 类型（`pkg/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
+## 传输操作身份、操作回执与离线发件箱（FAC-50）
 
-相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[界面原型](prototype/app.html)。
+传输层操作身份是唯一的重试幂等来源（HTTP `Idempotency-Key`、MCP `_meta["amg/operation-id"]`、CLI `--operation-id`）：Core 按 session + operation 派生持久去重键，同一操作稳定返回原事件，同内容不同操作是两次独立合法发送。
+
+- **操作回执（只读通用能力）**：`GET /api/v1/operations/receipt` 携带 `X-AMG-Session-ID` 与 `Idempotency-Key`，返回该操作在 retention 内的持久准入事实：`found`、`event_id`、`app_id`、`type`、`channel`、`received_at`、`matches` 与 `retention_seconds`，**从不返回 payload**。它回答"这次发送是否已被 Core 准入"，用于响应丢失后的核对，且不要求会话仍然 active。Core 对每条匹配事件分别授权（与列表读取同一判定），只聚合本次请求可读的匹配并只披露其中最早一条。知道 operation ID 不等于跨 Inbox 读权：回执沿用发布准入的同一可读判定（受保护 App 需要本次请求的 App 读 token/scope），未授权与未准入不可区分。App 把传输键作为自己去重键末段（如 Inbox 的 `<inbox_id>:` 前缀）时仍可解析；被 App 整体替换的键不构成准入事实，回执如实报未找到。超过 retention 的事实 Core 已不持有，回执报未找到，调用方必须按 unknown 处理，不得盲重发。
+- **离线发件箱（客户端）**：`amg tool amg_send --offline --outbox-dir DIR` 把这个新操作持久入队，返回 `delivery: "local-queued"`，明确不是 Hub 发送成功；未传 `--operation-id` 时客户端为该新操作生成一次并持久化，绝不把"无操作身份的在线结果未知"重试伪装成同一操作。`amg outbox status` 只读队列，`amg outbox flush` 是唯一投递入口（逐条先查回执、再以同一身份重放 `amg_send`；Core 明确拒绝记为可见 failure 且不自动重试，网络失败留在 unknown 并停止本次运行，已尝试且超 retention 记 gap 不重发，从未尝试的旧条目仍可首发）。队列状态为 `pending` / `unknown` / `confirmed` / `failure`，并保存格式版本、`(caller session, operation identity)`、目标、payload 原文文本与覆盖重放字节的 sha256、入队与首次尝试时间；入队为每条目预留 512 字节状态转换头寸，`amg outbox prune` 清理终态条目。排队 payload 与日志不含 bearer token：凭据在 flush 时从 `--token-file` / `AMG_TOKEN_FILE` 现读；已结束会话的条目保持可见错误，不复活会话也不伪造登记。队列使用客户端自有的存储引擎目录（与 Core data-dir 分离、自有跨进程锁、1 MiB 文档上限、损坏与异版本 fail closed），不是第二套事件存储，也没有后台常驻投递进程。
+
+相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[离线发件箱开发说明](development/offline-outbox.md)、[界面原型](prototype/app.html)。

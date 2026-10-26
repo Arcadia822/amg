@@ -684,8 +684,8 @@ func harnessCheck(ctx context.Context, opts doctorOptions, subscribers []model.S
 		check.Code = "harness.not_wired"
 		check.Detail = fmt.Sprintf("harness %q is installed at %s but no active gateway session is registered for it (%d config path(s) detected, %d ended session(s))",
 			integration.ID, detected.BinaryPath, len(detected.DetectedPaths), len(facts.EndedSessions))
-		check.Suggestion = fmt.Sprintf("wire it with 'amg connect --harness %s --session <real-session-id> --workspace <workspace> --url %s --output <config-path>'; an 'amg setup --harness %s' command is planned (FAC-28) and is not available yet",
-			integration.ID, redactUserinfo(opts.URL), integration.ID)
+		check.Suggestion = fmt.Sprintf("wire it with 'amg setup %s' (writes the host's own AMG entry) or 'amg connect --harness %s --session <real-session-id> --workspace <workspace> --url %s --output <config-path>' for a standalone config",
+			integration.ID, integration.ID, redactUserinfo(opts.URL))
 	case len(detected.Issues) > 0:
 		check.Status = statusWarn
 		check.Code = "harness.issues"

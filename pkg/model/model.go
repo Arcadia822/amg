@@ -1,10 +1,12 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -288,6 +290,354 @@ type Condition struct {
 	Value json.RawMessage `json:"value"`
 }
 
+// Condition operator value shapes. They let the Core matcher, the plugin
+// validator and matcher, and the published amg_subscribe input schema derive
+// one operator set instead of each keeping a copy that can drift.
+type ConditionOpValue int
+
+const (
+	// ConditionValueField is eq/in: the value is validated against the field's
+	// own declared schema, and in wraps the field value in an array.
+	ConditionValueField ConditionOpValue = iota
+	// ConditionValueBool is exists: the value is the presence predicate.
+	ConditionValueBool
+	// ConditionValueNumber is gte/lte: the value is the numeric bound.
+	ConditionValueNumber
+	// ConditionValueString is prefix: the value is the string prefix.
+	ConditionValueString
+)
+
+// conditionOperatorOrder is the canonical operator order; error text, published
+// enums and tests read the allowlist in this order.
+var conditionOperatorOrder = []string{"eq", "in", "exists", "gte", "lte", "prefix"}
+
+// ConditionOperators is the single operator allowlist shared by every runtime
+// path. An operator outside it is rejected at subscription time instead of being
+// accepted and matching nothing.
+var ConditionOperators = map[string]ConditionOpValue{
+	"eq":     ConditionValueField,
+	"in":     ConditionValueField,
+	"exists": ConditionValueBool,
+	"gte":    ConditionValueNumber,
+	"lte":    ConditionValueNumber,
+	"prefix": ConditionValueString,
+}
+
+// SupportedConditionOp reports one operator's registry entry.
+func SupportedConditionOp(op string) (ConditionOpValue, bool) {
+	value, ok := ConditionOperators[op]
+	return value, ok
+}
+
+// ConditionOperatorNames lists every supported operator in canonical order.
+func ConditionOperatorNames() []string {
+	return append([]string(nil), conditionOperatorOrder...)
+}
+
+// ConditionOperatorList renders the supported operators for error text.
+func ConditionOperatorList() string {
+	return strings.Join(conditionOperatorOrder, ", ")
+}
+
+// CompareJSONNumbers orders two JSON number literals exactly, without any
+// float64 conversion and without materializing the value: each literal is
+// normalized to its sign, significant decimal digits and power-of-ten exponent,
+// and the order follows from those fields. Integers beyond 2^53, long fractions
+// and exponents too large for a fixed-size rational (1e1000001) therefore
+// compare mathematically instead of failing or rounding. It reports false when
+// either literal is not a JSON number. Both the Core matcher and the plugin
+// matcher use it, so an ordered condition never loses precision on either
+// delivery path.
+func CompareJSONNumbers(a, b json.Number) (int, bool) {
+	left, leftOK := parseJSONDecimal(a.String())
+	right, rightOK := parseJSONDecimal(b.String())
+	if !leftOK || !rightOK {
+		return 0, false
+	}
+	return left.cmp(right), true
+}
+
+// decimal is one JSON number literal as sign * digits * 10^exp. digits carries
+// neither leading nor trailing zeros; zero is sign 1 with empty digits. The
+// exponent is an arbitrary-precision signed decimal integer because JSON allows
+// any number of exponent digits: keeping it digit-wise means no bignum is
+// allocated for the value and no exponent is clamped, rounded or special-cased.
+type decimal struct {
+	sign   int
+	digits string
+	exp    signedDecimal
+}
+
+// cmp orders two parsed decimals exactly.
+func (d decimal) cmp(other decimal) int {
+	switch {
+	case d.digits == "" && other.digits == "":
+		return 0
+	case d.digits == "":
+		if other.sign < 0 {
+			return 1
+		}
+		return -1
+	case other.digits == "":
+		if d.sign < 0 {
+			return -1
+		}
+		return 1
+	}
+	if d.sign != other.sign {
+		return d.sign
+	}
+	// The decimal order (exponent plus significant digit count) decides the
+	// magnitude first; digits only matter when two orders are equal.
+	magnitude := d.exp.addInt64(int64(len(d.digits))).
+		cmp(other.exp.addInt64(int64(len(other.digits))))
+	if magnitude == 0 {
+		magnitude = compareMantissaDigits(d.digits, other.digits)
+	}
+	if d.sign < 0 {
+		return -magnitude
+	}
+	return magnitude
+}
+
+// parseJSONDecimal parses one JSON number literal (RFC 8259) into its exact
+// sign, digits and exponent. Anything else reports false, so a malformed literal
+// is never ordered.
+func parseJSONDecimal(literal string) (decimal, bool) {
+	var parsed decimal
+	rest := literal
+	negative := false
+	if rest != "" && rest[0] == '-' {
+		negative = true
+		rest = rest[1:]
+	}
+	integerEnd := 0
+	for integerEnd < len(rest) && isASCIIDigit(rest[integerEnd]) {
+		integerEnd++
+	}
+	if integerEnd == 0 || (integerEnd > 1 && rest[0] == '0') {
+		// No integer part, or a leading zero JSON forbids.
+		return parsed, false
+	}
+	digits := rest[:integerEnd]
+	rest = rest[integerEnd:]
+	fractionDigits := 0
+	if len(rest) > 0 && rest[0] == '.' {
+		rest = rest[1:]
+		fractionEnd := 0
+		for fractionEnd < len(rest) && isASCIIDigit(rest[fractionEnd]) {
+			fractionEnd++
+		}
+		if fractionEnd == 0 {
+			return parsed, false
+		}
+		digits += rest[:fractionEnd]
+		fractionDigits = fractionEnd
+		rest = rest[fractionEnd:]
+	}
+	var exponent signedDecimal
+	if len(rest) > 0 {
+		if rest[0] != 'e' && rest[0] != 'E' {
+			return parsed, false
+		}
+		rest = rest[1:]
+		exponentNegative := false
+		if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') {
+			exponentNegative = rest[0] == '-'
+			rest = rest[1:]
+		}
+		if rest == "" {
+			return parsed, false // an exponent marker requires at least one digit
+		}
+		for i := 0; i < len(rest); i++ {
+			if !isASCIIDigit(rest[i]) {
+				return parsed, false
+			}
+		}
+		start := 0
+		for start < len(rest) && rest[start] == '0' {
+			start++
+		}
+		exponent = signedDecimal{neg: exponentNegative && start < len(rest), digits: rest[start:]}
+	}
+	// value = (integer digits + fraction digits) * 10^(-fraction length), so
+	// every trailing zero of the mantissa moves into the exponent.
+	lead := 0
+	for lead < len(digits) && digits[lead] == '0' {
+		lead++
+	}
+	digits = digits[lead:]
+	trailing := 0
+	for trailing < len(digits) && digits[len(digits)-1-trailing] == '0' {
+		trailing++
+	}
+	digits = digits[:len(digits)-trailing]
+	if digits == "" {
+		return decimal{sign: 1}, true
+	}
+	parsed.sign = 1
+	if negative {
+		parsed.sign = -1
+	}
+	parsed.digits = digits
+	parsed.exp = exponent.addInt64(int64(trailing) - int64(fractionDigits))
+	return parsed, true
+}
+
+// compareMantissaDigits compares two normalized digit strings whose decimal
+// orders are equal. Both start at the same position, so comparing digit by digit
+// (the shorter side reading as trailing zeros) is the numeric comparison.
+func compareMantissaDigits(a, b string) int {
+	size := max(len(a), len(b))
+	for i := range size {
+		left, right := byte('0'), byte('0')
+		if i < len(a) {
+			left = a[i]
+		}
+		if i < len(b) {
+			right = b[i]
+		}
+		switch {
+		case left < right:
+			return -1
+		case left > right:
+			return 1
+		}
+	}
+	return 0
+}
+
+func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// signedDecimal is a signed base-10 integer held as its digits without leading
+// zeros; empty digits are zero and never negative. It exists so a JSON number's
+// exponent stays exact however many digits it carries.
+type signedDecimal struct {
+	neg    bool
+	digits string
+}
+
+// cmp orders two signed decimals exactly.
+func (d signedDecimal) cmp(other signedDecimal) int {
+	switch {
+	case d.digits == "" && other.digits == "":
+		return 0
+	case d.digits == "":
+		if other.neg {
+			return 1
+		}
+		return -1
+	case other.digits == "":
+		if d.neg {
+			return -1
+		}
+		return 1
+	case d.neg != other.neg:
+		if d.neg {
+			return -1
+		}
+		return 1
+	}
+	magnitude := compareDecimalDigits(d.digits, other.digits)
+	if d.neg {
+		return -magnitude
+	}
+	return magnitude
+}
+
+// addInt64 adds a small integer exactly, whatever the receiver's magnitude.
+func (d signedDecimal) addInt64(delta int64) signedDecimal {
+	if delta == 0 {
+		return d
+	}
+	negative := delta < 0
+	magnitude := uint64(delta)
+	if negative {
+		magnitude = uint64(-(delta + 1)) + 1
+	}
+	return addSignedDecimals(d, signedDecimal{neg: negative, digits: strconv.FormatUint(magnitude, 10)})
+}
+
+func addSignedDecimals(a, b signedDecimal) signedDecimal {
+	switch {
+	case a.digits == "":
+		return b
+	case b.digits == "":
+		return a
+	case a.neg == b.neg:
+		return signedDecimal{neg: a.neg, digits: addDecimalDigits(a.digits, b.digits)}
+	}
+	switch order := compareDecimalDigits(a.digits, b.digits); {
+	case order == 0:
+		return signedDecimal{}
+	case order > 0:
+		return signedDecimal{neg: a.neg, digits: subtractDecimalDigits(a.digits, b.digits)}
+	default:
+		return signedDecimal{neg: b.neg, digits: subtractDecimalDigits(b.digits, a.digits)}
+	}
+}
+
+// compareDecimalDigits compares two non-negative decimals without leading zeros.
+func compareDecimalDigits(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// addDecimalDigits adds two non-negative decimals without leading zeros.
+func addDecimalDigits(a, b string) string {
+	size := max(len(a), len(b))
+	out := make([]byte, size+1)
+	carry := 0
+	for i := range size {
+		sum := carry
+		if i < len(a) {
+			sum += int(a[len(a)-1-i] - '0')
+		}
+		if i < len(b) {
+			sum += int(b[len(b)-1-i] - '0')
+		}
+		out[size-i] = byte('0' + sum%10)
+		carry = sum / 10
+	}
+	if carry > 0 {
+		out[0] = byte('0' + carry)
+		return string(out)
+	}
+	return string(out[1:])
+}
+
+// subtractDecimalDigits subtracts b from a, where a >= b and neither has leading
+// zeros. It returns "" for a zero difference.
+func subtractDecimalDigits(a, b string) string {
+	out := make([]byte, len(a))
+	borrow := 0
+	for i := range len(a) {
+		difference := int(a[len(a)-1-i]-'0') - borrow
+		borrow = 0
+		if i < len(b) {
+			difference -= int(b[len(b)-1-i] - '0')
+		}
+		if difference < 0 {
+			difference += 10
+			borrow = 1
+		}
+		out[len(a)-1-i] = byte('0' + difference)
+	}
+	start := 0
+	for start < len(out)-1 && out[start] == '0' {
+		start++
+	}
+	if start == len(out)-1 && out[start] == '0' {
+		return ""
+	}
+	return string(out[start:])
+}
+
 // Subscription modes. An in-session subscription belongs to the session that
 // created it and ends with that session; a new-session subscription belongs to a
 // stable Agent identity, outlives its creator, and launches one fresh Harness
@@ -311,6 +661,82 @@ type NewSessionSetup struct {
 	Instruction string   `json:"instruction"`
 }
 
+// LaunchBudget caps how many sessions one new-session subscription may start per
+// fixed tumbling window. It is frozen into the subscription revision like the
+// launch snapshot, so a later edit governs only events received afterwards. A
+// subscription that states none resolves to the Core default (10 launches per 1h
+// window) when its first revision is written.
+//
+// A zero Limit means "not stated" and takes the default. The JSON boundary is
+// where an omitted limit is still distinguishable from a stated zero, so it is
+// also where a stated zero is refused: every entry point (HTTP, CLI, MCP, the
+// config file) decodes this shape, and none of them may widen a budget the caller
+// meant to narrow.
+type LaunchBudget struct {
+	Limit  int    `json:"limit"`
+	Window string `json:"window"`
+}
+
+// MarshalJSON writes only the fields the budget actually states, so an omitted
+// limit or window stays omitted across a decode/encode roundtrip: a legal
+// request that merely took the documented default is never re-encoded into the
+// stated zero the boundary then refuses.
+func (b LaunchBudget) MarshalJSON() ([]byte, error) {
+	fields := make(map[string]json.RawMessage, 2)
+	if b.Limit != 0 {
+		fields["limit"] = json.RawMessage(strconv.Itoa(b.Limit))
+	}
+	if b.Window != "" {
+		window, err := json.Marshal(b.Window)
+		if err != nil {
+			return nil, err
+		}
+		fields["window"] = window
+	}
+	return json.Marshal(fields)
+}
+
+// UnmarshalJSON decodes the two fields a launch budget may state and refuses
+// everything else: an unknown key is a configuration mistake, not a field to
+// ignore, a stated limit must be a positive integer instead of a zero that
+// would silently become the default, and an explicit null - of either field, or
+// of the whole budget at the entries that decode it as one - is a stated
+// invalid budget, never an omitted one.
+func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		switch key {
+		case "limit", "window":
+		default:
+			return fmt.Errorf("unknown argument %q", "launch-budget."+key)
+		}
+	}
+	*b = LaunchBudget{}
+	if raw, ok := fields["limit"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.limit must be an integer of at least 1, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Limit); err != nil {
+			return fmt.Errorf("launch-budget.limit must be an integer: %w", err)
+		}
+		if b.Limit < 1 {
+			return fmt.Errorf("launch-budget.limit must be at least 1, got %d", b.Limit)
+		}
+	}
+	if raw, ok := fields["window"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.window must be a string, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Window); err != nil {
+			return fmt.Errorf("launch-budget.window must be a string: %w", err)
+		}
+	}
+	return nil
+}
+
 // Subscription is the single subscription record for both modes. Mode decides the
 // lifecycle and who owns the row: an in-session record is owned by the session
 // that created it, a new-session record by a stable Agent identity (never a
@@ -330,6 +756,7 @@ type Subscription struct {
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled         bool             `json:"enabled"`
 	Behaviors       []string         `json:"behaviors,omitempty"`
 	CreatedAt       time.Time        `json:"created_at"`
@@ -351,9 +778,38 @@ type SubscriptionRequest struct {
 	Filters         []Condition      `json:"filters"`
 	EnableNotify    *bool            `json:"enable-notify"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled         *bool            `json:"enabled"`
 	Behaviors       []string         `json:"behaviors"`
 	CreatedAt       time.Time        `json:"created_at"`
+}
+
+// UnmarshalJSON keeps the management and configuration entries as strict as the
+// tool surface: an explicit null launch-budget is a stated invalid budget, not
+// an omitted one - a pointer field alone cannot tell the two apart - and unknown
+// fields stay refused exactly as the decoding entries always refused them.
+func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		// The standard decoder matches field names case-insensitively, so every
+		// spelling of the budget key must refuse an explicit null the same way:
+		// a case variant may never widen a stated budget into the default.
+		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
+			return errors.New("launch-budget must be a JSON object, got null")
+		}
+	}
+	type plain SubscriptionRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var decoded plain
+	if err := dec.Decode(&decoded); err != nil {
+		return err
+	}
+	*r = SubscriptionRequest(decoded)
+	return nil
 }
 
 // Subscription builds the record for this request, applying the documented
@@ -381,6 +837,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		EnableNotify:       notify,
 		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
+		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,
 		CreatedAt:          r.CreatedAt,
@@ -494,6 +951,52 @@ type AppDelivery struct {
 	ByEventType   map[string][]string `json:"by_event_type,omitempty"`
 }
 
+// Inbound signature schemes the gateway executes. A scheme names one digest and its
+// exact header framing together, so a declaration either describes a complete
+// verification the gateway can perform or is refused at compile time.
+const (
+	// AppSignatureSHA256 is HMAC-SHA256 framed as "sha256=<hex>", the shape GitHub
+	// sends in X-Hub-Signature-256.
+	AppSignatureSHA256 = "sha256"
+	// AppSignatureSHA256Hex is bare lowercase hex HMAC-SHA256, the shape Linear sends
+	// in Linear-Signature.
+	AppSignatureSHA256Hex = "sha256-hex"
+	// AppSignatureSHA1 is HMAC-SHA1 framed as "sha1=<hex>", the shape Vercel sends
+	// in x-vercel-signature.
+	AppSignatureSHA1 = "sha1"
+)
+
+// AppSignatureSchemes lists the schemes the gateway can execute.
+var AppSignatureSchemes = []string{AppSignatureSHA256, AppSignatureSHA256Hex, AppSignatureSHA1}
+
+// AppSignature declares how the gateway authenticates this App's inbound webhook
+// requests. It is a declaration only: the gateway inbound boundary executes it on
+// the raw request body and headers before anything is parsed, sanitized or stored,
+// and no plugin process ever sees the signature or the secret.
+type AppSignature struct {
+	// Header carries the signature, for example "X-Hub-Signature-256".
+	Header string `json:"header"`
+	// Scheme is the digest and framing the gateway verifies.
+	Scheme string `json:"scheme"`
+	// Secret names the App vault credential holding the shared signing secret. The
+	// value never appears in the declaration.
+	Secret string `json:"secret"`
+	// Identity headers mark a request as belonging to this App. When one is present
+	// the signature header is required: a request that claims this source without
+	// proving it is refused instead of being stored as an unverified event.
+	Identity []string `json:"identity,omitempty"`
+}
+
+// SupportsSignatureScheme reports whether the gateway can execute one declared scheme.
+func SupportsSignatureScheme(scheme string) bool {
+	for _, supported := range AppSignatureSchemes {
+		if scheme == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportedModes returns the modes supported for a specific event type,
 // or the overall Modes if the event type has no specific restriction.
 func (d AppDelivery) SupportedModes(eventType string) []string {
@@ -556,8 +1059,11 @@ type App struct {
 	// Ask declares the channel's question capability: the App accepts questions
 	// from Core's ask tool and emits exactly that answer event type back. Only a
 	// channel App declares it; Core refuses every other App.
-	Ask           *AppAsk         `json:"ask,omitempty"`
-	Delivery      AppDelivery     `json:"delivery"`
+	Ask      *AppAsk     `json:"ask,omitempty"`
+	Delivery AppDelivery `json:"delivery"`
+	// Signature declares how the gateway authenticates this App's inbound webhook
+	// requests. The gateway executes it; an App never marks its own source verified.
+	Signature     *AppSignature   `json:"signature,omitempty"`
 	Schema        json.RawMessage `json:"schema"`
 	EventTypes    []string        `json:"event_types"`
 	Fields        []Field         `json:"fields"`
@@ -565,6 +1071,15 @@ type App struct {
 	TitleTemplate string          `json:"title_template,omitempty"`
 	BodyTemplate  string          `json:"body_template,omitempty"`
 	Resources     []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {

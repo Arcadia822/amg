@@ -171,6 +171,24 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 	}
 }
 
+// RuntimeDirectory is the rest of what Core asks of the catalog. Runtime ownership
+// lives outside the plugin registry since FAC-46, so these answers belong to the
+// fixture instead of a Registry method: no execution target is declared, and a
+// creation or status request would be a test bug and says so.
+func (c *probeCatalog) Runtime(string) (model.RuntimeSpec, bool) {
+	return model.RuntimeSpec{}, false
+}
+
+func (c *probeCatalog) Runtimes() []model.RuntimeSpec { return nil }
+
+func (c *probeCatalog) CreateRuntimeSession(context.Context, model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
+	return model.RuntimeCreateResult{}, errors.New("the app context probe dispatches no runtime creation")
+}
+
+func (c *probeCatalog) RuntimeRequestStatus(context.Context, string, string) (model.RuntimeCreateResult, error) {
+	return model.RuntimeCreateResult{}, errors.New("the app context probe queries no runtime creation")
+}
+
 func probeEvent(inboxID, content string) model.Event {
 	data, _ := json.Marshal(map[string]any{
 		"format":   "amg.message.v1",
@@ -265,16 +283,18 @@ func inboxEventIDs(t *testing.T, svc *core.Service, sessionID, token string) []s
 	return ids
 }
 
-// appCreatedSubscriptions keeps the subscriptions an App tool created on behalf of
-// its caller, dropping the implicit Inbox rules a registration materializes.
-func appCreatedSubscriptions(subs []model.Subscription) []model.Subscription {
-	created := make([]model.Subscription, 0, len(subs))
+// explicitSubscriptions drops the implicit Inbox rules that registering a session
+// creates for its own default addresses, so a test only observes the subscriptions
+// a caller asked for itself.
+func explicitSubscriptions(subs []model.Subscription) []model.Subscription {
+	kept := make([]model.Subscription, 0, len(subs))
 	for _, sub := range subs {
-		if sub.CreatedByApp != "" {
-			created = append(created, sub)
+		if sub.App == plugin.InboxAppID && model.IsDefaultAddress(sub.Channel) {
+			continue
 		}
+		kept = append(kept, sub)
 	}
-	return created
+	return kept
 }
 
 // TestAppContextToolCallSubscribesAndPublishes is the M5 end-to-end case: an App
@@ -301,14 +321,12 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to list the caller's subscriptions: %v", err)
 	}
-	// Registration also materializes the session's implicit Inbox rules, which
-	// name no creating App; the tool-created subscription is the only one that does.
-	created := appCreatedSubscriptions(subs)
-	if len(created) != 1 {
-		t.Fatalf("expected exactly one app-created subscription, got %v", created)
+	subs = explicitSubscriptions(subs)
+	if len(subs) != 1 {
+		t.Fatalf("expected exactly one subscription, got %d", len(subs))
 	}
-	if created[0].ID != subID || created[0].OwnerID != session.ID || created[0].CreatedByApp != plugin.InboxAppID {
-		t.Fatalf("unexpected stored subscription %+v", created[0])
+	if subs[0].ID != subID || subs[0].OwnerID != session.ID || subs[0].CreatedByApp != plugin.InboxAppID {
+		t.Fatalf("unexpected stored subscription %+v", subs[0])
 	}
 
 	ids := inboxEventIDs(t, svc, session.ID, token)
@@ -317,7 +335,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	}
 
 	// The call has returned, so its scope is retired: no new work is accepted.
-	if _, err := catalog.lastScope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, model.ErrToolCallEnded) {
+	if _, err := catalog.lastScope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, core.ErrToolCallEnded) {
 		t.Fatalf("expected a released scope to refuse a subscription, got %v", err)
 	}
 
@@ -338,7 +356,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, session.ID, subID); err != nil {
 		t.Fatalf("failed to cancel the app-created subscription: %v", err)
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(appCreatedSubscriptions(subs)) != 0 {
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
 		t.Fatalf("expected the cancelled subscription to be gone, got %v (%v)", subs, err)
 	}
 	if _, err := background.Publish(ctx, probeEvent(inbox.ID, "after cancel")); err != nil {
@@ -425,8 +443,7 @@ func TestAppContextToolCallBoundsCallerAuthority(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(result["error"]), "cannot name an owner") {
 		t.Fatalf("expected an owner claim to be refused, got %v", result["error"])
 	}
-	subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID)
-	if err != nil || len(appCreatedSubscriptions(subs)) != 0 {
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
 		t.Fatalf("a refused owner claim must create nothing, got %v (%v)", subs, err)
 	}
 
@@ -450,10 +467,10 @@ func TestAppContextToolCallContextCancellation(t *testing.T) {
 		t.Fatalf("failed to bind the scope: %v", err)
 	}
 	cancel()
-	if _, err := scope.Subscribe(base, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, model.ErrToolCallEnded) {
+	if _, err := scope.Subscribe(base, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, core.ErrToolCallEnded) {
 		t.Fatalf("expected a canceled call context to retire the scope, got %v", err)
 	}
-	if _, err := scope.Publish(base, probeEvent("inb_missing", "x")); !errors.Is(err, model.ErrToolCallEnded) {
+	if _, err := scope.Publish(base, probeEvent("inb_missing", "x")); !errors.Is(err, core.ErrToolCallEnded) {
 		t.Fatalf("expected a canceled call context to refuse publishing, got %v", err)
 	}
 	scope.Release()

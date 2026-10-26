@@ -73,6 +73,9 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 	if err := validateAppDelivery(app); err != nil {
 		return nil, fmt.Errorf("app %q: %w", app.ID, err)
 	}
+	if err := validateAppSignature(app); err != nil {
+		return nil, fmt.Errorf("app %q: %w", app.ID, err)
+	}
 
 	schema, err := normalizeSchema(app.Schema)
 	if err != nil {
@@ -204,6 +207,38 @@ func validateAppDelivery(app model.App) error {
 	return nil
 }
 
+// validateAppSignature makes one signature declaration self-consistent at compile
+// time. The gateway executes exactly the declared rule, so a scheme it cannot
+// perform, a header it cannot read, or a secret name the App never declared would
+// otherwise surface as a runtime refusal on the first real webhook.
+func validateAppSignature(app model.App) error {
+	sig := app.Signature
+	if sig == nil {
+		return nil
+	}
+	if strings.TrimSpace(sig.Header) == "" {
+		return fmt.Errorf("signature.header must name the request header carrying the signature")
+	}
+	if !model.SupportsSignatureScheme(sig.Scheme) {
+		return fmt.Errorf("signature.scheme %q is unsupported: must be one of %s", sig.Scheme, strings.Join(model.AppSignatureSchemes, ", "))
+	}
+	if strings.TrimSpace(sig.Secret) == "" {
+		return fmt.Errorf("signature.secret must name the App credential holding the signing secret")
+	}
+	decl, declared := app.VaultDeclaration(sig.Secret)
+	if !declared {
+		return fmt.Errorf("signature.secret %q is not declared by the App in its credentials", sig.Secret)
+	}
+	if decl.Kind != model.VaultKindCredential {
+		return fmt.Errorf("signature.secret %q is declared as a %s: a signing secret must be a credential", sig.Secret, decl.Kind)
+	}
+	for _, identity := range sig.Identity {
+		if strings.TrimSpace(identity) == "" {
+			return fmt.Errorf("signature.identity must name request headers, not an empty entry")
+		}
+	}
+	return nil
+}
 func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

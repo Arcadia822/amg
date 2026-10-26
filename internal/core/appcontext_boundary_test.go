@@ -13,24 +13,24 @@ import (
 	nats "github.com/nats-io/nats.go"
 )
 
-// gateAuthorizer holds one subscribe authorization until the test releases it, so
-// the window between a scope's entry check and its persistence boundary is real and
-// the test can end the scope while the external App is still deciding.
+// gateAuthorizer holds the subscribed App's authorization until the test releases
+// it, so the window between a scope's entry check and its persistence boundary is
+// real and the test can end the scope while the external App is still deciding.
+// Only the App under test is gated: registration completes the session's implicit
+// Inbox rules through the same authorizer, and that bootstrap must not block.
 type gateAuthorizer struct {
+	app     string
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func newGateAuthorizer() *gateAuthorizer {
-	return &gateAuthorizer{entered: make(chan struct{}), release: make(chan struct{})}
+func newGateAuthorizer(app string) *gateAuthorizer {
+	return &gateAuthorizer{app: app, entered: make(chan struct{}), release: make(chan struct{})}
 }
 
 func (a *gateAuthorizer) AuthorizeApp(_ context.Context, req model.AppAccessRequest) (model.AppAccessScope, error) {
-	// Only the App this test exercises is held: a session registration also asks
-	// the authorizer for its built-in Inbox default rules, and holding those too
-	// would block the registration the test needs to finish first.
-	if req.App == "github" && req.Operation == "subscribe" {
+	if req.Operation == appSubscribeOperation && req.App == a.app {
 		a.once.Do(func() { close(a.entered) })
 		<-a.release
 	}
@@ -47,7 +47,7 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 	for _, end := range []string{"release", "cancel_call", "cancel_request", "accept"} {
 		t.Run(end, func(t *testing.T) {
 			ctx := context.Background()
-			gate := newGateAuthorizer()
+			gate := newGateAuthorizer("github")
 			svc := newTestService(t, Options{
 				Catalog:       &stubCatalog{apps: []model.App{{ID: "github", Name: "GitHub", Enabled: true, Protected: true}}},
 				AppAuthorizer: gate,
@@ -89,8 +89,8 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 				if err != nil {
 					t.Fatalf("an untouched scope must still create the subscription, got %v", err)
 				}
-				if count := subscriptionsForApp(t, ctx, svc, sess.ID, "github"); count != 1 {
-					t.Fatalf("expected exactly one persisted github subscription, got %d", count)
+				if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(explicitOnly(subs)) != 1 {
+					t.Fatalf("expected exactly one persisted subscription, got %v (%v)", subs, listErr)
 				}
 				return
 			case "cancel_request":
@@ -98,33 +98,29 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 					t.Fatalf("a canceled request context must refuse the subscription, got %v", err)
 				}
 			default:
-				if !errors.Is(err, model.ErrToolCallEnded) {
+				if !errors.Is(err, ErrToolCallEnded) {
 					t.Fatalf("a scope that ended while authorization was deciding must refuse the subscription, got %v", err)
 				}
 			}
-			if count := subscriptionsForApp(t, ctx, svc, sess.ID, "github"); count != 0 {
-				t.Fatalf("a refused subscription must persist nothing, got %d github subscriptions", count)
+			if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(explicitOnly(subs)) != 0 {
+				t.Fatalf("a refused subscription must persist nothing, got %v (%v)", subs, listErr)
 			}
 		})
 	}
 }
 
-// subscriptionsForApp counts one session's persisted subscriptions to one App: a
-// registration also owns its built-in Inbox default rules, which this boundary is
-// not about.
-func subscriptionsForApp(t *testing.T, ctx context.Context, svc *Service, session, app string) int {
-	t.Helper()
-	subs, err := svc.SubscriptionsForSubscriber(ctx, session)
-	if err != nil {
-		t.Fatalf("list subscriptions: %v", err)
-	}
-	count := 0
+// explicitOnly drops the implicit Inbox rules registration completes for a
+// session's own default addresses, so a test observes only the records the caller
+// asked for itself.
+func explicitOnly(subs []model.Subscription) []model.Subscription {
+	kept := make([]model.Subscription, 0, len(subs))
 	for _, sub := range subs {
-		if sub.App == app {
-			count++
+		if sub.App == "inbox" && model.IsDefaultAddress(sub.Channel) {
+			continue
 		}
+		kept = append(kept, sub)
 	}
-	return count
+	return kept
 }
 
 // schemalessCatalog declares Apps but provides no event schema validation, so a

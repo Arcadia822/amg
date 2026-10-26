@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,6 +11,12 @@ import (
 
 	"github.com/arcadia/amg/pkg/model"
 )
+
+// ErrToolCallEnded reports use of a tool call scope after it was released or its
+// call context was canceled. Core returns the public model sentinel, which the SDK
+// maps the wire error back to, so both sides of the boundary compare against one
+// error and Core code keeps using this local name.
+var ErrToolCallEnded = model.ErrToolCallEnded
 
 // appContext is Core's long-lived binding of one App identity. It exposes only the
 // App's own publication and its own named documents, so it can never act on behalf
@@ -222,4 +229,70 @@ func (s scopedStore) Commit(ctx context.Context, name model.DocName, expected mo
 		return model.RevisionAbsent, err
 	}
 	return s.inner.Commit(ctx, name, expected, payload)
+}
+
+// Schedule registers one schedule for the bound App. The App identity is the
+// only authority a registration carries: a caller that happens to ride on the
+// context is dropped, because durable scheduled work outlives any one call and
+// the App, not that caller, owns it.
+func (c *appContext) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	return c.schedule(model.WithAccessContext(ctx, model.AccessContext{}), req)
+}
+
+func (c *appContext) schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	receipt, err := c.svc.Schedule(WithAppScope(ctx, c.appID), ScheduleSpec{
+		Kind:    ScheduleKind(req.Kind),
+		At:      req.At,
+		In:      req.In,
+		Every:   req.Every,
+		Cron:    req.Cron,
+		Payload: req.Payload,
+	}, req.OperationID)
+	if err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	return model.ScheduleReceipt{ID: receipt.ID, NextFireAt: receipt.NextFireAt}, nil
+}
+
+// CancelSchedule retires one of the bound App's own schedules. An unknown or
+// already-cancelled id is reported as absent instead of as a failure, because
+// cancellation converges on "no future occurrence" either way.
+func (c *appContext) CancelSchedule(ctx context.Context, id string) error {
+	err := c.svc.CancelSchedule(WithAppScope(model.WithAccessContext(ctx, model.AccessContext{}), c.appID), ScheduleID(id))
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: schedule %s", model.ErrScheduleAbsent, id)
+	}
+	return err
+}
+
+// Schedule is the tool-call form of the same capability: a call may register the
+// single occurrence it is about to report, but recurring authority belongs to
+// the App's background scope, which outlives the call that granted it. The
+// caller's context is kept here so Core re-checks the same restriction.
+func (t *toolCallScope) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	if err := t.valid(ctx); err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	if req.Kind == model.ScheduleKindInterval || req.Kind == model.ScheduleKindCron {
+		return model.ScheduleReceipt{}, fmt.Errorf(
+			"%w: %s schedules require the App background scope", ErrForbidden, req.Kind)
+	}
+	return t.appContext.schedule(ctx, req)
+}
+
+// ModelScheduleHandler carries one due claim into the App-facing handler type, so
+// a host binds an App's handler without touching the scheduler's own records. A
+// nil handler unbinds the callback.
+func ModelScheduleHandler(handler model.ScheduleHandler) ScheduleHandler {
+	if handler == nil {
+		return nil
+	}
+	return func(ctx context.Context, fire ScheduleFire) {
+		handler(ctx, model.ScheduleFire{
+			ScheduleID: fire.ScheduleID,
+			DueAt:      fire.DueAt,
+			Late:       fire.Late,
+			Payload:    fire.Payload,
+		})
+	}
 }

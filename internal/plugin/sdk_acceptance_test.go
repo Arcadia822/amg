@@ -121,7 +121,6 @@ func newSDKEnv(t *testing.T) *sdkEnv {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
 	})
 	if err != nil {
 		t.Fatalf("create core: %v", err)
@@ -578,7 +577,6 @@ func main() {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
 	})
 	if err != nil {
 		t.Fatalf("create core: %v", err)
@@ -741,7 +739,6 @@ func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
 		Catalog:         restored,
 		AppAuthorizer:   restored,
 		MessageComposer: restored,
-		Runtimes:        restored,
 	})
 	if err != nil {
 		t.Fatalf("restore core: %v", err)

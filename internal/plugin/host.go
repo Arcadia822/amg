@@ -69,6 +69,17 @@ type ExternalPluginHost struct {
 	runtimes     []model.RuntimeSpec
 	probes       map[string]runtimeProbe
 
+	// vault is Core's credential store, used only to resolve this plugin's declared
+	// values into the child environment at spawn time. vaultStale marks a process that
+	// a vault change stopped: the next call re-spawns it with the current values.
+	vault      model.VaultAccess
+	vaultStale bool
+	// injectedRefs is the set of declared refs this process generation actually
+	// resolved from the vault at spawn time. The stop decision reads this, never
+	// the current catalog: a dynamic apps handshake may replace the app list while
+	// the running child still holds the old values.
+	injectedRefs []model.VaultRef
+
 	// cur is the live transport of the current process generation. It is
 	// created with the generation and dropped with it, so no request can wait
 	// on a reader that belongs to a process that is no longer live.
@@ -222,7 +233,10 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return nil
 	}
 	if h.manifest.Command == "" {
+		// A declarative plugin has no process that could hold an old value, so a vault
+		// change is already satisfied once its catalog entry is republished.
 		h.state = hostRunning
+		h.vaultStale = false
 		h.mu.Unlock()
 		return nil
 	}
@@ -238,8 +252,14 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return fmt.Errorf("plugin %s is stopping", h.manifest.ID)
 	}
 
-	cmd, stdin, stdout, err := h.spawn()
+	cmd, stdin, stdout, err := h.spawn(ctx)
 	if err != nil {
+		if isVaultEnvError(err) {
+			// The manifest is fine and only a stored value is missing: the process stays
+			// stopped, and the next call retries the spawn instead of treating the plugin
+			// as permanently dead. The reason stays on the plugin record.
+			h.vaultStale = true
+		}
 		h.mu.Unlock()
 		return err
 	}
@@ -271,12 +291,15 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 		return fmt.Errorf("plugin %s was stopped or replaced during startup", h.manifest.ID)
 	}
 	h.state = hostRunning
+	// This process was built from the values in effect right now, so a vault change
+	// from here on is what makes it stale.
+	h.vaultStale = false
 	h.mu.Unlock()
 	return nil
 }
 
 // spawn builds and starts the child process. Caller holds h.mu.
-func (h *ExternalPluginHost) spawn() (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
+func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
 	cmdPath := h.manifest.Command
 	if !filepath.IsAbs(cmdPath) && h.baseDir != "" {
 		potential := filepath.Join(h.baseDir, cmdPath)
@@ -285,12 +308,17 @@ func (h *ExternalPluginHost) spawn() (*exec.Cmd, io.WriteCloser, *bufio.Reader, 
 		}
 	}
 
+	// The environment is built once, here, from the manifest and the vault: a declared
+	// credential exists as a variable in exactly this child, never as an RPC parameter,
+	// a tool result, an event field or a gateway log line.
+	env, err := h.spawnEnv(ctx)
+	if err != nil {
+		h.lastErr = err.Error()
+		return nil, nil, nil, err
+	}
 	cmd := exec.CommandContext(context.Background(), cmdPath, h.manifest.Args...)
 	cmd.Dir = h.baseDir
-	cmd.Env = os.Environ()
-	for k, v := range h.manifest.Env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
+	cmd.Env = env
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -879,6 +907,12 @@ func (h *ExternalPluginHost) call(ctx context.Context, method string, params any
 }
 
 func (h *ExternalPluginHost) callDispatched(ctx context.Context, method string, params any, result any) (bool, error) {
+	// A value change stopped the process that held the old environment instead of
+	// leaving it in use. The next call re-spawns it with the current values; a plugin
+	// the operator disabled stays stopped because Start refuses to launch one.
+	if err := h.ensureFresh(ctx); err != nil {
+		return false, err
+	}
 	g, err := h.currentGeneration()
 	if err != nil {
 		return false, err

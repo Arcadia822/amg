@@ -50,9 +50,13 @@ func sameChannelSet(t *testing.T, label string, got, want []string) {
 // its record and subscriber token.
 func createNamedInbox(t *testing.T, reg *Registry) (model.AppResource, string) {
 	t.Helper()
-	ctx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: "sess_creator"})
-	scope := fixtureToolCall{appID: InboxAppID, caller: model.CallerRef{SessionID: "sess_creator"}}
-	raw, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_create", App: InboxAppID, Scope: scope}, json.RawMessage(`{"name":"Address Probe"}`))
+	caller := model.CallerRef{SessionID: "sess_creator"}
+	ctx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: caller.SessionID})
+	raw, err := reg.CallAppTool(ctx, model.AppToolCall{
+		Name:  "amg_inbox_create",
+		App:   InboxAppID,
+		Scope: fixtureToolCall{appID: InboxAppID, caller: caller},
+	}, json.RawMessage(`{"name":"Address Probe"}`))
 	if err != nil {
 		t.Fatalf("amg_inbox_create: %v", err)
 	}

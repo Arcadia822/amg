@@ -18,6 +18,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/harness"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -36,18 +37,24 @@ func testGateway(t *testing.T) (*httptest.Server, string) {
 		t.Fatalf("failed to create plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
-	server, err := api.New(svc, registry)
+	server, err := api.New(svc, registry, api.WithHostDirectory(runtimes))
 	if err != nil {
 		t.Fatalf("failed to create api server: %v", err)
 	}

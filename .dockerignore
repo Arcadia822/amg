@@ -1,0 +1,25 @@
+# Build outputs and dependencies
+bin/
+dist/
+node_modules/
+
+# Private repository state, logs, and sessions
+.amg/
+*.log
+
+# Sensitive credentials and tokens
+*.token
+*.key
+tokens/
+tokens*
+private/
+
+# Version control and developer files
+.git/
+.github/
+.DS_Store
+.worktrees/
+*.swp
+*~
+__pycache__/
+*.pyc

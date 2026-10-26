@@ -485,8 +485,9 @@ func TestRestoreRejectsHandshakeOnlyRuntimeClaim(t *testing.T) {
 		t.Fatalf("restore: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
-	spec, ok := reg.Runtime("shared_target")
+	spec, ok := runtimes.Runtime("shared_target")
 	if !ok {
 		t.Fatal("expected the accepted owner to keep the runtime resolvable")
 	}
@@ -494,7 +495,7 @@ func TestRestoreRejectsHandshakeOnlyRuntimeClaim(t *testing.T) {
 		t.Errorf("runtime claim resolved to %q instead of the accepted owner", spec.PluginID)
 	}
 	owners := 0
-	for _, listed := range reg.Runtimes() {
+	for _, listed := range runtimes.Runtimes() {
 		if listed.ID == "shared_target" {
 			owners++
 			if listed.PluginID != "runtime_owner" {
@@ -556,13 +557,14 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 		t.Fatalf("restore: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
 	// The refused duplicate declared nothing in its manifest, so it was refused at
 	// the ownership check and never started.
 	if info, ok := pluginInfoByID(reg, "aaa_claimant"); !ok || info.Enabled || strings.TrimSpace(info.Error) == "" {
 		t.Fatalf("expected a refused duplicate kept disabled with its error, got %+v (present=%v)", info, ok)
 	}
-	if _, ok := reg.Runtime("shared_target"); ok {
+	if _, ok := runtimes.Runtime("shared_target"); ok {
 		t.Error("a disabled owner's runtime must not be resolvable")
 	}
 
@@ -570,7 +572,7 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 	if err := reg.SetEnabled(ctx, "runtime_owner", true); err != nil {
 		t.Fatalf("a refused claim must not block the legitimate owner: %v", err)
 	}
-	spec, ok := reg.Runtime("shared_target")
+	spec, ok := runtimes.Runtime("shared_target")
 	if !ok {
 		t.Fatal("expected the re-enabled owner's runtime to resolve")
 	}
@@ -583,7 +585,7 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 	if err := reg.SetEnabled(ctx, "aaa_claimant", true); err == nil {
 		t.Error("a plugin whose declarations were refused must not become live")
 	}
-	if spec, ok := reg.Runtime("shared_target"); ok && spec.PluginID != "runtime_owner" {
+	if spec, ok := runtimes.Runtime("shared_target"); ok && spec.PluginID != "runtime_owner" {
 		t.Errorf("runtime claim moved to %q after the refused claimant was toggled", spec.PluginID)
 	}
 }
