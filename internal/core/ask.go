@@ -637,10 +637,10 @@ func (s *Service) reconcileStaleAsks(ctx context.Context) error {
 func (s *Service) insertAskLocked(ctx context.Context, row askRow) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO ask_requests
-			(id, correlation_id, app_id, caller_session_id, target, question, options_json, deadline_at, status, operation_id, request_hash, created_at, resolved_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+			(id, correlation_id, app_id, caller_session_id, target, question, options_json, deadline_at, status, operation_id, request_hash, created_at, updated_at, resolved_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 	`, row.id, row.correlationID, row.app, row.caller, row.target, row.question, row.optionsJSON,
-		row.deadline, row.status, row.operationID, row.requestHash, row.createdAt)
+		row.deadline, row.status, row.operationID, row.requestHash, row.createdAt, row.createdAt)
 	if err != nil {
 		return fmt.Errorf("failed to store the question: %w", err)
 	}
