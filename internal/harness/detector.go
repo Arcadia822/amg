@@ -34,6 +34,9 @@ func (SystemDetector) Command(ctx context.Context, name string, args ...string) 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	// Killing a wrapper leaves its children holding the output pipes; bound how
+	// long CombinedOutput may wait for them once the process itself is gone.
+	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd.CombinedOutput()
 }
 
@@ -70,6 +73,12 @@ func ExtractVersion(output string) string {
 		}
 	}
 	return ""
+}
+
+// notProbedReason records why a check never completed: the caller's overall
+// detection context ended, so the miss is not a fault of the harness itself.
+func notProbedReason(check string, err error) string {
+	return fmt.Sprintf("check command %q not completed: overall detection stopped (%v)", check, err)
 }
 
 // Probe inspects the local machine for an integration without any write side effects.
@@ -113,12 +122,20 @@ func Probe(ctx context.Context, integration Integration, env Detector) Detection
 	if result.Installed && integration.Detection.CheckCommand != "" {
 		parts := strings.Fields(integration.Detection.CheckCommand)
 		if len(parts) > 0 {
-			out, err := env.Command(ctx, result.BinaryPath, parts[1:]...)
-			if err == nil {
-				result.Version = ExtractVersion(string(out))
+			check := integration.Detection.CheckCommand
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				result.NotProbed = notProbedReason(check, ctxErr)
 			} else {
-				// Record error without failing detection
-				result.Issues = append(result.Issues, fmt.Sprintf("check command %q returned error: %v", integration.Detection.CheckCommand, err))
+				out, err := env.Command(ctx, result.BinaryPath, parts[1:]...)
+				switch {
+				case err == nil:
+					result.Version = ExtractVersion(string(out))
+				case ctx.Err() != nil:
+					result.NotProbed = notProbedReason(check, ctx.Err())
+				default:
+					// Record error without failing detection
+					result.Issues = append(result.Issues, fmt.Sprintf("check command %q returned error: %v", check, err))
+				}
 			}
 		}
 	}

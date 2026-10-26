@@ -60,12 +60,15 @@ type DetectionSpec struct {
 }
 
 // DetectionResult is the live, read-only result of probing the local system for this harness.
+// When the caller's overall context ends before a check finishes, NotProbed carries the
+// reason instead of Issues, which stays reserved for faults attributed to the harness itself.
 type DetectionResult struct {
 	Installed     bool     `json:"installed"`
 	BinaryPath    string   `json:"binary_path,omitempty"`
 	Version       string   `json:"version,omitempty"`
 	DetectedPaths []string `json:"detected_paths,omitempty"`
 	Issues        []string `json:"issues,omitempty"`
+	NotProbed     string   `json:"not_probed,omitempty"`
 }
 
 // InstallSpec describes installation, update, and uninstallation commands or guidance.

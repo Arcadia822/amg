@@ -474,8 +474,8 @@ func Get(id string) (Integration, bool) {
 }
 
 // DetectAll probes the local environment for all harnesses using the system detector.
-// Every integration is probed even when ctx is already done: the per-command budget
-// makes each probe fail fast and record the context error instead of dropping entries.
+// Every integration keeps its static entry even when ctx has ended: a check that cannot
+// run is marked in DetectionResult.NotProbed instead of being blamed on that harness.
 func DetectAll(ctx context.Context) []Integration {
 	return detectAll(ctx, SystemDetector{})
 }

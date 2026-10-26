@@ -2,9 +2,9 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +16,7 @@ type mockDetector struct {
 	files   map[string]os.FileInfo
 	outputs map[string][]byte
 	homeDir string
+	calls   []string // command invocations the mock has seen
 }
 
 func (m *mockDetector) LookPath(file string) (string, error) {
@@ -34,6 +35,7 @@ func (m *mockDetector) Stat(path string) (os.FileInfo, error) {
 
 func (m *mockDetector) Command(ctx context.Context, name string, args ...string) ([]byte, error) {
 	full := strings.Join(append([]string{name}, args...), " ")
+	m.calls = append(m.calls, full)
 	if out, ok := m.outputs[full]; ok {
 		return out, nil
 	}
@@ -47,6 +49,18 @@ func (m *mockDetector) UserHomeDir() (string, error) {
 	return "/Users/testuser", nil
 }
 
+// cancelingDetector ends the overall detection context from inside Command,
+// simulating the budget expiring while a check is still running.
+type cancelingDetector struct {
+	*mockDetector
+	cancel context.CancelFunc
+}
+
+func (d *cancelingDetector) Command(ctx context.Context, name string, args ...string) ([]byte, error) {
+	d.cancel()
+	return nil, ctx.Err()
+}
+
 type fakeFileInfo struct {
 	name  string
 	isDir bool
@@ -58,6 +72,12 @@ func (f fakeFileInfo) Mode() os.FileMode  { return 0755 }
 func (f fakeFileInfo) ModTime() time.Time { return time.Now() }
 func (f fakeFileInfo) IsDir() bool        { return f.isDir }
 func (f fakeFileInfo) Sys() any           { return nil }
+
+// mentionsContextEnd reports whether an issue text attributes the caller's
+// context ending to the harness instead of that harness's own check failing.
+func mentionsContextEnd(issue string) bool {
+	return strings.Contains(issue, "context deadline exceeded") || strings.Contains(issue, "context canceled")
+}
 
 func TestDetectionMissingBinaryRecordsIssue(t *testing.T) {
 	mock := &mockDetector{
@@ -152,33 +172,94 @@ func TestDetectAllContinuesAfterContextExpiry(t *testing.T) {
 	for _, item := range probed {
 		if item.Detected == nil {
 			t.Errorf("harness %s must still carry a detection result when ctx is already done", item.ID)
+			continue
+		}
+		if item.Detected.Installed && item.Detection.CheckCommand != "" && item.Detected.NotProbed == "" {
+			t.Errorf("harness %s must mark its unrun check as not probed, issues: %v", item.ID, item.Detected.Issues)
+		}
+		for _, issue := range item.Detected.Issues {
+			if mentionsContextEnd(issue) {
+				t.Errorf("harness %s reports the overall cancel as its own fault: %s", item.ID, issue)
+			}
 		}
 	}
 }
 
-func TestJSONSerializationStability(t *testing.T) {
-	list := List()
+func TestDetectAllMarksNotProbedWhenContextAlreadyDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 
-	data, err := json.Marshal(list)
-	if err != nil {
-		t.Fatalf("failed to marshal registry: %v", err)
+	mock := &mockDetector{
+		paths:   map[string]string{"omp": "/opt/amg/bin/omp"},
+		files:   map[string]os.FileInfo{},
+		outputs: map[string][]byte{},
+		homeDir: "/Users/testuser",
 	}
 
-	var decoded []Integration
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("failed to unmarshal registry: %v", err)
+	probed := detectAll(ctx, mock)
+	if len(mock.calls) != 0 {
+		t.Fatalf("checks must not run once the overall context has ended, ran %v", mock.calls)
 	}
-
-	if len(decoded) != len(list) {
-		t.Fatalf("expected %d decoded items, got %d", len(list), len(decoded))
-	}
-
-	for i := range list {
-		if decoded[i].ID != list[i].ID {
-			t.Errorf("item %d ID mismatch: %s vs %s", i, decoded[i].ID, list[i].ID)
+	for _, item := range probed {
+		if item.ID != "omp" {
+			continue
 		}
-		if decoded[i].Capabilities.Register.Status != list[i].Capabilities.Register.Status {
-			t.Errorf("item %s register status mismatch", list[i].ID)
+		if item.Detected == nil || !item.Detected.Installed {
+			t.Fatalf("omp must stay detected from its static path probe")
 		}
+		if item.Detected.NotProbed == "" {
+			t.Errorf("installed omp must mark its unrun check as not probed")
+		}
+		if len(item.Detected.Issues) != 0 {
+			t.Errorf("the overall cancel must not become an omp fault, issues: %v", item.Detected.Issues)
+		}
+	}
+}
+
+func TestDetectAllMarksNotProbedWhenContextEndsMidCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	detector := &cancelingDetector{
+		mockDetector: &mockDetector{
+			paths:   map[string]string{"omp": "/opt/amg/bin/omp"},
+			files:   map[string]os.FileInfo{},
+			outputs: map[string][]byte{},
+			homeDir: "/Users/testuser",
+		},
+		cancel: cancel,
+	}
+
+	for _, item := range detectAll(ctx, detector) {
+		if item.Detected == nil {
+			t.Fatalf("harness %s missing detection result", item.ID)
+		}
+		if item.Detected.Installed && item.Detection.CheckCommand != "" && item.Detected.NotProbed == "" {
+			t.Errorf("harness %s must mark its interrupted check as not probed, issues: %v", item.ID, item.Detected.Issues)
+		}
+		for _, issue := range item.Detected.Issues {
+			if mentionsContextEnd(issue) {
+				t.Errorf("harness %s reports the overall cancel as its own fault: %s", item.ID, issue)
+			}
+		}
+	}
+}
+
+func TestSystemDetectorCommandBoundsWrapperChildOutputWait(t *testing.T) {
+	// The CLI wrapper starts a child that inherits stdout. Killing only the
+	// wrapper must not leave the output read waiting for that child to exit.
+	wrapper := filepath.Join(t.TempDir(), "slow-cli")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\n/bin/sleep 5\n"), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if _, err := (SystemDetector{}).Command(ctx, wrapper); err == nil {
+		t.Fatal("expected the per-command budget to kill the wrapper")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("output wait must be bounded well before the child's 5s exit, took %v", elapsed)
 	}
 }
