@@ -50,6 +50,7 @@ amg status --json [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]
 | `gateway.hello_missing` | fail | `/api/v1/hello` 返回 404，网关过旧或 `--url` 指向别的服务 |
 | `gateway.http_error` | fail | 其它非 2xx |
 | `gateway.invalid_response` | fail | 响应不是 AMG hello JSON |
+| `gateway.probe_failed` | fail | 未归类的探测失败兜底，detail 带原始错误 |
 | `gateway.protocol_ok` | ok | 两侧协议一致 |
 | `gateway.protocol_unsupported` | fail | 网关协议与本 CLI 支持的协议不同，detail 同时给出两个值 |
 | `gateway.protocol_missing` | fail | hello 未携带协议 |
