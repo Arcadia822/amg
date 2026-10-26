@@ -165,7 +165,7 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 		t.Fatalf("failed to read the created Inbox from %s: %v", raw, err)
 	}
 
-	server, err := New(svc, registry, "operator-key")
+	server, err := New(svc, registry)
 	if err != nil {
 		t.Fatalf("failed to build the gateway surface: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 	_, tokenA := createInbox("publish-cross-a")
 	inboxB, tokenB := createInbox("publish-cross-b")
 
-	server, err := New(svc, registry, "operator-key")
+	server, err := New(svc, registry)
 	if err != nil {
 		t.Fatalf("failed to build the gateway surface: %v", err)
 	}

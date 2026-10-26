@@ -121,7 +121,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_notifications` | — | 读通知概要，不改红点/已看 |
 | `amg_clear` | `target`* ∈ {`notifications`,`badges`}、`app_id`、`event_id` | 清除通知或红点；清红点将对应范围事件标为已读（`seen=true`），不再维护独立 `badge_cleared`；清通知不改变已看状态 |
 | `amg_wait` | `timeout_ms`（1 至 300000，默认 30000） | 有界等待下一条通知，不标已看 |
-| `amg_subscribe` | `app`*、`mode`（`in-session` 默认 / `new-session`）、`filters[]`(eq/in)、`enable-notify`、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知 |
+| `amg_subscribe` | `app`*、`mode`（省略取 App 声明的默认模式，可选值按 App 交付声明收窄：`in-session` / `new-session`）、`filters[]`(eq/in)、`enable-notify`（省略取 App 声明的默认通知，显式 `false` 保持关闭）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；未知或未声明模式被拒并列出支持模式 |
 | `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
 | `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
@@ -144,7 +144,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | Agent 工具清单与参数 | `internal/api/tools.go` 的 `ToolSpecs()`；运行期经 `GET /api/v1/tool-schemas` 暴露，扩展据此注册，避免本地复制 |
 | 插件声明字段与规则模板 | 插件声明的 JSON Schema（Draft 2020-12，编译为 SchemaGraph 后用于校验） |
 
-已实现并在此引用的 HTTP path（不含未实现项）：`/health`、`/api/v1/tool-schemas`、`/webhook`、`/api/v1/events`、`/api/v1/subscribers`、`/api/v1/subscribers/{id}/apps`、`/api/v1/subscribers/{id}/apps/{app}/events`、`/api/v1/subscribers/{id}/events/{event}`、`/api/v1/subscribers/{id}/notifications`、`/api/v1/subscribers/{id}/triggers`、`/api/v1/subscribers/{id}/behaviors`、`/api/v1/subscribers/{id}/rules`（返回 `{subscriptions:[...]}`）、`/api/v1/subscriptions`、`/api/v1/subscriptions/{id}`、`/api/v1/sessions`、`/api/v1/sessions/{id}/end`、`/api/v1/agents/{id}`、`/api/v1/apps`、`/api/v1/apps/{app}/resources/{id}/credential`（管理凭据）、`/api/v1/apps/{app}/resources/{id}/close`（管理凭据）、`/api/v1/plugins`、`/api/v1/plugins/{id}`、`/api/v1/plugins/{id}/enabled`、`/api/v1/runtimes`、`/api/v1/tools/{name}`、`/api/v1/stream`（SSE 只读失效通知）、`/mcp`（Remote Streamable HTTP MCP）。
+已实现并在此引用的 HTTP path（不含未实现项）：`/health`、`/api/v1/tool-schemas`、`/webhook`、`/api/v1/events`、`/api/v1/subscribers`、`/api/v1/subscribers/{id}/apps`、`/api/v1/subscribers/{id}/apps/{app}/events`、`/api/v1/subscribers/{id}/events/{event}`、`/api/v1/subscribers/{id}/notifications`、`/api/v1/subscribers/{id}/triggers`、`/api/v1/subscribers/{id}/behaviors`、`/api/v1/subscribers/{id}/rules`（返回 `{subscriptions:[...]}`）、`/api/v1/subscriptions`、`/api/v1/subscriptions/{id}`、`/api/v1/sessions`、`/api/v1/sessions/{id}/end`、`/api/v1/agents/{id}`、`/api/v1/apps`、`/api/v1/apps/{app}/resources/{id}/credential`（可信网络边界内无鉴权）、`/api/v1/apps/{app}/resources/{id}/close`（可信网络边界内无鉴权）、`/api/v1/plugins`、`/api/v1/plugins/{id}`、`/api/v1/plugins/{id}/enabled`、`/api/v1/runtimes`、`/api/v1/tools/{name}`、`/api/v1/stream`（SSE 只读失效通知）、`/mcp`（Remote Streamable HTTP MCP）。
 
 ### 扩展与 gateway 的进程约定
 
