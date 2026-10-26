@@ -6,7 +6,14 @@ Claude Code 原生插件：把当前会话接入 AMG 网关。它做四件事—
 
 ## 安装
 
-插件通过本仓库根目录的 `.claude-plugin/marketplace.json` 分发，条目名与 manifest 名都是 `amg`。按 tag 固定版本安装：
+插件的正式分发入口是**独立私有** marketplace 仓库 `Arcadia822/amg-claude-marketplace`（仅含 manifest 与 README，不含源码）；其 `git-subdir` source 指向本仓库 `plugins/claude` 并按 tag 固定版本。安装（需可读两个私有仓库的 git 凭据）：
+
+```sh
+claude plugin marketplace add Arcadia822/amg-claude-marketplace
+claude plugin install amg@amg
+```
+
+也可直接用本仓库根目录的 `.claude-plugin/marketplace.json` 按 tag 安装：
 
 ```sh
 claude plugin marketplace add Arcadia822/amg#amg--v0.1.0
