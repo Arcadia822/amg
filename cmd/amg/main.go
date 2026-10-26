@@ -21,6 +21,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -37,11 +38,14 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
 		return serve(args[1:])
+	}
+	if args[0] == "host" {
+		return runHost(args[1:])
 	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])
@@ -466,11 +470,20 @@ func serve(args []string) error {
 		host = "127.0.0.1"
 	}
 	gatewayURL := "http://" + net.JoinHostPort(host, port)
+	// The runtime directory owns every runtime id on this Hub, local and remote.
+	// It is built first so its persisted ownership snapshot is loaded before any
+	// plugin claims an id.
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: *data})
+	if err != nil {
+		return err
+	}
+	defer runtimes.Close()
 	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data})
 	if err != nil {
 		return err
 	}
 	defer registry.Close()
+	registry.SetRuntimeOwner(runtimes)
 	service, err := core.New(ctx, core.Options{
 		DataDir:    *data,
 		Retention:  *retention,
@@ -482,16 +495,22 @@ func serve(args []string) error {
 		// App-targeted send is never silently re-interpreted locally.
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		return err
 	}
 	defer service.Close()
+	// A host becoming ready again is the only moment a lost outcome may be
+	// settled: Core queries the original request ids of the runtimes that came
+	// back and never re-issues a creation.
+	runtimes.SetReadyHook(func(hostID string, runtimeIDs []string) {
+		service.ReconcileRuntimes(context.Background(), runtimeIDs)
+	})
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err
 	}
-	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr))
+	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr), api.WithHostDirectory(runtimes))
 	if err != nil {
 		return err
 	}
