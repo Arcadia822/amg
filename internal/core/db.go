@@ -144,6 +144,7 @@ const schemaTables = `
 	CREATE TABLE IF NOT EXISTS launch_budget_counters (
 		subscription_id TEXT PRIMARY KEY,
 		window_start TIMESTAMP NOT NULL,
+		expires_at TIMESTAMP,
 		count INTEGER NOT NULL
 	);
 `
@@ -185,6 +186,7 @@ func initSchema(db *sql.DB) error {
 		{"triggers", "runtime_entry_json", "TEXT"},
 		{"subscriptions", "budget_json", "TEXT"},
 		{"subscription_revisions", "budget_json", "TEXT"},
+		{"launch_budget_counters", "expires_at", "TIMESTAMP"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err

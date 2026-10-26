@@ -79,6 +79,16 @@ func launchBudgetRefusal(limit int, window time.Duration) string {
 		limit, window)
 }
 
+// launchBudgetCharge names the reservation one dispatch consumed: the counter row
+// and the exact window that charged it. Settlement matches this identity instead
+// of the subscription alone, so a window that has since rolled over is never
+// credited with a charge it did not take.
+type launchBudgetCharge struct {
+	subscriptionID string
+	windowStart    time.Time
+	expiresAt      time.Time
+}
+
 // consumeLaunchBudgetTx charges one launch against the counter of the
 // subscription's frozen budget, inside the dispatch transaction that records the
 // creation request as sent: the charge and the sent record commit or roll back
@@ -86,46 +96,140 @@ func launchBudgetRefusal(limit int, window time.Duration) string {
 //
 // The window is a fixed tumbling window: its boundaries are clock-aligned, not
 // shifted by activity, and an expired window starts a new counter instead of
-// extending the old one. The counter is never reduced - a dispatch whose outcome
-// nobody can state, a refusal after the send, and a settled failure all keep the
-// charge, because the request was already handed to a Runtime. An event that never
-// reaches this point (recovery, an unresolvable target, or an already-recorded
-// trigger) charges nothing.
+// extending the old one. A counter records the expiry of the window that charged
+// it, and that recorded expiry decides when it ends - not the window length of a
+// later revision. Shortening a subscription's window therefore never resets usage
+// a still-running window already holds; only windows that start afterwards use
+// the new length.
+//
+// An outcome nobody can state and a refusal after the send keep their charge,
+// because the request was already handed to a Runtime. Only a dispatch a Runtime
+// provably never received settles its reservation back (settleUnsentLaunch). An
+// event that never reaches this point (recovery, an unresolvable target, or an
+// already-recorded trigger) charges nothing.
 //
 // An empty refusal means the launch was admitted and charged; a refusal leaves the
 // counter untouched and still forbids this event.
-func consumeLaunchBudgetTx(ctx context.Context, tx *sql.Tx, subscriptionID, budgetJSON string) (string, error) {
+func consumeLaunchBudgetTx(ctx context.Context, tx *sql.Tx, subscriptionID, budgetJSON string) (string, *launchBudgetCharge, error) {
 	limit, window := effectiveLaunchBudget(budgetJSON)
 	now := time.Now().UTC()
 
+	// A counter outlives its subscription only while its window runs, so a window
+	// that has already ended is collected here instead of counting ever after.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM launch_budget_counters WHERE expires_at IS NOT NULL AND expires_at <= ?
+	`, now); err != nil {
+		return "", nil, fmt.Errorf("failed to expire launch budget counters: %w", err)
+	}
+
 	var windowStart time.Time
+	var storedExpiry sql.NullTime
 	var used int
 	err := tx.QueryRowContext(ctx, `
-		SELECT window_start, count FROM launch_budget_counters WHERE subscription_id = ?
-	`, subscriptionID).Scan(&windowStart, &used)
+		SELECT window_start, expires_at, count FROM launch_budget_counters WHERE subscription_id = ?
+	`, subscriptionID).Scan(&windowStart, &storedExpiry, &used)
+	var expiresAt time.Time
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		windowStart = now.Truncate(window)
+		expiresAt = windowStart.Add(window)
 		used = 0
 	case err != nil:
-		return "", fmt.Errorf("failed to read launch budget counter: %w", err)
-	case now.Sub(windowStart) >= window:
+		return "", nil, fmt.Errorf("failed to read launch budget counter: %w", err)
+	case !storedExpiry.Valid:
+		// A counter written before the expiry was stored is judged by the rule that
+		// wrote it: its window ran for the policy window then in effect.
+		if now.Sub(windowStart) >= window {
+			windowStart = now.Truncate(window)
+			used = 0
+		}
+		expiresAt = windowStart.Add(window)
+	case now.Before(storedExpiry.Time):
+		// The recorded window still runs: it keeps both its usage and its own
+		// expiry, so no later revision can shorten it into an early reset.
+		expiresAt = storedExpiry.Time
+	default:
 		windowStart = now.Truncate(window)
+		expiresAt = windowStart.Add(window)
 		used = 0
 	}
 
 	if used >= limit {
-		return launchBudgetRefusal(limit, window), nil
+		return launchBudgetRefusal(limit, window), nil, nil
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO launch_budget_counters (subscription_id, window_start, count)
-		VALUES (?, ?, ?)
+		INSERT INTO launch_budget_counters (subscription_id, window_start, expires_at, count)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(subscription_id) DO UPDATE SET
 			window_start = excluded.window_start,
+			expires_at = excluded.expires_at,
 			count = excluded.count
-	`, subscriptionID, windowStart, used+1)
+	`, subscriptionID, windowStart, expiresAt, used+1)
 	if err != nil {
-		return "", fmt.Errorf("failed to charge launch budget: %w", err)
+		return "", nil, fmt.Errorf("failed to charge launch budget: %w", err)
 	}
-	return "", nil
+	return "", &launchBudgetCharge{subscriptionID: subscriptionID, windowStart: windowStart, expiresAt: expiresAt}, nil
+}
+
+// settleUnsentLaunch records a creation request that provably never left the
+// gateway - the Runtime answered before any send happened - and returns its
+// reservation to the window that took it. The trigger row is the reservation's
+// identity: its launching transition can be won once, so a repeated answer for
+// the same request neither records nor refunds a second time. Settlement matches
+// the charged window as well, so a settlement that arrives after that window
+// ended leaves the counter it finds alone: only the window that charged is ever
+// credited, and no reservation can be deducted twice.
+func (s *Service) settleUnsentLaunch(triggerID string, charge launchBudgetCharge, message string) {
+	// The failure record alone is never lost: a settlement that cannot commit rolls
+	// its transaction back before the plain failure is written, because only one
+	// connection exists and a write through the pool would wait on it forever.
+	recordFailure := func() {
+		s.mu.Unlock()
+		s.recordLaunchFailure(triggerID, message)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	tx, err := s.db.BeginTx(s.ctx, nil)
+	if err != nil {
+		recordFailure()
+		return
+	}
+	result, err := tx.ExecContext(s.ctx, `
+		UPDATE triggers SET status = ?, error = ? WHERE id = ? AND status = ?
+	`, TriggerStatusFailed, message, triggerID, TriggerStatusLaunching)
+	if err != nil {
+		_ = tx.Rollback()
+		recordFailure()
+		return
+	}
+	settled, err := result.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		recordFailure()
+		return
+	}
+	if settled == 0 {
+		// Another answer already settled this row, taking its reservation with it.
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return
+	}
+	if _, err := tx.ExecContext(s.ctx, `
+		UPDATE launch_budget_counters SET count = count - 1
+		WHERE subscription_id = ? AND window_start = ? AND expires_at = ? AND count > 0
+	`, charge.subscriptionID, charge.windowStart, charge.expiresAt); err != nil {
+		// The failure must still be visible, so the charge stays instead of being
+		// settled on a database that could not record the settlement.
+		_ = tx.Rollback()
+		recordFailure()
+		return
+	}
+	err = tx.Commit()
+	s.mu.Unlock()
+	if err != nil {
+		s.recordLaunchFailure(triggerID, message)
+	}
 }

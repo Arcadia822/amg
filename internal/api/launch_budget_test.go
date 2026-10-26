@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/plugin"
 )
 
 // budgetRuntimeID is the registered execution target of the gateway budget tests.
@@ -276,5 +280,92 @@ func TestGatewayLaunchBudgetDegradesVisibly(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := runtimes.creationCount(); got != 2 {
 		t.Fatalf("cancel must not withdraw or re-issue any dispatch, got %d creation requests", got)
+	}
+}
+
+// TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys pins the budget boundary on
+// both entry points that decode it: the tool surface (HTTP tool, stdio and
+// Streamable MCP, `amg tool`) and the management route (`amg subscription put` and
+// the HTTP API, which the config file also feeds). A stated zero is refused instead
+// of becoming the default, and a misspelled key is an error instead of a silently
+// widened limit, so no surface can relax a budget the caller meant to set.
+func TestGatewayLaunchBudgetRejectsStatedZeroAndUnknownKeys(t *testing.T) {
+	ctx := context.Background()
+	tools, svc, _, session := newBudgetGateway(t)
+
+	for _, tc := range []struct{ name, args, want string }{
+		{
+			"stated zero",
+			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":0,"window":"1h"}}`,
+			"limit must be at least 1",
+		},
+		{
+			"misspelled limit",
+			`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limt":3,"window":"1h"}}`,
+			"launch-budget.limt",
+		},
+	} {
+		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("the tool surface must refuse %s with %q, got %v", tc.name, tc.want, err)
+		}
+	}
+
+	// An omitted limit still takes the documented default, so the boundary above
+	// rejects only what the caller actually stated.
+	created, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(
+		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"},"launch-budget":{"window":"30m"}}`,
+	))
+	if err != nil {
+		t.Fatalf("an omitted limit must keep the default: %v", err)
+	}
+	if record := created.(model.Subscription); record.LaunchBudget == nil ||
+		record.LaunchBudget.Limit != 10 || record.LaunchBudget.Window != (30*time.Minute).String() {
+		t.Fatalf("expected the default limit with the stated window, got %+v", record.LaunchBudget)
+	}
+
+	registry, err := plugin.New(ctx, plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("failed to create plugin registry: %v", err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	server, err := New(svc, registry)
+	if err != nil {
+		t.Fatalf("failed to build the gateway surface: %v", err)
+	}
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	put := func(body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/subscriptions/sub_budget_route", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("failed to build the management request: %v", err)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("management request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read the management response: %v", err)
+		}
+		return resp.StatusCode, string(raw)
+	}
+	for _, tc := range []struct{ name, body, want string }{
+		{
+			"stated zero",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limit":0,"window":"1h"}}`,
+			"limit must be at least 1",
+		},
+		{
+			"misspelled limit",
+			`{"mode":"new-session","owner_id":"agent_budget_route","app":"github","new-session-setup":{"instruction":"watch it"},"launch-budget":{"limt":3,"window":"1h"}}`,
+			"launch-budget.limt",
+		},
+	} {
+		status, body := put(tc.body)
+		if status != http.StatusBadRequest || !strings.Contains(body, tc.want) {
+			t.Fatalf("the management route must refuse %s with %q, got %d %s", tc.name, tc.want, status, body)
+		}
 	}
 }

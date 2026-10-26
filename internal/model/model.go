@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -234,9 +235,51 @@ type NewSessionSetup struct {
 // launch snapshot, so a later edit governs only events received afterwards. A
 // subscription that states none resolves to the Core default (10 launches per 1h
 // window) when its first revision is written.
+//
+// A zero Limit means "not stated" and takes the default. The JSON boundary is
+// where an omitted limit is still distinguishable from a stated zero, so it is
+// also where a stated zero is refused: every entry point (HTTP, CLI, MCP, the
+// config file) decodes this shape, and none of them may widen a budget the caller
+// meant to narrow.
 type LaunchBudget struct {
 	Limit  int    `json:"limit"`
 	Window string `json:"window"`
+}
+
+// UnmarshalJSON decodes the two fields a launch budget may state and refuses
+// everything else: an unknown key is a configuration mistake, not a field to
+// ignore, and a stated limit must be a positive integer instead of a zero that
+// would silently become the default.
+func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		switch key {
+		case "limit", "window":
+		default:
+			return fmt.Errorf("unknown argument %q", "launch-budget."+key)
+		}
+	}
+	*b = LaunchBudget{}
+	if raw, ok := fields["limit"]; ok {
+		if string(raw) == "null" {
+			return errors.New("launch-budget.limit must be an integer of at least 1, got null")
+		}
+		if err := json.Unmarshal(raw, &b.Limit); err != nil {
+			return fmt.Errorf("launch-budget.limit must be an integer: %w", err)
+		}
+		if b.Limit < 1 {
+			return fmt.Errorf("launch-budget.limit must be at least 1, got %d", b.Limit)
+		}
+	}
+	if raw, ok := fields["window"]; ok {
+		if err := json.Unmarshal(raw, &b.Window); err != nil {
+			return fmt.Errorf("launch-budget.window must be a string: %w", err)
+		}
+	}
+	return nil
 }
 
 // Subscription is the single subscription record for both modes. Mode decides the

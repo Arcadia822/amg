@@ -30,10 +30,12 @@ const (
 )
 
 // runtimeTask carries one resolved new-session launch: the trigger row already
-// recording the delivery, and the creation request a Runtime is asked to fulfil.
+// recording the delivery, the creation request a Runtime is asked to fulfil, and
+// the budget reservation that request took.
 type runtimeTask struct {
 	trigger model.Trigger
 	req     model.RuntimeCreateRequest
+	charge  launchBudgetCharge
 }
 
 type notifyTask struct {
@@ -212,11 +214,18 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 			result, err := directory.CreateRuntimeSession(s.ctx, t.req)
 			if err != nil {
 				var delivery model.RuntimeDeliveryError
-				if errors.As(err, &delivery) && delivery.Dispatched {
-					// The request reached the runtime but its answer did not come
-					// back. Whether a session exists is unknown, and only the
-					// original request id may be asked.
-					s.recordLaunchUnknown(t.trigger.ID, fmt.Sprintf("%s（%v）", unknownLaunchOutcome, err))
+				if errors.As(err, &delivery) {
+					if delivery.Dispatched {
+						// The request reached the runtime but its answer did not come
+						// back. Whether a session exists is unknown, and only the
+						// original request id may be asked.
+						s.recordLaunchUnknown(t.trigger.ID, fmt.Sprintf("%s（%v）", unknownLaunchOutcome, err))
+						return
+					}
+					// The request provably never left the gateway, so its reservation
+					// returns to the window that charged it instead of consuming budget
+					// for a launch that cannot exist.
+					s.settleUnsentLaunch(t.trigger.ID, t.charge, err.Error())
 					return
 				}
 				s.recordLaunchFailure(t.trigger.ID, err.Error())
@@ -713,6 +722,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// with nothing left pending.
 		status := "launching"
 		statusError := ""
+		// Set only by a dispatch that was actually charged; a refusal or a failed
+		// target never reaches the delivery list.
+		var charge *launchBudgetCharge
 		switch {
 		case mode == modeRecovery:
 			status = "pending"
@@ -728,7 +740,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			// that records the creation request as sent, and an exhausted budget is a
 			// visible refusal: the event keeps its unseen state, the trigger row records
 			// why nothing was started, and no creation request is delivered.
-			refusal, budgetErr := consumeLaunchBudgetTx(ctx, tx, subscription.id, subscription.budgetJSON)
+			refusal, charged, budgetErr := consumeLaunchBudgetTx(ctx, tx, subscription.id, subscription.budgetJSON)
 			if budgetErr != nil {
 				return nil, nil, nil, budgetErr
 			}
@@ -736,6 +748,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				status = "failed"
 				statusError = refusal
 			}
+			charge = charged
 		}
 
 		trgID := generateID("trg")
@@ -755,6 +768,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 
 		runtimeTasks = append(runtimeTasks, runtimeTask{
+			charge: *charge,
 			trigger: model.Trigger{
 				ID:               trgID,
 				EventID:          event.ID,
@@ -2029,7 +2043,9 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 // CancelSubscription removes one subscription and its revision history at the
 // administrative boundary. It authorizes nothing against a caller identity, so
 // session tools cancel through Unsubscribe instead. Triggers already recorded for
-// the subscription stay as history, and a running session is never terminated.
+// the subscription stay as history, and a running session is never terminated. A
+// launch-budget window that is still running outlives the subscription, so a
+// re-created id can never refresh a budget it already spent.
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2052,8 +2068,10 @@ func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription revisions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM launch_budget_counters WHERE subscription_id = ?`, id); err != nil {
-		return fmt.Errorf("failed to delete launch budget counter: %w", err)
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM launch_budget_counters WHERE subscription_id = ? AND expires_at IS NOT NULL AND expires_at <= ?
+	`, id, time.Now().UTC()); err != nil {
+		return fmt.Errorf("failed to delete expired launch budget counter: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("failed to delete subscription: %w", err)

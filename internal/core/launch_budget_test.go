@@ -524,3 +524,199 @@ func TestLaunchBudgetValidation(t *testing.T) {
 		t.Fatalf("an unparseable window must be refused, got %v", err)
 	}
 }
+
+// budgetCounter reports the counter row a subscription currently holds: the
+// window it was charged in, that window's recorded expiry, and its usage.
+func budgetCounter(t *testing.T, svc *Service, subscriptionID string) (time.Time, time.Time, int) {
+	t.Helper()
+	var windowStart, expiresAt time.Time
+	var used int
+	if err := svc.db.QueryRow(`
+		SELECT window_start, expires_at, count FROM launch_budget_counters WHERE subscription_id = ?
+	`, subscriptionID).Scan(&windowStart, &expiresAt, &used); err != nil {
+		t.Fatalf("failed to read the launch budget counter: %v", err)
+	}
+	return windowStart, expiresAt, used
+}
+
+// TestLaunchBudgetUnsentDispatchSettlesItsReservation pins the settlement rule: a
+// creation request the Runtime provably never received - its plugin process is
+// gone, so the answer comes before any send - returns its charge to the window that
+// took it. The budget therefore tracks sessions that may exist, not attempts: the
+// next event still launches and the limit still holds afterwards.
+func TestLaunchBudgetUnsentDispatchSettlesItsReservation(t *testing.T) {
+	runtimes := newRuntimeStub()
+	var mu sync.Mutex
+	calls := 0
+	runtimes.createCb = func(req model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 1 {
+			return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+				Dispatched: false, Err: errors.New("plugin budget_probe is not running"),
+			}
+		}
+		return model.RuntimeCreateResult{
+			Status:     model.RuntimeStatusCreated,
+			SessionRef: "rt-sess-" + req.TriggerID,
+			Entry:      json.RawMessage(`{"kind":"url","url":"http://127.0.0.1:1/session"}`),
+		}, nil
+	}
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_unsent"
+	putBudgetAgent(t, svc, agentID)
+	subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	unsent := ingestGithubPush(t, svc)
+	waitForTrigger(t, svc, func(status, _, _, deliveryErr string) bool {
+		return status == TriggerStatusFailed && strings.Contains(deliveryErr, "is not running")
+	})
+
+	next := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 2)
+	if launch := triggerForEvent(t, svc, agentID, next.ID); launch.Status != TriggerStatusLaunching {
+		t.Fatalf("an unsent dispatch must return its reservation, got status=%q (%s)", launch.Status, launch.Error)
+	}
+	if failure := triggerForEvent(t, svc, agentID, unsent.ID); failure.Status != TriggerStatusFailed {
+		t.Fatalf("the unsent dispatch must stay a visible failure, got %q", failure.Status)
+	}
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
+		t.Fatalf("the settled reservation must not widen the budget, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(runtimes.creationRequests()); got != 2 {
+		t.Fatalf("exactly one settled and one dispatched launch may reach a Runtime, got %d", got)
+	}
+}
+
+// TestLaunchBudgetSettlementMatchesOneWindowOnce pins the two identities a
+// settlement needs: the trigger row settles a reservation once, and the charge
+// names the window that took it. A repeated answer for the same request refunds
+// nothing more, and an answer that arrives after that window ended never credits
+// the window that replaced it.
+func TestLaunchBudgetSettlementMatchesOneWindowOnce(t *testing.T) {
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_settlement"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 3},
+	})
+
+	first := ingestGithubPush(t, svc)
+	second := ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 2)
+
+	windowStart, expiresAt, used := budgetCounter(t, svc, subscription.ID)
+	if used != 2 || !windowStart.Add(time.Hour).Equal(expiresAt) {
+		t.Fatalf("expected two charges in a one-hour window, got %d shared by %s..%s", used, windowStart, expiresAt)
+	}
+	charge := launchBudgetCharge{subscriptionID: subscription.ID, windowStart: windowStart, expiresAt: expiresAt}
+	firstTrigger := triggerForEvent(t, svc, agentID, first.ID)
+
+	svc.settleUnsentLaunch(firstTrigger.ID, charge, "plugin budget_probe is not running")
+	svc.settleUnsentLaunch(firstTrigger.ID, charge, "plugin budget_probe is not running")
+	if _, _, after := budgetCounter(t, svc, subscription.ID); after != 1 {
+		t.Fatalf("one reservation may be settled once, got %d charges", after)
+	}
+
+	// The next window charges on its own; the earlier reservation must not reach it.
+	nextExpiry := expiresAt.Add(time.Hour)
+	if _, err := svc.db.Exec(`
+		UPDATE launch_budget_counters SET window_start = ?, expires_at = ?, count = 1 WHERE subscription_id = ?
+	`, expiresAt, nextExpiry, subscription.ID); err != nil {
+		t.Fatalf("failed to move the counter to the next window: %v", err)
+	}
+	secondTrigger := triggerForEvent(t, svc, agentID, second.ID)
+	svc.settleUnsentLaunch(secondTrigger.ID, charge, "plugin budget_probe is not running")
+	if _, _, after := budgetCounter(t, svc, subscription.ID); after != 1 {
+		t.Fatalf("a settlement must not credit a window it never charged, got %d charges", after)
+	}
+	if settled := triggerForEvent(t, svc, agentID, second.ID); settled.Status != TriggerStatusFailed {
+		t.Fatalf("the unsent answer must stay visible even when its window is gone, got %q", settled.Status)
+	}
+}
+
+// TestLaunchBudgetCounterSurvivesCancellation pins the cancel rule: a cancelled
+// subscription stops matching, but the window it already spent keeps counting, so
+// re-creating the same id cannot refresh the budget it used.
+func TestLaunchBudgetCounterSurvivesCancellation(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_recancel"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+	if err := svc.CancelSubscription(ctx, subscription.ID); err != nil {
+		t.Fatalf("failed to cancel subscription: %v", err)
+	}
+	if _, err := svc.CreateSubscription(ctx, subscription); err != nil {
+		t.Fatalf("the cancelled id must be re-creatable: %v", err)
+	}
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
+		t.Fatalf("re-creating the id must keep the running window's usage, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 1 {
+		t.Fatalf("the re-created subscription may not launch again inside the window, got %d", got)
+	}
+}
+
+// TestLaunchBudgetRevisionChangeKeepsRunningWindow pins a revision's future-only
+// policy against the counter: shortening the window does not reset usage a
+// still-running window holds, and the stored counter keeps the expiry of the window
+// that charged it.
+func TestLaunchBudgetRevisionChangeKeepsRunningWindow(t *testing.T) {
+	ctx := context.Background()
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	agentID := "agent_budget_revision"
+	putBudgetAgent(t, svc, agentID)
+	subscription := subscribeNewSession(t, svc, agentID, model.Subscription{
+		App:          "github",
+		LaunchBudget: &model.LaunchBudget{Limit: 1},
+	})
+
+	ingestGithubPush(t, svc)
+	waitForCreations(t, runtimes, 1)
+
+	edited := subscription
+	edited.LaunchBudget = &model.LaunchBudget{Limit: 1, Window: "1s"}
+	if _, err := svc.CreateSubscription(ctx, edited); err != nil {
+		t.Fatalf("failed to revise the subscription: %v", err)
+	}
+
+	blocked := ingestGithubPush(t, svc)
+	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
+	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
+		t.Fatalf("a shorter window must not reset a window that is still running, got status=%q error=%q",
+			refusal.Status, refusal.Error)
+	}
+	if got := len(runtimes.creationRequests()); got != 1 {
+		t.Fatalf("the revised window may not admit an event before the charged window ends, got %d", got)
+	}
+	windowStart, expiresAt, used := budgetCounter(t, svc, subscription.ID)
+	if used != 1 || !windowStart.Add(time.Hour).Equal(expiresAt) {
+		t.Fatalf("the counter must keep the expiry of the window that charged it, got %d in %s..%s",
+			used, windowStart, expiresAt)
+	}
+}
