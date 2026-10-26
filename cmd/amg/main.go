@@ -59,7 +59,7 @@ func (e exitError) Error() string {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -93,6 +93,9 @@ func run(args []string) error {
 	}
 	if args[0] == "config" {
 		return runConfig(args[1:])
+	}
+	if args[0] == "vault" {
+		return runVault(args[1:])
 	}
 	url := os.Getenv("AMG_URL")
 	if url == "" {
@@ -549,9 +552,28 @@ func serve(args []string) error {
 	if wildcard {
 		advertisedURL = "http://" + listener.Addr().String()
 	}
-	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data})
+	// The vault is opened once, before either side that needs it: the registry resolves
+	// plugin environments from it and Core owns it. A vault that cannot be trusted is
+	// reported here and stays unusable, instead of being repaired into a store that
+	// either forgets every credential or starts without them silently.
+	vault, err := core.OpenVault(*data)
 	if err != nil {
 		return err
+	}
+	// The vault capability is closed on every exit path below, so a failed startup
+	// never leaves a usable store or its key material behind. Close is idempotent;
+	// Service.Close seals it again on the orderly path.
+	defer func() { _ = vault.Close() }()
+	if status := vault.Status(); status != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: App vault unavailable (%v). Credentials and settings are not served until the master key in the data directory is restored.\n", status)
+	}
+	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data, Vault: vault})
+	if err != nil {
+		// A plugins.json this build cannot read or parse is a startup refusal with its
+		// own message. The nil registry must never reach Core, the App authorizer
+		// wiring or the deferred Close: that path is a nil-receiver panic that hides
+		// the configuration error an operator has to fix.
+		return fmt.Errorf("init plugin registry: %w", err)
 	}
 	defer registry.Close()
 	registry.SetRuntimeOwner(runtimes)
@@ -560,6 +582,10 @@ func serve(args []string) error {
 		Retention:  *retention,
 		Catalog:    registry,
 		GatewayURL: gatewayURL,
+		// The same vault the registry resolves plugin environments from is the one Core
+		// owns, so a value written through the management surface is the value the next
+		// spawn receives.
+		Vault: vault,
 		// The plugin registry is also the generic App capability provider: it
 		// authorizes App access and composes App-owned messages. Both are wired
 		// explicitly rather than derived, so a protected App stays closed and an

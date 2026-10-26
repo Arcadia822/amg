@@ -165,10 +165,18 @@ func reply(w http.ResponseWriter, value any, err error) {
 		switch {
 		case errors.Is(err, model.ErrUnauthorized):
 			status = http.StatusUnauthorized
-		case errors.Is(err, model.ErrForbidden):
+		case errors.Is(err, model.ErrForbidden), errors.Is(err, model.ErrVaultForbidden):
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
+		case errors.Is(err, model.ErrVaultConflict):
+			status = http.StatusConflict
+		case errors.Is(err, model.ErrVaultUnknown):
+			status = http.StatusNotFound
+		case errors.Is(err, model.ErrVaultSealed), errors.Is(err, model.ErrVaultCorrupt):
+			// A sealed or corrupt vault is the gateway's state to report, not a bad
+			// request: the caller's input was fine and retrying it changes nothing.
+			status = http.StatusServiceUnavailable
 		}
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
@@ -470,6 +478,10 @@ func (s *Server) routes() error {
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))
 	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/close", manageResource("close"))
+	// Credentials and settings are stored through their own management surface: the
+	// App is part of the path, listing is metadata only, and reveal is one explicit
+	// action per value.
+	s.registerVaultRoutes()
 	// The MCP endpoint derives its authorization from the same headers as the HTTP
 	// surface, so both transports reach the same tools by the same caller contract.
 	// A transport that carries no request headers at all keeps the authorization the
