@@ -304,6 +304,15 @@ func applyOwnedFile(integ harness.Integration, opts Options, report *Report, rec
 		report.Status = "dry-run"
 		return nil
 	}
+	// A new write would replace the evidence an unfinished install left for this
+	// file; that is only allowed while the target still proves it.
+	present, verified, err := pendingEvidence(opts.StateDir, integ.ID, opts.ConfigRoot, path)
+	if err != nil {
+		return err
+	}
+	if present && !verified {
+		return keepContent(report, path, "file", fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target, so nothing was written and its write intent was kept at %s for manual review", path, intentPath(opts.StateDir, integ.ID)))
+	}
 	if exists {
 		backup, err := backupFile(opts.StateDir, integ.ID, path)
 		if err != nil {
@@ -321,7 +330,7 @@ func applyOwnedFile(integ harness.Integration, opts Options, report *Report, rec
 	}
 	staged, prevCaptured := false, false
 	var prevIntent *Intent
-	stage := func(ident FileIdentity) error {
+	stage := func(ident FileIdentity, _ []string) error {
 		pending.Identity = &ident
 		prev, err := recordWriteIntent(opts, integ.ID, pending)
 		if !prevCaptured {

@@ -78,8 +78,10 @@ type commitOutcome struct {
 
 // stageFunc persists the staged write before the rename can land, so an
 // interrupted commit can later be told apart from a foreign file that happens
-// to hold the same bytes.
-type stageFunc func(ident FileIdentity) error
+// to hold the same bytes. It is told the file identity being renamed and the
+// containers the edit that produced these bytes actually created, so the
+// intent never claims a container someone else made.
+type stageFunc func(ident FileIdentity, containers []string) error
 
 // commitAtomic replaces path with data only while the file still holds
 // expected; a nil expected means the file must still be absent.
@@ -98,7 +100,7 @@ type stageFunc func(ident FileIdentity) error
 // leave nothing for unsetup to act on.
 func commitAtomic(path string, expected, data []byte, created []string, mode os.FileMode, edit targetEdit, stage stageFunc) (commitOutcome, error) {
 	outcome := commitOutcome{Status: commitNotWritten, Created: created, FileCreated: expected == nil}
-	err := renameAttempt(path, expected, data, mode, &outcome, stage)
+	err := renameAttempt(path, expected, data, created, mode, &outcome, stage)
 	if err == nil {
 		outcome.Status = commitInstalled
 		return outcome, nil
@@ -126,7 +128,7 @@ func commitAtomic(path string, expected, data []byte, created []string, mode os.
 		// changed nothing here, so it has nothing to claim.
 		return outcome, nil
 	}
-	if err := renameAttempt(path, cur, next, mode, &outcome, stage); err != nil {
+	if err := renameAttempt(path, cur, next, editCreated, mode, &outcome, stage); err != nil {
 		return outcome, err
 	}
 	outcome.Status = commitInstalled
@@ -137,7 +139,7 @@ func commitAtomic(path string, expected, data []byte, created []string, mode os.
 // path still holds expected. A detectable mismatch before the rename is
 // errConcurrentChange: nothing was written. A rename that landed but no longer
 // verifies is commitUnknown.
-func renameAttempt(path string, expected, data []byte, mode os.FileMode, outcome *commitOutcome, stage stageFunc) error {
+func renameAttempt(path string, expected, data []byte, created []string, mode os.FileMode, outcome *commitOutcome, stage stageFunc) error {
 	tmp, ident, err := writeTempIdent(path, data, mode)
 	if err != nil {
 		return err
@@ -145,7 +147,7 @@ func renameAttempt(path string, expected, data []byte, mode os.FileMode, outcome
 	defer os.Remove(tmp)
 	outcome.Identity = ident
 	if stage != nil {
-		if err := stage(ident); err != nil {
+		if err := stage(ident, created); err != nil {
 			return err
 		}
 	}

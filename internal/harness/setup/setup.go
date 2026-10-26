@@ -358,6 +358,16 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 		report.Status = "dry-run"
 		return nil
 	}
+	// A new write would replace the evidence an unfinished install left for this
+	// file. That is only allowed while the target still proves it; otherwise the
+	// old attempt is unresolved and must stay visible for the operator.
+	present, verified, err := pendingEvidence(opts.StateDir, integ.ID, opts.ConfigRoot, file)
+	if err != nil {
+		return err
+	}
+	if present && !verified {
+		return keepContent(report, file, pointerName, fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target, so nothing was written and its write intent was kept at %s for manual review", file, intentPath(opts.StateDir, integ.ID)))
+	}
 	if existed {
 		backup, err := backupFile(opts.StateDir, integ.ID, file)
 		if err != nil {
@@ -375,12 +385,14 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 		Entries:           []Entry{{Pointer: pointer, Digest: digestValue, Bytes: len(desired)}},
 	}
 	// The stage closure records the intent twice at most: the first staged
-	// identity, and a retry's, which replaces it. Whatever the last one is, a
-	// commit that does not land rewinds to the intent from before the step.
+	// identity, and a retry's, which replaces it along with the containers that
+	// retry's edit actually created. Whatever the last one is, a commit that
+	// does not land rewinds to the intent from before the step.
 	staged, prevCaptured := false, false
 	var prevIntent *Intent
-	stage := func(ident FileIdentity) error {
+	stage := func(ident FileIdentity, containers []string) error {
 		pending.Identity = &ident
+		pending.CreatedContainers = containers
 		prev, err := recordWriteIntent(opts, integ.ID, pending)
 		if !prevCaptured {
 			prevIntent, prevCaptured = prev, true
@@ -421,9 +433,10 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 		}
 		return nil
 	}
+	// The stage already holds this edit's containers; only a target that turned
+	// out to exist (or not) still corrects the intent.
 	if outcome.FileCreated != pending.FileCreated {
 		pending.FileCreated = outcome.FileCreated
-		pending.CreatedContainers = outcome.Created
 		if _, err := recordWriteIntent(opts, integ.ID, pending); err != nil {
 			return err
 		}

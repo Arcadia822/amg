@@ -846,24 +846,45 @@ func newIntentPause(t *testing.T, state, harness string) *intentPause {
 	var once sync.Once
 	attach := func() { once.Do(func() { close(pause.attached) }) }
 	go func() {
-		f, err := openFIFOWriter(path, pause.stop)
-		if err != nil {
+		// The command may read the intent more than once (the pre-write check
+		// and the commit's own stage), so every read is answered until the FIFO
+		// is replaced by the real intent file or the test ends.
+		paused := false
+		for {
+			// One answer at a time: a reader still draining the previous answer
+			// must be gone before the next payload is written, or both land in
+			// the same read.
+			if !waitReaderGone(path, pause.stop) {
+				attach()
+				return
+			}
+			f, err := openFIFOWriter(path, pause.stop)
+			if err != nil {
+				attach()
+				return
+			}
+			if info, statErr := f.Stat(); statErr != nil || info.Mode()&os.ModeNamedPipe == 0 {
+				// The command replaced the FIFO with the real intent file.
+				_ = f.Close()
+				return
+			}
 			attach()
-			return
-		}
-		attach()
-		select {
-		case <-pause.release:
-		case <-pause.stop:
+			if !paused {
+				paused = true
+				select {
+				case <-pause.release:
+				case <-pause.stop:
+					_ = f.Close()
+					return
+				}
+			}
+			// Answer with an empty intent: no pending evidence.
+			empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: harness})
+			if err == nil {
+				_, _ = f.Write(empty)
+			}
 			_ = f.Close()
-			return
 		}
-		// Answer the intent read with an empty intent: no pending evidence.
-		empty, err := json.Marshal(Intent{Schema: IntentSchema, Harness: harness})
-		if err == nil {
-			_, _ = f.Write(empty)
-		}
-		_ = f.Close()
 	}()
 	t.Cleanup(func() { close(pause.stop) })
 	return pause
@@ -899,6 +920,28 @@ func openFIFOWriter(path string, stop <-chan struct{}) (*os.File, error) {
 			return nil, err
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// waitReaderGone polls until no reader holds the FIFO, and reports false once
+// the path is no longer a FIFO (the command replaced it) or the test ends.
+func waitReaderGone(path string, stop <-chan struct{}) bool {
+	for {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			return false
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return errors.Is(err, syscall.ENXIO)
+		}
+		_ = f.Close()
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -1556,5 +1599,150 @@ func TestSetupRetryDoesNotClaimTheForeignFileItMergedInto(t *testing.T) {
 	}
 	if got := readFile(t, file); got != foreign {
 		t.Errorf("unsetup did not leave the other writer's file exactly as it was:\n%s", got)
+	}
+}
+
+// TestSetupRetryKeepsForeignContainerOwnership proves the intent follows the
+// edit a retry actually applied: a container another writer added between AMG's
+// read and its commit is not recorded as AMG's, so unsetup preserves it.
+func TestSetupRetryKeepsForeignContainerOwnership(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+	file := filepath.Join(root, ".claude.json")
+	if err := os.WriteFile(file, []byte("{\n  \"numStartups\": 5\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A second writer adds the container while AMG is parked before its commit.
+	foreign := "{\n  \"numStartups\": 5,\n  \"mcpServers\": {}\n}\n"
+	records := filepath.Join(state, recordDir)
+	if err := os.MkdirAll(records, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(records, 0o700) })
+
+	pause := newIntentPause(t, state, "claude-code")
+	done := make(chan error, 1)
+	go func() {
+		_, err := Setup(integ, opts)
+		done <- err
+	}()
+	pause.waitAndRun(t, func() {
+		if err := os.WriteFile(file, []byte(foreign), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := <-done; err == nil {
+		t.Fatalf("setup succeeded with an unwritable records directory")
+	}
+	intent, err := loadIntent(state, "claude-code")
+	if err != nil || intent == nil {
+		t.Fatalf("the committed write left no intent: %v, %v", intent, err)
+	}
+	staged, ok := findFileRecord(intent.Files, file)
+	if !ok {
+		t.Fatalf("intent has no entry for %s", file)
+	}
+	if len(staged.CreatedContainers) != 0 {
+		t.Fatalf("intent still claims containers another writer created: %v", staged.CreatedContainers)
+	}
+
+	if err := os.Chmod(records, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if report.Status != "removed" {
+		t.Fatalf("unsetup status = %q, want removed: %+v", report.Status, report.Conflicts)
+	}
+	if got := readFile(t, file); got != foreign {
+		t.Errorf("unsetup removed a container the other writer created:\n%s", got)
+	}
+}
+
+// TestSetupRefusesToOverwriteUnverifiableIntent proves a new write never
+// replaces evidence it cannot verify: when the target no longer matches an
+// unfinished install, setup reports a conflict, writes nothing, and keeps the
+// intent instead of silently adopting the path.
+func TestSetupRefusesToOverwriteUnverifiableIntent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	integ := mustIntegration(t, "claude-code")
+	cases := []struct {
+		name    string
+		breakIt func(t *testing.T, file string)
+		gone    bool
+	}{
+		{
+			name: "target replaced",
+			breakIt: func(t *testing.T, file string) {
+				if err := os.WriteFile(file, []byte("{\n  \"numStartups\": 21\n}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "target missing",
+			breakIt: func(t *testing.T, file string) {
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			},
+			gone: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, root, state := newOptions(t, "claude-code")
+			file := filepath.Join(root, ".claude.json")
+			records := filepath.Join(state, recordDir)
+			if err := os.MkdirAll(records, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(records, 0o700) })
+
+			// A real interrupted install: the target holds AMG's bytes, the
+			// record save failed, and the intent proves both.
+			if _, err := Setup(integ, opts); err == nil {
+				t.Fatalf("setup succeeded with an unwritable records directory")
+			}
+			if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+				t.Fatalf("the committed write left no intent: %v", err)
+			}
+			tc.breakIt(t, file)
+			before := ""
+			if !tc.gone {
+				before = readFile(t, file)
+			}
+			if err := os.Chmod(records, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			report, err := Setup(integ, opts)
+			if err != nil {
+				t.Fatalf("setup errored instead of reporting a conflict: %v", err)
+			}
+			if report.Status != "conflict" || report.ExitCode() != ExitConflict {
+				t.Fatalf("setup = status %q exit %d, want a conflict", report.Status, report.ExitCode())
+			}
+			if tc.gone {
+				if _, err := os.Stat(file); !os.IsNotExist(err) {
+					t.Errorf("setup rewrote a target whose unfinished write could not be verified, stat err=%v", err)
+				}
+			} else if got := readFile(t, file); got != before {
+				t.Errorf("setup overwrote a target whose unfinished write could not be verified:\n%s", got)
+			}
+			if _, err := os.Stat(intentPath(state, "claude-code")); err != nil {
+				t.Errorf("the unverifiable intent must stay visible for the operator: %v", err)
+			}
+			if _, err := os.Stat(recordPath(state, "claude-code")); !os.IsNotExist(err) {
+				t.Errorf("setup recorded ownership despite the unverifiable intent, stat err=%v", err)
+			}
+		})
 	}
 }

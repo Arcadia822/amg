@@ -187,6 +187,23 @@ func intentFileRecord(stateDir, harness, configRoot, path, digestValue string) (
 	return fr, true, false, nil
 }
 
+// pendingEvidence reports whether an unfinished install names path, and whether
+// the target still proves that write. present with verified false is the state
+// nothing may overwrite or discard: the old attempt is unresolved and only the
+// operator can say what happened.
+func pendingEvidence(stateDir, harness, configRoot, path string) (present, verified bool, err error) {
+	fr, ok, err := adoptableIntent(stateDir, harness, configRoot, path)
+	if err != nil || !ok {
+		return false, false, err
+	}
+	installed, err := stillInstalled(path, fr)
+	if err != nil || !installed {
+		return true, false, err
+	}
+	intact, err := intentIntact(fr)
+	return true, intact, err
+}
+
 // adoptableIntent reports the file record an interrupted install left behind
 // for path, when it belongs to the requested config root.
 func adoptableIntent(stateDir, harness, configRoot, path string) (FileRecord, bool, error) {
