@@ -81,8 +81,8 @@ func TestDefaultAddressResolveTargetApp(t *testing.T) {
 	}{
 		{name: "session address", target: "session.s1", want: InboxAppID},
 		{name: "agent address", target: "agent.a1", want: InboxAppID},
-		{name: "bare session id", target: "s1", want: "agent_message"},
-		{name: "channel target", target: "channel:ops", want: "agent_message"},
+		{name: "bare session id", target: "s1", want: ""},
+		{name: "channel target", target: "channel:ops", want: ""},
 		{name: "named inbox id", target: named.ID, want: InboxAppID},
 	}
 	for _, tc := range cases {

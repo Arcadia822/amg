@@ -448,19 +448,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	sessRows.Close()
 
-	var targetSession string
-	if event.AppID == "agent_message" && len(event.Data) > 0 {
-		var d map[string]json.RawMessage
-		if err := json.Unmarshal(event.Data, &d); err == nil {
-			if rawTarget, ok := d["target"]; ok {
-				var t string
-				if err := json.Unmarshal(rawTarget, &t); err == nil {
-					targetSession = t
-				}
-			}
-		}
-	}
-
 	type subRow struct {
 		id         string
 		channel    string
@@ -473,8 +460,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	var dispatchTasks []dispatchTask
 
 	for _, sess := range sessions {
-		isDirect := event.AppID == "agent_message" && targetSession != "" && targetSession == sess.id
-
 		// Match the subscription revision that was in effect when the event was
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
@@ -524,7 +509,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 		qRows.Close()
 
-		matched := isDirect
+		// Delivery is subscription-only: an event reaches a session through a
+		// rule the session holds, never because its payload names that session.
+		matched := false
 		notify := false
 		var matchedSubs []subRow
 
@@ -855,7 +842,7 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			return event, fmt.Errorf("normalize failed: %w", err)
+			return event, fmt.Errorf("%w: normalize failed: %v", ErrAdmissionRejected, err)
 		}
 		event = normalized
 	}
@@ -874,7 +861,7 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 		_, publishErr := s.authorizePublish(ctx, event.AppID, event.Channel)
 		s.mu.Unlock()
 		if publishErr != nil {
-			return event, publishErr
+			return event, fmt.Errorf("%w: %w", ErrAdmissionRejected, publishErr)
 		}
 	}
 
@@ -3199,9 +3186,13 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 }
 
 // Send publishes one message on behalf of a session. The target determines the
-// destination App (inbox or agent_message): the App owns its target, its payload
-// shape and message composition, and Core admits and ingests the composed event.
-// Deduplication is scoped to session + operation ID when an operation ID is present.
+// destination App: the Inbox App owns every live message address, and the App
+// owns its payload shape and message composition, while Core admits and ingests
+// the composed event. A target no App resolves - a bare session id, a
+// channel:<name> broadcast, or anything else - is refused here instead of being
+// reinterpreted locally: the old agent_message paths were cut over, and channel
+// broadcast is not part of this contract. Deduplication is scoped to session +
+// operation ID when an operation ID is present.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -3228,10 +3219,7 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
 	}
 	if strings.HasPrefix(target, "channel:") {
-		channelName := strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
-		if channelName == "" {
-			return model.Event{}, fmt.Errorf("%w: channel name cannot be empty", ErrInvalid)
-		}
+		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; address the receiver directly with session.<id>, agent.<owner> or an inbox.<id>", ErrInvalid)
 	}
 
 	app := ""
@@ -3251,40 +3239,21 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 				break
 			}
 		}
-		if app == "" {
-			if strings.HasPrefix(target, "channel:") {
-				app = "agent_message"
-			} else if model.IsDefaultAddress(target) {
-				app = "inbox"
-			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-				app = "inbox"
-			} else {
-				app = "agent_message"
-			}
-		}
-	} else {
-		if strings.HasPrefix(target, "channel:") {
-			app = "agent_message"
-		} else if model.IsDefaultAddress(target) {
-			app = "inbox"
-		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-			app = "inbox"
-		} else {
-			app = "agent_message"
-		}
 	}
-
-	if app == "agent_message" && !strings.HasPrefix(target, "channel:") {
-		targetSub, err := s.Subscriber(ctx, target)
-		if err != nil {
-			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, target, err)
+	// The Inbox App's own address spelling stays routable even for a catalog that
+	// answers no target resolver: an explicit inbox.<id> names that App, while the
+	// removed agent_message spellings (a bare session id, channel:<name>) do not.
+	if app == "" && (strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_")) {
+		app = "inbox"
+	}
+	if app == "" {
+		// A bare session id was the removed agent_message direct path; the same
+		// receiver is reached through its default address.
+		hint := ""
+		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
+			hint = fmt.Sprintf("; %q is a registered session - use %s", target, model.SessionAddress(target))
 		}
-		if targetSub.Kind != "session" {
-			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
-		}
-		if targetSub.Status == "ended" {
-			return model.Event{}, fmt.Errorf("%w: target session %q has ended", ErrInvalid, target)
-		}
+		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use session.<id>, agent.<owner> or an inbox.<id> address%s", ErrInvalid, target, hint)
 	}
 
 	// A session default address must name a session the gateway registered; an

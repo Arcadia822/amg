@@ -585,6 +585,17 @@ func (r *Registry) RuntimeRequestStatus(ctx context.Context, runtimeID, requestI
 // valid credential for a protected one, while publishing and subscribing are
 // refused.
 func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest) (model.AppAccessScope, error) {
+	// A retired builtin App (agent_message, webhook) has no catalog entry and no
+	// work surface: publication, subscription and normalization stay refused.
+	// Its stored events remain readable historical facts, so a read gets a
+	// read-only grant here. This is the whole retired-App policy: an archive
+	// label at the authorization boundary, never a compiled or publishable App.
+	if isRetiredBuiltinApp(req.App) {
+		if req.Operation == "read" {
+			return model.AppAccessScope{App: req.App, Unrestricted: true, Retained: true}, nil
+		}
+		return model.AppAccessScope{}, fmt.Errorf("app %q was retired by the FAC-23 cutover: %w", req.App, model.ErrForbidden)
+	}
 	r.mu.RLock()
 	compiled, ok := r.compiled[req.App]
 	r.mu.RUnlock()
@@ -953,16 +964,15 @@ func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action s
 	}
 }
 
-// ResolveTargetApp resolves a target address to its destination app ("inbox" or "agent_message").
+// ResolveTargetApp resolves a target address to its destination App. Only live
+// addresses resolve: a default Inbox address (session.<id> / agent.<owner>), an
+// Inbox instance address or resource id, or another App's declared resource. A
+// bare session id and channel:<name> were the removed agent_message paths and
+// resolve to nothing - callers state the explicit session.<id> address.
 func (r *Registry) ResolveTargetApp(target string) string {
 	t := strings.TrimSpace(target)
-	if strings.HasPrefix(t, "channel:") {
-		return "agent_message"
-	}
-	// The Inbox App owns its implicit session and agent addresses next to its named
-	// instances. A bare session id deliberately keeps resolving to the direct path:
-	// migrating those callers is the agent_message removal's cutover, not a second
-	// permanent spelling of one target.
+	// The Inbox App owns its implicit session and agent addresses next to its
+	// named instances.
 	if model.IsDefaultAddress(t) {
 		return InboxAppID
 	}
@@ -991,10 +1001,12 @@ func (r *Registry) ResolveTargetApp(target string) string {
 		}
 	}
 	r.mu.RUnlock()
-	return "agent_message"
+	return ""
 }
 
-// ComposeMessage constructs an Event for an app target from a SendRequest.
+// ComposeMessage constructs an Event for an app target from a SendRequest. An
+// empty or unresolved app is refused: nothing may reinterpret a target the
+// catalog does not own.
 func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req model.SendRequest) (model.Event, error) {
 	if app == "" {
 		app = r.ResolveTargetApp(req.Target)
@@ -1005,58 +1017,11 @@ func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req m
 			return model.Event{}, fmt.Errorf("inbox app is unavailable")
 		}
 		return ComposeInboxMessage(r.inbox, sender, req)
-	case "agent_message":
-		return r.composeAgentMessage(sender, req)
+	case "":
+		return model.Event{}, fmt.Errorf("target %q does not resolve to an app: use session.<id>, agent.<owner>, an inbox.<id> address or a registered app resource", strings.TrimSpace(req.Target))
 	default:
 		return model.Event{}, fmt.Errorf("app %q does not support message composition", app)
 	}
-}
-
-// composeAgentMessage builds the default agent-message event.
-func (r *Registry) composeAgentMessage(sender string, req model.SendRequest) (model.Event, error) {
-	msgContent, err := ParseMessageContent(req.Title, req.Content, req.Data)
-	if err != nil {
-		return model.Event{}, err
-	}
-
-	target := strings.TrimSpace(req.Target)
-	channel := "direct"
-	eventType := "direct"
-	envelopeTarget := target
-
-	if strings.HasPrefix(target, "channel:") {
-		channel = strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
-		if channel == "" {
-			return model.Event{}, fmt.Errorf("channel name cannot be empty")
-		}
-		eventType = "channel"
-		envelopeTarget = ""
-	}
-
-	env := AgentMessageEnvelope{
-		Format:  "amg.message.v1",
-		From:    sender,
-		Target:  envelopeTarget,
-		Message: msgContent,
-	}
-	data, err := json.Marshal(env)
-	if err != nil {
-		return model.Event{}, fmt.Errorf("failed to marshal agent message data: %w", err)
-	}
-
-	ev := model.Event{
-		AppID:      "agent_message",
-		Type:       eventType,
-		Channel:    channel,
-		Data:       data,
-		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-		Source: model.Source{
-			Platform: "agent",
-			Verified: true,
-		},
-	}
-	return r.Normalize("agent_message", ev)
 }
 
 // Normalize processes event summaries, dedup keys, and merge keys for enabled apps only.
@@ -1077,8 +1042,8 @@ func (r *Registry) Normalize(appID string, event model.Event) (model.Event, erro
 	}
 
 	switch appID {
-	case "agent_message", "webhook":
-		return NormalizeBuiltinEvent(appID, event)
+	case UnrecognizedAppID:
+		return NormalizeUnrecognizedEvent(event)
 	case "github":
 		return NormalizeGitHub(event)
 	case "linear":
@@ -1107,8 +1072,15 @@ func (r *Registry) Normalize(appID string, event model.Event) (model.Event, erro
 	return event, nil
 }
 
-// Recognize identifies an incoming payload; unmatched payloads fall back to the webhook app.
-func (r *Registry) Recognize(ctx context.Context, headers map[string]string, body json.RawMessage) (model.Event, error) {
+// RecognizeInbound probes the plugin catalog with one raw inbound request. A
+// plugin that claims the payload returns its not-yet-normalized event; when
+// nothing claims it, the failure the Unrecognized App stages is returned. A
+// plugin that recognizes a payload but cannot parse it yields a schema_invalid
+// staging failure carrying its error, so a malformed claim is still stored for
+// debugging instead of vanishing into an HTTP error. No fallback App exists:
+// POST /webhook is a server-owned endpoint and an unclaimed request is staged,
+// never delivered.
+func (r *Registry) RecognizeInbound(ctx context.Context, headers map[string]string, body []byte) (*model.Event, UnrecognizedFailure) {
 	r.mu.RLock()
 	ghEnabled := r.compiled["github"] != nil && r.compiled["github"].App.Enabled
 	lnEnabled := r.compiled["linear"] != nil && r.compiled["linear"].App.Enabled
@@ -1121,36 +1093,27 @@ func (r *Registry) Recognize(ctx context.Context, headers map[string]string, bod
 	r.mu.RUnlock()
 
 	if ghEnabled {
-		if ev, recognized := RecognizeGitHub(headers, body); recognized {
-			return *ev, nil
+		if ev, recognized := RecognizeGitHub(headers, json.RawMessage(body)); recognized {
+			return ev, UnrecognizedFailure{}
 		}
 	}
 	if lnEnabled {
-		if ev, recognized := RecognizeLinear(headers, body); recognized {
-			return *ev, nil
+		if ev, recognized := RecognizeLinear(headers, json.RawMessage(body)); recognized {
+			return ev, UnrecognizedFailure{}
 		}
 	}
 	for _, h := range hosts {
-		ev, recognized, err := h.Recognize(ctx, headers, body)
-		if err == nil && recognized && ev != nil {
-			return *ev, nil
+		ev, recognized, err := h.Recognize(ctx, headers, json.RawMessage(body))
+		if recognized {
+			if err != nil {
+				return nil, UnrecognizedFailure{Reason: UnrecognizedReasonSchemaInvalid, Detail: err.Error()}
+			}
+			if ev != nil {
+				return ev, UnrecognizedFailure{}
+			}
 		}
 	}
-
-	now := time.Now().UTC()
-	fallback := model.Event{
-		AppID:      "webhook",
-		Type:       "webhook.received",
-		OccurredAt: now,
-		ReceivedAt: now,
-		Data:       body,
-		Source: model.Source{
-			Platform: "webhook",
-			Verified: false,
-			Headers:  headers,
-		},
-	}
-	return NormalizeBuiltinEvent("webhook", fallback)
+	return nil, UnrecognizedFailure{Reason: UnrecognizedReasonNoPluginClaimed, Detail: "no installed plugin recognized the request"}
 }
 
 // Dispatch invokes downstream behaviors. Trigger points are "subscription_match" or
