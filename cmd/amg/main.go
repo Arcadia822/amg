@@ -19,8 +19,8 @@ import (
 
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -490,6 +490,10 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	// App scopes are bound to the App that declared them, and only Core can
+	// mint them: the registry stays a metadata-only server until this binding,
+	// so no plugin handshake ever grants business write authority on its own.
+	registry.Activate(service)
 	defer service.Close()
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err

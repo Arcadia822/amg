@@ -13,21 +13,21 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/version"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Server struct {
-	Core      *core.Service
-	Plugins   *plugin.Registry
-	Tools     *Tools
-	Mode      string
-	Loopback  bool
-	Version   string
-	Protocol  string
-	mux       *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	mux      *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher

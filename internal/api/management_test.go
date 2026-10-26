@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/version"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestHelloEndpoint verifies GET /api/v1/hello reports the gateway identity,

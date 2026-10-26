@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Options configuration for Plugin Registry.
@@ -52,6 +52,17 @@ type Registry struct {
 	// disabled.
 	unrestored *StateFile
 
+	// provider is the authoritative App scope provider, bound by Activate once
+	// Core exists. Before it is bound no external tool routes and no background
+	// scope is activated: a metadata handshake alone never grants write
+	// authority.
+	provider model.AppScopeProvider
+
+	// externalTools holds the tools external Apps declared, keyed by App id. It
+	// is replaced whenever a host activates, so a re-install never serves a
+	// stale definition.
+	externalTools map[string][]model.AppToolDefinition
+
 	pollCtx    context.Context
 	pollCancel context.CancelFunc
 	pollWg     sync.WaitGroup
@@ -71,10 +82,11 @@ type StateFile struct {
 // New creates and initializes a Registry, compiling and caching all app schemas once.
 func New(ctx context.Context, opts Options) (*Registry, error) {
 	reg := &Registry{
-		dataDir:     opts.DataDir,
-		compiled:    make(map[string]*CompiledApp),
-		hosts:       make(map[string]*ExternalPluginHost),
-		unavailable: make(map[string]bool),
+		dataDir:       opts.DataDir,
+		compiled:      make(map[string]*CompiledApp),
+		hosts:         make(map[string]*ExternalPluginHost),
+		unavailable:   make(map[string]bool),
+		externalTools: make(map[string][]model.AppToolDefinition),
 	}
 
 	builtins, err := BuildBuiltinApps()
@@ -252,6 +264,8 @@ func (r *Registry) restoreLocked(ctx context.Context, state StateFile) error {
 		if err := r.revalidateRuntimeOwnership(host); err != nil {
 			_ = host.Stop()
 			r.demoteUnavailable(host, err)
+		} else {
+			r.activateHost(host)
 		}
 	}
 
@@ -876,7 +890,7 @@ func containsString(values []string, want string) bool {
 // names the App that owns it, so dispatch can check that a call was bound to the
 // same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
-	return []model.AppToolDefinition{
+	defs := []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
@@ -893,6 +907,19 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 			},
 		},
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := make([]string, 0, len(r.externalTools))
+	for appID := range r.externalTools {
+		if c, ok := r.compiled[appID]; ok && c.App.Enabled {
+			ids = append(ids, appID)
+		}
+	}
+	sort.Strings(ids)
+	for _, appID := range ids {
+		defs = append(defs, r.externalTools[appID]...)
+	}
+	return defs
 }
 
 // appToolOwner reports the App that owns one tool, and whether the tool exists.
@@ -922,7 +949,7 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	case "amg_inbox_create":
 		return r.callInboxCreate(call.Scope.Caller(), args)
 	default:
-		return nil, fmt.Errorf("unknown app tool %q", name)
+		return r.callExternalTool(ctx, call, args)
 	}
 }
 
@@ -1293,6 +1320,7 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		_ = host.Stop()
 		return err
 	}
+	r.activateHost(host)
 	return nil
 }
 
@@ -1570,7 +1598,9 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 			r.demoteUnavailable(host, err)
 			return err
 		}
+		r.activateHost(host)
 	} else {
+		host.deactivateApps()
 		_ = host.Stop()
 	}
 
@@ -1610,6 +1640,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string) error {
 		if c, ok := r.compiled[app.ID]; ok {
 			c.App.Enabled = false
 		}
+		delete(r.externalTools, app.ID)
 	}
 
 	kept := r.installedPaths[:0]
@@ -1711,4 +1742,96 @@ func containsPluginID(path, id string) bool {
 		return false
 	}
 	return m.ID == id
+}
+
+// Activate binds the authoritative App scope provider and activates every
+// running external host: tool discovery plus one background App scope per
+// declared App. It runs once Core exists; before that, a metadata handshake
+// alone never grants business write authority.
+func (r *Registry) Activate(provider model.AppScopeProvider) {
+	r.mu.Lock()
+	r.provider = provider
+	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
+	for _, h := range r.hosts {
+		if h.isEnabled() && !r.unavailable[h.manifest.ID] {
+			hosts = append(hosts, h)
+		}
+	}
+	r.mu.Unlock()
+	for _, h := range hosts {
+		r.activateHost(h)
+	}
+}
+
+// activateHost discovers a running host's tools and activates its background
+// App scopes. A tool name has exactly one owner: a colliding declaration is
+// refused instead of overriding the registered one.
+func (r *Registry) activateHost(host *ExternalPluginHost) {
+	r.mu.RLock()
+	provider := r.provider
+	r.mu.RUnlock()
+	if provider == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	tools, err := host.activateApps(ctx, provider)
+	if err != nil {
+		host.recordErr(fmt.Errorf("discover app tools: %w", err))
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Replace this plugin's previous definitions so re-activation never serves
+	// a stale tool.
+	for appID := range r.externalTools {
+		if c, ok := r.compiled[appID]; ok && c.App.PluginID == host.manifest.ID {
+			delete(r.externalTools, appID)
+		}
+	}
+	claimed := make(map[string]string)
+	for appID, defs := range r.externalTools {
+		for _, def := range defs {
+			claimed[def.Name] = appID
+		}
+	}
+	claimed["amg_inbox_create"] = InboxAppID
+	for appID, defs := range tools {
+		if c, ok := r.compiled[appID]; !ok || c.App.PluginID != host.manifest.ID {
+			host.recordErr(fmt.Errorf("plugin %q declared a tool for unregistered app %q", host.manifest.ID, appID))
+			continue
+		}
+		kept := make([]model.AppToolDefinition, 0, len(defs))
+		for _, def := range defs {
+			if owner, exists := claimed[def.Name]; exists && owner != appID {
+				host.recordErr(fmt.Errorf("tool %q of app %q collides with the tool owned by app %q", def.Name, appID, owner))
+				continue
+			}
+			claimed[def.Name] = appID
+			kept = append(kept, def)
+		}
+		if len(kept) > 0 {
+			r.externalTools[appID] = kept
+		}
+	}
+}
+
+// callExternalTool routes one App tool call to the plugin process that owns
+// the App. Ownership comes from the registered catalog, never from a tool
+// argument, a tool name pattern or a plugin id supplied by the caller.
+func (r *Registry) callExternalTool(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	r.mu.RLock()
+	c, known := r.compiled[call.App]
+	var host *ExternalPluginHost
+	if known {
+		host = r.hosts[c.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !known || host == nil {
+		return nil, fmt.Errorf("%w: app tool %q has no provider", model.ErrForbidden, call.Name)
+	}
+	if !host.isEnabled() {
+		return nil, fmt.Errorf("%w: app %q is disabled", model.ErrForbidden, call.App)
+	}
+	return host.callAppTool(ctx, call, args)
 }

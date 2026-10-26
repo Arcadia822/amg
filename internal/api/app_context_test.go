@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 const probeToolName = "amg_test_probe"
@@ -289,7 +289,7 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 	}
 
 	// The call has returned, so its scope is retired: no new work is accepted.
-	if _, err := catalog.lastScope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, core.ErrToolCallEnded) {
+	if _, err := catalog.lastScope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, model.ErrToolCallEnded) {
 		t.Fatalf("expected a released scope to refuse a subscription, got %v", err)
 	}
 
@@ -422,10 +422,10 @@ func TestAppContextToolCallContextCancellation(t *testing.T) {
 		t.Fatalf("failed to bind the scope: %v", err)
 	}
 	cancel()
-	if _, err := scope.Subscribe(base, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, core.ErrToolCallEnded) {
+	if _, err := scope.Subscribe(base, model.SubscriptionRequest{App: plugin.InboxAppID}); !errors.Is(err, model.ErrToolCallEnded) {
 		t.Fatalf("expected a canceled call context to retire the scope, got %v", err)
 	}
-	if _, err := scope.Publish(base, probeEvent("inb_missing", "x")); !errors.Is(err, core.ErrToolCallEnded) {
+	if _, err := scope.Publish(base, probeEvent("inb_missing", "x")); !errors.Is(err, model.ErrToolCallEnded) {
 		t.Fatalf("expected a canceled call context to refuse publishing, got %v", err)
 	}
 	scope.Release()

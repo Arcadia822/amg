@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // stubCatalog declares the Apps these tests exercise. Nothing here is Inbox

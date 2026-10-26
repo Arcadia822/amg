@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // subscribeFacts attaches a test App to its fact channel and detaches the

@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/storage"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func TestAppStoreRoundTripAcrossRestart(t *testing.T) {

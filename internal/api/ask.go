@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // askToolRequest is the amg_ask body. One call either asks one question - app,

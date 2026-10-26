@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func openTestEngine(t *testing.T) *FileEngine {

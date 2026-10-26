@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestSessionFactSubscriptionSeesHTTPRegisterAndEnd is the isolated driver for
