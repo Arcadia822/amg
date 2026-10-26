@@ -1,7 +1,12 @@
 # Stage 1: Build the statically linked Linux binary
-FROM golang:alpine AS builder
+# GO_VERSION selects the official golang toolchain image; keep it aligned with the
+# go directive in go.mod (verified: library/golang publishes the 1.27-alpine tag).
+ARG GO_VERSION=1.27
+FROM golang:${GO_VERSION}-alpine AS builder
 
-WORKDIR /src
+# Standard Go module proxy default; override via --build-arg GOPROXY=... on
+# networks that cannot reach proxy.golang.org. No region-specific mirror baked in.
+ARG GOPROXY=https://proxy.golang.org,direct
 
 COPY go.mod go.sum ./
 RUN go mod download

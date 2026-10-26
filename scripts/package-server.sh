@@ -27,6 +27,7 @@ ARCH_ARG="amd64,arm64"
 WEB_DIR=""
 CONFIG_FILE=""
 SYSTEMD_UNIT=""
+VERSION_OVERRIDE=""
 
 usage() {
     cat <<EOF
@@ -38,6 +39,7 @@ Options:
       --web-dir PATH        Web assets directory (default: <repo>/web)
       --config-file PATH    Default config template (default: <repo>/config/amg.json)
       --systemd-unit PATH   Systemd service template (default: <repo>/packaging/systemd/amg.service)
+      --version VERSION     Stamp an explicit version into the binary via internal/version ldflags (default: embedded git revision)
   -h, --help                Show this help
 EOF
     exit 0
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
         --web-dir) WEB_DIR="$2"; shift 2 ;;
         --config-file) CONFIG_FILE="$2"; shift 2 ;;
         --systemd-unit) SYSTEMD_UNIT="$2"; shift 2 ;;
+        --version) VERSION_OVERRIDE="$2"; shift 2 ;;
         -h|--help) usage ;;
         *) echo "unknown option: $1" >&2; usage ;;
     esac
@@ -74,6 +77,22 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 [[ -f "$CONFIG_FILE" ]] || { echo "config file missing: $CONFIG_FILE" >&2; exit 1; }
 [[ -f "$SYSTEMD_UNIT" ]] || { echo "systemd unit missing: $SYSTEMD_UNIT" >&2; exit 1; }
 
+# Release builds must come from a clean commit: the Go toolchain stamps vcs.revision
+# (and vcs.modified) into the binary so version.Get() can prove which head built it.
+if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    && [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+    echo "error: working tree is dirty; commit (or stash) first so the embedded vcs revision matches a real head" >&2
+    git -C "$REPO_ROOT" status --short >&2
+    exit 1
+fi
+
+# Default: strip symbols only, letting vcs build info carry the version. An explicit
+# --version stamps internal/version via ldflags without faking build metadata.
+LDFLAGS="-s -w"
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+    LDFLAGS+=" -X github.com/arcadia/amg/internal/version.Version=$VERSION_OVERRIDE"
+fi
+
 IFS=',' read -ra ARCHES <<< "$ARCH_ARG"
 
 echo "==> Packaging AMG Linux Server for: ${ARCHES[*]}"
@@ -94,7 +113,7 @@ for ARCH in "${ARCHES[@]}"; do
     mkdir -p "$STAGING_DIR/bin" "$STAGING_DIR/config" "$STAGING_DIR/systemd"
 
     echo "==> [$ARCH] Cross-compiling linux/$ARCH binary"
-    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags "-s -w" -o "$STAGING_DIR/bin/amg" ./cmd/amg)
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "$STAGING_DIR/bin/amg" ./cmd/amg)
     chmod +x "$STAGING_DIR/bin/amg"
 
     # Guard: verify ELF header on compiled binary

@@ -107,6 +107,8 @@ make package-server
 4. 产出独立 tarball：`dist/server/amg-server-linux-amd64.tar.gz` 与 `dist/server/amg-server-linux-arm64.tar.gz`；
 5. 生成 `dist/server/SHA256SUMS` 校验清单。
 6. 打包前剥离 macOS 资源分叉与扩展属性（`COPYFILE_DISABLE=1`，tar 优先 `--no-xattrs`、旧版回退 `--no-mac-metadata`），并拒绝任何 `._*` sidecar 进入 staging，避免 Linux 端出现 provenance 扩展头告警。
+7. 要求仓库工作区处于干净提交状态（`git status --porcelain` 为空）：Go 工具链将 `vcs.revision` 嵌入二进制，`version.Get()` 据此自证构建自哪个 final head，脏树打包会被脚本直接拒绝。
+8. 需要显式版本号时可传 `--version vX.Y.Z`，经 `internal/version` 既有 ldflags（`-X github.com/arcadia/amg/internal/version.Version=...`）嵌入，不覆盖或伪造 VCS 构建元数据。
 
 ### 5.2 部署方式
 
@@ -162,3 +164,20 @@ docker compose up -d
 网关只在宿主机 `127.0.0.1:17890` 暴露。
 
 启动后可用 `curl -s http://127.0.0.1:17890/api/v1/hello` 核对 `version`、`mode` 与 `trusted_network` 字段；`/health` 供容器 HEALTHCHECK 使用。容器内监听 `0.0.0.0:17890`，宿主机仍只经 Compose 映射暴露回环口，因此服务无鉴权也仅处于本机可信边界内。
+
+### 5.3 源码构建镜像的 Build Args
+
+仓库根目录的 `Dockerfile` 从源码构建容器镜像（区别于交付包内基于预编译 `bin/amg` 的轻量 `Dockerfile`），支持两个 build args：
+
+| Build Arg | 默认值 | 说明 |
+|---|---|---|
+| `GO_VERSION` | `1.27` | 选择官方 `golang:<版本>-alpine` 工具链镜像，版本需满足 `go.mod` 的 `go` 指令；`1.27-alpine` 为 Docker Hub `library/golang` 官方已发布标签。 |
+| `GOPROXY` | `https://proxy.golang.org,direct` | Go 模块代理，与 `go` 工具链标准默认一致；无法直连 `proxy.golang.org` 的网络可用 `--build-arg GOPROXY=<可达代理>,direct` 覆盖，仓库不内置任何区域性镜像默认值。 |
+
+```bash
+# 默认（官方代理可达时）：
+docker build -t amg:latest .
+
+# 受限网络指定可达模块代理：
+docker build --build-arg GOPROXY=https://goproxy.cn,direct -t amg:latest .
+```
