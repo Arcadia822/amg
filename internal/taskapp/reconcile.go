@@ -3,6 +3,8 @@ package taskapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -21,14 +23,21 @@ func (a *App) Sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var sweepErrs []error
 	for _, id := range sortedTaskIDs(s) {
 		if err := a.sweepTask(ctx, a.bg, id); err != nil {
-			return err
+			// One task's failure (for example a full effect list refusing the
+			// expiry event) is reported, never disguised as success, and the rest
+			// of the store is still reconciled.
+			sweepErrs = append(sweepErrs, fmt.Errorf("task %s: %w", id, err))
 		}
 	}
-	return a.mutate(ctx, a.bg, func(s *store) (bool, error) {
+	if err := a.mutate(ctx, a.bg, func(s *store) (bool, error) {
 		return a.compact(s, a.now()), nil
-	})
+	}); err != nil {
+		sweepErrs = append(sweepErrs, err)
+	}
+	return errors.Join(sweepErrs...)
 }
 
 // sweepTask reconciles one task: its persistent deadline, its authoritative
@@ -44,7 +53,10 @@ func (a *App) sweepTask(ctx context.Context, scope model.AppContext, taskID stri
 			if t.Status == StatusPreparing {
 				t.Prepare.Cause = "deadline expired before dispatch"
 			}
-			return applyExpiry(a, t, now) == nil, nil
+			if err := applyExpiry(a, t, now); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		return false, nil
 	}); err != nil {
@@ -61,16 +73,24 @@ func (a *App) sweepTask(ctx context.Context, scope model.AppContext, taskID stri
 		// Before acceptance, the authoritative execution session is the one Core
 		// registered against this task's own dispatch trigger. An in-session target
 		// has no trigger: its receiver fact is the session itself.
-		if t.Accept == nil && t.Delivery.ExecutionSessionID == "" && t.Assignee.Kind == TargetAgent {
-			if eff := t.dispatchEffect(); eff != nil {
-				if facts, derr := scope.Deliveries(ctx, eff.EffectID, t.Assignee.Target()); derr == nil {
-					for _, launch := range facts.Launches {
-						if launch.SessionID != "" {
-							launchSession, launchTrigger = launch.SessionID, launch.TriggerID
-							break
+		if t.Accept == nil && t.Delivery.ExecutionSessionID == "" {
+			switch t.Assignee.Kind {
+			case TargetAgent:
+				if eff := t.dispatchEffect(); eff != nil {
+					if facts, derr := scope.Deliveries(ctx, eff.EffectID, t.Assignee.Target()); derr == nil {
+						for _, launch := range facts.Launches {
+							if launch.SessionID != "" {
+								launchSession, launchTrigger = launch.SessionID, launch.TriggerID
+								break
+							}
 						}
 					}
 				}
+			case TargetSession:
+				// An in-session target has no trigger or launch: the named session
+				// is its authoritative execution session from the dispatch on, so an
+				// explicit end fact must orphan the task before acceptance too.
+				launchSession = t.Assignee.ID
 			}
 		}
 

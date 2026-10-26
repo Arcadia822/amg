@@ -450,7 +450,10 @@ func (a *App) commitExpiry(ctx context.Context, scope model.AppContext, taskID, 
 		if cause != "" {
 			t.Prepare.Cause = cause
 		}
-		return applyExpiry(a, t, a.now()) == nil, nil
+		if err := applyExpiry(a, t, a.now()); err != nil {
+			return false, err
+		}
+		return true, nil
 	})
 }
 

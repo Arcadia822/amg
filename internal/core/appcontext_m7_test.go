@@ -394,3 +394,106 @@ func subscriptionExists(t *testing.T, svc *Service, ownerID, id string) bool {
 	}
 	return false
 }
+
+// TestCtxCleanupRejectsTamperedBindings proves the cleanup credential checks
+// every binding, not just the App: changing the step or owner of a
+// subscription-or-schedule ref is refused and cancels nothing.
+func TestCtxCleanupRejectsTamperedBindings(t *testing.T) {
+	svc := newTestService(t, Options{Catalog: taskCatalog()})
+	ctx := context.Background()
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_caller", Title: "Caller"}); err != nil {
+		t.Fatalf("failed to register the caller: %v", err)
+	}
+	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_caller"})
+	scope, err := svc.ToolCall(callCtx, "task")
+	if err != nil {
+		t.Fatalf("failed to bind a tool call scope: %v", err)
+	}
+	defer scope.Release()
+
+	sub, err := scope.Subscribe(ctx, model.SubscriptionRequest{
+		ID:      "task.rcpt.tsk_1",
+		Mode:    model.SubscriptionModeInSession,
+		App:     "task",
+		Filters: []model.Condition{typeCondition("task.completed")},
+	})
+	if err != nil {
+		t.Fatalf("failed to create the receipt subscription: %v", err)
+	}
+	// A ref whose step differs from the resource the App created is refused.
+	wrongStep := mintCleanupRef("task", cleanupKindSubscription, "task.rcpt.tsk_other", "sess_caller", sub.ID)
+	if err := scope.Cleanup(ctx, wrongStep); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for a changed step, got %v", err)
+	}
+	if !subscriptionExists(t, svc, "sess_caller", sub.ID) {
+		t.Fatalf("a refused step change must leave the subscription alone")
+	}
+	if err := scope.Cleanup(ctx, sub.CleanupRef); err != nil {
+		t.Fatalf("the original ref must still work: %v", err)
+	}
+
+	bg, err := svc.AppContext("task")
+	if err != nil {
+		t.Fatalf("failed to bind the background scope: %v", err)
+	}
+	at := time.Now().UTC().Add(time.Hour)
+	receipt, err := bg.Schedule(ctx, model.ScheduleRequest{Kind: model.ScheduleKindAt, At: at, OperationID: "task.dl.tsk_1"})
+	if err != nil {
+		t.Fatalf("Schedule failed: %v", err)
+	}
+	for name, tampered := range map[string]model.CleanupRef{
+		"step":  mintCleanupRef("task", cleanupKindSchedule, "task.dl.tsk_other", "task", receipt.ID),
+		"owner": mintCleanupRef("task", cleanupKindSchedule, "task.dl.tsk_1", "someone_else", receipt.ID),
+	} {
+		if err := bg.Cleanup(ctx, tampered); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected ErrForbidden for a changed %s, got %v", name, err)
+		}
+	}
+	// The schedule is still registered: a replay recovers the same receipt.
+	replay, err := bg.Schedule(ctx, model.ScheduleRequest{Kind: model.ScheduleKindAt, At: at, OperationID: "task.dl.tsk_1"})
+	if err != nil || replay.ID != receipt.ID {
+		t.Fatalf("a refused tamper must leave the schedule registered, got %+v (%v)", replay, err)
+	}
+	if err := bg.Cleanup(ctx, receipt.CleanupRef); err != nil {
+		t.Fatalf("the original schedule ref must still work: %v", err)
+	}
+	if err := bg.CancelSchedule(ctx, receipt.ID); !errors.Is(err, model.ErrScheduleAbsent) {
+		t.Fatalf("the cleaned schedule must be absent, got %v", err)
+	}
+}
+
+// TestCtxToolScopeScheduleKindIsScopeEnforced proves a tool-call scope refuses
+// recurring schedules even when the caller passes a bare context, while the
+// background scope keeps recurring registration available and ignores any
+// caller left on its context.
+func TestCtxToolScopeScheduleKindIsScopeEnforced(t *testing.T) {
+	svc := newTestService(t, Options{Catalog: taskCatalog()})
+	ctx := context.Background()
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_caller", Title: "Caller"}); err != nil {
+		t.Fatalf("failed to register the caller: %v", err)
+	}
+	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_caller"})
+	scope, err := svc.ToolCall(callCtx, "task")
+	if err != nil {
+		t.Fatalf("failed to bind a tool call scope: %v", err)
+	}
+	defer scope.Release()
+
+	// A bare context must not widen the tool scope: the rule is the scope's own.
+	if _, err := scope.Schedule(context.Background(), model.ScheduleRequest{Kind: model.ScheduleKindInterval, Every: 2 * time.Second, OperationID: "task.every.1"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a tool scope must refuse an interval schedule regardless of ctx, got %v", err)
+	}
+
+	bg, err := svc.AppContext("task")
+	if err != nil {
+		t.Fatalf("failed to bind the background scope: %v", err)
+	}
+	if _, err := bg.Schedule(context.Background(), model.ScheduleRequest{Kind: model.ScheduleKindInterval, Every: 2 * time.Second, OperationID: "task.every.bg"}); err != nil {
+		t.Fatalf("the background scope must allow an interval schedule, got %v", err)
+	}
+	// A caller left on the background scope's context is dropped, not adopted.
+	callerCtx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: "sess_caller"})
+	if _, err := bg.Schedule(callerCtx, model.ScheduleRequest{Kind: model.ScheduleKindInterval, Every: 2 * time.Second, OperationID: "task.every.bg2"}); err != nil {
+		t.Fatalf("a background scope must ignore a stray caller and keep recurring registration, got %v", err)
+	}
+}

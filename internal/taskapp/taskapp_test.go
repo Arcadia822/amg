@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -752,5 +753,81 @@ func TestSessionFactHandlerOrphansPromptly(t *testing.T) {
 	}
 	if countPublished(scope.publishedEvents(), EventOrphaned) != 1 {
 		t.Fatalf("expected one task.orphaned event: %v", scope.publishedTypes())
+	}
+}
+
+// TestSessionTargetOrphanedBeforeAccept proves an in-session receiver that
+// explicitly ends before acceptance still produces one orphaned terminal fact:
+// the named session is the authoritative execution session from dispatch on,
+// even though no trigger or launch exists.
+func TestSessionTargetOrphanedBeforeAccept(t *testing.T) {
+	clk := newClock()
+	scope := armedScope("session:sess_runner")
+	app := newTestApp(scope, clk, Options{})
+	created := mustCreate(t, app, scope, createArgs("session:sess_runner", "run it"))
+	taskID := created["task_id"].(string)
+	if status := statusOf(t, created); status != StatusAssigned {
+		t.Fatalf("expected assigned, got %q", status)
+	}
+	if scope.scheduleCount() != 0 {
+		t.Fatalf("this task has no deadline, so no callback can expire it: %d schedules", scope.scheduleCount())
+	}
+
+	scope.endSession("sess_runner")
+	if err := app.Sweep(context.Background()); err != nil {
+		t.Fatalf("sweep failed: %v", err)
+	}
+	task := readStore(t, scope).Tasks[taskID]
+	if task.Status != StatusOrphaned || task.TerminalAt == nil {
+		t.Fatalf("an ended session target must orphan the task before acceptance: %+v", task)
+	}
+	if countPublished(scope.publishedEvents(), EventOrphaned) != 1 {
+		t.Fatalf("expected exactly one task.orphaned event: %v", scope.publishedTypes())
+	}
+}
+
+// TestEffectCapReportsStoreFullOnExpiry proves the sweep never reports success
+// while the expiry transition is blocked by the effect ceiling: the error is
+// the readable task_store_full, and the task is not falsely expired.
+func TestEffectCapReportsStoreFullOnExpiry(t *testing.T) {
+	clk := newClock()
+	scope := armedScope("agent:codex")
+	app := newTestApp(scope, clk, Options{})
+	deadline := testStart.Add(30 * time.Minute)
+	created := mustCreate(t, app, scope, `{"receiver":"agent:codex","instruction":"chatty","deadline":"`+deadline.Format(time.RFC3339)+`"}`)
+	taskID := created["task_id"].(string)
+	facts := dispatchFacts(t, scope, taskID)
+	facts.Launches = []model.DeliveryLaunch{{SessionID: "sess_codex"}}
+	scope.delivered(readStore(t, scope).Tasks[taskID].dispatchEffect().EffectID, facts)
+	codex := scope.as(model.CallerRef{SessionID: "sess_codex", OwnerID: "owner_codex", OperationID: "op-accept"})
+	mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"accepted"}`)
+
+	if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
+		task := s.Tasks[taskID]
+		for len(task.Effects) < MaxEffectsPerTask {
+			task.Effects = append(task.Effects, &Effect{EffectID: "filled", Type: EventProgress, State: EffectConfirmed})
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("failed to fill the effect list: %v", err)
+	}
+
+	clk.advance(31 * time.Minute)
+	err := app.Sweep(context.Background())
+	if err == nil {
+		t.Fatalf("a blocked expiry must not report a successful sweep")
+	}
+	if code := codeOf(err); code != CodeStoreFull {
+		t.Fatalf("expected task_store_full, got %q (%v)", code, err)
+	}
+	if !strings.Contains(err.Error(), "effects") {
+		t.Fatalf("the error must say what refused the event, got %v", err)
+	}
+	task := readStore(t, scope).Tasks[taskID]
+	if task.Status != StatusAccepted {
+		t.Fatalf("the task must not be reported expired when the terminal event was refused: %q", task.Status)
+	}
+	if countPublished(scope.publishedEvents(), EventExpired) != 0 {
+		t.Fatalf("no task.expired event may exist: %v", scope.publishedTypes())
 	}
 }

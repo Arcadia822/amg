@@ -280,7 +280,11 @@ func (c *appContext) Deliveries(ctx context.Context, dedupKey string, target mod
 // operation id is the App's own step identity; the scheduler's owner is always
 // the bound App, so one App's identity can never adopt another's registration.
 func (c *appContext) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	receipt, err := c.svc.Schedule(WithAppScope(ctx, c.appID), ScheduleSpec{
+	// A background App scope never acts for a caller: a caller a transport
+	// happened to leave on the context is dropped, so this scope's scheduling
+	// semantics never depend on who (if anyone) called it.
+	background := model.WithAccessContext(ctx, model.AccessContext{})
+	receipt, err := c.svc.Schedule(WithAppScope(background, c.appID), ScheduleSpec{
 		Kind:    ScheduleKind(req.Kind),
 		At:      req.At,
 		In:      req.In,
@@ -332,11 +336,33 @@ func (c *appContext) Cleanup(ctx context.Context, ref model.CleanupRef) error {
 			}
 			return subErr
 		}
-		if sub.CreatedByApp != payload.App || sub.OwnerID != payload.Owner || sub.ID != payload.Resource {
-			return fmt.Errorf("%w: the cleanup ref no longer names a resource this App created for that step", ErrForbidden)
+		// All four bindings are checked one by one: the App that created it, the
+		// caller it was created for, the stable preparation step the ref was
+		// minted under, and the resource itself.
+		if sub.CreatedByApp != payload.App || sub.OwnerID != payload.Owner || payload.Step != sub.ID || payload.Resource != sub.ID {
+			return fmt.Errorf("%w: the cleanup ref no longer names a resource this App created for that step and caller", ErrForbidden)
 		}
 		return c.svc.CancelSubscription(ctx, payload.Resource)
 	case cleanupKindSchedule:
+		// The registration row is the durable record the ref must match: owner,
+		// operation step and resource are compared before anything is cancelled,
+		// so a tampered ref can never stop a different or longer-lived schedule.
+		var (
+			ownerID     string
+			operationID string
+		)
+		err := c.svc.db.QueryRowContext(ctx,
+			`SELECT owner_id, operation_id FROM app_schedules WHERE id = ?`, payload.Resource,
+		).Scan(&ownerID, &operationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read the schedule registration: %w", err)
+		}
+		if ownerID != payload.Owner || ownerID != payload.App || operationID != payload.Step {
+			return fmt.Errorf("%w: the cleanup ref does not match the registered schedule's owner, step and resource", ErrForbidden)
+		}
 		if err := c.svc.CancelSchedule(WithAppScope(ctx, c.appID), payload.Resource); err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return nil
@@ -377,6 +403,13 @@ func (t *toolCallScope) Deliveries(ctx context.Context, dedupKey string, target 
 func (t *toolCallScope) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.ScheduleReceipt{}, err
+	}
+	// A tool call may only register a one-shot schedule. The rule is enforced by
+	// the scope itself, not by whether the caller's context happens to carry a
+	// session: a tool handler passing a bare context still cannot arm a
+	// recurring schedule.
+	if req.Kind != model.ScheduleKindAt {
+		return model.ScheduleReceipt{}, fmt.Errorf("%w: a tool call may register one-shot at/in schedules only", ErrForbidden)
 	}
 	return t.appContext.Schedule(ctx, req)
 }
