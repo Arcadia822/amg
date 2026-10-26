@@ -2191,7 +2191,9 @@ document.addEventListener('click', async (e) => {
     try {
       await managementSend('PUT', `/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultPut)}`, {
         value,
-        rev: Number(item?.rev) || 0,
+        // 吊销后的列表项是墓碑（present:false、rev:0），重建必须对准墓碑 revision，
+        // 所以用列表带出的 tombstone_rev 兜底；陈旧 rev 仍由服务端 409 拒绝。
+        rev: Number(item?.rev) || Number(item?.tombstone_rev) || 0,
       });
       if (inp) inp.value = '';
       await fetchVault(appId);

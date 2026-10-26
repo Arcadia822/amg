@@ -226,7 +226,7 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 人可见的操作面（都在既有“来源”配置面内，不新增页面）：
 
 ```bash
-amg vault list APP                               # 元数据：名称/种类/env/是否已保存/rev
+amg vault list APP                               # 元数据：名称/种类/env/是否已保存/rev（已吊销带 tombstone_rev）
 printf '%s' "$VALUE" | amg vault put APP NAME    # 值只从 stdin 或 --value-file 读入
 amg vault put APP NAME --value-file PATH --rev N # 替换（rev 必须匹配）
 amg vault reveal APP NAME                        # 单值显式查看，stdout 只输出该值

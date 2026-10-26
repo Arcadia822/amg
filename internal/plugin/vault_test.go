@@ -391,6 +391,28 @@ func TestVaultDeclarationsReportPresentAndOrphaned(t *testing.T) {
 	if len(decls) != 3 || decls[2].Name != "legacy_token" || decls[2].Env != "" {
 		t.Fatalf("orphan listing = %+v", decls)
 	}
+
+	// A tombstone is published as metadata: the name is not present, but the list
+	// still carries the revision a re-save must be compare-and-set against, both for
+	// a declared name and for an orphan one. The fake drops records on Remove, so the
+	// tombstones are seeded the way the real vault leaves them.
+	vault.mu.Lock()
+	vault.records["feishu"]["app_secret"] = model.VaultEntry{App: "feishu", Name: "app_secret", Kind: model.VaultKindCredential, Rev: 2, Deleted: true}
+	vault.records["feishu"]["gone_token"] = model.VaultEntry{App: "feishu", Name: "gone_token", Kind: model.VaultKindCredential, Rev: 4, Deleted: true}
+	vault.mu.Unlock()
+	decls, err = reg.VaultDeclarations(ctx, "feishu")
+	if err != nil {
+		t.Fatalf("declarations: %v", err)
+	}
+	if len(decls) != 4 {
+		t.Fatalf("declarations with tombstones = %+v", decls)
+	}
+	if decls[0].Present || decls[0].Rev != 0 || decls[0].TombstoneRev != 2 {
+		t.Fatalf("declared tombstone = %+v", decls[0])
+	}
+	if decls[2].Name != "gone_token" || decls[2].Present || decls[2].Rev != 0 || decls[2].TombstoneRev != 4 {
+		t.Fatalf("orphan tombstone = %+v", decls[2])
+	}
 }
 
 // TestVaultWritesRequireDeclarationAndManagement verifies the two gates on a write: the

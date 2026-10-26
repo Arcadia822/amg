@@ -443,6 +443,10 @@ func validateVaultFile(file *vaultFile) error {
 }
 
 // Entries lists metadata for one App. It never decrypts and never returns a value.
+// A revoked name is listed with Deleted set and its tombstone revision, so the
+// management surface can publish the revision a re-save must be compare-and-set
+// against; it is still not a stored value anywhere: Value and spawn resolution
+// refuse a tombstone exactly like an absent name.
 func (v *Vault) Entries(_ context.Context, appID string) ([]model.VaultEntry, error) {
 	if strings.TrimSpace(appID) == "" {
 		return nil, fmt.Errorf("%w: app is required", ErrInvalid)
@@ -454,10 +458,10 @@ func (v *Vault) Entries(_ context.Context, appID string) ([]model.VaultEntry, er
 	}
 	out := make([]model.VaultEntry, 0, len(v.file.Entries))
 	for _, rec := range v.file.Entries {
-		if rec.App != appID || rec.Deleted {
+		if rec.App != appID {
 			continue
 		}
-		out = append(out, model.VaultEntry{App: rec.App, Name: rec.Name, Kind: rec.Kind, Rev: rec.Rev, UpdatedAt: rec.UpdatedAt})
+		out = append(out, model.VaultEntry{App: rec.App, Name: rec.Name, Kind: rec.Kind, Rev: rec.Rev, UpdatedAt: rec.UpdatedAt, Deleted: rec.Deleted})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
