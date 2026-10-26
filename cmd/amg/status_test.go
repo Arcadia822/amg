@@ -145,6 +145,13 @@ func TestStatusCLIReadsSessionFromEnvironment(t *testing.T) {
 	}
 }
 
+func TestStatusRejectsUnreadableTokenFile(t *testing.T) {
+	err := runStatus([]string{"--json", "--token-file", t.TempDir() + "/missing-token"})
+	if err == nil || !strings.Contains(err.Error(), "token file") {
+		t.Fatalf("runStatus with a missing token file = %v, want a token file error", err)
+	}
+}
+
 func TestStatusRequiresJSONFlag(t *testing.T) {
 	err := runStatus([]string{"--url", "http://127.0.0.1:17890"})
 	if err == nil || !strings.Contains(err.Error(), "--json") {

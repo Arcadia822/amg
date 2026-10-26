@@ -105,13 +105,16 @@ type GatewaySnapshot struct {
 }
 
 type doctorOptions struct {
-	URL       string
-	Session   string
-	Harness   string
-	Config    string
-	DataDir   string
-	TokenFile string
-	Timeout   time.Duration
+	URL     string
+	Session string
+	Harness string
+	Config  string
+	DataDir string
+	// Token is the credential the caller supplied, already read from its file by
+	// the CLI wrapper: a named but unreadable token file is an invocation error,
+	// never a silent unauthenticated probe.
+	Token   string
+	Timeout time.Duration
 	// Detector is the read-only harness detector. Tests supply a fake; nil means
 	// the real machine.
 	Detector harness.Detector
@@ -137,14 +140,22 @@ func runDoctor(args []string) error {
 	if !*jsonOut {
 		return errors.New("only --json output is supported; add --json")
 	}
+	token := ""
+	if path := strings.TrimSpace(*tokenFile); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("failed to read token file %s: %w", path, err)
+		}
+		token = strings.TrimSpace(string(b))
+	}
 	opts := doctorOptions{
-		URL:       strings.TrimSpace(*url),
-		Session:   strings.TrimSpace(*session),
-		Harness:   strings.TrimSpace(*harnessID),
-		Config:    strings.TrimSpace(*config),
-		DataDir:   strings.TrimSpace(*dataDir),
-		TokenFile: strings.TrimSpace(*tokenFile),
-		Timeout:   *timeout,
+		URL:     strings.TrimSpace(*url),
+		Session: strings.TrimSpace(*session),
+		Harness: strings.TrimSpace(*harnessID),
+		Config:  strings.TrimSpace(*config),
+		DataDir: strings.TrimSpace(*dataDir),
+		Token:   token,
+		Timeout: *timeout,
 	}
 	report, code := doctor(context.Background(), opts)
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -262,20 +273,9 @@ func newGatewayProbe(opts doctorOptions) *gatewayProbe {
 	return &gatewayProbe{
 		url:     opts.URL,
 		session: opts.Session,
-		token:   readTokenFile(opts.TokenFile),
+		token:   opts.Token,
 		client:  &http.Client{Timeout: opts.Timeout},
 	}
-}
-
-func readTokenFile(path string) string {
-	if path == "" {
-		return ""
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
 }
 
 func (p *gatewayProbe) get(ctx context.Context, path string) ([]byte, *probeError) {

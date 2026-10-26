@@ -97,6 +97,7 @@ amg status --json [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]
 - **配置只读**：`config` 检查用与 `loadConfig` 相同的解码规则（含 `DisallowUnknownFields`、单一对象）验证，但不产生安装、注册或写入副作用。
 - **storage 只测明确给出的本机目录**：`--data-dir` 未给出、或网关 URL 不是 loopback 时一律 `unknown`。远程 Hub 的本机路径不会被描述成它的磁盘占用。
 - **建议可执行**：`suggestion` 只包含真实存在的命令（`amg serve`、`amg connect`、`amg plugin install/enable`、`amg integrations --json`）或注册表声明的安装命令；尚未交付的 `amg setup` 只标注为 FAC-28 规划，doctor 不会在探测时自动执行它，也不会代替人写文件。
+- **凭据**：`--token-file` 读不到是命令错误（退出 1），不会退化成未鉴权的静默探测；报告、detail 与错误文本都会抹除 URL 中的 userinfo，stdout 不含凭据值。
 
 ### 4. 退出码
 
@@ -155,5 +156,7 @@ amg status --json [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]
 | 远程 URL + 本地 data-dir | `storage.remote_gateway`（unknown），不把它当作远端磁盘 |
 | 不存在的 data-dir / 不可读目录 / 文件路径 | `storage.absent` / `storage.unreadable` / `storage.not_a_directory` |
 | 带 `--token-file` 运行 | Authorization 正常发出，stdout 不含凭据内容 |
+| `--url` 内嵌 userinfo | 报告的 `gateway.url` 与错误文本均为 `redacted`，不出现凭据值 |
+| 读取不到的 `--token-file` | 命令错误、退出 1，不发未鉴权探测 |
 
 上述场景的行为断言固化在 `cmd/amg/doctor_test.go` 与 `cmd/amg/status_test.go`：断言 JSON 结构与退出码，不对整段输出做文本快照。

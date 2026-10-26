@@ -732,6 +732,17 @@ func TestDoctorNeverPrintsCredential(t *testing.T) {
 	}
 }
 
+func TestDoctorRejectsUnreadableTokenFile(t *testing.T) {
+	err := runDoctor([]string{"--json", "--token-file", filepath.Join(t.TempDir(), "missing-token")})
+	if err == nil || !strings.Contains(err.Error(), "token file") {
+		t.Fatalf("runDoctor with a missing token file = %v, want a token file error", err)
+	}
+	var exit exitCodeError
+	if errors.As(err, &exit) {
+		t.Fatalf("a broken invocation must exit 1, not %d", exit.Code)
+	}
+}
+
 func TestDoctorRequiresJSONFlag(t *testing.T) {
 	err := runDoctor([]string{"--url", "http://127.0.0.1:17890"})
 	if err == nil || !strings.Contains(err.Error(), "--json") {

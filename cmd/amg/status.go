@@ -59,11 +59,11 @@ const (
 )
 
 type statusOptions struct {
-	URL       string
-	Session   string
-	Source    string
-	TokenFile string
-	Timeout   time.Duration
+	URL     string
+	Session string
+	Source  string
+	Token   string
+	Timeout time.Duration
 }
 
 func runStatus(args []string) error {
@@ -92,12 +92,20 @@ func runStatus(args []string) error {
 			source = sourceFlag
 		}
 	})
+	token := ""
+	if path := strings.TrimSpace(*tokenFile); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("failed to read token file %s: %w", path, err)
+		}
+		token = strings.TrimSpace(string(b))
+	}
 	report, err := status(context.Background(), statusOptions{
-		URL:       strings.TrimSpace(*url),
-		Session:   strings.TrimSpace(*session),
-		Source:    source,
-		TokenFile: strings.TrimSpace(*tokenFile),
-		Timeout:   *timeout,
+		URL:     strings.TrimSpace(*url),
+		Session: strings.TrimSpace(*session),
+		Source:  source,
+		Token:   token,
+		Timeout: *timeout,
 	})
 	if err != nil {
 		return err
@@ -119,10 +127,10 @@ func status(ctx context.Context, opts statusOptions) (StatusReport, error) {
 		opts.Timeout = 5 * time.Second
 	}
 	probe := newGatewayProbe(doctorOptions{
-		URL:       opts.URL,
-		Session:   opts.Session,
-		TokenFile: opts.TokenFile,
-		Timeout:   opts.Timeout,
+		URL:     opts.URL,
+		Session: opts.Session,
+		Token:   opts.Token,
+		Timeout: opts.Timeout,
 	})
 	hello, helloErr := probeHello(ctx, probe)
 	report := StatusReport{
