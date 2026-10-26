@@ -103,6 +103,9 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 			Data: json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + p.InboxID + `","message":{"content":"x"}}`),
 		})
 		return map[string]any{"error": fmt.Sprint(err)}, nil
+	case "subscribe_with_owner":
+		_, err := scope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID, OwnerID: "someone-else"})
+		return map[string]any{"error": fmt.Sprint(err)}, nil
 	case "store":
 		store := scope.Store()
 		doc := model.DocName(p.Doc)
@@ -365,5 +368,29 @@ func TestAppContextStoreReadModifyWrite(t *testing.T) {
 	}
 	if rev != 2 || string(payload) != `{"n":2}` {
 		t.Fatalf("expected the committed document at revision 2, got rev=%d payload=%s", rev, payload)
+	}
+}
+
+// TestAppContextToolCallBoundsCallerAuthority checks that a tool call cannot name
+// another owner and that a session which has ended cannot obtain a scope at all.
+func TestAppContextToolCallBoundsCallerAuthority(t *testing.T) {
+	ctx := context.Background()
+	tools, svc, _, session := newProbeEnv(t)
+	_, token := createInboxTool(ctx, t, tools, session.ID, "authority-probe")
+
+	result := callProbe(ctx, t, tools, session.ID, token, `{"action":"subscribe_with_owner"}`)
+	if !strings.Contains(fmt.Sprint(result["error"]), "cannot name an owner") {
+		t.Fatalf("expected an owner claim to be refused, got %v", result["error"])
+	}
+	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(subs) != 0 {
+		t.Fatalf("a refused owner claim must create nothing, got %v (%v)", subs, err)
+	}
+
+	if err := svc.EndSession(ctx, session.ID); err != nil {
+		t.Fatalf("failed to end the session: %v", err)
+	}
+	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: session.ID, Token: token})
+	if _, err := tools.Call(callCtx, session.ID, probeToolName, json.RawMessage(`{"action":"subscribe"}`)); !errors.Is(err, core.ErrAlreadyEnded) {
+		t.Fatalf("expected an ended session to be refused, got %v", err)
 	}
 }

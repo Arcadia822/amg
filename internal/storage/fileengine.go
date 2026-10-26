@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,13 +30,17 @@ const (
 
 	envelopeVersion = 1
 	// envelopeSlack bounds the envelope overhead over MaxDocBytes: braces, the
-	// format field, and a full-width revision.
-	envelopeSlack = 128
+	// format field, a full-width revision, and the sha256 checksum.
+	envelopeSlack = 256
 )
 
 // tempNamePattern is the only name a commit creates besides a document, so a
 // leftover can be swept on reopen and can never be read as a document.
 var tempNamePattern = regexp.MustCompile(`^t[0-9a-f]{32}\.tmp$`)
+
+// errRenameUnclear marks a rename whose result a caller cannot prove. It is the
+// one commit step that must never be read as "not committed".
+var errRenameUnclear = errors.New("rename result unclear")
 
 // FileEngine is the file snapshot engine: one versioned envelope per document,
 // replaced whole by temp write, file sync, rename, and parent directory sync.
@@ -173,7 +178,17 @@ func (e *FileEngine) read(ctx context.Context, app, doc string) (model.DocRevisi
 	if !validComponent(doc) {
 		return 0, nil, fmt.Errorf("%w: document name %q", model.ErrDocInvalid, doc)
 	}
-	return readSnapshot(e.docPath(app, doc), doc)
+	appDir := filepath.Join(e.docsDir, app)
+	info, err := os.Lstat(appDir)
+	switch {
+	case os.IsNotExist(err):
+		return model.RevisionAbsent, nil, nil
+	case err != nil:
+		return 0, nil, fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
+	case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
+		return 0, nil, fmt.Errorf("%w: app directory %q is not a plain directory", model.ErrDocCorrupt, app)
+	}
+	return readSnapshot(filepath.Join(appDir, doc+docSuffix), doc)
 }
 
 func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model.DocRevision, payload json.RawMessage) (model.DocRevision, error) {
@@ -202,9 +217,7 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 	if err != nil {
 		return 0, err
 	}
-	docPath := filepath.Join(appDir, doc+docSuffix)
-
-	current, _, err := readSnapshot(docPath, doc)
+	current, _, err := readSnapshot(filepath.Join(appDir, doc+docSuffix), doc)
 	if err != nil {
 		return 0, err
 	}
@@ -215,74 +228,24 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 	// A persisted revision is always in [1, max-1], so the next one never wraps
 	// into RevisionAbsent.
 	next := current + 1
-	envelope := buildEnvelope(next, value)
-
-	tmpPath, tmp, err := e.createTemp(appDir)
+	installed, err := commitFile(appDir, doc+docSuffix, buildEnvelope(next, value), 0o600, e.hooks)
 	if err != nil {
-		return 0, err
-	}
-	writeFn := e.hooks.write
-	if writeFn == nil {
-		writeFn = writeFull
-	}
-	n, werr := writeFn(tmp, envelope)
-	if werr == nil && n != len(envelope) {
-		werr = io.ErrShortWrite
-	}
-	if werr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("%w: write temp for %q: %v", model.ErrDocUnavailable, doc, werr)
-	}
-	syncFile := e.hooks.syncFile
-	if syncFile == nil {
-		syncFile = (*os.File).Sync
-	}
-	if err := syncFile(tmp); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("%w: sync temp for %q: %v", model.ErrDocUnavailable, doc, err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("%w: close temp for %q: %v", model.ErrDocUnavailable, doc, err)
-	}
-
-	// Everything up to here failed before the rename, so the document still holds
-	// its old snapshot. The rename is where the outcome stops being provable from
-	// the call's result: an error is not treated as "not committed", the engine
-	// stops writing, and a reopen re-reads the revision.
-	renameFn := e.hooks.rename
-	if renameFn == nil {
-		renameFn = os.Rename
-	}
-	if err := renameFn(tmpPath, docPath); err != nil {
-		e.stopped = fmt.Errorf("%w: rename for %q failed: %v", model.ErrDocUnknown, doc, err)
-		return 0, e.stopped
-	}
-	syncDirFn := e.hooks.syncDir
-	if syncDirFn == nil {
-		syncDirFn = syncDir
-	}
-	// The new snapshot is visible now; until the parent directory sync returns,
-	// its survival of a crash is unknown.
-	if err := syncDirFn(appDir); err != nil {
-		e.stopped = fmt.Errorf("%w: parent directory sync for %q failed: %v", model.ErrDocUnknown, doc, err)
-		return 0, e.stopped
+		if installed || errors.Is(err, errRenameUnclear) {
+			e.stopped = fmt.Errorf("%w: commit %q: %v", model.ErrDocUnknown, doc, err)
+			return 0, e.stopped
+		}
+		return 0, fmt.Errorf("%w: commit %q: %v", model.ErrDocUnavailable, doc, err)
 	}
 	return next, nil
 }
 
-func (e *FileEngine) docPath(app, doc string) string {
-	return filepath.Join(e.docsDir, app, doc+docSuffix)
-}
-
 // ensureAppDir returns the App's namespace directory, creating it on the first
-// commit so that a read never creates state. A link or a file where the
-// directory belongs is refused rather than followed.
+// commit so that a read never creates state. A link or a file where the directory
+// belongs is refused rather than followed.
 func (e *FileEngine) ensureAppDir(app string) (string, error) {
 	dir := filepath.Join(e.docsDir, app)
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", fmt.Errorf("%w: create app directory %q: %v", model.ErrDocUnavailable, app, err)
 		}
@@ -291,9 +254,14 @@ func (e *FileEngine) ensureAppDir(app string) (string, error) {
 		if err := syncDir(e.docsDir); err != nil {
 			return "", fmt.Errorf("%w: sync app state docs directory: %v", model.ErrDocUnavailable, err)
 		}
+		if info, err = os.Lstat(dir); err != nil {
+			return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
+		}
+	} else if err != nil {
+		return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
 	}
-	if err := requireRealDir(dir); err != nil {
-		return "", err
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("%w: app directory %q is not a plain directory", model.ErrDocCorrupt, app)
 	}
 	return dir, nil
 }
@@ -342,13 +310,15 @@ func readEnvelope(f *os.File, doc string) (model.DocRevision, json.RawMessage, e
 	return rev, payload, nil
 }
 
-// parseEnvelope decodes the persistence envelope: format version, revision, and
-// the App payload as opaque JSON bytes. Anything that does not decode — bad
-// syntax, an unknown version, an unusable revision — is corruption.
+// parseEnvelope decodes and verifies the persistence envelope: format version,
+// revision, checksum, and the App payload as opaque JSON bytes. Anything that
+// does not decode or does not verify — bad syntax, an unknown version, an
+// unusable revision, a flipped bit — is corruption.
 func parseEnvelope(data []byte) (model.DocRevision, json.RawMessage, error) {
 	var env struct {
 		V       int             `json:"v"`
 		Rev     uint64          `json:"rev"`
+		Sum     string          `json:"sum"`
 		Payload json.RawMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(data, &env); err != nil {
@@ -363,18 +333,33 @@ func parseEnvelope(data []byte) (model.DocRevision, json.RawMessage, error) {
 	if len(env.Payload) == 0 {
 		return 0, nil, errors.New("payload missing")
 	}
+	if env.Sum != envelopeSum(model.DocRevision(env.Rev), env.Payload) {
+		return 0, nil, errors.New("envelope checksum mismatch")
+	}
 	return model.DocRevision(env.Rev), env.Payload, nil
+}
+
+// envelopeSum binds the revision to the payload bytes, so neither a flipped
+// payload byte nor an edited revision can pass as valid state.
+func envelopeSum(rev model.DocRevision, payload []byte) string {
+	h := sha256.New()
+	h.Write(strconv.AppendUint(nil, uint64(rev), 10))
+	h.Write([]byte{0})
+	h.Write(payload)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // buildEnvelope appends the payload verbatim, so the number literals a caller
 // committed are the bytes a later read returns; no decode ever touches them.
 func buildEnvelope(rev model.DocRevision, payload []byte) []byte {
-	env := make([]byte, 0, len(payload)+48)
+	env := make([]byte, 0, len(payload)+128)
 	env = append(env, `{"v":`...)
 	env = strconv.AppendInt(env, envelopeVersion, 10)
 	env = append(env, `,"rev":`...)
 	env = strconv.AppendUint(env, uint64(rev), 10)
-	env = append(env, `,"payload":`...)
+	env = append(env, `,"sum":"`...)
+	env = append(env, envelopeSum(rev, payload)...)
+	env = append(env, `","payload":`...)
 	env = append(env, payload...)
 	env = append(env, '}')
 	return env
@@ -419,8 +404,8 @@ func validComponent(s string) bool {
 	return true
 }
 
-// requireRealDir refuses a path component that is a link or not a directory, so
-// a link planted where the engine's own directory belongs is never followed.
+// requireRealDir refuses a path that is a link or not a directory, so a link
+// planted where the engine's own directory belongs is never followed.
 func requireRealDir(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -432,24 +417,86 @@ func requireRealDir(path string) error {
 	return nil
 }
 
-// createTemp creates an exclusive temp file in the App directory. It never
-// follows or truncates an existing entry.
-func (e *FileEngine) createTemp(appDir string) (string, *os.File, error) {
+// CommitFile atomically replaces dir/name with data using the document engine's
+// durability sequence: exclusive temp in the same directory, full write, file
+// sync, close, rename, parent directory sync. It never retries and never keeps a
+// backup. installed is false when the old file is untouched; a non-nil error
+// with installed true means the new content is visible but its survival of a
+// crash could not be confirmed, so report it as unknown rather than as "not
+// committed". The name must be one plain path component.
+func CommitFile(dir, name string, data []byte, perm os.FileMode) (installed bool, err error) {
+	return commitFile(dir, name, data, perm, commitHooks{})
+}
+
+func commitFile(dir, name string, data []byte, perm os.FileMode, h commitHooks) (bool, error) {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+		return false, fmt.Errorf("invalid file name %q", name)
+	}
+	tmpPath, tmp, err := createTemp(dir, perm)
+	if err != nil {
+		return false, err
+	}
+	writeFn := h.write
+	if writeFn == nil {
+		writeFn = writeFull
+	}
+	n, werr := writeFn(tmp, data)
+	if werr == nil && n != len(data) {
+		werr = io.ErrShortWrite
+	}
+	if werr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("write temp: %w", werr)
+	}
+	syncFile := h.syncFile
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := syncFile(tmp); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("sync temp: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("close temp: %w", err)
+	}
+	renameFn := h.rename
+	if renameFn == nil {
+		renameFn = os.Rename
+	}
+	if err := renameFn(tmpPath, filepath.Join(dir, name)); err != nil {
+		return false, fmt.Errorf("%w: %v", errRenameUnclear, err)
+	}
+	syncDirFn := h.syncDir
+	if syncDirFn == nil {
+		syncDirFn = syncDir
+	}
+	if err := syncDirFn(dir); err != nil {
+		return true, fmt.Errorf("parent directory sync: %w", err)
+	}
+	return true, nil
+}
+
+// createTemp creates an exclusive temp file in dir. It never follows or
+// truncates an existing entry.
+func createTemp(dir string, perm os.FileMode) (string, *os.File, error) {
 	for range 3 {
 		name, err := tempName()
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: %v", model.ErrDocUnavailable, err)
+			return "", nil, fmt.Errorf("create temp file: %w", err)
 		}
-		path := filepath.Join(appDir, name)
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		path := filepath.Join(dir, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
 		if err == nil {
 			return path, f, nil
 		}
 		if !errors.Is(err, syscall.EEXIST) {
-			return "", nil, fmt.Errorf("%w: create temp file: %v", model.ErrDocUnavailable, err)
+			return "", nil, fmt.Errorf("create temp file: %w", err)
 		}
 	}
-	return "", nil, fmt.Errorf("%w: create temp file: name collision", model.ErrDocUnavailable)
+	return "", nil, errors.New("create temp file: name collision")
 }
 
 func tempName() (string, error) {
