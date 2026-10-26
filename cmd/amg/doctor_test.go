@@ -363,7 +363,7 @@ func TestDoctorHarnessFacts(t *testing.T) {
 	ts, _ := testGateway(t)
 	detector := fakeDetector{
 		binaries: map[string]string{"omp": "/usr/local/bin/omp"},
-		output:   map[string]string{"omp": "omp 18.12.6"},
+		output:   map[string]string{"/usr/local/bin/omp": "omp 18.12.6"},
 		paths:    map[string]bool{"/home/tester/.omp/agent/sessions": true},
 		home:     "/home/tester",
 	}
@@ -447,7 +447,7 @@ func TestDoctorHarnessFromRegisteredSession(t *testing.T) {
 	registerTestSession(t, ts.URL, "sess-auto", "session", "omp", "/work/dir")
 	detector := fakeDetector{
 		binaries: map[string]string{"omp": "/usr/local/bin/omp"},
-		output:   map[string]string{"omp": "omp 18.12.6"},
+		output:   map[string]string{"/usr/local/bin/omp": "omp 18.12.6"},
 		home:     "/home/tester",
 	}
 	report, _ := doctor(context.Background(), doctorOptions{
@@ -778,6 +778,7 @@ func TestDoctorRedactsWholeURLUserinfo(t *testing.T) {
 		{"raw at inside the credential", "http://probe:" + secret + "@" + tail + "@" + host, false},
 		{"percent-encoded at", "http://probe:p%40ss@" + host, false},
 		{"unparseable url", "http://probe:" + secret + "@" + tail + "@" + host + ":notaport", true},
+		{"invalid escape inside the credential", "http://probe:%ZZ@" + host, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -792,7 +793,7 @@ func TestDoctorRedactsWholeURLUserinfo(t *testing.T) {
 			} else if runErr != nil {
 				t.Fatalf("runDoctor failed: %v", runErr)
 			}
-			for _, leaked := range []string{secret, tail, "p%40ss", "p@ss"} {
+			for _, leaked := range []string{secret, tail, "p%40ss", "p@ss", "%ZZ"} {
 				if strings.Contains(out, leaked) {
 					t.Errorf("doctor printed %q from --url", leaked)
 				}

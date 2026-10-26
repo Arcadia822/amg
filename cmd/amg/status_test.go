@@ -170,13 +170,14 @@ func TestStatusRedactsWholeURLUserinfo(t *testing.T) {
 		"http://probe:" + secret + "@" + tail + "@" + host,
 		"http://probe:p%40ss@" + host,
 		"http://probe:" + secret + "@" + tail + "@" + host + ":notaport",
+		"http://probe:%ZZ@" + host,
 	} {
 		var runErr error
 		out := captureStdout(t, func() { runErr = runStatus([]string{"--json", "--url", gateway}) })
 		if runErr != nil {
 			t.Fatalf("runStatus failed: %v", runErr)
 		}
-		for _, leaked := range []string{secret, tail, "p%40ss", "p@ss"} {
+		for _, leaked := range []string{secret, tail, "p%40ss", "p@ss", "%ZZ"} {
 			if strings.Contains(out, leaked) {
 				t.Errorf("status printed %q from --url", leaked)
 			}

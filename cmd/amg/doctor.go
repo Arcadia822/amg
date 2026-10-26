@@ -281,7 +281,8 @@ func newGatewayProbe(opts doctorOptions) *gatewayProbe {
 func (p *gatewayProbe) get(ctx context.Context, path string) ([]byte, *probeError) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.url, "/")+path, nil)
 	if err != nil {
-		return nil, &probeError{kind: probeUnreachable, err: errors.New(redactUserinfo(err.Error()))}
+		// Parse errors can quote credential fragments outside the URL itself.
+		return nil, &probeError{kind: probeUnreachable, err: errors.New("invalid gateway URL")}
 	}
 	if p.session != "" {
 		req.Header.Set("X-AMG-Session-ID", p.session)

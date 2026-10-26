@@ -97,7 +97,7 @@ amg status --json [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]
 - **配置只读**：`config` 检查用与 `loadConfig` 相同的解码规则（含 `DisallowUnknownFields`、单一对象）验证，但不产生安装、注册或写入副作用。
 - **storage 只测明确给出的本机目录**：`--data-dir` 未给出、或网关 URL 不是 loopback 时一律 `unknown`。远程 Hub 的本机路径不会被描述成它的磁盘占用。
 - **建议可执行**：`suggestion` 只包含真实存在的命令（`amg serve`、`amg connect`、`amg plugin install/enable`、`amg integrations --json`）或注册表声明的安装命令；尚未交付的 `amg setup` 只标注为 FAC-28 规划，doctor 不会在探测时自动执行它，也不会代替人写文件。
-- **凭据**：`--token-file` 读不到是命令错误（退出 1），不会退化成未鉴权的静默探测；报告、detail 与错误文本按 `net/url` 解析出的 userinfo 边界整段抹除（凭据内含原始 `@` 也不会漏出后半段），无法解析的 URL 整体打码为 `[redacted-url]`，stdout 不含凭据值。
+- **凭据**：`--token-file` 读不到是命令错误（退出 1），不会退化成未鉴权的静默探测；报告、detail 与错误文本按 `net/url` 解析出的 userinfo 边界整段抹除（凭据内含原始 `@` 也不会漏出后半段），无法解析的 URL 整体打码为 `[redacted-url]`，请求构造失败只报告 `invalid gateway URL`，避免解析器在 URL 外再次引用错误的凭据片段；stdout 不含凭据值。
 
 ### 4. 退出码
 
