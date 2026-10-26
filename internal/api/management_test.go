@@ -350,7 +350,7 @@ func TestManagementBearerIsNotAnInboxReadCredential(t *testing.T) {
 		t.Fatalf("failed to register the session: %v", err)
 	}
 
-	created, err := registry.CallAppTool(ctx, "amg_inbox_create", json.RawMessage(`{"name":"mgmt-probe"}`))
+	created, err := callInboxCreate(ctx, t, svc, registry, session.ID, "mgmt-probe")
 	if err != nil {
 		t.Fatalf("failed to create the Inbox: %v", err)
 	}

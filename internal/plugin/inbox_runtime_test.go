@@ -499,6 +499,25 @@ func TestNormalizeInboxEventStripsSourceCredentials(t *testing.T) {
 	}
 }
 
+// fixtureToolCall is a minimal ToolCallScope for a unit test that exercises app
+// tool dispatch without Core. The real binding is Core's and is covered end to end
+// in internal/api; this fixture only carries the identity the dispatch must read.
+type fixtureToolCall struct {
+	appID  string
+	caller model.CallerRef
+}
+
+func (c fixtureToolCall) AppID() string { return c.appID }
+func (c fixtureToolCall) Publish(context.Context, model.Event) (model.Event, error) {
+	return model.Event{}, nil
+}
+func (c fixtureToolCall) Store() model.DocumentStore { return nil }
+func (c fixtureToolCall) Caller() model.CallerRef    { return c.caller }
+func (c fixtureToolCall) Subscribe(context.Context, model.SubscriptionRequest) (model.Subscription, error) {
+	return model.Subscription{}, nil
+}
+func (c fixtureToolCall) Release() {}
+
 func TestInboxAppToolsAndManagement(t *testing.T) {
 	dir := t.TempDir()
 	reg, err := New(context.Background(), Options{DataDir: dir})
@@ -513,6 +532,9 @@ func TestInboxAppToolsAndManagement(t *testing.T) {
 	for _, tool := range tools {
 		if tool.Name == "amg_inbox_create" {
 			found = true
+			if tool.App != InboxAppID {
+				t.Fatalf("expected amg_inbox_create to belong to %q, got %q", InboxAppID, tool.App)
+			}
 			break
 		}
 	}
@@ -522,9 +544,15 @@ func TestInboxAppToolsAndManagement(t *testing.T) {
 
 	// Create inbox via tool directly without admin gate
 	ctxSession := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: "sess_agent"})
-	rawResult, err := reg.CallAppTool(ctxSession, "amg_inbox_create", json.RawMessage(`{"name":"Agent Created Inbox"}`))
+	scope := fixtureToolCall{appID: InboxAppID, caller: model.CallerRef{SessionID: "sess_agent", OwnerID: "owner_agent"}}
+	rawResult, err := reg.CallAppTool(ctxSession, model.AppToolCall{Name: "amg_inbox_create", App: InboxAppID, Scope: scope}, json.RawMessage(`{"name":"Agent Created Inbox"}`))
 	if err != nil {
 		t.Fatalf("CallAppTool amg_inbox_create: %v", err)
+	}
+	// A call bound to another App must never reach this App's tool.
+	otherScope := fixtureToolCall{appID: "github", caller: model.CallerRef{SessionID: "sess_agent"}}
+	if _, err := reg.CallAppTool(ctxSession, model.AppToolCall{Name: "amg_inbox_create", App: InboxAppID, Scope: otherScope}, json.RawMessage(`{"name":"cross"}`)); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected a scope bound to another app to be refused, got %v", err)
 	}
 
 	resMap, ok := rawResult.(map[string]any)

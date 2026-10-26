@@ -886,6 +886,14 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	if event.OccurredAt.IsZero() || event.OccurredAt.After(event.ReceivedAt) {
 		event.OccurredAt = event.ReceivedAt
 	}
+	if validator, ok := s.catalog.(model.AppEventValidator); ok && validator != nil {
+		if err := validator.ValidateEvent(event.AppID, event); err != nil {
+			// The App's compiled root schema is the same admission every publisher
+			// gets: a rejected envelope creates no event, no notification and no
+			// trigger, and "it came from this App" is never a substitute.
+			return event, fmt.Errorf("event envelope rejected by app %q schema: %w", event.AppID, err)
+		}
+	}
 
 	// Admission sanitizes the caller-supplied source before anything is published or
 	// stored. A published payload may carry arbitrary opaque Data, but the source
@@ -1927,12 +1935,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 
 	var prevRev, prevEnabled, prevNotify int
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
-	var prevChannel, prevSetup sql.NullString
+	var prevChannel, prevSetup, prevCreatedByApp sql.NullString
 	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction
+		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction)
 	exists := false
 	if err == nil {
 		exists = true
@@ -1947,6 +1955,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		if prevOwner != sub.OwnerID {
 			return sub, fmt.Errorf("%w: subscription %s already belongs to owner %s", ErrInvalid, sub.ID, prevOwner)
 		}
+		// The creating App is provenance, not configuration: a later revision can
+		// neither transfer it nor claim a different creator.
+		if sub.CreatedByApp != "" && sub.CreatedByApp != prevCreatedByApp.String {
+			return sub, fmt.Errorf("%w: subscription %s was created by app %q", ErrInvalid, sub.ID, prevCreatedByApp.String)
+		}
+		sub.CreatedByApp = prevCreatedByApp.String
 		sameFilters := prevFilters == string(filtersJSON) || (emptyJSONList(prevFilters) && emptyJSONList(string(filtersJSON)))
 		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
 		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
@@ -1984,12 +1998,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		rev = prevRev + 1
 	}
 
-	var channelArg, setupArg any
+	var channelArg, setupArg, createdByAppArg any
 	if sub.Channel != "" {
 		channelArg = sub.Channel
 	}
 	if setupJSON != "" {
 		setupArg = setupJSON
+	}
+	if sub.CreatedByApp != "" {
+		createdByAppArg = sub.CreatedByApp
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -2005,8 +2022,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2018,7 +2035,7 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			revision = excluded.revision,
 			setup_json = excluded.setup_json,
 			instruction = excluded.instruction
-	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
+	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, createdByAppArg, sub.App, channelArg, string(filtersJSON), notifyInt,
 		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
@@ -2112,7 +2129,7 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	return s.deleteSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -2120,15 +2137,18 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	result := []model.Subscription{}
 	for rows.Next() {
 		var sub model.Subscription
-		var createdBy, channel, setup, instruction sql.NullString
+		var createdBy, createdByApp, channel, setup, instruction sql.NullString
 		var filtersJSON, behaviorsJSON string
 		var notifyInt, enabledInt int
-		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &sub.App, &channel, &filtersJSON, &notifyInt,
+		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &createdByApp, &sub.App, &channel, &filtersJSON, &notifyInt,
 			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
 			sub.CreatedBySessionID = createdBy.String
+		}
+		if createdByApp.Valid {
+			sub.CreatedByApp = createdByApp.String
 		}
 		if channel.Valid {
 			sub.Channel = channel.String
