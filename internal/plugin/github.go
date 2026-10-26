@@ -21,23 +21,27 @@ var gitHubSchema = json.RawMessage(`{
         "pull_request.closed",
         "pull_request.reopened",
         "pull_request.synchronize",
+        "pull_request.review_requested",
+        "pull_request.review_request_removed",
         "issues.opened",
         "issues.closed",
         "issues.reopened",
+        "issues.assigned",
+        "issues.unassigned",
         "issue_comment.created",
         "check_run.completed",
         "workflow_run.completed",
         "push",
         "ping"
       ],
-      "description": "Normalized GitHub event type"
+      "description": "Normalized GitHub event type. A mention in an issue or pull request comment arrives as issue_comment.created, which is the platform's own delivery for @mentions."
     },
     "data": {
       "type": "object",
       "properties": {
         "action": {
           "type": ["string", "null"],
-          "enum": ["opened", "closed", "reopened", "synchronize", "created", "completed", null],
+          "enum": ["opened", "closed", "reopened", "synchronize", "review_requested", "review_request_removed", "assigned", "unassigned", "created", "completed", null],
           "description": "Event action"
         },
         "repository": {
@@ -144,6 +148,20 @@ var gitHubSchema = json.RawMessage(`{
             "login": { "type": "string", "description": "Sender username" }
           }
         },
+        "assignee": {
+          "type": ["object", "null"],
+          "properties": {
+            "login": { "type": "string", "description": "Assignee username" }
+          },
+          "description": "User an issue or pull request was assigned to"
+        },
+        "requested_reviewer": {
+          "type": ["object", "null"],
+          "properties": {
+            "login": { "type": "string", "description": "Requested reviewer username" }
+          },
+          "description": "User whose review was requested"
+        },
         "ref": { "type": ["string", "null"], "description": "Git ref" },
         "after": { "type": ["string", "null"], "description": "Push head commit SHA" },
         "before": { "type": ["string", "null"], "description": "Push base commit SHA" }
@@ -162,7 +180,28 @@ func BuildGitHubApp() (*CompiledApp, error) {
 		Icon:     "github.png",
 		PluginID: "github",
 		Enabled:  true,
-		Schema:   gitHubSchema,
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
+		Credentials: []model.CredentialSpec{
+			{
+				Name: "webhook_secret",
+				Env:  "GITHUB_WEBHOOK_SECRET",
+				Help: "The secret configured on the GitHub webhook; the gateway verifies X-Hub-Signature-256 with it before an event is stored.",
+			},
+		},
+		// The gateway inbound boundary executes this declaration on the raw body and
+		// headers. No plugin process receives the signature or the secret, and the App
+		// never marks its own source verified.
+		Signature: &model.AppSignature{
+			Header:   "X-Hub-Signature-256",
+			Scheme:   model.AppSignatureSHA256,
+			Secret:   "webhook_secret",
+			Identity: []string{"X-GitHub-Event"},
+		},
+		Schema: gitHubSchema,
 		Templates: []model.RuleTemplate{
 			{
 				ID:    "check_run_failed",
@@ -222,6 +261,32 @@ func BuildGitHubApp() (*CompiledApp, error) {
 				Conditions: []model.Condition{
 					{Path: "type", Op: "eq", Value: json.RawMessage(`"issues.opened"`)},
 					{Path: "data.repository.full_name", Op: "eq", Value: json.RawMessage(`"{{data.repository.full_name}}"`)},
+				},
+			},
+			{
+				ID:    "pull_request_review_requested",
+				Title: "Review requested on pull request in repository",
+				Parameters: []model.Field{
+					{Path: "data.repository.full_name", Type: "string", Description: "Repository full name"},
+					{Path: "data.requested_reviewer.login", Type: "string", Description: "Requested reviewer username"},
+				},
+				Conditions: []model.Condition{
+					{Path: "type", Op: "eq", Value: json.RawMessage(`"pull_request.review_requested"`)},
+					{Path: "data.repository.full_name", Op: "eq", Value: json.RawMessage(`"{{data.repository.full_name}}"`)},
+					{Path: "data.requested_reviewer.login", Op: "eq", Value: json.RawMessage(`"{{data.requested_reviewer.login}}"`)},
+				},
+			},
+			{
+				ID:    "issue_assigned",
+				Title: "Issue assigned in repository",
+				Parameters: []model.Field{
+					{Path: "data.repository.full_name", Type: "string", Description: "Repository full name"},
+					{Path: "data.assignee.login", Type: "string", Description: "Assignee username"},
+				},
+				Conditions: []model.Condition{
+					{Path: "type", Op: "eq", Value: json.RawMessage(`"issues.assigned"`)},
+					{Path: "data.repository.full_name", Op: "eq", Value: json.RawMessage(`"{{data.repository.full_name}}"`)},
+					{Path: "data.assignee.login", Op: "eq", Value: json.RawMessage(`"{{data.assignee.login}}"`)},
 				},
 			},
 		},

@@ -1,8 +1,8 @@
 # Install Skill append: roundtrip demo (FAC-30)
 
-This file is the additive half of the install Skill's final step. `SKILL.md` lives
-on the FAC-25 branch and is edited there; this file is safe to merge beside it and
-is linked from the handoff section. Contract and full details:
+This file is the demo half of the install Skill. `SKILL.md` keeps its own numbered
+steps unchanged and does not include the demo; this file is the gated step that
+follows its handoff section. Contract and full details:
 `docs/development/install-roundtrip-demo.md`.
 
 ## 8. Demonstrate the roundtrip (M6 gate)
@@ -17,7 +17,7 @@ separate statements; only this step proves the third.
 # itself up once the reply is verified (or its deadline passes).
 bash scripts/install-roundtrip-demo.sh --host manual --no-wait \
   --url "$URL" --session <real-session-id> \
-  --data-dir "$DATA_DIR" --state-dir "$DEMO_DIR"
+  --state-dir "$DEMO_DIR"
 ```
 
 The run owned the delivery Inbox and its token, so the loaded bridge must read that

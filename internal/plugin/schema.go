@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/arcadia/amg/internal/model"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -66,9 +67,16 @@ type CompiledApp struct {
 	CommonFields map[string]bool
 }
 
-// CompileApp validates the app schema, derives the catalog from the compiled
-// graph, and caches compiled field validators.
+// CompileApp validates the app schema and delivery declaration, derives the catalog
+// from the compiled graph, and caches compiled field validators.
 func CompileApp(app model.App) (*CompiledApp, error) {
+	if err := validateAppDelivery(app); err != nil {
+		return nil, fmt.Errorf("app %q: %w", app.ID, err)
+	}
+	if err := validateAppSignature(app); err != nil {
+		return nil, fmt.Errorf("app %q: %w", app.ID, err)
+	}
+
 	schema, err := normalizeSchema(app.Schema)
 	if err != nil {
 		return nil, fmt.Errorf("app %q: %w", app.ID, err)
@@ -93,6 +101,20 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 		app.EventTypes = eventTypes
 	}
 
+	for et := range app.Delivery.ByEventType {
+		if len(eventTypes) > 0 {
+			found := false
+			for _, declared := range eventTypes {
+				if declared == et {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("app %q delivery by_event_type[%q]: unknown event type", app.ID, et)
+			}
+		}
+	}
 	return &CompiledApp{
 		App:          app,
 		RootSchema:   root,
@@ -103,6 +125,79 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 	}, nil
 }
 
+func validateAppDelivery(app model.App) error {
+	if len(app.Delivery.Modes) == 0 {
+		return fmt.Errorf("missing delivery declaration: delivery.modes must be explicitly declared")
+	}
+	seen := make(map[string]bool)
+	for _, m := range app.Delivery.Modes {
+		m = strings.TrimSpace(m)
+		if m != model.SubscriptionModeInSession && m != model.SubscriptionModeNewSession {
+			return fmt.Errorf("unsupported delivery mode %q: must be %q or %q", m, model.SubscriptionModeInSession, model.SubscriptionModeNewSession)
+		}
+		if seen[m] {
+			return fmt.Errorf("duplicate delivery mode %q", m)
+		}
+		seen[m] = true
+	}
+	defaultMode := strings.TrimSpace(app.Delivery.DefaultMode)
+	if defaultMode == "" {
+		return fmt.Errorf("missing delivery.default_mode: default mode must be explicitly declared")
+	}
+	if !seen[defaultMode] {
+		return fmt.Errorf("default_mode %q is not in declared modes (%s)", defaultMode, strings.Join(app.Delivery.Modes, ", "))
+	}
+	for et, modes := range app.Delivery.ByEventType {
+		if len(modes) == 0 {
+			return fmt.Errorf("by_event_type[%q]: modes must not be empty", et)
+		}
+		etSeen := make(map[string]bool)
+		for _, m := range modes {
+			m = strings.TrimSpace(m)
+			if !seen[m] {
+				return fmt.Errorf("by_event_type[%q]: mode %q is not in app delivery modes (%s)", et, m, strings.Join(app.Delivery.Modes, ", "))
+			}
+			if etSeen[m] {
+				return fmt.Errorf("by_event_type[%q]: duplicate mode %q", et, m)
+			}
+			etSeen[m] = true
+		}
+	}
+	return nil
+}
+
+// validateAppSignature makes one signature declaration self-consistent at compile
+// time. The gateway executes exactly the declared rule, so a scheme it cannot
+// perform, a header it cannot read, or a secret name the App never declared would
+// otherwise surface as a runtime refusal on the first real webhook.
+func validateAppSignature(app model.App) error {
+	sig := app.Signature
+	if sig == nil {
+		return nil
+	}
+	if strings.TrimSpace(sig.Header) == "" {
+		return fmt.Errorf("signature.header must name the request header carrying the signature")
+	}
+	if !model.SupportsSignatureScheme(sig.Scheme) {
+		return fmt.Errorf("signature.scheme %q is unsupported: must be one of %s", sig.Scheme, strings.Join(model.AppSignatureSchemes, ", "))
+	}
+	if strings.TrimSpace(sig.Secret) == "" {
+		return fmt.Errorf("signature.secret must name the App credential holding the signing secret")
+	}
+	decl, declared := app.VaultDeclaration(sig.Secret)
+	if !declared {
+		return fmt.Errorf("signature.secret %q is not declared by the App in its credentials", sig.Secret)
+	}
+	if decl.Kind != model.VaultKindCredential {
+		return fmt.Errorf("signature.secret %q is declared as a %s: a signing secret must be a credential", sig.Secret, decl.Kind)
+	}
+	for _, identity := range sig.Identity {
+		if strings.TrimSpace(identity) == "" {
+			return fmt.Errorf("signature.identity must name request headers, not an empty entry")
+		}
+	}
+	return nil
+}
 func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

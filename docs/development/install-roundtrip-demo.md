@@ -26,10 +26,10 @@ messages) and stops at the deadline.
 ## Command contract
 
 ```sh
-amg demo run --session <session-id> --state-dir <dir> --data-dir <gateway-data-dir> --json
-amg demo run --session-file <file> --state-dir <dir> --data-dir <gateway-data-dir> --json
+amg demo run --session <session-id> --state-dir <dir> --json
+amg demo run --session-file <file> --state-dir <dir> --json
 amg demo status --state-dir <dir> --json
-amg demo cleanup --state-dir <dir> --data-dir <gateway-data-dir> --json
+amg demo cleanup --state-dir <dir> --json
 ```
 
 `--session` names a session that already exists. `--session-file` is for a host whose
@@ -102,7 +102,7 @@ owner). Cleanup:
 
 1. cancels the run-owned subscription (a second cleanup treats "already gone" as the
    outcome, so cleanup is idempotent);
-2. closes both run-owned Inbox instances through the management surface
+2. closes both run-owned Inbox instances through the Inbox app's close action
    (`POST /api/v1/apps/inbox/resources/<id>/close`), and counts an Inbox closed only
    when the response carries `status: closed`;
 3. ends the creator session when the run registered one itself;
@@ -113,16 +113,17 @@ owner). Cleanup:
 `cleanup.complete` is true only when **every recorded Inbox** is confirmed closed and
 the subscription/session state matches. A run that created an Inbox and then failed
 (for example a token file that cannot be written) still records that Inbox, so
-`amg demo cleanup` closes it; a cleanup that cannot reach the management key reports
-`complete=false` and leaves the truth in the archive instead of claiming success.
+`amg demo cleanup` closes it; a cleanup that cannot close a recorded Inbox — an
+unreachable gateway, a refused close — reports `complete=false` and leaves the truth
+in the archive instead of claiming success.
 
 AMG has no history delete API, so the two demo events are **not** physically
 deleted; they stay inside the gateway's finite retention window. Adding a
 delete-user-data endpoint just to tidy a demo is explicitly out of scope. The
 archive is the owned, human-readable record of what the demo left behind and why.
 
-The management key is read from `--management-key-file` or
-`<data-dir>/management.key`; it is never printed and never embedded in the report.
+The close action runs on the trusted network boundary and needs no management key or
+credential; the demo therefore never reads, prints or embeds one.
 
 ## Preconditions from the install flow
 
@@ -206,25 +207,10 @@ when the final report is `replied` with `cleanup.complete=true`.
 
 ## Install Skill append
 
-The install Skill (`.agents/skills/amg-install/SKILL.md`) ends with the demo as
-its last, gated step. Append to its handoff section:
-
-```md
-## 8. Demonstrate the roundtrip (M6 gate)
-
-With the bridge loaded (a real in-host `amg_apps` call succeeded), run:
-
-    bash scripts/install-roundtrip-demo.sh --host manual --url "$URL" --session <session-id> --data-dir "$DATA_DIR" --state-dir "$DEMO_DIR"
-
-Then do exactly the five host steps it prints, with the AMG tools of this session.
-Report the final machine JSON: `replied` plus `cleanup.complete=true` is the only
-pass. Keep `configuration ready`, `loaded`, and `real message passed` as three
-separate statements. The contract is
-`docs/development/install-roundtrip-demo.md`; the run owns its two Inboxes, its one
-subscription, its token files and its state directory, and closes them at the end.
-```
-
-The same text lives in `.agents/skills/amg-install/ROUNDTRIP-DEMO.md`, so this append
-merges beside the Skill source instead of rewriting it. The script blocks until the
-run finishes (or the deadline passes); start it in the background, or pass
-`--no-wait` after printing the steps, and observe `<state-dir>/run.json`.
+The install Skill (`.agents/skills/amg-install/SKILL.md`) keeps the demo out of its own
+numbered steps, so the install contract stays unchanged: the demo is the optional,
+gated step that follows its handoff section. Its Skill text lives in
+`.agents/skills/amg-install/ROUNDTRIP-DEMO.md`, so the contract above and the Skill
+text have one source and cannot drift apart. The script blocks until the run finishes
+(or the deadline passes); start it in the background, or pass `--no-wait` after
+printing the steps, and observe `<state-dir>/run.json`.

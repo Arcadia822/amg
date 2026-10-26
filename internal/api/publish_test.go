@@ -11,6 +11,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 const protectedAppID = "sealed"
@@ -59,6 +60,18 @@ func protectedEvent() model.Event {
 		Data:     json.RawMessage(`{"content":"sender payload"}`),
 		Source:   model.Source{Platform: "sealed"},
 	}
+}
+
+// callInboxCreate goes through the same Core binding a real tool call gets: a
+// registered session, the catalog-resolved App and a released scope.
+func callInboxCreate(ctx context.Context, t *testing.T, svc *core.Service, registry *plugin.Registry, sessionID, name string) (any, error) {
+	t.Helper()
+	scope, err := svc.ToolCall(model.WithAccessContext(ctx, model.AccessContext{SessionID: sessionID}), plugin.InboxAppID)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.Release()
+	return registry.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_create", App: plugin.InboxAppID, Scope: scope}, json.RawMessage(`{"name":"`+name+`"}`))
 }
 
 // TestPublishAdmissionWithholdsProtectedContent verifies the publish response policy:
@@ -138,19 +151,30 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create the core service: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
+	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_probe", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
+	if err != nil {
+		t.Fatalf("failed to register the publishing session: %v", err)
+	}
 
-	created, err := registry.CallAppTool(ctx, "amg_inbox_create", json.RawMessage(`{"name":"publish-probe"}`))
+	created, err := callInboxCreate(ctx, t, svc, registry, publisher.ID, "publish-probe")
 	if err != nil {
 		t.Fatalf("failed to create the Inbox: %v", err)
 	}
@@ -165,7 +189,7 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 		t.Fatalf("failed to read the created Inbox from %s: %v", raw, err)
 	}
 
-	server, err := New(svc, registry, "operator-key")
+	server, err := New(svc, registry)
 	if err != nil {
 		t.Fatalf("failed to build the gateway surface: %v", err)
 	}
@@ -253,21 +277,32 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create the core service: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
+	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_across", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
+	if err != nil {
+		t.Fatalf("failed to register the publishing session: %v", err)
+	}
 
 	createInbox := func(name string) (model.AppResource, string) {
 		t.Helper()
-		created, err := registry.CallAppTool(ctx, "amg_inbox_create", json.RawMessage(`{"name":"`+name+`"}`))
+		created, err := callInboxCreate(ctx, t, svc, registry, publisher.ID, name)
 		if err != nil {
 			t.Fatalf("failed to create the Inbox %q: %v", name, err)
 		}
@@ -287,7 +322,7 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 	_, tokenA := createInbox("publish-cross-a")
 	inboxB, tokenB := createInbox("publish-cross-b")
 
-	server, err := New(svc, registry, "operator-key")
+	server, err := New(svc, registry)
 	if err != nil {
 		t.Fatalf("failed to build the gateway surface: %v", err)
 	}

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,33 +15,81 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Server struct {
-	Core          *core.Service
-	Plugins       *plugin.Registry
-	Tools         *Tools
-	ManagementKey string
-	mux           *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	// Hosts is the reverse-runtime directory. The host endpoints exist only
+	// where a directory is wired, so a local-only gateway never publishes a
+	// transport it cannot serve.
+	Hosts *runtime.Directory
+	mux   *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
 }
 
+type ServerOption func(*Server)
+
+func WithMode(mode string) ServerOption {
+	return func(s *Server) {
+		s.Mode = mode
+	}
+}
+
+func WithLoopback(loopback bool) ServerOption {
+	return func(s *Server) {
+		s.Loopback = loopback
+	}
+}
+
+func WithVersion(v string) ServerOption {
+	return func(s *Server) {
+		s.Version = v
+	}
+}
+
+// WithHostDirectory serves the three host transport endpoints through the one
+// runtime directory that owns local and remote runtime ids.
+func WithHostDirectory(dir *runtime.Directory) ServerOption {
+	return func(s *Server) {
+		s.Hosts = dir
+	}
+}
+
 // New builds the Gateway HTTP surface. It fails instead of registering a partial
 // tool list, so a malformed definition can never leave a host with missing tools.
-func New(service *core.Service, registry *plugin.Registry, managementKey ...string) (*Server, error) {
-	key := ""
-	if len(managementKey) > 0 {
-		key = strings.TrimSpace(managementKey[0])
-	}
+func New(service *core.Service, registry *plugin.Registry, opts ...ServerOption) (*Server, error) {
 	s := &Server{
-		Core:          service,
-		Plugins:       registry,
-		Tools:         &Tools{Core: service, Catalog: registry},
-		ManagementKey: key,
-		mux:           http.NewServeMux(),
+		Core:     service,
+		Plugins:  registry,
+		Tools:    &Tools{Core: service, Catalog: registry},
+		Mode:     "local",
+		Loopback: true,
+		Version:  version.Get(),
+		Protocol: fmt.Sprintf("%d", plugin.SupportedProtocolVersion),
+		mux:      http.NewServeMux(),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	if s.Mode == "" {
+		s.Mode = "local"
+	}
+	if s.Version == "" {
+		s.Version = version.Get()
+	}
+	if s.Protocol == "" {
+		s.Protocol = fmt.Sprintf("%d", plugin.SupportedProtocolVersion)
 	}
 	if err := s.routes(); err != nil {
 		return nil, err
@@ -51,24 +98,41 @@ func New(service *core.Service, registry *plugin.Registry, managementKey ...stri
 }
 
 // accessContext derives one request's authorization from the headers it presented:
-// the calling Harness Session ID, the bearer credential, and whether that credential
-// is the gateway's verified management key. No other input - not a query parameter,
-// the origin, the peer address or a Session ID - can produce a management scope.
+// the calling Harness Session ID, the bearer credential, and operation ID.
+// The management surface relies on a trusted network boundary without a global key.
 func (s *Server) accessContext(r *http.Request) model.AccessContext {
 	auth := r.Header.Get("Authorization")
 	token := ""
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		token = strings.TrimSpace(auth[7:])
 	}
-	management := false
-	if s.ManagementKey != "" && token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.ManagementKey)) == 1 {
-		management = true
-	}
 	return model.AccessContext{
 		SessionID:   r.Header.Get("X-AMG-Session-ID"),
 		Token:       token,
-		Management:  management,
+		Management:  true,
 		OperationID: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+	}
+}
+
+type HelloResponse struct {
+	Name           string `json:"name"`
+	Version        string `json:"version"`
+	Protocol       string `json:"protocol"`
+	Mode           string `json:"mode"`
+	TrustedNetwork string `json:"trusted_network"`
+}
+
+func (s *Server) Hello() HelloResponse {
+	trusted := "AMG operates without authentication on a trusted loopback boundary."
+	if !s.Loopback {
+		trusted = "WARNING: AMG is running without authentication on a non-loopback interface. It must only be accessible over a trusted network boundary (e.g. Tailscale or private LAN)."
+	}
+	return HelloResponse{
+		Name:           "amg",
+		Version:        s.Version,
+		Protocol:       s.Protocol,
+		Mode:           s.Mode,
+		TrustedNetwork: trusted,
 	}
 }
 
@@ -101,10 +165,20 @@ func reply(w http.ResponseWriter, value any, err error) {
 		switch {
 		case errors.Is(err, model.ErrUnauthorized):
 			status = http.StatusUnauthorized
-		case errors.Is(err, model.ErrForbidden):
+		case errors.Is(err, model.ErrForbidden), errors.Is(err, model.ErrVaultForbidden):
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
+		case errors.Is(err, ErrWebhookSignature):
+			status = http.StatusUnauthorized
+		case errors.Is(err, model.ErrVaultConflict):
+			status = http.StatusConflict
+		case errors.Is(err, model.ErrVaultUnknown):
+			status = http.StatusNotFound
+		case errors.Is(err, model.ErrVaultSealed), errors.Is(err, model.ErrVaultCorrupt):
+			// A sealed or corrupt vault is the gateway's state to report, not a bad
+			// request: the caller's input was fine and retrying it changes nothing.
+			status = http.StatusServiceUnavailable
 		}
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
@@ -113,14 +187,22 @@ func reply(w http.ResponseWriter, value any, err error) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func sanitizeWebhookHeaders(header http.Header) map[string]string {
+// sanitizeWebhookHeaders drops every credential-bearing header before plugin
+// recognition and event persistence. The fixed markers are the fallback; a declared
+// signature header is dropped by declaration, so an App may name any header it needs
+// without depending on that list. The declaration decides which header carries the
+// signature, so stripping it can never be a keyword guess.
+func sanitizeWebhookHeaders(header http.Header, declaredSignatures []string) map[string]string {
+	declared := make(map[string]bool, len(declaredSignatures))
+	for _, name := range declaredSignatures {
+		declared[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+	}
 	headers := make(map[string]string, len(header))
 	for k := range header {
-		if credentialHeader(k) {
+		if credentialHeader(k) || declared[http.CanonicalHeaderKey(k)] {
 			continue
 		}
-		val := header.Get(k)
-		headers[k] = val
+		headers[k] = header.Get(k)
 	}
 	return headers
 }
@@ -164,10 +246,27 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 
 func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { reply(w, map[string]any{"ok": true}, nil) })
+	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Hello(), nil) })
 	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, Definitions(s.Plugins), nil) })
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Core.Runtimes(), nil) })
+	if s.Hosts != nil {
+		// The reverse-runtime transport: one whole-batch registration, one
+		// command stream per generation, one result channel. They are one
+		// versioned surface and are registered together.
+		s.mux.HandleFunc("POST /api/v1/hosts/register", s.hostRegister)
+		s.mux.HandleFunc("GET /api/v1/hosts/{host_id}/commands", s.hostCommands)
+		s.mux.HandleFunc("POST /api/v1/hosts/{host_id}/results", s.hostResults)
+	}
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
+		// The raw body is read once and verified before anything parses, sanitizes or
+		// stores it: the signature covers these exact bytes, and a parsed or redacted
+		// copy would no longer be the bytes the sender signed.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		verifiedApps, err := s.verifyWebhookSignature(r.Context(), r.Header, body)
 		if err != nil {
 			reply(w, nil, err)
 			return
@@ -176,12 +275,15 @@ func (s *Server) routes() error {
 			reply(w, nil, errors.New("webhook body must be JSON"))
 			return
 		}
-		headers := sanitizeWebhookHeaders(r.Header)
+		headers := sanitizeWebhookHeaders(r.Header, s.declaredSignatureHeaders())
 		event, err := s.Plugins.Recognize(r.Context(), headers, body)
 		if err != nil {
 			reply(w, nil, err)
 			return
 		}
+		// Only the App whose declared rule verified this exact request is a verified
+		// source: a valid signature for one App proves nothing about another.
+		event.Source.Verified = verifiedApps[event.AppID]
 		admitted, err := s.Core.Ingest(r.Context(), event)
 		if err != nil {
 			reply(w, nil, err)
@@ -387,27 +489,20 @@ func (s *Server) routes() error {
 	// The MCP endpoint and GET /api/v1/tool-schemas both derive from the same
 	// Definitions call, and every catalog change republishes this one server through
 	// the SDK, so a host never reads a stale branch for an installed or removed app.
-	// Resource management is the one human-only write surface: revealing a receiver
-	// credential or closing an Inbox is a verified operator action, so a missing
-	// credential is 401 and a presented-but-wrong one is 403. The app itself decides
-	// what the action means; the gateway only enforces the management scope.
+	// Resource management operates over the trusted network boundary without a global
+	// management key. The app itself decides what the action means.
 	manageResource := func(action string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			accessCtx := model.AccessContextFrom(r.Context())
-			if !accessCtx.Management {
-				if accessCtx.Token == "" {
-					reply(w, nil, model.ErrUnauthorized)
-				} else {
-					reply(w, nil, model.ErrForbidden)
-				}
-				return
-			}
 			v, err := s.Plugins.ManageResource(r.Context(), r.PathValue("app"), r.PathValue("id"), action)
 			reply(w, v, err)
 		}
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))
 	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/close", manageResource("close"))
+	// Credentials and settings are stored through their own management surface: the
+	// App is part of the path, listing is metadata only, and reveal is one explicit
+	// action per value.
+	s.registerVaultRoutes()
 	// The MCP endpoint derives its authorization from the same headers as the HTTP
 	// surface, so both transports reach the same tools by the same caller contract.
 	// A transport that carries no request headers at all keeps the authorization the

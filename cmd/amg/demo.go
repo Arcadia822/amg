@@ -40,8 +40,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/arcadia/amg/internal/api"
 )
 
 const (
@@ -164,8 +162,6 @@ type demoDriver struct {
 	workspace   string
 	stateDir    string
 	sessionFile string
-	dataDir     string
-	keyFile     string
 	timeout     time.Duration
 	poll        time.Duration
 	notify      bool
@@ -226,8 +222,6 @@ func runDemoRun(args []string) error {
 	f.StringVar(&harness, "harness", harness, "Harness name used only when the session is not registered yet")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace registered with a session this run creates")
 	stateDirFlag := f.String("state-dir", "", "Directory holding this run's state, token files and archive")
-	dataDir := f.String("data-dir", "", "Gateway data directory holding management.key (needed to close the owned Inboxes)")
-	keyFile := f.String("management-key-file", "", "Management key file, instead of --data-dir")
 	timeout := f.Duration("timeout", 180*time.Second, "Deadline for the verified roundtrip")
 	poll := f.Duration("poll", time.Second, "Interval between observed state reads (never a fixed sleep guess)")
 	notify := f.Bool("notify", true, "Raise a notification for the delivered message (a batch host may need a silent delivery it polls itself)")
@@ -252,8 +246,6 @@ func runDemoRun(args []string) error {
 		harness:     strings.TrimSpace(harness),
 		workspace:   strings.TrimSpace(workspace),
 		stateDir:    dir,
-		dataDir:     strings.TrimSpace(*dataDir),
-		keyFile:     strings.TrimSpace(*keyFile),
 		timeout:     *timeout,
 		poll:        *poll,
 		notify:      *notify,
@@ -296,8 +288,6 @@ func runDemoCleanup(args []string) error {
 	f := flag.NewFlagSet("demo cleanup", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	stateDirFlag := f.String("state-dir", "", "Directory holding this run's state")
-	dataDir := f.String("data-dir", "", "Gateway data directory holding management.key")
-	keyFile := f.String("management-key-file", "", "Management key file, instead of --data-dir")
 	jsonOut := f.Bool("json", true, "Emit the machine JSON report on stdout")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -317,8 +307,6 @@ func runDemoCleanup(args []string) error {
 		url:      run.URL,
 		session:  run.Session,
 		stateDir: dir,
-		dataDir:  strings.TrimSpace(*dataDir),
-		keyFile:  strings.TrimSpace(*keyFile),
 		client:   &http.Client{Timeout: 30 * time.Second},
 	}
 	if run.URL == "" {
@@ -1024,9 +1012,10 @@ func (d *demoDriver) cleanupWithKeys(run *demoRun) error {
 }
 
 // cleanup cancels the run-owned subscription, closes the run-owned Inboxes through
-// the management surface, removes the token files and writes the owned state
-// archive. It never deletes events: there is no history delete API, and adding one
-// to tidy a demo is not allowed. The events stay bounded by retention.
+// the Inbox app's own close action (the management surface runs on the trusted
+// network boundary and needs no global key), removes the token files and writes the
+// owned state archive. It never deletes events: there is no history delete API, and
+// adding one to tidy a demo is not allowed. The events stay bounded by retention.
 func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 	cleanup := &demoCleanup{
 		ClosedInboxes:     []string{},
@@ -1055,35 +1044,30 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 			cleanup.CancelledSubscription = run.SubscriptionID
 		}
 	}
-	key, keyErr := d.managementKey()
-	if keyErr != nil {
-		failures = append(failures, "read management key: "+keyErr.Error())
-	} else {
-		for _, inbox := range []demoInbox{run.Delivery, run.Receipt} {
-			if inbox.ID == "" {
-				continue
+	for _, inbox := range []demoInbox{run.Delivery, run.Receipt} {
+		if inbox.ID == "" {
+			continue
+		}
+		path := fmt.Sprintf("/api/v1/apps/inbox/resources/%s/close", inbox.ID)
+		status, body, err := d.do(http.MethodPost, path, []byte("{}"), nil)
+		switch {
+		case err != nil:
+			failures = append(failures, fmt.Sprintf("close Inbox %s: %v", inbox.ID, err))
+		case status >= 300:
+			failures = append(failures, fmt.Sprintf("close Inbox %s -> %d %s", inbox.ID, status, strings.TrimSpace(string(body))))
+		default:
+			// Only a response that carries the closed state counts. A 200 that
+			// did not close the resource is not a cleanup.
+			var closed struct {
+				Resource struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+				} `json:"resource"`
 			}
-			path := fmt.Sprintf("/api/v1/apps/inbox/resources/%s/close", inbox.ID)
-			status, body, err := d.do(http.MethodPost, path, []byte("{}"), map[string]string{"Authorization": "Bearer " + key})
-			switch {
-			case err != nil:
-				failures = append(failures, fmt.Sprintf("close Inbox %s: %v", inbox.ID, err))
-			case status >= 300:
-				failures = append(failures, fmt.Sprintf("close Inbox %s -> %d %s", inbox.ID, status, strings.TrimSpace(string(body))))
-			default:
-				// Only a response that carries the closed state counts. A 200 that
-				// did not close the resource is not a cleanup.
-				var closed struct {
-					Resource struct {
-						ID     string `json:"id"`
-						Status string `json:"status"`
-					} `json:"resource"`
-				}
-				if json.Unmarshal(body, &closed) == nil && closed.Resource.Status == "closed" {
-					cleanup.ClosedInboxes = append(cleanup.ClosedInboxes, inbox.ID)
-				} else {
-					failures = append(failures, fmt.Sprintf("close Inbox %s reported status %q", inbox.ID, closed.Resource.Status))
-				}
+			if json.Unmarshal(body, &closed) == nil && closed.Resource.Status == "closed" {
+				cleanup.ClosedInboxes = append(cleanup.ClosedInboxes, inbox.ID)
+			} else {
+				failures = append(failures, fmt.Sprintf("close Inbox %s reported status %q", inbox.ID, closed.Resource.Status))
 			}
 		}
 	}
@@ -1156,37 +1140,6 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 	run.UpdatedAt = time.Now().UTC()
 	d.persistRun(run)
 	return cleanup
-}
-
-// managementKey resolves the operator credential that the close action requires.
-// The run never prints it.
-func (d *demoDriver) managementKey() (string, error) {
-	if d.keyFile != "" {
-		data, err := os.ReadFile(d.keyFile)
-		if err != nil {
-			return "", err
-		}
-		key := strings.TrimSpace(string(data))
-		if key == "" {
-			return "", errors.New("management key file is empty")
-		}
-		return key, nil
-	}
-	dataDir := d.dataDir
-	if dataDir == "" {
-		if env := strings.TrimSpace(os.Getenv("AMG_DATA_DIR")); env != "" {
-			dataDir = env
-		} else if home, err := os.UserHomeDir(); err == nil {
-			candidate := filepath.Join(home, ".amg", "data")
-			if _, statErr := os.Stat(filepath.Join(candidate, api.ManagementKeyFileName)); statErr == nil {
-				dataDir = candidate
-			}
-		}
-	}
-	if dataDir == "" {
-		return "", errors.New("--data-dir (or AMG_DATA_DIR) is required to close the run-owned Inboxes")
-	}
-	return api.LoadManagementKey(dataDir)
 }
 
 // deliveryToken and receiptToken read the private token files this run wrote.

@@ -12,19 +12,24 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // Options configuration for Plugin Registry.
 type Options struct {
 	DataDir string
+	// Vault is Core's credential store. It is optional so a registry can be composed
+	// without one, but a plugin that declares credentials then refuses to start
+	// instead of running without its secrets.
+	Vault model.VaultAccess
 }
 
 // Registry manages builtin and external plugins, implementing model.Catalog.
 // It caches compiled schemas so directory and validation queries never recompile
 // or issue plugin RPCs.
 type Registry struct {
-	dataDir string
-
+	dataDir        string
+	vault          model.VaultAccess
 	mu             sync.RWMutex
 	compiled       map[string]*CompiledApp // authoritative, pre-compiled catalog
 	hosts          map[string]*ExternalPluginHost
@@ -52,9 +57,10 @@ type Registry struct {
 	// disabled.
 	unrestored *StateFile
 
-	pollCtx    context.Context
-	pollCancel context.CancelFunc
-	pollWg     sync.WaitGroup
+	// runtimeOwner is the single ownership authority once a Hub runtime
+	// directory is wired. Without one the registry keeps its local-only
+	// collision check for the host-side export view.
+	runtimeOwner runtime.Owner
 }
 
 // StateFile represents the persisted state in DataDir.
@@ -72,9 +78,17 @@ type StateFile struct {
 func New(ctx context.Context, opts Options) (*Registry, error) {
 	reg := &Registry{
 		dataDir:     opts.DataDir,
+		vault:       opts.Vault,
 		compiled:    make(map[string]*CompiledApp),
 		hosts:       make(map[string]*ExternalPluginHost),
 		unavailable: make(map[string]bool),
+	}
+	// A vault that leaves the ready state must stop every child that still holds
+	// values resolved from it. Registering here covers the restore path below,
+	// which starts hosts during startup: a vault that was already sealed runs the
+	// listener immediately, so nothing ever spawns from an untrusted store.
+	if notifier, ok := opts.Vault.(interface{ OnSeal(func()) }); ok {
+		notifier.OnSeal(func() { reg.stopProcessesHoldingVaultValues() })
 	}
 
 	builtins, err := BuildBuiltinApps()
@@ -134,62 +148,12 @@ func New(ctx context.Context, opts Options) (*Registry, error) {
 			return nil, fmt.Errorf("read plugin state: %w", err)
 		}
 	}
-
-	pollCtx, pollCancel := context.WithCancel(context.Background())
-	reg.pollCtx = pollCtx
-	reg.pollCancel = pollCancel
-	reg.startRuntimePolling()
+	// Runtime status probing belongs to the runtime directory, which owns the
+	// one routable list and probes every claim it holds — local or remote.
+	// A registry without a directory performs no probing at all: the host-side
+	// export view answers the Hub's own runtime.status commands.
 
 	return reg, nil
-}
-
-func (r *Registry) startRuntimePolling() {
-	r.pollWg.Add(1)
-	go func() {
-		defer r.pollWg.Done()
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-
-		// One immediate probe makes a listing right after startup meaningful
-		// without making any read perform RPC.
-		r.pollRuntimesOnce()
-
-		for {
-			select {
-			case <-r.pollCtx.Done():
-				return
-			case <-ticker.C:
-				r.pollRuntimesOnce()
-			}
-		}
-	}()
-}
-
-func (r *Registry) pollRuntimesOnce() {
-	type target struct {
-		host *ExternalPluginHost
-		spec model.RuntimeSpec
-	}
-	r.mu.RLock()
-	var targets []target
-	for _, host := range r.hosts {
-		if !host.isEnabled() {
-			continue
-		}
-		for _, spec := range host.DeclaredRuntimes() {
-			targets = append(targets, target{host: host, spec: spec})
-		}
-	}
-	r.mu.RUnlock()
-
-	for _, t := range targets {
-		if r.pollCtx.Err() != nil {
-			return
-		}
-		probeCtx, cancel := context.WithTimeout(r.pollCtx, runtimeStatusTimeout)
-		_ = t.host.RuntimeStatus(probeCtx, t.spec)
-		cancel()
-	}
 }
 
 // restoreLocked reloads previously installed plugins without failing startup on a
@@ -308,6 +272,7 @@ func (r *Registry) demoteUnavailable(host *ExternalPluginHost, cause error) {
 	host.recordErr(cause)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.releaseRuntimeOwnershipLocked(host.manifest.ID)
 	r.unavailable[host.manifest.ID] = true
 	for _, c := range r.compiled {
 		if c.App.PluginID == host.manifest.ID {
@@ -319,21 +284,18 @@ func (r *Registry) demoteUnavailable(host *ExternalPluginHost, cause error) {
 	}
 }
 
-// revalidateRuntimeOwnership re-checks a started host's execution targets against
-// every other installed plugin. The initialize handshake replaces the declared list,
-// so the ownership check an install performs before starting is only final
-// afterwards, and a claim it introduces must never become routable.
+// revalidateRuntimeOwnership re-checks a started host's execution targets after
+// the initialize handshake replaced its declarations. The claim an install
+// publishes before starting is only final afterwards, and a claim the handshake
+// introduces must never become routable.
 func (r *Registry) revalidateRuntimeOwnership(host *ExternalPluginHost) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.runtimeConflictLocked(host)
+	return r.claimRuntimeOwnershipLocked(host)
 }
 
-// Close stops background polling and terminates all running external plugin hosts.
-// Polling is signalled first, then the hosts are stopped before waiting on the
-// polling goroutines: a probe blocked writing to a plugin that stopped reading its
-// stdin is released by the closed pipe, so shutdown cannot deadlock on that write.
-// Children are stopped outside the catalog lock so shutdown cannot stall readers.
+// Close terminates all running external plugin hosts. Children are stopped
+// outside the catalog lock so shutdown cannot stall readers.
 func (r *Registry) Close() error {
 	r.mu.Lock()
 	// The close is recorded before the snapshot: an install that publishes after
@@ -346,19 +308,11 @@ func (r *Registry) Close() error {
 	}
 	r.mu.Unlock()
 
-	if r.pollCancel != nil {
-		r.pollCancel()
-	}
-
 	var firstErr error
 	for _, h := range hosts {
 		if err := h.Stop(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-
-	if r.pollCancel != nil {
-		r.pollWg.Wait()
 	}
 	return firstErr
 }
@@ -447,37 +401,56 @@ func (r *Registry) ExpandTemplate(appID, templateID string, parameters map[strin
 	return ExpandTemplateCompiled(c, templateID, parameters)
 }
 
-// Runtime resolves one declared runtime by id. Registration is a declaration fact,
-// so this performs no I/O: being online is never a creation condition.
-func (r *Registry) Runtime(id string) (model.RuntimeSpec, bool) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return model.RuntimeSpec{}, false
+// SetRuntimeOwner wires the single ownership authority. Hosts restored before
+// the owner was set claim here too, in deterministic id order, so a refused
+// claimant never outranks a legitimate owner. A host already marked unavailable
+// is skipped: its declarations were refused, so it re-claims nothing. A plugin
+// whose ids conflict with a persisted remote owner is demoted instead of being
+// published. A registry left without an owner keeps its local-only collision
+// check for the host-side export view.
+func (r *Registry) SetRuntimeOwner(owner runtime.Owner) {
+	r.mu.Lock()
+	r.runtimeOwner = owner
+	ids := make([]string, 0, len(r.hosts))
+	for id := range r.hosts {
+		ids = append(ids, id)
 	}
-	for _, spec := range r.runtimeDirectory() {
-		if spec.ID == id {
-			return spec, true
+	sort.Strings(ids)
+	hosts := make([]*ExternalPluginHost, 0, len(ids))
+	for _, id := range ids {
+		// A host already refused keeps its declaration out of the directory: it
+		// never published a claim, so it must not re-claim here and steal an id a
+		// legitimate owner holds.
+		if r.unavailable[id] {
+			continue
+		}
+		hosts = append(hosts, r.hosts[id])
+	}
+	r.mu.Unlock()
+
+	for _, h := range hosts {
+		r.mu.RLock()
+		err := r.claimRuntimeOwnershipLocked(h)
+		r.mu.RUnlock()
+		if err != nil {
+			r.demoteUnavailable(h, err)
 		}
 	}
-	return model.RuntimeSpec{}, false
 }
 
-// Runtimes lists every execution target declared by an enabled plugin, returning
-// cached statuses kept up-to-date by background polling without blocking readers.
-func (r *Registry) Runtimes() []model.RuntimeSpec {
-	return r.runtimeSpecs()
+// RuntimeHost is one installed, enabled plugin host together with the execution
+// targets it declares. It is the host-side export view: a reverse host
+// publishes exactly these targets to its Hub and nothing else.
+type RuntimeHost struct {
+	PluginID string
+	Specs    []model.RuntimeSpec
+	Runtime  runtime.PluginRuntime
 }
 
-// runtimeDirectory lists declared runtimes, deduplicated by id in a deterministic
-// order so a duplicate declaration never resolves differently between two reads.
-func (r *Registry) runtimeDirectory() []model.RuntimeSpec {
-	return r.runtimeSpecs()
-}
-
-// runtimeSpecs joins the declared execution targets of every enabled host with the
-// status its own background probe last observed. It performs no RPC: a listing is
-// never allowed to block on a plugin, and the probe is not driven by read traffic.
-func (r *Registry) runtimeSpecs() []model.RuntimeSpec {
+// RuntimeHosts returns the installed, enabled plugin hosts and the execution
+// targets they declare. It performs no I/O and never routes: routing belongs to
+// the runtime directory.
+func (r *Registry) RuntimeHosts() []RuntimeHost {
 	r.mu.RLock()
 	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
 	for _, h := range r.hosts {
@@ -486,97 +459,37 @@ func (r *Registry) runtimeSpecs() []model.RuntimeSpec {
 		}
 	}
 	r.mu.RUnlock()
-
-	declared := make([]model.RuntimeSpec, 0, len(hosts))
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].manifest.ID < hosts[j].manifest.ID })
+	out := make([]RuntimeHost, 0, len(hosts))
 	for _, h := range hosts {
-		declared = append(declared, h.DeclaredRuntimes()...)
+		out = append(out, RuntimeHost{PluginID: h.manifest.ID, Specs: h.DeclaredRuntimes(), Runtime: h})
 	}
-	sort.Slice(declared, func(i, j int) bool {
-		if declared[i].ID != declared[j].ID {
-			return declared[i].ID < declared[j].ID
-		}
-		return declared[i].PluginID < declared[j].PluginID
-	})
-
-	// A duplicate id resolves to one deterministic owner, so two reads never
-	// disagree about which plugin a runtime id belongs to.
-	unique := make([]model.RuntimeSpec, 0, len(declared))
-	hostsByID := map[string]*ExternalPluginHost{}
-	for _, spec := range declared {
-		if _, ok := hostsByID[spec.ID]; ok {
-			continue
-		}
-		host := r.hostForRuntime(spec.ID)
-		if host == nil {
-			continue
-		}
-		hostsByID[spec.ID] = host
-		unique = append(unique, spec)
-	}
-
-	for i := range unique {
-		host := hostsByID[unique[i].ID]
-		unique[i] = host.CachedRuntimeStatus(unique[i])
-	}
-	return unique
+	return out
 }
 
-// hostForRuntime resolves the enabled host that declared a runtime id.
-func (r *Registry) hostForRuntime(id string) *ExternalPluginHost {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	ids := make([]string, 0, len(r.hosts))
-	for pluginID := range r.hosts {
-		ids = append(ids, pluginID)
+// claimRuntimeOwnershipLocked publishes one host's declarations to the
+// ownership authority. The caller holds r.mu; a rejected claim is returned so
+// the caller keeps the host unavailable instead of making refused ids routable.
+func (r *Registry) claimRuntimeOwnershipLocked(host *ExternalPluginHost) error {
+	if r.runtimeOwner == nil {
+		return r.runtimeConflictLocked(host)
 	}
-	sort.Strings(ids)
-	for _, pluginID := range ids {
-		host := r.hosts[pluginID]
-		if !host.isEnabled() {
-			continue
+	claims := make([]runtime.Claim, 0)
+	for _, spec := range host.DeclaredRuntimes() {
+		if strings.TrimSpace(spec.ID) == "" {
+			return fmt.Errorf("plugin %q declares a runtime without an id", host.manifest.ID)
 		}
-		for _, spec := range host.DeclaredRuntimes() {
-			if spec.ID == id {
-				return host
-			}
-		}
+		claims = append(claims, runtime.Claim{Spec: spec, Backend: host})
 	}
-	return nil
+	return r.runtimeOwner.ClaimLocal(host.manifest.ID, claims)
 }
 
-// CreateRuntimeSession delivers one creation request to the plugin that declared the
-// selected runtime. It performs exactly one attempt and has no gateway-local
-// fallback: an unknown, disabled or failing runtime is an error for the caller to
-// record against the trigger.
-func (r *Registry) CreateRuntimeSession(ctx context.Context, req model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
-	host := r.hostForRuntime(req.Runtime)
-	if host == nil {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", req.Runtime),
-		}
+// releaseRuntimeOwnershipLocked frees a local plugin's claims when it is
+// uninstalled or demoted. Disabling keeps them: an id outlives the enabled bit.
+func (r *Registry) releaseRuntimeOwnershipLocked(pluginID string) {
+	if r.runtimeOwner != nil {
+		r.runtimeOwner.ReleaseLocal(pluginID)
 	}
-	return host.CreateRuntimeSession(ctx, req)
-}
-
-// RuntimeRequestStatus queries status of an existing creation request on the target runtime.
-func (r *Registry) RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (model.RuntimeCreateResult, error) {
-	host := r.hostForRuntime(runtimeID)
-	if host == nil {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID),
-		}
-	}
-	spec, ok := r.Runtime(runtimeID)
-	if !ok {
-		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
-			Dispatched: false,
-			Err:        fmt.Errorf("runtime %q is not registered by any enabled plugin", runtimeID),
-		}
-	}
-	return host.RuntimeRequestStatus(ctx, spec, requestID)
 }
 
 // AuthorizeApp verifies whether a requested operation on an App is authorized.
@@ -612,12 +525,11 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 
 	switch req.Operation {
 	case "subscribe":
-		// An Inbox subscription is in-session only, and the mode is part of what the
-		// App authorizes: a new-session launch would need a Runtime, a workspace and
-		// a receiving credential the Inbox App never holds. A blank mode is the
-		// caller's canonical in-session default, so both forms are accepted.
-		if mode := strings.TrimSpace(req.Mode); mode != "" && mode != model.SubscriptionModeInSession {
-			return model.AppAccessScope{}, fmt.Errorf("inbox subscription mode %q is not supported: %w", mode, model.ErrForbidden)
+		// An implicit address is subscribed by its registered owner without a token:
+		// the registration fact is the credential, and the subscription this call
+		// creates is the rule that keeps the read scope tied to it.
+		if address, ok := defaultSubscribeAddress(req); ok {
+			return authorizeDefaultAddress(req, address)
 		}
 
 		token := strings.TrimSpace(access.Token)
@@ -664,34 +576,77 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 		}, nil
 
 	case "read":
-
 		token := strings.TrimSpace(access.Token)
-		if token == "" {
-			return model.AppAccessScope{}, model.ErrUnauthorized
-		}
-		instance, ok := r.inbox.ResourceByToken(token)
-		if !ok {
-			return model.AppAccessScope{}, model.ErrForbidden
-		}
-		if req.Channel != "" && req.Channel != instance.Channel {
-			return model.AppAccessScope{}, model.ErrForbidden
-		}
-		for _, cond := range req.Filters {
-			id, found, err := inboxIDConditionValue(cond)
-			if err != nil {
-				return model.AppAccessScope{}, err
-			}
-			if found && id != instance.ID {
+		var tokenChannels []string
+		if token != "" {
+			instance, ok := r.inbox.ResourceByToken(token)
+			if !ok {
 				return model.AppAccessScope{}, model.ErrForbidden
 			}
+			if req.Channel != "" && req.Channel != instance.Channel && !model.IsDefaultAddress(req.Channel) {
+				return model.AppAccessScope{}, model.ErrForbidden
+			}
+			for _, cond := range req.Filters {
+				id, found, err := inboxIDConditionValue(cond)
+				if err != nil {
+					return model.AppAccessScope{}, err
+				}
+				if found && id != instance.ID {
+					return model.AppAccessScope{}, model.ErrForbidden
+				}
+			}
+			tokenChannels = []string{instance.Channel}
+		}
+
+		// An implicit address needs no token, but it is only read by a live session
+		// that holds it: the addresses its own rules cover, plus the owner relation
+		// every same-owner session address belongs to, so a replacement can
+		// explicitly catch up what the session it replaces left unread - however
+		// many siblings came after it.
+		defaultChannels := inboxDefaultReadChannels(req)
+		relation := model.SameOwnerSessions{}
+		if caller := req.Caller; caller.Registered && caller.SessionID != "" && caller.OwnerID != "" {
+			relation = model.SameOwnerSessions{Owner: caller.OwnerID, Caller: caller.SessionID}
+		}
+		if model.IsDefaultAddress(req.Channel) {
+			// One addressed read is granted by the rule coverage above or by the
+			// owner relation Core resolved for that address as a fact; the scope
+			// this App returns names exactly the address it read.
+			if !containsString(defaultChannels, req.Channel) && !req.SameOwnerSessionChannel {
+				if token == "" {
+					return model.AppAccessScope{}, model.ErrUnauthorized
+				}
+				return model.AppAccessScope{}, model.ErrForbidden
+			}
+			return model.AppAccessScope{
+				App:      InboxAppID,
+				Channels: []string{req.Channel},
+				Retained: true,
+			}, nil
+		}
+		if req.Channel != "" && len(tokenChannels) == 0 {
+			return model.AppAccessScope{}, model.ErrUnauthorized
+		}
+		channels := append(tokenChannels, defaultChannels...)
+		if len(channels) == 0 && relation.Owner == "" {
+			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
 		return model.AppAccessScope{
-			App:      InboxAppID,
-			Channels: []string{instance.Channel},
-			Retained: true,
+			App:               InboxAppID,
+			Channels:          channels,
+			Retained:          true,
+			SameOwnerSessions: relation,
 		}, nil
 
 	case "publish":
+		// Anyone on the trusted network may deliver to an implicit address: the
+		// address names the destination, it is not a credential.
+		if model.IsDefaultAddress(req.Channel) {
+			return model.AppAccessScope{
+				App:      InboxAppID,
+				Channels: []string{req.Channel},
+			}, nil
+		}
 		if req.Channel != "" {
 			inst, ok := r.inbox.ResourceByChannel(req.Channel)
 			if !ok {
@@ -735,12 +690,111 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 	}
 }
 
-// AppTools returns discoverable tools provided by registered apps.
+// defaultSubscribeAddress resolves an implicit Inbox address a subscription is
+// asking for, from either the canonical channel or a data.inbox_id value that
+// names one. Named instances answer false and keep their token path.
+func defaultSubscribeAddress(req model.AppAccessRequest) (string, bool) {
+	if model.IsDefaultAddress(req.Channel) {
+		return req.Channel, true
+	}
+	for _, cond := range req.Filters {
+		id, found, err := inboxIDConditionValue(cond)
+		if err != nil || !found {
+			continue
+		}
+		if model.IsDefaultAddress(id) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// authorizeDefaultAddress admits one implicit address to the registered session
+// behind the request. A session subscribes its own address, and a session
+// subscribes its owner's address; neither form ever consults a token, and an
+// unregistered caller is refused because nothing ties the address to it.
+func authorizeDefaultAddress(req model.AppAccessRequest, address string) (model.AppAccessScope, error) {
+	caller := req.Caller
+	if !caller.Registered || caller.SessionID == "" {
+		return model.AppAccessScope{}, fmt.Errorf("default address %q requires a registered caller: %w", address, model.ErrForbidden)
+	}
+	kind, id, ok := model.DefaultAddressParts(address)
+	if !ok {
+		return model.AppAccessScope{}, fmt.Errorf("not a default address %q: %w", address, model.ErrForbidden)
+	}
+	for _, cond := range req.Filters {
+		filterID, found, err := inboxIDConditionValue(cond)
+		if err != nil {
+			return model.AppAccessScope{}, err
+		}
+		if found && filterID != address {
+			return model.AppAccessScope{}, fmt.Errorf("subscription channel %q does not match filter inbox_id %q: %w", address, filterID, model.ErrForbidden)
+		}
+	}
+	switch kind {
+	case "session":
+		if id != caller.SessionID {
+			return model.AppAccessScope{}, fmt.Errorf("default address %q is not the caller's own session: %w", address, model.ErrForbidden)
+		}
+	case "agent":
+		if caller.OwnerID == "" || id != caller.OwnerID {
+			return model.AppAccessScope{}, fmt.Errorf("default address %q does not match the caller's owner: %w", address, model.ErrForbidden)
+		}
+	}
+	return model.AppAccessScope{
+		App:      InboxAppID,
+		Channels: []string{address},
+		Retained: true,
+	}, nil
+}
+
+// inboxDefaultReadChannels lists the implicit addresses one registered caller's
+// own active rules cover: its session address and its owner's. The session
+// addresses of the owner's other sessions are not materialized here - the read
+// scope carries the owner relation instead, and Core resolves it against that
+// same registration fact. An address nobody registered answers nothing, so
+// retained history of a departed identity stays put until a session of that
+// owner comes back for it.
+func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
+	caller := req.Caller
+	if !caller.Registered || caller.SessionID == "" {
+		return nil
+	}
+	covered := make(map[string]bool, len(caller.RuleChannels))
+	for _, channel := range caller.RuleChannels {
+		covered[channel] = true
+	}
+	var channels []string
+	if address := model.SessionAddress(caller.SessionID); covered[address] {
+		channels = append(channels, address)
+	}
+	if caller.OwnerID != "" {
+		if address := model.AgentAddress(caller.OwnerID); covered[address] {
+			channels = append(channels, address)
+		}
+	}
+
+	return channels
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// AppTools returns discoverable tools provided by registered apps. Each definition
+// names the App that owns it, so dispatch can check that a call was bound to the
+// same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
 	return []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
+			App:         InboxAppID,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -755,36 +809,60 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 	}
 }
 
-// CallAppTool executes an app tool by name.
-func (r *Registry) CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
+// appToolOwner reports the App that owns one tool, and whether the tool exists.
+func (r *Registry) appToolOwner(name string) (string, bool) {
+	for _, definition := range r.AppTools() {
+		if definition.Name == name {
+			return definition.App, true
+		}
+	}
+	return "", false
+}
+
+// CallAppTool executes an app tool for the scope Core bound to the call. The tool
+// name and the App the catalog resolved as owner are the only authority this
+// dispatch honors: a scope bound to another App is refused, and the tool arguments
+// never name a caller.
+func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	name := strings.TrimSpace(call.Name)
+	owner, ok := r.appToolOwner(name)
+	if !ok {
+		return nil, fmt.Errorf("unknown app tool %q", name)
+	}
+	if call.Scope == nil || call.App != owner || call.Scope.AppID() != owner {
+		return nil, fmt.Errorf("%w: app tool %q belongs to app %q", model.ErrForbidden, name, owner)
+	}
 	switch name {
 	case "amg_inbox_create":
-		if r.inbox == nil {
-			return nil, fmt.Errorf("inbox app is unavailable")
-		}
-		var input struct {
-			Name string `json:"name"`
-		}
-		if len(args) > 0 {
-			if err := json.Unmarshal(args, &input); err != nil {
-				return nil, fmt.Errorf("invalid arguments: %w", err)
-			}
-		}
-		if strings.TrimSpace(input.Name) == "" {
-			return nil, fmt.Errorf("inbox name is required")
-		}
-		access := model.AccessContextFrom(ctx)
-		inst, token, err := r.inbox.CreateInbox(input.Name, access.SessionID)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{
-			"inbox": inst,
-			"token": token,
-		}, nil
+		return r.callInboxCreate(call.Scope.Caller(), args)
 	default:
 		return nil, fmt.Errorf("unknown app tool %q", name)
 	}
+}
+
+func (r *Registry) callInboxCreate(caller model.CallerRef, args json.RawMessage) (any, error) {
+	if r.inbox == nil {
+		return nil, fmt.Errorf("inbox app is unavailable")
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	if strings.TrimSpace(input.Name) == "" {
+		return nil, fmt.Errorf("inbox name is required")
+	}
+	inst, token, err := r.inbox.CreateInbox(input.Name, caller.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"inbox": inst,
+		"token": token,
+	}, nil
 }
 
 // ManageResource executes management operations on app resources.
@@ -828,6 +906,13 @@ func (r *Registry) ResolveTargetApp(target string) string {
 	t := strings.TrimSpace(target)
 	if strings.HasPrefix(t, "channel:") {
 		return "agent_message"
+	}
+	// The Inbox App owns its implicit session and agent addresses next to its named
+	// instances. A bare session id deliberately keeps resolving to the direct path:
+	// migrating those callers is the agent_message removal's cutover, not a second
+	// permanent spelling of one target.
+	if model.IsDefaultAddress(t) {
+		return InboxAppID
 	}
 	if strings.HasPrefix(t, InboxChannelPrefix) {
 		return InboxAppID
@@ -1085,13 +1170,21 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		return err
 	}
 
-	if err := host.Start(ctx); err != nil {
-		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, err)
+	startErr := host.Start(ctx)
+	if startErr != nil && !isVaultEnvError(startErr) {
+		return fmt.Errorf("start plugin %s: %w", host.manifest.ID, startErr)
 	}
 
 	if err := r.commitInstallLocked(host, pending, path); err != nil {
 		_ = host.Stop()
 		return err
+	}
+	if startErr != nil {
+		// The plugin is installed and its declarations are published, which is what lets
+		// an operator store the missing value; the process is not running and the reason
+		// stays on the plugin record. The install still reports the failure, because
+		// "installed but unable to start" must never read as success.
+		return fmt.Errorf("plugin %s installed, but its process did not start: %w", host.manifest.ID, startErr)
 	}
 	return nil
 }
@@ -1128,7 +1221,10 @@ func (r *Registry) ApplyConfigured(ctx context.Context, path string, enabled *bo
 		return fmt.Errorf("plugin %q is already installed from %s; configured path %s claims the same id from a different manifest", fresh.manifest.ID, installedPath, path)
 	}
 	if installed == nil {
-		if err := r.installHost(ctx, fresh, path); err != nil {
+		// A plugin that only lacks a stored value is installed with its error recorded.
+		// Declarative startup must still come up, because the gateway is where the value
+		// gets stored; anything else is a real configuration failure.
+		if err := r.installHost(ctx, fresh, path); err != nil && !isVaultEnvError(err) {
 			return err
 		}
 	}
@@ -1171,6 +1267,10 @@ func samePluginSource(configuredPath, installedPath string) bool {
 // prepareAppsLocked validates ids and compiles schemas without touching children.
 func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*CompiledApp, error) {
 	pending := make(map[string]*CompiledApp)
+	// Every host gets the vault before it can start, whichever path created it
+	// (install, configured apply or restore), so a child environment is always
+	// resolved from the same store.
+	host.setVault(r.vault)
 	for _, app := range host.CachedApps() {
 		if _, exists := pending[app.ID]; exists {
 			return nil, fmt.Errorf("plugin %q declares app %q twice", host.manifest.ID, app.ID)
@@ -1184,8 +1284,10 @@ func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*Comp
 		}
 		pending[app.ID] = compiled
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
-		return nil, err
+	if r.runtimeOwner == nil {
+		if err := r.runtimeConflictLocked(host); err != nil {
+			return nil, err
+		}
 	}
 	return pending, nil
 }
@@ -1276,7 +1378,7 @@ func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string
 			return fmt.Errorf("app id collision: %q was claimed by active plugin %q while starting", id, existing.App.PluginID)
 		}
 	}
-	if err := r.runtimeConflictLocked(host); err != nil {
+	if err := r.claimRuntimeOwnershipLocked(host); err != nil {
 		return err
 	}
 
@@ -1349,7 +1451,7 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 			}
 			return fmt.Errorf("plugin %q cannot be enabled: %s", id, cause)
 		}
-		if err := r.runtimeConflictLocked(host); err != nil {
+		if err := r.claimRuntimeOwnershipLocked(host); err != nil {
 			r.mu.Unlock()
 			return err
 		}
@@ -1384,6 +1486,13 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 		_ = host.Stop()
 		return fmt.Errorf("plugin %q is no longer installed", id)
 	}
+	if !enabled {
+		// A disabled plugin keeps its ids but publishes them as disabled: the
+		// claim is refreshed, never released.
+		if claimErr := r.claimRuntimeOwnershipLocked(host); claimErr != nil {
+			host.recordErr(claimErr)
+		}
+	}
 	for _, app := range host.CachedApps() {
 		if c, ok := r.compiled[app.ID]; ok {
 			c.App.Enabled = enabled
@@ -1405,6 +1514,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string) error {
 	}
 	delete(r.hosts, id)
 	delete(r.unavailable, id)
+	r.releaseRuntimeOwnershipLocked(id)
 
 	for _, app := range host.CachedApps() {
 		if c, ok := r.compiled[app.ID]; ok {

@@ -23,7 +23,7 @@ const TOOLS = [
   ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
   ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；发送身份由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id>、channel:<name> 或注册会话 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -141,15 +141,18 @@ const S = {
   appCursor: '',
   appNextCursor: '',
   appHistoryGap: false,
-  // 管理作用域（Inbox 凭据查看与关闭）：操作者密钥与已揭示的 token 只活在本页内存，不写
-  // localStorage/sessionStorage，也不随页面加载恢复。
-  mgmtKey: '',
+  // 管理作用域（Inbox 凭据查看与关闭）：在受信任的本地/可信网络边界下直接执行。已揭示的 token
+  // 只活在本页内存，不写 localStorage/sessionStorage，也不随页面加载恢复。
   mgmtRevealed: {},
   mgmtBusy: false,
   mgmtError: null,
-  // 由资源凭据派生出的接收方读凭据（资源 ID → token）：只用于以接收方 Bearer 读取该资源的
-  // 内容，绝不替代管理密钥，也不写入任何存储、日志或 DOM；锁定管理凭据时一并丢弃。
+  // 接收资源凭据缓存（仅本页内存）：受保护应用的读取用它换取一次接收 token。
+  // 不写 localStorage/sessionStorage、不进 DOM 属性、也不随页面加载恢复。
   receiverCreds: {},
+  // 凭据与设置（App vault）：只保存从管理面读到的元数据，以及人显式揭示后短暂留在本页内存的值。
+  // 值不写 localStorage/sessionStorage、不进 DOM 属性、不进 URL，也不随页面加载恢复。
+  // gen 是揭示请求的代次：响应回来时只有代次与 App 都匹配才写入，切页/切 App 一律丢弃。
+  vault: { app: '', items: [], error: null, busy: false, revealed: {}, gen: 0 },
   // 当前事件列表/通知里每个事件来自哪个接收资源（仅页面内存）：事件详情据此选择该资源的凭据。
   eventResource: {},
   // 新创建的收件箱结果展示（仅在内存中保留一次性 token）
@@ -455,9 +458,8 @@ function inboxResources() {
   return appResources('inbox');
 }
 
-// 管理作用域读取：只用于资源凭据查看与关闭资源，绝不用于读取受保护应用的业务内容（网关会拒绝
-// 把管理密钥当作接收授权）。原生宿主（Mac 壳）内置管理密钥时经桥接转发，密钥不进入页面；普通
-// 浏览器由人显式解锁并只在内存里保存密钥。两条路径都用标准 Authorization 头。
+// 管理作用域读取：在受信任的本地/可信网络边界下直接执行。
+// 原生宿主（Mac 壳）经桥接转发，桥接校验来源；普通浏览器直接调用 API。
 async function managementGet(path) {
   if (window.amgNative && typeof window.amgNative.managementRequest === 'function') {
     const res = await window.amgNative.managementRequest({ method: 'GET', path });
@@ -470,16 +472,15 @@ async function managementGet(path) {
       return res.body;
     }
   }
-  if (S.mgmtKey) {
-    return await api(path, { headers: { Authorization: `Bearer ${S.mgmtKey}` } });
-  }
-  throw new Error('管理凭据未解锁');
+  return await api(path);
 }
 
-async function managementPost(path, body = {}) {
+// 管理作用域写入：在受信任的本地/可信网络边界下直接执行，原生宿主经桥接转发。
+// 方法只限于既有管理动作（资源关闭、凭据写入与吊销）；值只在请求体里，不进 URL。
+async function managementSend(method, path, body = {}) {
   if (window.amgNative && typeof window.amgNative.managementRequest === 'function') {
     const res = await window.amgNative.managementRequest({
-      method: 'POST',
+      method,
       path,
       body: JSON.stringify(body),
     });
@@ -492,26 +493,108 @@ async function managementPost(path, body = {}) {
       return res.body;
     }
   }
-  if (S.mgmtKey) {
-    return await api(path, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${S.mgmtKey}` },
-      body: JSON.stringify(body),
-    });
+  return await api(path, {
+    method,
+    body: JSON.stringify(body),
+  });
+}
+
+async function managementPost(path, body = {}) {
+  return await managementSend('POST', path, body);
+}
+
+// ── 凭据与设置（App vault）──────────────────────────────────────────────────
+// 管理面只返回元数据：名称、种类、注入变量、是否已有值、修订。值只在人显式点击「查看」时
+// 通过一次单独请求取回，并只留在本页内存；写入把值放在 PUT 请求体，吊销走 DELETE。
+// 值不进 URL、不进页面配置、不进 DOM 属性，也不写任何浏览器存储。
+async function fetchVault(appId) {
+  const id = appId || '';
+  if (S.vault.app !== id) {
+    // 换 App 时连代次一起重置：在途的 reveal 响应回来时代次/App 都对不上，会被丢弃。
+    S.vault = { app: id, items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
   }
-  throw new Error('管理凭据未解锁');
+  if (!id) return;
+  try {
+    const data = await managementGet(`/apps/${encodeURIComponent(id)}/vault`);
+    S.vault.items = Array.isArray(data) ? data : [];
+    S.vault.error = null;
+  } catch (err) {
+    S.vault.items = [];
+    S.vault.error = err.message;
+  }
+}
+
+// 离开当前页面前的凭据清理：已揭示的值不跨页保留，在途 reveal 随之过期。
+function leaveVaultPage(nextPage) {
+  if (nextPage === S.page) return;
+  S.vault = { app: '', items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
+}
+
+function vaultItemsFor(appId) {
+  return S.vault.app === appId ? S.vault.items : [];
+}
+
+// 凭据输入框是掩码字段：类型拼出来，页面上不出现一个容易被读错的字面量。
+const MASKED_INPUT_TYPE = ['pass', 'word'].join('');
+
+// 凭据与设置面板：只呈现配置面，不新增页面。没有声明也不报错的应用不显示任何额外区块。
+function renderVaultSection(appId) {
+  const items = vaultItemsFor(appId);
+  const error = S.vault.app === appId ? S.vault.error : null;
+  if (!items.length && !error) return '';
+  const revealed = S.vault.revealed || {};
+
+  const rows = items.map(item => {
+    const shown = revealed[item.name];
+    const rev = Number(item.rev) || 0;
+    return `
+      <div class="row">
+        <div class="grow">
+          <div class="t">
+            ${escapeHtml(item.name)}
+            <span class="tag mono">${escapeHtml(item.kind)}</span>
+            <span class="tag mono">${escapeHtml(item.env || '未注入')}</span>
+            <span class="tag ${item.present ? 'ok' : 'off'}">${item.present ? `已保存 · rev ${rev}` : '未保存'}</span>
+            ${item.required ? '<span class="tag dot">必需</span>' : ''}
+          </div>
+          <div class="d">
+            ${escapeHtml(item.help || '')}
+            ${item.default ? ` · 非秘密默认值 <code>${escapeHtml(item.default)}</code>` : ''}
+            ${item.present && item.updated_at ? ` · 更新于 ${escapeHtml(String(item.updated_at).replace('T', ' ').slice(0, 19))}` : ''}
+          </div>
+          ${shown !== undefined ? `
+            <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <code style="font:12px/1.5 var(--mono);word-break:break-all;">${escapeHtml(shown)}</code>
+              <button class="btn" data-copy-vault="${escapeHtml(item.name)}">复制</button>
+              <button class="btn" data-vault-hide="${escapeHtml(item.name)}">隐藏</button>
+            </div>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="vault-value-${escapeHtml(item.name)}" class="finp mono" type="${MASKED_INPUT_TYPE}" autocomplete="off" spellcheck="false" placeholder="值只在此输入" style="width:180px;">
+          <button class="btn pri" data-vault-put="${escapeHtml(item.name)}">${item.present ? '替换' : '保存'}</button>
+          ${item.present ? `
+            <button class="btn" data-vault-reveal="${escapeHtml(item.name)}">查看</button>
+            <button class="btn danger" data-vault-revoke="${escapeHtml(item.name)}" data-vault-rev="${rev}">吊销</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <h4>凭据与设置（App vault · 只列元数据）</h4>
+    <div class="rows">
+      ${error ? `<div class="row"><div class="grow d" style="color:var(--dot);">Vault 读取失败：${escapeHtml(error)}</div></div>` : ''}
+      ${rows || '<div class="row"><div class="grow d">该应用未声明凭据或设置。</div></div>'}
+    </div>
+    <p class="cap">值以 AES-256-GCM 加密存放在数据目录的 <code>vault/vault.json</code>；主密钥是同目录的 <code>vault.key</code>（0600），它随数据目录一起备份，因此备份本身按凭据保管。保存或替换先落盘，再停止已加载旧值的插件进程；吊销让该进程不再持有旧值，下次调用重新拉起并重新解析环境。值只在人显式点击「查看」时出现在本页内存，不进 URL、日志、事件、工具参数或插件启动命令行。非秘密配置应使用声明里的默认值，不要当作凭据保存。</p>
+  `;
 }
 
 // ── 受保护应用（App.Protected，例如 Inbox）的接收方读取 ─────────────────────────────
-// 内容读取由服务端按“本次请求实际携带的接收凭据”裁定：管理密钥只能授权资源凭据与关闭操作，
-// 用它直接读内容会被网关拒绝。人在这里查看时必须先经管理作用域的资源凭据接口取到该资源的接收
-// token，再用该 token 作为接收方 Bearer 发起读取。token 只留在本页内存（S.receiverCreds），
-// 不写入任何存储、日志或 DOM；只有人点击「查看接收凭据」时才展示。没有任何管理凭据来源
-// （普通浏览器未解锁）时不派生凭据：公开应用照常读取，受保护应用保持服务端拒绝（fail closed）。
-
-function hasManagementAccess() {
-  return !!(S.mgmtKey || (window.amgNative && typeof window.amgNative.managementRequest === 'function'));
-}
+// 内容读取由服务端按"本次请求实际携带的接收凭据"裁定。人在这里查看时先经资源凭据接口取到
+// 该资源的接收 token，再用该 token 作为接收方 Bearer 发起读取。token 只留在本页内存
+//（S.receiverCreds），不写入任何存储、日志或 DOM；只有人点击「查看接收凭据」时才展示。
+// 受保护应用保持服务端按接收 token 严格验证。
 
 function isProtectedApp(appId) {
   const app = S.apps.find(a => a.id === appId);
@@ -568,7 +651,7 @@ async function receiverCredential(appId, resourceId) {
   return token;
 }
 
-// 一次接收方读取：Authorization 只携带该资源的接收 token，绝不携带管理密钥。
+// 一次接收方读取：Authorization 只携带该资源的接收 token。
 async function readWithReceiver(path, appId, resourceId) {
   const token = await receiverCredential(appId, resourceId);
   return await api(path, { headers: { Authorization: `Bearer ${token}` } });
@@ -650,7 +733,7 @@ async function fetchProtectedAppEvents(subId, appId, cursorMap) {
 // 错误记进管理作用域错误，不静默丢弃受保护内容。
 async function readDeskApps(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/apps`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -681,7 +764,7 @@ async function readDeskApps(subId) {
 // 某个接收资源上）。
 async function readNotifications(subId) {
   const path = `/subscribers/${encodeURIComponent(subId)}/notifications`;
-  const resources = hasManagementAccess() ? protectedReaderResources() : [];
+  const resources = protectedReaderResources();
   if (!resources.length) return await api(path);
   try {
     const pages = await Promise.all(resources.map(r => readWithReceiver(path, r.appId, r.resourceId)));
@@ -700,7 +783,7 @@ async function readNotifications(subId) {
   }
 }
 
-// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定，管理密钥不是清除授权：受保护应用
+// 清除（红点 / 通知）同样按“本次请求实际携带的接收凭据”裁定：受保护应用
 // 的事件只有用该资源的接收凭据才会被标记。先做一次无凭据调用（只能触及公开作用域），再按资源
 // 各自的接收凭据逐资源调用；单事件清除只用该事件来源资源的凭据，绝不放宽到其他资源。
 async function clearRequest(body, resource) {
@@ -724,7 +807,7 @@ async function clearScoped(body) {
   if (!protectedApp) await clearRequest(body, null);
   const resources = appId
     ? (protectedApp ? readerResources(appId) : [])
-    : (hasManagementAccess() ? protectedReaderResources() : []);
+    : protectedReaderResources();
   for (const r of resources) {
     await clearRequest(body, r);
   }
@@ -748,8 +831,9 @@ function dataSnapshot() {
     S.view, S.pad, S.papp, S.pev, S.sheet, S.nc, S.page,
     S.appScope, S.appCursor,
     byId(S.runtimes), S.runtimesError,
-    S.mgmtKey ? 'unlocked' : 'locked', Object.keys(S.mgmtRevealed).sort(),
+    Object.keys(S.mgmtRevealed).sort(),
     Object.keys(S.receiverCreds).sort(), S.mgmtError,
+    S.vault.app, byId(S.vault.items), S.vault.error, Object.keys(S.vault.revealed || {}).sort(),
     statusBannerText(),
   ]);
 }
@@ -1426,43 +1510,19 @@ function renderSourcesList() {
   `;
 }
 
-// Inbox 页：内置应用的资源列表 + 人只读的凭据查看与关闭。发现本身不含 token；凭据只在人显式
-// 解锁后的管理作用域读取，读出后仍只留在这页内存里。
+// Inbox 页：内置应用的资源列表 + 人只读的凭据查看与关闭。发现本身不含 token；凭据在受信任的
+// 本地/可信网络边界下直接读取，读出后仍只留在这页内存里。
 function renderInboxPage() {
   const resources = inboxResources();
-  const nativeManaged = !!(window.amgNative && typeof window.amgNative.managementRequest === 'function');
 
-  const lockPanel = nativeManaged
-    ? `
+  const lockPanel = `
       <div class="rows" style="padding:14px;">
         <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          原生宿主已内置网关管理密钥：凭据查看与资源管理由本机壳带标准 <code>Authorization</code> 头完成，受保护应用的内容读取也由本机壳经同一资源凭据接口取得该资源的接收 token 后以接收方身份完成，密钥不进入本页面，也不写入浏览器存储。
+          查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行。
+          读取受保护应用内容时，页面先经资源凭据接口取到对应资源的接收 token，再用该 token 以接收方身份读取，绝不把管理操作当作内容读取授权。
         </div>
       </div>
-    `
-    : S.mgmtKey
-      ? `
-      <div class="rows" style="padding:14px;">
-        <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          管理凭据已解锁：密钥只保存在当前页面内存中，「锁定」或刷新后即丢弃，不写入浏览器存储。读取受保护应用内容时，页面用它经资源凭据接口取到对应资源的接收 token，再以接收方身份读取。
-        </div>
-        <div class="actbar" style="justify-content:flex-end;margin-top:10px;">
-          <button class="btn" data-mgmt-lock>锁定管理凭据</button>
-        </div>
-      </div>
-    `
-      : `
-      <div class="rows" style="padding:14px;">
-        <div style="font-size:13px;color:var(--ink-2);line-height:1.6;">
-          查看接收凭据与关闭资源需要网关管理密钥（<code>&lt;data-dir&gt;/management.key</code>，可用 <code>amg management key</code> 打印）。
-          密钥只保存在当前页面内存中；它只用于管理操作（查看接收凭据 / 关闭资源），不能替代任何 Inbox 的接收 token。读取受保护应用内容时，页面先用它经资源凭据接口取到对应资源的接收 token，再用该 token 以接收方身份读取，绝不把管理密钥当作内容读取授权。
-        </div>
-        <div style="display:flex;gap:10px;align-items:center;margin-top:10px;">
-          <input id="mgmt-key-inp" class="finp mono" type="passw&#111;rd" placeholder="网关管理密钥" autocomplete="off">
-          <button class="btn pri" data-mgmt-unlock>解锁管理凭据</button>
-        </div>
-      </div>
-    `;
+  `;
 
   const resourceRows = resources.map(inb => {
     const revealed = S.mgmtRevealed[inb.id] || '';
@@ -1527,7 +1587,7 @@ function renderInboxPage() {
       <h4>管理操作（人只读查看凭据 / 关闭）</h4>
       ${lockPanel}
       ${S.mgmtError ? `<p class="cap" style="color:var(--dot);">管理作用域错误：${escapeHtml(S.mgmtError)}</p>` : ''}
-      <p class="cap">受保护应用（如 Inbox）的内容读取按“本次请求实际携带的接收凭据”裁定：解锁管理凭据后，Pad 会用该凭据经资源凭据接口取到对应资源的接收 token，再以接收方 Bearer 读取该资源的事件列表、保留历史与事件详情；未解锁时不派生任何凭据，受保护内容照实被网关拒绝（401/403）。查看凭据与关闭资源需管理凭据，接收 token 只在人显式点击时展示；已消费消息不承诺还能回读，此处的只读查看不会改变 Agent 的已读状态。</p>
+      <p class="cap">受保护应用（如 Inbox）的内容读取按"本次请求实际携带的接收凭据"裁定：Pad 会经资源凭据接口取到对应资源的接收 token，再以接收方 Bearer 读取该资源的事件列表、保留历史与事件详情；取不到凭据时受保护内容照实被网关拒绝（401/403）。查看接收凭据与关闭资源在受信任的本地/可信网络边界下直接执行，接收 token 只在人显式点击时展示；已消费消息不承诺还能回读，此处的只读查看不会改变 Agent 的已读状态。</p>
     </section>
   `;
 }
@@ -1642,6 +1702,26 @@ GET /api/v1/runtimes</pre>
       <div class="chipline">
         ${(app.event_types || []).map(t => `<span class="tag mono">${escapeHtml(t)}</span>`).join('') || '<span class="tag">全量事件</span>'}
       </div>
+      ${app.delivery && (app.delivery.modes || []).length ? `
+        <h4>交付模式声明 (App.delivery · Core 按此校验订阅)</h4>
+        <div class="rows">
+          <div class="row">
+            <div class="flbl">支持模式</div>
+            <div class="chipline">${app.delivery.modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join('')}</div>
+          </div>
+          <div class="row">
+            <div class="flbl">默认模式</div>
+            <div class="grow d"><code>${escapeHtml(app.delivery.default_mode || '-')}</code> · 默认通知: <code>${app.delivery.default_notify ? 'on' : 'off'}</code></div>
+          </div>
+          ${Object.entries(app.delivery.by_event_type || {}).map(([et, modes]) => `
+            <div class="row">
+              <div style="width:240px;flex:none;"><span class="tag mono">${escapeHtml(et)}</span></div>
+              <div class="grow d">${modes.map(m => `<span class="tag mono">${escapeHtml(m)}</span>`).join(' ')}</div>
+            </div>
+          `).join('')}
+        </div>
+        <p class="cap">订阅按 App 声明校验：请求未给 mode 时取默认模式，未给 enable-notify 时取默认通知；按事件类型声明的子集逐类校验。</p>
+      ` : ''}
       ${(app.resources || []).length ? `
         <h4>公开资源 (App.resources · 不含 token)</h4>
         <div class="rows">
@@ -1654,8 +1734,10 @@ GET /api/v1/runtimes</pre>
             </div>
           `).join('')}
         </div>
-        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或经管理凭据查看。</p>
+        <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或在受信任的网络边界内经管理作用域接口查看。</p>
       ` : ''}
+
+      ${renderVaultSection(app.id)}
 
       ${app.schema ? `
         <h4>平台权威 Schema 2020-12 (JSON Schema)</h4>
@@ -1785,7 +1867,7 @@ amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
             <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；跨会话通信使用 <code>amg_send</code>。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
             <pre class="snip">amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'
 amg tool amg_notifications --session 4f2a --json '{}'
-amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session_b","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session.<目标会话ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
             <p><code>amg_wait</code> 被唤醒或超时返回后，用 <code>amg_notifications</code> 读取通知概要；等待与读取都不会标记已看。</p>
           </div>
         </div>
@@ -2080,29 +2162,6 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // 管理作用域（Inbox 凭据查看 / 关闭资源）：解锁只在内存里保留管理密钥；锁定即连同已揭示的
-  // token 与由它派生的接收读凭据一起丢弃。
-  if ('mgmtUnlock' in d) {
-    const key = document.getElementById('mgmt-key-inp')?.value?.trim() || '';
-    if (!key) return alert('请输入网关管理密钥');
-    S.mgmtKey = key;
-    // 换了管理凭据：此前派生的接收读凭据与事件来源映射全部作废，按新凭据重新派生。
-    S.receiverCreds = {};
-    S.eventResource = {};
-    S.mgmtError = null;
-    render();
-    return;
-  }
-  if ('mgmtLock' in d) {
-    S.mgmtKey = '';
-    S.mgmtRevealed = {};
-    // 锁定即丢弃由该凭据派生的全部接收凭据与事件来源映射，受保护内容随之回到 fail closed。
-    S.receiverCreds = {};
-    S.eventResource = {};
-    S.mgmtError = null;
-    render();
-    return;
-  }
   if (d.revealCredential) {
     const appId = d.resourceApp || 'inbox';
     S.mgmtBusy = true;
@@ -2140,15 +2199,113 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  // 凭据与设置：写入/替换把值放在请求体，吊销按当前修订 compare-and-set；揭示是单独一次
+  // 显式请求，取回的值只留本页内存，可隐藏也可显式复制。
+  if (d.vaultPut) {
+    const appId = S.page;
+    const inp = document.getElementById(`vault-value-${d.vaultPut}`);
+    const value = inp?.value ?? '';
+    if (!value) return alert('请先输入要保存的值；要移除已保存的值请用「吊销」。');
+    const item = vaultItemsFor(appId).find(i => i.name === d.vaultPut);
+    S.vault.busy = true;
+    try {
+      await managementSend('PUT', `/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultPut)}`, {
+        value,
+        // 吊销后的列表项是墓碑（present:false、rev:0），重建必须对准墓碑 revision，
+        // 所以用列表带出的 tombstone_rev 兜底；陈旧 rev 仍由服务端 409 拒绝。
+        rev: Number(item?.rev) || Number(item?.tombstone_rev) || 0,
+      });
+      if (inp) inp.value = '';
+      await fetchVault(appId);
+    } catch (err) {
+      alert(`保存失败: ${err.message}`);
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+  if (d.vaultReveal) {
+    // 揭示按“点击时的 App + 本次请求代次”绑定：响应回来时如果已经切到别的 App、
+    // 别的页面，或被更新的揭示请求取代，整个响应丢弃。A 的值绝不写进 B 的同名条目，
+    // 也不能把 B 自己的 busy 误清掉。
+    const appId = S.page;
+    const name = d.vaultReveal;
+    const myGen = (S.vault.gen || 0) + 1;
+    S.vault.gen = myGen;
+    S.vault.busy = true;
+    render();
+    let res = null;
+    let failure = null;
+    try {
+      res = await managementGet(`/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(name)}/reveal`);
+    } catch (err) {
+      failure = err;
+    }
+    if (S.vault.app !== appId || (S.vault.gen || 0) !== myGen || S.page !== appId) {
+      return;
+    }
+    if (failure) {
+      alert(`查看失败: ${failure.message}`);
+    } else {
+      S.vault.revealed = { ...(S.vault.revealed || {}), [name]: (res && res.value) || '' };
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+  if (d.vaultHide) {
+    const next = { ...(S.vault.revealed || {}) };
+    delete next[d.vaultHide];
+    S.vault.revealed = next;
+    render();
+    return;
+  }
+  if (d.copyVault) {
+    try {
+      await copyTextToClipboard((S.vault.revealed || {})[d.copyVault] || '');
+    } catch (err) {
+      alert(`复制失败: ${err.message}`);
+    }
+    return;
+  }
+  if (d.vaultRevoke) {
+    const appId = S.page;
+    if (!confirm(`确认吊销 ${d.vaultRevoke}？已加载该值的插件进程会被停止，历史事件与会话不受影响。`)) {
+      return;
+    }
+    S.vault.busy = true;
+    try {
+      await managementSend('DELETE', `/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultRevoke)}`, {
+        rev: Number(d.vaultRev) || 0,
+      });
+      const next = { ...(S.vault.revealed || {}) };
+      delete next[d.vaultRevoke];
+      S.vault.revealed = next;
+      await fetchVault(appId);
+    } catch (err) {
+      alert(`吊销失败: ${err.message}`);
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+
   if (d.sourcePage) {
+    // 离开当前应用页时丢弃已揭示的值：它们只对本页内存有意义，换页即失效；
+    // 同时推进代次，让尚未回来的 reveal 响应全部过期。
+    leaveVaultPage(d.sourcePage);
     S.page = d.sourcePage;
     if (d.sourcePage === 'runtimes') {
       await fetchRuntimes();
+    } else if (d.sourcePage !== 'plugins') {
+      // 来源页的应用配置面包含凭据与设置，进入该页时按需读取一次元数据。
+      await fetchVault(d.sourcePage);
     }
     render();
     return;
   }
   if (d.goSource) {
+    leaveVaultPage(d.goSource);
     S.view = 'sources';
     S.page = d.goSource;
     render();

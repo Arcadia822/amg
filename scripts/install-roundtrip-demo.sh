@@ -46,8 +46,6 @@ usage: install-roundtrip-demo.sh [options]
                          temporary config root (the acceptance proof); claude runs
                          with a temporary MCP config; both use the existing login
   --url URL              use a running gateway; omit to start a throwaway one
-  --data-dir DIR         gateway data directory (needed to close owned Inboxes;
-                         defaults to the throwaway gateway's directory)
   --session ID           session under test (default: a fresh UUID)
   --harness ID           register a not-yet-registered session with this harness
   --workspace DIR        workspace for the registered session (default: --repo)
@@ -71,7 +69,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --host) HOST_MODE=$2; shift 2 ;;
     --url) URL=$2; shift 2 ;;
-    --data-dir) DATA_DIR=$2; shift 2 ;;
+
     --session) SESSION=$2; shift 2 ;;
     --workspace) WORKSPACE=$2; shift 2 ;;
     --state-dir) STATE_DIR=$2; shift 2 ;;
@@ -176,12 +174,8 @@ if [ -z "$URL" ]; then
     exit 1
   fi
 fi
-if [ -z "$DATA_DIR" ]; then
-  printf 'a gateway data directory is required to close the run-owned Inboxes; pass --data-dir\n' >&2
-  exit 2
-fi
 
-printf 'gateway: %s\ndata:    %s\nsession: %s\nstate:   %s\n' "$URL" "$DATA_DIR" "$SESSION" "$STATE_DIR"
+printf 'gateway: %s\nsession: %s\nstate:   %s\n' "$URL" "$SESSION" "$STATE_DIR"
 
 # Who names the session under test:
 #  - omp: the installed extension registers the host's own session id, so the run
@@ -207,7 +201,7 @@ elif [ -n "$HARNESS" ]; then
   DEMO_SESSION_ARGS="--session $SESSION --harness $HARNESS"
 fi
 "$BIN" demo run --url "$URL" $DEMO_SESSION_ARGS $DEMO_NOTIFY_ARG \
-  --workspace "$WORKSPACE" --data-dir "$DATA_DIR" --state-dir "$STATE_DIR" \
+  --workspace "$WORKSPACE" --state-dir "$STATE_DIR" \
   --timeout "${TIMEOUT}s" --json > "$TMP/final.json" 2> "$TMP/demo.err" &
 DEMO_PID=$!
 

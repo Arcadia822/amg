@@ -145,19 +145,21 @@ func setupExtensionHost(integ harness.Integration, opts Options, report *Report)
 		{filepath.Join(pkgDir, "lib", "shared", "hints.ts"), sharedSource, 0o644},
 	}
 
-	rec, err := loadRecord(opts.StateDir, integ.ID)
-	if err != nil {
-		return report, err
-	}
-	if !checkRecordRoot(rec, opts, report) {
-		return report, nil
-	}
 	if !opts.DryRun {
 		release, err := acquireWriterLock(opts.StateDir)
 		if err != nil {
 			return report, err
 		}
 		defer release()
+	}
+	// The record is read only once the writer lock is held, so a run that
+	// waited for another AMG process sees that process's ownership.
+	rec, err := loadRecord(opts.StateDir, integ.ID)
+	if err != nil {
+		return report, err
+	}
+	if !checkRecordRoot(rec, opts, report) {
+		return report, nil
 	}
 	if rec == nil {
 		rec = &Record{Harness: integ.ID}
@@ -275,28 +277,41 @@ func applyOwnedFile(integ harness.Integration, opts Options, report *Report, rec
 	report.Changes = append(report.Changes, Change{Action: action, Path: path, Pointer: "file", Bytes: len(content), SHA256: newDigest})
 	if action == "unchanged" {
 		if isOwned(existing) {
-			return persistOwnedFile(opts, report, rec, integ, path, newDigest, len(content), false)
+			return persistOwnedFile(opts, report, rec, integ, path, writeRecord{Digest: newDigest, Size: len(content)})
 		}
-		previous, proven, err := intentFileRecord(opts.StateDir, integ.ID, opts.ConfigRoot, path, newDigest)
+		previous, found, proven, err := intentFileRecord(opts.StateDir, integ.ID, opts.ConfigRoot, path, newDigest)
 		if err != nil {
 			return err
 		}
-		if !proven {
+		if found && !proven {
+			return keepContent(report, path, "file", fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target; ownership was not recorded and the write intent was kept at %s", path, intentPath(opts.StateDir, integ.ID)))
+		}
+		if !found {
 			report.Notes = append(report.Notes, fmt.Sprintf("%s already matches the AMG extension file but AMG has no record of writing it; nothing is recorded, so unsetup will leave it alone.", path))
 			return nil
 		}
 		report.Notes = append(report.Notes, fmt.Sprintf("%s was written by an earlier AMG install whose record never landed; ownership was adopted from its write intent.", path))
-		if err := persistOwnedFile(opts, report, rec, integ, path, newDigest, len(content), previous.FileCreated); err != nil {
+		adopted := writeRecord{Digest: newDigest, Size: len(content), FileCreated: previous.FileCreated, Identity: previous.Identity}
+		if err := persistOwnedFile(opts, report, rec, integ, path, adopted); err != nil {
 			return err
 		}
 		if opts.DryRun {
 			return nil
 		}
-		return clearIntent(opts.StateDir, integ.ID)
+		return clearIntentFile(opts.StateDir, integ.ID, path)
 	}
 	if opts.DryRun {
 		report.Status = "dry-run"
 		return nil
+	}
+	// A new write would replace the evidence an unfinished install left for this
+	// file; that is only allowed while the target still proves it.
+	present, verified, err := pendingEvidence(opts.StateDir, integ.ID, opts.ConfigRoot, path)
+	if err != nil {
+		return err
+	}
+	if present && !verified {
+		return keepContent(report, path, "file", fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target, so nothing was written and its write intent was kept at %s for manual review", path, intentPath(opts.StateDir, integ.ID)))
 	}
 	if exists {
 		backup, err := backupFile(opts.StateDir, integ.ID, path)
@@ -313,8 +328,19 @@ func applyOwnedFile(integ harness.Integration, opts Options, report *Report, rec
 		FileCreated: !exists,
 		Entries:     []Entry{{Digest: newDigest, Bytes: len(content)}},
 	}
-	if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
-		return err
+	staged, prevCaptured := false, false
+	var prevIntent *Intent
+	stage := func(ident FileIdentity, _ []string) error {
+		pending.Identity = &ident
+		prev, err := recordWriteIntent(opts, integ.ID, pending)
+		if !prevCaptured {
+			prevIntent, prevCaptured = prev, true
+		}
+		if err != nil {
+			return err
+		}
+		staged = true
+		return nil
 	}
 	edit := func(cur []byte) ([]byte, []string, error) {
 		switch {
@@ -332,27 +358,48 @@ func applyOwnedFile(integ harness.Integration, opts Options, report *Report, rec
 	if !exists {
 		expected = nil
 	}
-	outcome, err := commitAtomic(path, expected, content, nil, fileMode(path, mode), edit)
-	if err != nil {
-		if errors.Is(err, errConcurrentChange) {
-			return keepContent(report, path, "file", "the file changed while AMG was preparing its write; the newer content is preserved untouched")
+	outcome, err := commitAtomic(path, expected, content, nil, fileMode(path, mode), edit, stage)
+	if outcome.Status != commitInstalled {
+		if outcome.Status == commitUnknown {
+			// Nothing is claimed, nothing is rolled back, and the staged intent
+			// stays visible for the operator.
+			return keepContent(report, path, "file", fmt.Sprintf("AMG's write to %s could not be verified at the target, so ownership was not recorded; the write intent was kept at %s for manual inspection", path, intentPath(opts.StateDir, integ.ID)))
 		}
-		return err
+		if staged {
+			if restoreErr := restoreIntent(opts.StateDir, integ.ID, prevIntent); restoreErr != nil {
+				return restoreErr
+			}
+		}
+		switch {
+		case errors.Is(err, errConcurrentChange):
+			return keepContent(report, path, "file", "the file changed while AMG was preparing its write; the newer content is preserved untouched")
+		case err != nil:
+			return err
+		}
+		// The target already held the AMG extension file and AMG did not write
+		// it in this run.
+		report.Changes[len(report.Changes)-1].Action = "unchanged"
+		report.Status = "unchanged"
+		if !isOwned(existing) {
+			report.Notes = append(report.Notes, fmt.Sprintf("%s already held the AMG extension file when AMG was ready to commit, so nothing was written and no ownership was recorded; unsetup will leave it alone.", path))
+		}
+		return nil
 	}
 	if outcome.FileCreated != pending.FileCreated {
 		pending.FileCreated = outcome.FileCreated
-		if err := recordWriteIntent(opts, integ.ID, pending); err != nil {
+		if _, err := recordWriteIntent(opts, integ.ID, pending); err != nil {
 			return err
 		}
 	}
 	report.Status = "installed"
-	if err := persistOwnedFile(opts, report, rec, integ, path, newDigest, len(content), outcome.FileCreated); err != nil {
+	written := writeRecord{Digest: newDigest, Size: len(content), FileCreated: outcome.FileCreated, Identity: &outcome.Identity}
+	if err := persistOwnedFile(opts, report, rec, integ, path, written); err != nil {
 		return err
 	}
-	return clearIntent(opts.StateDir, integ.ID)
+	return clearIntentFile(opts.StateDir, integ.ID, path)
 }
 
-func persistOwnedFile(opts Options, report *Report, rec *Record, integ harness.Integration, path, digestValue string, size int, created bool) error {
+func persistOwnedFile(opts Options, report *Report, rec *Record, integ harness.Integration, path string, written writeRecord) error {
 	if opts.DryRun {
 		return nil
 	}
@@ -360,9 +407,12 @@ func persistOwnedFile(opts Options, report *Report, rec *Record, integ harness.I
 	if !ok {
 		fr = FileRecord{Path: path, Kind: KindFile}
 	}
+	if written.Identity != nil {
+		fr.Identity = written.Identity
+	}
 	fr.Kind = KindFile
-	fr.FileCreated = fr.FileCreated || created
-	fr.Entries = []Entry{{Digest: digestValue, Bytes: size}}
+	fr.FileCreated = fr.FileCreated || written.FileCreated
+	fr.Entries = []Entry{{Digest: written.Digest, Bytes: written.Size}}
 	rec.setFile(fr)
 	if err := saveRecord(opts.StateDir, rec); err != nil {
 		return err

@@ -24,11 +24,11 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 type demoGateway struct {
 	url     string
-	dataDir string
 	session string
 	server  *httptest.Server
 }
@@ -44,29 +44,31 @@ func newDemoGateway(t *testing.T) *demoGateway {
 		t.Fatalf("new registry: %v", err)
 	}
 	t.Cleanup(func() { _ = reg.Close() })
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("new runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         reg,
 		AppAuthorizer:   reg,
 		MessageComposer: reg,
-		Runtimes:        reg,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	key, err := api.EnsureManagementKey(dataDir)
-	if err != nil {
-		t.Fatalf("ensure management key: %v", err)
-	}
-	server, err := api.New(svc, reg, key)
+	server, err := api.New(svc, reg, api.WithHostDirectory(runtimes))
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
 
-	gw := &demoGateway{url: ts.URL, dataDir: dataDir, session: "sess_demo_host", server: ts}
+	gw := &demoGateway{url: ts.URL, session: "sess_demo_host", server: ts}
 	regBody, _ := json.Marshal(model.Subscriber{
 		ID:        gw.session,
 		Kind:      "session",
@@ -121,7 +123,6 @@ func startDemo(t *testing.T, gw *demoGateway, stateDir string, timeout time.Dura
 		url:      gw.url,
 		session:  gw.session,
 		stateDir: stateDir,
-		dataDir:  gw.dataDir,
 		timeout:  timeout,
 		poll:     25 * time.Millisecond,
 		notify:   true,
@@ -240,7 +241,7 @@ func TestDemoTokenWriteFailureStillCleansOwnedInbox(t *testing.T) {
 	}
 
 	d := &demoDriver{
-		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		url: gw.url, session: gw.session, stateDir: stateDir,
 		timeout: 2 * time.Second, poll: 25 * time.Millisecond, client: gw.server.Client(),
 	}
 	if err := d.execute(false); err == nil {
@@ -260,15 +261,16 @@ func TestDemoTokenWriteFailureStillCleansOwnedInbox(t *testing.T) {
 		t.Fatalf("the Inbox whose token write failed must exist and be active before cleanup, got %q", got)
 	}
 
-	// Cleanup without the management credential must not claim completeness while a
-	// run-owned Inbox is still open.
+	// A cleanup that cannot reach the gateway must not claim completeness while a
+	// run-owned Inbox is still open: "I could not close it" is a failure, never a
+	// pass. Port 1 on loopback refuses the connection immediately.
 	blind := &demoDriver{
-		url: gw.url, session: gw.session, stateDir: stateDir,
-		keyFile: filepath.Join(stateDir, "no-such-management.key"), client: gw.server.Client(),
+		url: "http://127.0.0.1:1", session: gw.session, stateDir: stateDir,
+		client: gw.server.Client(),
 	}
 	first := blind.cleanup(run)
 	if first.Complete {
-		t.Fatalf("cleanup without the management key must not report complete: %+v", first)
+		t.Fatalf("an unreachable gateway must not report a complete cleanup: %+v", first)
 	}
 	if got := gw.inboxStatus(t, run.Receipt.ID); got != "active" {
 		t.Fatalf("the unclosed Inbox must still be active, got %q", got)
@@ -277,18 +279,20 @@ func TestDemoTokenWriteFailureStillCleansOwnedInbox(t *testing.T) {
 		t.Fatalf("a failed cleanup still writes the owned archive")
 	}
 
-	// The real cleanup closes both recorded Inboxes and reports complete.
+	// The real cleanup closes both recorded Inboxes and reports complete. The
+	// management surface needs no global credential, so the close never depends on
+	// one being resolved.
 	reloaded, err := loadDemoRun(stateDir)
 	if err != nil {
 		t.Fatalf("reload run state: %v", err)
 	}
 	real := &demoDriver{
-		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		url: gw.url, session: gw.session, stateDir: stateDir,
 		client: gw.server.Client(),
 	}
 	final := real.cleanup(reloaded)
 	if !final.Complete {
-		t.Fatalf("cleanup with the management key must complete: %+v", final)
+		t.Fatalf("cleanup must complete: %+v", final)
 	}
 	for _, id := range []string{reloaded.Delivery.ID, reloaded.Receipt.ID} {
 		if got := gw.inboxStatus(t, id); got != "closed" {
@@ -311,7 +315,7 @@ func TestDemoSessionFileBindsHostOwnSession(t *testing.T) {
 	sessionFile := filepath.Join(stateDir, "session.id")
 
 	d := &demoDriver{
-		url: gw.url, sessionFile: sessionFile, stateDir: stateDir, dataDir: gw.dataDir,
+		url: gw.url, sessionFile: sessionFile, stateDir: stateDir,
 		timeout: 8 * time.Second, poll: 25 * time.Millisecond, client: gw.server.Client(),
 	}
 	done := make(chan error, 1)
@@ -560,7 +564,6 @@ func TestDemoTimesOutWithoutReply(t *testing.T) {
 		url:      gw.url,
 		session:  gw.session,
 		stateDir: stateDir,
-		dataDir:  gw.dataDir,
 		timeout:  400 * time.Millisecond,
 		poll:     25 * time.Millisecond,
 		client:   gw.server.Client(),
@@ -595,7 +598,7 @@ func TestDemoResumeKeepsExpectedNonce(t *testing.T) {
 	stateDir := t.TempDir()
 
 	first := &demoDriver{
-		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		url: gw.url, session: gw.session, stateDir: stateDir,
 		timeout: 150 * time.Millisecond, poll: 25 * time.Millisecond, client: gw.server.Client(),
 	}
 	_ = first.execute(false)
@@ -610,7 +613,7 @@ func TestDemoResumeKeepsExpectedNonce(t *testing.T) {
 	// A second run after a terminal state is a new demonstration, not a resume: the
 	// expected nonce changes only when the previous run finished.
 	second := &demoDriver{
-		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		url: gw.url, session: gw.session, stateDir: stateDir,
 		timeout: 150 * time.Millisecond, poll: 25 * time.Millisecond, client: gw.server.Client(),
 	}
 	_ = second.execute(false)

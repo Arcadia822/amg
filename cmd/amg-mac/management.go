@@ -7,17 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
 
-// managementKeyName is the gateway's operator key file (0600) inside its data
-// directory; `amg management key` prints the same value. The native host reads it for
-// management-scope requests so the key never reaches the web view, page storage, a
-// tool argument or an HTTP route of ours.
-const managementKeyName = "management.key"
 
 // nativeRequest is what the injected page bridge sends: a gateway-relative path and
 // method, never a credential.
@@ -87,18 +80,15 @@ func (a *App) trustedOrigin() string {
 
 // servesOrigin reports whether one frame origin is the gateway document this host
 // launched. A navigated-to external document carries the same injected bridge, so
-// its request is refused here rather than being answered with the operator key.
+// its request is refused here rather than being served.
 func (a *App) servesOrigin(frameOrigin string) bool {
 	trusted := a.trustedOrigin()
 	return trusted != "" && strings.TrimSpace(frameOrigin) == trusted
 }
 
-// proxyManagementRequest performs one management-scope call with the gateway's
-// operator key. It serves reads on any /api/v1/ route and one deliberate write: the
-// resource close action a human explicitly confirms in the UI. Every other write
-// stays outside the bridge, so a page that does not hold a credential cannot use it
-// to mutate the gateway. Only the response status and body travel back to the page;
-// the key is never logged, returned, or embedded in page script.
+// proxyManagementRequest performs one management-scope call against the local gateway.
+// It serves reads on any /api/v1/ route and one deliberate write: the resource close action
+// a human explicitly confirms in the UI.
 func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 	baseURL := a.gateway.URL()
 	if baseURL == "" {
@@ -116,13 +106,7 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 		path = "/api/v1/" + strings.TrimPrefix(path, "/")
 	}
 	if !servesManagementRequest(method, path) {
-		return nativeResult{ID: req.ID, Body: "the native bridge serves management reads and the resource close action only"}
-	}
-
-	key, err := a.managementKey()
-	if err != nil {
-		a.logger.Warnf("management bridge call has no credential: %v", err)
-		return nativeResult{ID: req.ID, Body: err.Error()}
+		return nativeResult{ID: req.ID, Body: "the native bridge serves management reads, the resource close action and credential writes only"}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -130,14 +114,13 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 	var bodyReader io.Reader
 	if len(req.Body) > 0 {
 		bodyReader = strings.NewReader(req.Body)
-	} else if method == http.MethodPost {
+	} else if method != http.MethodGet {
 		bodyReader = strings.NewReader(`{}`)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(baseURL, "/")+path, bodyReader)
 	if err != nil {
 		return nativeResult{ID: req.ID, Body: err.Error()}
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+key)
 	httpReq.Header.Set("Accept", "application/json")
 	if bodyReader != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -163,37 +146,29 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 }
 
 // servesManagementRequest reports whether the bridge may forward one management
-// call: any GET read under /api/v1/, and the POST close action on an app resource.
-// The close action is a single explicit human confirmation, so it is the only write
-// the bridge exposes.
+// call: any GET read under /api/v1/, the POST close action on an App resource, and the
+// credential writes that store or revoke one declared value. A credential write is a
+// single explicit human action per value, and its value travels in the request body,
+// never in the URL.
 func servesManagementRequest(method, path string) bool {
 	if method == http.MethodGet {
 		return strings.HasPrefix(path, "/api/v1/")
 	}
-	if method != http.MethodPost {
-		return false
-	}
 	segments := strings.Split(path, "/")
-	if len(segments) != 8 {
+	if len(segments) < 2 || segments[0] != "" || segments[1] != "api" {
 		return false
 	}
-	return segments[0] == "" && segments[1] == "api" && segments[2] == "v1" && segments[3] == "apps" &&
-		segments[5] == "resources" && segments[7] == "close" &&
-		segments[4] != "" && segments[6] != ""
+	switch method {
+	case http.MethodPost:
+		// /api/v1/apps/{app}/resources/{id}/close
+		return len(segments) == 8 && segments[2] == "v1" && segments[3] == "apps" &&
+			segments[5] == "resources" && segments[7] == "close" &&
+			segments[4] != "" && segments[6] != ""
+	case http.MethodPut, http.MethodDelete:
+		// /api/v1/apps/{app}/vault/{name}
+		return len(segments) == 7 && segments[2] == "v1" && segments[3] == "apps" &&
+			segments[5] == "vault" && segments[4] != "" && segments[6] != ""
+	}
+	return false
 }
 
-// managementKey reads the operator key the gateway keeps inside its data directory.
-// It is read per request, so a key created after this host started is picked up, and
-// the value only ever reaches the Authorization header.
-func (a *App) managementKey() (string, error) {
-	path := filepath.Join(a.gateway.DataDir(), managementKeyName)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("management key %s is unavailable: %v (run `amg management key`)", path, err)
-	}
-	key := strings.TrimSpace(string(raw))
-	if key == "" {
-		return "", fmt.Errorf("management key %s is empty; run `amg management key`", path)
-	}
-	return key, nil
-}
