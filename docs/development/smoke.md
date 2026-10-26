@@ -234,7 +234,7 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 聚焦真实执行（提交 `7e5b887` 后从干净工作树构建，二进制 `vcs.revision=7e5b887cbfc4`、`vcs.modified=false`）：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**（`smoke-results.json` 中 `ok=true`）。`go test ./...` 各包通过；`examples/plugins/herdr_runtime` 的 `TestLocalStatusAnswersAfterStalledRemoteProbe` 在整包并行负载下超时一次，单独重跑通过，本轮未改动该包。
 
-### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，提交 `be7e65c`）
+### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，合入 FAC-31 `56bbe0f` 与 fac-21 `9463237` 后复跑）
 
 场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（基于 `pkg/plugin` SDK：App 声明 ask 能力并由 Handlers.Ask 交付问题，SDK 负责 stdio JSON-RPC 与结果不明语义；平台传输换成受控目录，每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
 
@@ -260,3 +260,5 @@ go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario ask \
 **强制订阅的精确过滤**：“答案归并”只认同一条事实链：事件必须属于声明该提问能力的同一 App（`event.AppID` 的 `ask.answer_type`）、类型等于该 App 声明的答案类型、`correlation_id` 等于本问题 Core 铸造的相关 id；三者任一不匹配都只保存事件、不移动状态。回归里另有一条“外来 correlation_id 的答案不归并”用例（`internal/plugin/ask_acceptance_test.go`）。
 
 **协议超时路径**：`TestAskProtocolTimeoutUnknownNeverResent` 用 `hang` 目标让渠道读到问题后永不回应，`amg_ask` 被 Core 自己的 15s 发送超时收束为 `unknown`（`Dispatched=true`、无 `message_id`），渠道只收到一次，同操作重放返回原状态且不重发；`die` 分支覆盖写入后进程失联，两者都落在“绝不重发”。
+
+**到期回调**：`internal/core/ask_deadline_callback_test.go` 不调用 `AskState`（读取会按 `deadline_at` 对账），直接读原始行等待调度回调把问题推进为 `expired` 并删除强制订阅，证明 ask 的到期登记与截止 handler 都在内部 `coreScope` 下真实生效（FAC-31 起 App scope 不得声明内部 owner，遗漏会在 `New`/登记处以 `ErrForbidden` 暴露）。同一提交树上 `go vet ./...` 干净、`go test ./...` 全部包通过（含此前 fac-21 基线红灯 `TestRestoreRejectsHandshakeOnlyRuntimeClaim`，由 `2d3515c` 修复后转绿）。
