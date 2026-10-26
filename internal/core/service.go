@@ -610,6 +610,27 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
+	// A new-session subscription is what an event buys; only a verified event may
+	// spend it. An unverified event is still admitted and readable, but an
+	// unauthenticated source can never launch anything.
+	var runtimeTasks []runtimeTask
+	if event.Source.Verified {
+		tasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		runtimeTasks = tasks
+	}
+
+	return notifyTasks, dispatchTasks, runtimeTasks, nil
+}
+
+// matchNewSessionsTx matches one verified event against the new-session
+// subscriptions that were in effect when it was received, so a later filter,
+// instruction or launch-setup change never applies retroactively to an older
+// event. The launch configuration is read from that revision, never from the
+// owner's current Agent settings.
+func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event model.Event, mode indexMode, summaryBytes []byte) ([]runtimeTask, error) {
 	type newSessionRow struct {
 		id          string
 		ownerID     string
@@ -618,10 +639,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		notify      bool
 		setup       model.NewSessionSetup
 	}
-	// Match the subscription revision that was in effect when the event was
-	// received, so a later filter, instruction or launch-setup change never applies
-	// retroactively to an older event. The launch configuration is read from that
-	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
 		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json
 		FROM subscription_revisions rv
@@ -636,7 +653,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		  )
 	`, model.SubscriptionModeNewSession, event.AppID, event.ReceivedAt, event.ReceivedAt)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
+		return nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
 	}
 
 	var pending []newSessionRow
@@ -647,7 +664,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var notifyInt int
 		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON); err != nil {
 			nRows.Close()
-			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
+			return nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
 		_ = json.Unmarshal([]byte(filtersJSON), &row.filters)
 		if setupJSON.Valid && setupJSON.String != "" {
@@ -658,7 +675,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	if err := nRows.Err(); err != nil {
 		nRows.Close()
-		return nil, nil, nil, fmt.Errorf("new-session subscription rows error: %w", err)
+		return nil, fmt.Errorf("new-session subscription rows error: %w", err)
 	}
 	nRows.Close()
 
@@ -678,7 +695,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			VALUES (?, ?, 0, 0, 0, 0)
 		`, subscription.ownerID, event.ID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to insert owner event state: %w", err)
+			return nil, fmt.Errorf("failed to insert owner event state: %w", err)
 		}
 
 		// One trigger per subscription and event: a re-delivered event never creates
@@ -730,7 +747,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		`, trgID, event.ID, subscription.id, subscription.ownerID, string(settingsBytes), string(summaryBytes), subscription.instruction,
 			status, statusError, setup.Runtime, reqID, notifyInt, createdAt)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to insert trigger record: %w", err)
+			return nil, fmt.Errorf("failed to insert trigger record: %w", err)
 		}
 
 		if status != "launching" {
@@ -772,7 +789,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		})
 	}
 
-	return notifyTasks, dispatchTasks, runtimeTasks, nil
+	return runtimeTasks, nil
 }
 
 // insertNotificationTx records one notification for one subscriber and one event,

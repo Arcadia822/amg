@@ -157,36 +157,29 @@ func TestManifestVaultDeclarationValidation(t *testing.T) {
 		want     string
 	}{
 		"reserved env": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "AMG_VAULT_TOKEN"}}},
+			app:  map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "AMG_VAULT_TOKEN"}}},
 			want: "belongs to the vault",
 		},
 		"invalid env": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "NOT-A-NAME"}}},
+			app:  map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "NOT-A-NAME"}}},
 			want: "not a valid environment variable name",
 		},
 		"invalid name": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "app secret", "env": "APP_SECRET"}}},
+			app:  map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "app secret", "env": "APP_SECRET"}}},
 			want: "names must match",
 		},
 		"duplicate name": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "TOKEN_A"}},
-				"settings":    []any{map[string]any{"name": "token", "env": "TOKEN_B"}}},
+			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "TOKEN_A"}},
+				"settings": []any{map[string]any{"name": "token", "env": "TOKEN_B"}}},
 			want: "more than once",
 		},
 		"duplicate env across apps": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "SHARED"}}},
-			manifest: map[string]any{"second": map[string]any{"id": "b", "name": "B", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "SHARED"}}}},
-			want: "already used by",
+			app:      map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "SHARED"}}},
+			manifest: map[string]any{"second": map[string]any{"id": "b", "name": "B", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "SHARED"}}}},
+			want:     "already used by",
 		},
 		"shadowed plaintext env": {
-			app: map[string]any{"id": "a", "name": "A", "schema": testAppSchema(),
-				"credentials": []any{map[string]any{"name": "token", "env": "SENTRY_TOKEN"}}},
+			app:      map[string]any{"id": "a", "name": "A", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "SENTRY_TOKEN"}}},
 			manifest: map[string]any{"env": map[string]any{"SENTRY_TOKEN": "plaintext"}},
 			want:     "already used by manifest env",
 		},
@@ -240,14 +233,11 @@ func TestSpawnEnvInjectsOnlyDeclaredScope(t *testing.T) {
 		"protocol_version": 1,
 		"command":          "plugin-binary",
 		"env":              map[string]any{"PROBE_REGION": "cn"},
-		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true}},
+		"apps": []any{map[string]any{"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true}},
 			"settings": []any{
 				map[string]any{"name": "base_url", "env": "FEISHU_BASE_URL", "default": "https://open.feishu.cn"},
 				map[string]any{"name": "tenant", "env": "FEISHU_TENANT"},
-			},
-		}},
+			}}},
 	})
 	host, err := NewExternalPluginHost(path)
 	if err != nil {
@@ -305,10 +295,7 @@ func TestSpawnEnvRefusesMissingRequiredCredential(t *testing.T) {
 		"version":          "1.0.0",
 		"protocol_version": 1,
 		"command":          "plugin-binary",
-		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true}},
-		}},
+		"apps":             []any{map[string]any{"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true}}}},
 	})
 	host, err := NewExternalPluginHost(path)
 	if err != nil {
@@ -344,11 +331,8 @@ func TestVaultDeclarationsReportPresentAndOrphaned(t *testing.T) {
 		"name":             "Probe",
 		"version":          "1.0.0",
 		"protocol_version": 1,
-		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true, "help": "App Secret"}},
-			"settings":    []any{map[string]any{"name": "base_url", "env": "FEISHU_BASE_URL", "default": "https://open.feishu.cn"}},
-		}},
+		"apps": []any{map[string]any{"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET", "required": true, "help": "App Secret"}},
+			"settings": []any{map[string]any{"name": "base_url", "env": "FEISHU_BASE_URL", "default": "https://open.feishu.cn"}}}},
 	})
 	ctx := model.WithAccessContext(context.Background(), model.AccessContext{Management: true})
 	if err := reg.Install(ctx, path); err != nil {
@@ -408,10 +392,7 @@ func TestVaultWritesRequireDeclarationAndManagement(t *testing.T) {
 		"name":             "Probe",
 		"version":          "1.0.0",
 		"protocol_version": 1,
-		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET"}},
-		}},
+		"apps":             []any{map[string]any{"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "app_secret", "env": "FEISHU_APP_SECRET"}}}},
 	})
 	mgmt := model.WithAccessContext(context.Background(), model.AccessContext{Management: true})
 	if err := reg.Install(mgmt, path); err != nil {
@@ -453,8 +434,7 @@ func TestVaultChangeStopsOnlyTheDeclaringProcess(t *testing.T) {
 	ctx := model.WithAccessContext(context.Background(), model.AccessContext{Management: true})
 
 	app := func(id string) map[string]any {
-		return map[string]any{"id": id, "name": id, "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "token", "env": strings.ToUpper(id) + "_TOKEN"}}}
+		return map[string]any{"id": id, "name": id, "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": strings.ToUpper(id) + "_TOKEN"}}}
 	}
 	for _, id := range []string{"feishu", "buildkite"} {
 		path := writeTestManifest(t, map[string]any{
@@ -597,10 +577,7 @@ func writeVaultDynamicFixture(t *testing.T, pidFile, dynamicFile string) string 
 			"VAULT_FIXTURE_PID_FILE":         pidFile,
 			"VAULT_FIXTURE_DYNAMIC_APP_FILE": dynamicFile,
 		},
-		"apps": []any{map[string]any{
-			"id": "feishu", "name": "Feishu", "schema": testAppSchema(),
-			"credentials": []any{map[string]any{"name": "token", "env": "FEISHU_TOKEN", "required": true}},
-		}},
+		"apps": []any{map[string]any{"id": "feishu", "name": "Feishu", "schema": testAppSchema(), "delivery": testDeliveryMap(), "credentials": []any{map[string]any{"name": "token", "env": "FEISHU_TOKEN", "required": true}}}},
 	}
 	raw, err := json.Marshal(manifest)
 	if err != nil {

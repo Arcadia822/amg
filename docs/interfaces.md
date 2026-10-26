@@ -158,7 +158,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 通用 Webhook 入口按请求头和正文交给已安装插件识别，不要求事先连接账户。识别成功的事件归入对应应用，不再出现在 Webhook 应用里；识别失败的保留为原始请求。同一事件经账户连接和 Webhook 两条路径到达时，由插件声明的去重键合并为一条。
 
-此路径不要求 secret，不验证平台签名，来源标为未验证。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
+入站边界按 App 声明的签名规则，用**原始请求体与原始请求头**先验签、再脱敏入库；`source.verified` 如实记录结果。签名 secret 取自 App 凭据保险箱（`amg vault put APP webhook_secret`，见 FAC-34），摘要比较为 constant-time。失败分类可读且不回显正文或 secret：`missing signature`、`missing secret`、`bad signature`、`unsupported scheme`。请求携带 App 身份头（GitHub `X-GitHub-Event`、Linear `Linear-Event`）却没有有效签名时整条拒绝；不匹配任何已声明签名的请求仍按原规则识别并以未验证入库。**只有已验证事件可以触发 new-session 启动**；未验证事件可以入库并在 in-session 订阅中呈现，但绝不拉起会话。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
 OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 

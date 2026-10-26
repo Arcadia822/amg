@@ -20,14 +20,14 @@ import (
 )
 
 type Server struct {
-	Core      *core.Service
-	Plugins   *plugin.Registry
-	Tools     *Tools
-	Mode      string
-	Loopback  bool
-	Version   string
-	Protocol  string
-	mux       *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	mux      *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
@@ -156,6 +156,8 @@ func reply(w http.ResponseWriter, value any, err error) {
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
+		case errors.Is(err, ErrWebhookSignature):
+			status = http.StatusUnauthorized
 		case errors.Is(err, model.ErrVaultConflict):
 			status = http.StatusConflict
 		case errors.Is(err, model.ErrVaultUnknown):
@@ -227,7 +229,15 @@ func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, Definitions(s.Plugins), nil) })
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Core.Runtimes(), nil) })
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
+		// The raw body is read once and verified before anything parses, sanitizes or
+		// stores it: the signature covers these exact bytes, and a parsed or redacted
+		// copy would no longer be the bytes the sender signed.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		verifiedApps, err := s.verifyWebhookSignature(r.Context(), r.Header, body)
 		if err != nil {
 			reply(w, nil, err)
 			return
@@ -242,6 +252,9 @@ func (s *Server) routes() error {
 			reply(w, nil, err)
 			return
 		}
+		// Only the App whose declared rule verified this exact request is a verified
+		// source: a valid signature for one App proves nothing about another.
+		event.Source.Verified = verifiedApps[event.AppID]
 		admitted, err := s.Core.Ingest(r.Context(), event)
 		if err != nil {
 			reply(w, nil, err)

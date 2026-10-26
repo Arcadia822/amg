@@ -105,6 +105,21 @@ func BuildLinearApp() (*CompiledApp, error) {
 			DefaultMode:   model.SubscriptionModeInSession,
 			DefaultNotify: false,
 		},
+		Credentials: []model.CredentialSpec{
+			{
+				Name: "webhook_secret",
+				Env:  "LINEAR_WEBHOOK_SECRET",
+				Help: "The signing secret shown on the Linear webhook; the gateway verifies Linear-Signature with it before an event is stored.",
+			},
+		},
+		// Linear frames the signature as bare hex HMAC-SHA256, unlike GitHub's
+		// "sha256=" prefix, so the scheme carries the framing instead of a guess.
+		Signature: &model.AppSignature{
+			Header:   "Linear-Signature",
+			Scheme:   model.AppSignatureSHA256Hex,
+			Secret:   "webhook_secret",
+			Identity: []string{"Linear-Event"},
+		},
 		Schema: linearSchema,
 		Templates: []model.RuleTemplate{
 			{
@@ -152,6 +167,18 @@ func BuildLinearApp() (*CompiledApp, error) {
 				Conditions: []model.Condition{
 					{Path: "data.type", Op: "eq", Value: json.RawMessage(`"Comment"`)},
 					{Path: "data.data.team.key", Op: "eq", Value: json.RawMessage(`"{{data.data.team.key}}"`)},
+				},
+			},
+			{
+				ID:    "issue_assigned",
+				Title: "Issue assigned to a user",
+				Parameters: []model.Field{
+					{Path: "data.data.assignee.name", Type: "string", Description: "Assignee name"},
+				},
+				Conditions: []model.Condition{
+					{Path: "data.type", Op: "eq", Value: json.RawMessage(`"Issue"`)},
+					{Path: "data.action", Op: "eq", Value: json.RawMessage(`"update"`)},
+					{Path: "data.data.assignee.name", Op: "eq", Value: json.RawMessage(`"{{data.data.assignee.name}}"`)},
 				},
 			},
 		},

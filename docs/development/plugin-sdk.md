@@ -204,10 +204,13 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `behaviors` | 否 | 下游行为标识符列表 |
 | `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
 | `apps[].credentials` | 否 | 该 App 需要的秘密值声明：`{name, env, required, help}`。**值不写进清单**，只声明名称与注入变量 |
+| `apps[].signature` | 否 | 入站验签声明：`{header, scheme, secret, identity}`。`header` 携带签名；`scheme` 只能是 `sha256`（`sha256=<hex>`）、`sha256-hex`（裸 hex）或 `sha1`（`sha1=<hex>`）；`secret` 必须声明为该 App 的 credential；`identity` 是标记该来源的请求头（如 `X-GitHub-Event`），出现其一时该签名头必须存在 |
 | `apps[].settings` | 否 | 该 App 的非秘密配置声明：`{name, env, default, help}`。`default` 随清单分发，因此不得放秘密；必须保密的值声明为 credential |
 App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。`delivery` 必须显式声明：缺声明、未知模式、`default_mode` 不在 `modes`、`by_event_type` 的模式越出 `modes` 或事件类型不在 Schema 派生目录，安装/加载即失败，没有兼容默认。订阅时由 Core 按该声明统一校验，`amg_subscribe` 的工具 schema 也按它收窄可选 `mode`。
 
 凭据与设置按 **App** 声明，不按插件：一个值只属于一个 App，只注入给声明该 App 的那个插件进程，管理面、吊销与元数据都以 `(app, name)` 为单位。安装期校验以下情况并拒绝：名称为空或含非法字符、同一 App 内重复、同一插件内 env 名重复、env 名非法、env 用 `AMG_VAULT_` 前缀（主密钥命名空间）、以及 credential/setting 的 env 与清单 `env` 的明文变量重名（否则无法确定谁生效）。
+
+验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**只有已验证事件可以触发 new-session 启动**。
 
 ---
 

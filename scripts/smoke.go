@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -387,8 +388,12 @@ type env struct {
 	evidenceDir string
 	sink        *captureSink
 	sinkURL     string
-	gw          *gateway
-	runtime     runtimeTarget
+	// signedWebhookSecret is this run's owned signing secret, stored in the gateway
+	// vault before any scenario posts a GitHub or Linear webhook, so every signed
+	// request this run sends is verified against material nobody else holds.
+	signedWebhookSecret string
+	gw                  *gateway
+	runtime             runtimeTarget
 	// retainedRuntimeSessions records Runtime-created sessions this run did not
 	// end, so the operator can attach to them through their own Runtime entry.
 	retainedRuntimeSessions []map[string]any
@@ -1276,11 +1281,15 @@ func triggerFor(list []wireTrigger, eventID, subscriptionID string) (wireTrigger
 	return wireTrigger{}, false
 }
 
+// postWebhook posts one payload to the inbound boundary. A payload that identifies
+// itself as GitHub or Linear is signed with this run's owned secret over the exact
+// bytes sent, because the gateway verifies those declarations before ingestion.
 func (e *env) postWebhook(body map[string]any, headers map[string]string) (wireEvent, int, []byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return wireEvent{}, 0, nil, err
 	}
+	headers = e.signWebhookHeaders(headers, raw)
 	status, respBody, err := e.do(http.MethodPost, "/webhook", raw, headers)
 	if err != nil {
 		return wireEvent{}, status, respBody, err
@@ -1293,6 +1302,55 @@ func (e *env) postWebhook(body map[string]any, headers map[string]string) (wireE
 		return wireEvent{}, status, respBody, fmt.Errorf("decode webhook response: %w (%s)", err, string(respBody))
 	}
 	return ev, status, respBody, nil
+}
+
+// signWebhookHeaders adds the signature a declared rule requires to a payload that
+// claims a signed source. The signature is computed over the exact bytes posted, so
+// a re-encoded body can never be credited with an earlier signature.
+func (e *env) signWebhookHeaders(headers map[string]string, body []byte) map[string]string {
+	signed := make(map[string]string, len(headers)+1)
+	for k, v := range headers {
+		signed[k] = v
+	}
+	if _, github := headerValue(signed, "X-GitHub-Event"); github {
+		mac := hmac.New(sha256.New, []byte(e.signedWebhookSecret))
+		mac.Write(body)
+		signed["X-Hub-Signature-256"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+	if _, linear := headerValue(signed, "Linear-Event"); linear {
+		mac := hmac.New(sha256.New, []byte(e.signedWebhookSecret))
+		mac.Write(body)
+		signed["Linear-Signature"] = hex.EncodeToString(mac.Sum(nil))
+	}
+	return signed
+}
+
+// storeWebhookSecrets puts this run's owned signing secret into the gateway vault for
+// the two built-in Apps that declare inbound signatures. It runs before any scenario
+// posts a webhook and reports a gateway that cannot store it as a failed prerequisite,
+// so a later signed post never fails for a reason that belongs here.
+func (r *runner) storeWebhookSecrets(e *env) {
+	secret := fmt.Sprintf("smoke-webhook-secret-%d", time.Now().UnixNano())
+	e.signedWebhookSecret = secret
+	evidence := map[string]any{"apps": []string{"github", "linear"}, "secret_source": "run-owned"}
+	for _, app := range []string{"github", "linear"} {
+		body, err := json.Marshal(map[string]any{"value": secret, "rev": 0})
+		if err != nil {
+			r.fail("webhook.signing_secret", "encode vault body: "+err.Error(), evidence)
+			return
+		}
+		status, raw, err := e.do(http.MethodPut, "/api/v1/apps/"+app+"/vault/webhook_secret", body, nil)
+		if err != nil || status != http.StatusOK {
+			r.failPrereq("webhook.signing_secret", fmt.Sprintf("storing the %s webhook secret returned HTTP %d: %v %s", app, status, err, errorText(raw)),
+				"a gateway whose App vault accepts a management write", evidence)
+			return
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			r.fail("webhook.signing_secret", "the vault write echoed the stored secret", evidence)
+			return
+		}
+	}
+	r.pass("webhook.signing_secret", "the run-owned signing secret is stored for the declared GitHub and Linear Apps", evidence)
 }
 
 // registration builds a session registration body. launch_settings carries the
@@ -2368,7 +2426,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	}
 	return path, nil
 }
-
 
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
@@ -3574,6 +3631,7 @@ func (r *runner) run(cfg config) (report, error) {
 	}
 	r.checkEnvironment(e)
 	r.checkRuntimeTarget(e)
+	r.storeWebhookSecrets(e)
 
 	f := &fixture{}
 	r.checkCLI(e, f)
@@ -4401,12 +4459,14 @@ func githubIssuePayload(action string, number int64, repo string, title string) 
 	}
 }
 
+// githubHeaders names the source metadata of one GitHub delivery. The signature is
+// added by postWebhook over the exact bytes it sends, so a header builder can never
+// carry a signature that does not belong to the body.
 func githubHeaders(event, delivery string) map[string]string {
 	return map[string]string{
-		"X-GitHub-Event":      event,
-		"X-GitHub-Delivery":   delivery,
-		"X-GitHub-Hook-ID":    "4242",
-		"X-Hub-Signature-256": "sha256=smoke",
+		"X-GitHub-Event":    event,
+		"X-GitHub-Delivery": delivery,
+		"X-GitHub-Hook-ID":  "4242",
 	}
 }
 
@@ -4468,6 +4528,8 @@ func (r *runner) checkWebhookIngest(e *env, f *fixture) {
 			ok, detail = false, "data does not preserve the original body byte-for-byte semantics"
 		case event.Source.Platform != "github":
 			ok, detail = false, "source platform is "+event.Source.Platform
+		case !event.Source.Verified:
+			ok, detail = false, "a signature that matched the raw body must mark the source verified"
 		case !hasEventHeader || eventHeader != "pull_request":
 			ok, detail = false, fmt.Sprintf("x-github-event header not preserved (present=%v value=%q)", hasEventHeader, eventHeader)
 		case !hasDelivery || delivery != "smoke-gh-opened":
@@ -4498,13 +4560,73 @@ func (r *runner) checkWebhookIngest(e *env, f *fixture) {
 		_ = json.Unmarshal(wantRaw, &want)
 		evidence := map[string]any{"id": linearEvent.ID, "app_id": linearEvent.AppID, "type": linearEvent.Type, "merge_key": linearEvent.MergeKey}
 		ok := linearEvent.AppID == "linear" && linearEvent.Type == "Issue.create" && sameJSON(got, want)
+		detail := ""
+		switch {
+		case !ok:
+			detail = fmt.Sprintf("app_id=%q type=%q data preserved=%v", linearEvent.AppID, linearEvent.Type, sameJSON(got, want))
+		case !linearEvent.Source.Verified:
+			ok, detail = false, "the Linear declaration must verify Linear-Signature"
+		}
 		if ok {
 			f.linearKeep = linearEvent.ID
 			r.pass("webhook.linear_original_body_headers", "linear webhook normalized to Issue.create with the original body preserved", evidence)
 		} else {
-			r.fail("webhook.linear_original_body_headers",
-				fmt.Sprintf("app_id=%q type=%q data preserved=%v", linearEvent.AppID, linearEvent.Type, sameJSON(got, want)), evidence)
+			r.fail("webhook.linear_original_body_headers", detail, evidence)
 		}
+	}
+	// The signature boundary itself. A request that claims GitHub without a valid
+	// signature is refused with a readable class, never echoes the secret or the
+	// body, and leaves nothing behind - a correctly signed redelivery of the same
+	// delivery id therefore produces a fresh, verified event instead of deduplicating
+	// onto a rejected one.
+	rejectedPayload := githubPullRequestPayload("opened", 99, "arcadia/amg", "Rejected signature payload")
+	rejectedRaw, _ := json.Marshal(rejectedPayload)
+	badSignature := githubHeaders("pull_request", "smoke-gh-bad-signature")
+	badSignature["X-Hub-Signature-256"] = "sha256=" + strings.Repeat("0", 64)
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, badSignature)
+	signatureEvidence := map[string]any{"status": status, "response": string(rawBody)}
+	switch {
+	case err != nil:
+		r.fail("webhook.signature_rejected", "request failed: "+err.Error(), signatureEvidence)
+	case status != http.StatusUnauthorized:
+		r.fail("webhook.signature_rejected", fmt.Sprintf("a mismatched digest answered HTTP %d, want 401", status), signatureEvidence)
+	case !strings.Contains(string(rawBody), "bad signature"):
+		r.fail("webhook.signature_rejected", "the rejection does not name the failure class: "+errorText(rawBody), signatureEvidence)
+	case strings.Contains(string(rawBody), e.signedWebhookSecret):
+		r.fail("webhook.signature_rejected", "the rejection echoed the signing secret", signatureEvidence)
+	case strings.Contains(string(rawBody), "Rejected signature payload"):
+		r.fail("webhook.signature_rejected", "the rejection echoed the request body", signatureEvidence)
+	default:
+		signedAgain, _, _, againErr := e.postWebhook(rejectedPayload, githubHeaders("pull_request", "smoke-gh-bad-signature"))
+		switch {
+		case againErr != nil:
+			r.fail("webhook.signature_rejected", "the correctly signed redelivery failed: "+againErr.Error(), signatureEvidence)
+		case !signedAgain.Source.Verified:
+			r.fail("webhook.signature_rejected", "the signed redelivery was not verified", signatureEvidence)
+		default:
+			r.pass("webhook.signature_rejected", fmt.Sprintf("HTTP %d: %s; the signed redelivery is a fresh verified event", status, errorText(rawBody)), signatureEvidence)
+		}
+	}
+
+	unsignedHeaders := githubHeaders("pull_request", "smoke-gh-unsigned")
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, unsignedHeaders)
+	if err != nil {
+		r.fail("webhook.signature_missing", "request failed: "+err.Error(), nil)
+	} else if status != http.StatusUnauthorized || !strings.Contains(string(rawBody), "missing signature") {
+		r.fail("webhook.signature_missing", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), map[string]any{"response": string(rawBody)})
+	} else {
+		r.pass("webhook.signature_missing", "a request that claims GitHub without its signature header is refused", map[string]any{"status": status})
+	}
+
+	swappedScheme := githubHeaders("pull_request", "smoke-gh-scheme")
+	swappedScheme["X-Hub-Signature-256"] = "sha1=deadbeef"
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, swappedScheme)
+	if err != nil {
+		r.fail("webhook.signature_scheme", "request failed: "+err.Error(), nil)
+	} else if status != http.StatusUnauthorized || !strings.Contains(string(rawBody), "unsupported scheme") {
+		r.fail("webhook.signature_scheme", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), map[string]any{"response": string(rawBody)})
+	} else {
+		r.pass("webhook.signature_scheme", "a scheme outside the declaration is refused as unsupported", map[string]any{"status": status})
 	}
 
 	unmatched := map[string]any{"hello": "world", "count": 3}

@@ -132,6 +132,7 @@ func buildSmokePlugin(t *testing.T, dir, endpoint string) string {
 		"behaviors":        []string{"smoke.login"},
 		"apps": []any{map[string]any{
 			"id": "smokeapp", "name": "Smoke App",
+			"delivery": map[string]any{"modes": []string{"in-session"}, "default_mode": "in-session", "default_notify": false},
 			"schema": map[string]any{
 				"$schema": "https://json-schema.org/draft/2020-12/schema",
 				"type":    "object",
