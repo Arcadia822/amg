@@ -106,7 +106,7 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 		path = "/api/v1/" + strings.TrimPrefix(path, "/")
 	}
 	if !servesManagementRequest(method, path) {
-		return nativeResult{ID: req.ID, Body: "the native bridge serves management reads and the resource close action only"}
+		return nativeResult{ID: req.ID, Body: "the native bridge serves management reads, the resource close action and credential writes only"}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -114,7 +114,7 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 	var bodyReader io.Reader
 	if len(req.Body) > 0 {
 		bodyReader = strings.NewReader(req.Body)
-	} else if method == http.MethodPost {
+	} else if method != http.MethodGet {
 		bodyReader = strings.NewReader(`{}`)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(baseURL, "/")+path, bodyReader)
@@ -146,22 +146,29 @@ func (a *App) proxyManagementRequest(req nativeRequest) nativeResult {
 }
 
 // servesManagementRequest reports whether the bridge may forward one management
-// call: any GET read under /api/v1/, and the POST close action on an app resource.
-// The close action is a single explicit human confirmation, so it is the only write
-// the bridge exposes.
+// call: any GET read under /api/v1/, the POST close action on an App resource, and the
+// credential writes that store or revoke one declared value. A credential write is a
+// single explicit human action per value, and its value travels in the request body,
+// never in the URL.
 func servesManagementRequest(method, path string) bool {
 	if method == http.MethodGet {
 		return strings.HasPrefix(path, "/api/v1/")
 	}
-	if method != http.MethodPost {
-		return false
-	}
 	segments := strings.Split(path, "/")
-	if len(segments) != 8 {
+	if len(segments) < 2 || segments[0] != "" || segments[1] != "api" {
 		return false
 	}
-	return segments[0] == "" && segments[1] == "api" && segments[2] == "v1" && segments[3] == "apps" &&
-		segments[5] == "resources" && segments[7] == "close" &&
-		segments[4] != "" && segments[6] != ""
+	switch method {
+	case http.MethodPost:
+		// /api/v1/apps/{app}/resources/{id}/close
+		return len(segments) == 8 && segments[2] == "v1" && segments[3] == "apps" &&
+			segments[5] == "resources" && segments[7] == "close" &&
+			segments[4] != "" && segments[6] != ""
+	case http.MethodPut, http.MethodDelete:
+		// /api/v1/apps/{app}/vault/{name}
+		return len(segments) == 7 && segments[2] == "v1" && segments[3] == "apps" &&
+			segments[5] == "vault" && segments[4] != "" && segments[6] != ""
+	}
+	return false
 }
 

@@ -196,19 +196,25 @@ func (g *gateway) tool(session, name string, args any) (any, error) {
 	return decoded, nil
 }
 
-// publish admits one github pull_request event. Every scenario uses its own PR
-// number so the App's per-pull-request merge key never folds two scenarios'
-// notifications together.
+// publish admits one github pull_request event. The App's compiled root schema
+// admits only GitHub's own normalized event types, so the scenario action names
+// the type and the marker the scenario needs lives in the summary. Every scenario
+// uses its own PR number so the App's per-pull-request merge key never folds two
+// scenarios' notifications together.
 func (g *gateway) publish(action, dedupKey string, prNumber int) (string, error) {
+	eventType, platformAction := "pull_request.opened", "opened"
+	if action == "closed" {
+		eventType, platformAction = "pull_request.closed", "closed"
+	}
 	body := map[string]any{
 		"app_id": "github",
-		"type":   "pull_request",
+		"type":   eventType,
 		"summary": map[string]any{
 			"title": "PR " + action,
 			"body":  action,
 		},
 		"data": map[string]any{
-			"action":     action,
+			"action":     platformAction,
 			"repository": map[string]any{"full_name": "acme/lifecycle"},
 			"pull_request": map[string]any{
 				"number": prNumber,

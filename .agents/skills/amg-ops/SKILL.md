@@ -1,6 +1,6 @@
 ---
 name: amg-ops
-description: Operate an AMG gateway safely from an agent: read-only health/hello/status/doctor probes, doctor-code troubleshooting, whole-group cold backup and manual restore with dry-run defaults, and local/hub network boundaries. Use when asked to install, upgrade, restart, back up, restore, or troubleshoot an AMG gateway.
+description: "Operate an AMG gateway safely from an agent: read-only health/hello/status/doctor probes, doctor-code troubleshooting, whole-group cold backup and manual restore with dry-run defaults, and local/hub network boundaries. Use when asked to install, upgrade, restart, back up, restore, or troubleshoot an AMG gateway."
 ---
 
 # AMG Operations
@@ -72,7 +72,7 @@ Never probe a guessed port or host.
 ## 3. Install and wiring
 
 - `amg connect --harness HARNESS --session <real-session-id> --workspace PATH --url URL --output <config-path> [--token-file PATH]` verifies the gateway and session, then writes a host MCP config. A written file is not proof the host loaded it: prove an actual tool round trip.
-- `amg setup <harness> [--dry-run] [--json]` / `amg unsetup <harness>` and `amg config mcp show --host <harness>` land with FAC-28. Until merged, use `amg connect` and report setup as a dependency.
+- `amg setup <harness> [--dry-run] [--json]` / `amg unsetup <harness>` write and remove the host's own AMG entry for `claude-code`, `omp` and `pi`, and return the manual command for every other harness; `amg config mcp show --host <harness>` prints the fragment without writing. `amg connect` remains the route for a standalone MCP config file.
 - Install and enable a plugin with `amg plugin install <path>` and `amg plugin enable <id>`; uninstall with `amg plugin uninstall <id>`. Verify through `GET /api/v1/plugins` and the runtime directory; a started process is not a registered capability.
 - Installing or wiring must not run a model or register a business session as a success signal. The first owned demo belongs to FAC-30, not this skill.
 
@@ -87,7 +87,7 @@ authority:
 | Plugin identity/state | `GET /api/v1/plugins`; `plugins.json`; the original install path's `plugin.json` | A path that no longer parses stays visibly unavailable. Do not silently reinstall or re-enable it. |
 | Trigger outcome (`unknown`) | `GET /api/v1/subscribers/<id>/triggers`, take `runtime_request_id`, query that Runtime's own `request_status` | The gateway never retries an unknown launch. Report the original request id; do not resend the event to make the check green. |
 | Task / Core App store outcome | Reopen the original event, trigger and App record before concluding | An `amg_open`, read receipt or cleared badge is not business completion. |
-| Harness wiring | `doctor` `harness` check plus `amg integrations --json` (FAC-26) | Installed on PATH is not wired. `amg connect` writes host config; `amg setup` lands with FAC-28. |
+| Harness wiring | `doctor` `harness` check plus `amg integrations --json` (FAC-26) | Installed on PATH is not wired. `amg setup <harness>` writes the claude-code/omp/pi entry; `amg connect` writes a standalone MCP config. |
 
 `doctor` exit 2 is a real finding. Fix the cited check or hand the human the exact
 code; do not rerun until the report looks green.
@@ -256,7 +256,7 @@ nobody could establish, and neither is success.
 | `harness.not_selected` | Pass `--harness` or a registered `--session`. |
 | `harness.unknown_id` | Use an id from `amg integrations --json` (FAC-26). |
 | `harness.not_installed` | Run the registry's install command, then rerun doctor. |
-| `harness.not_wired` | Wire with `amg connect`; `amg setup` lands with FAC-28. An installed binary alone is not wired. |
+| `harness.not_wired` | Wire with `amg setup <harness>` for claude-code/omp/pi, or `amg connect` for a standalone config; an installed binary alone is not wired. |
 | `harness.wiring_unverified`, `harness.issues` | Make the gateway reachable and resolve the reported detection issue, then rerun. |
 | `runtime.not_configured` | No runtime plugin is installed. Install a provider; this is not a failure. |
 | `runtime.disabled` | `amg plugin enable <plugin-id>`. |
@@ -273,13 +273,11 @@ nobody could establish, and neither is success.
 
 ## 9. M8 server deployment
 
-Linux packaging is delivered by FAC-37 ([PR #1](https://github.com/Arcadia822/amg/pull/1)),
-not duplicated here. Read its canonical page
-[server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md)
-now; after that PR merges the same file lives at `docs/development/server-packaging.md`.
-It owns directory ownership, `systemctl`/compose steps, port mapping and the
-service-user cold-backup procedure, alongside `packaging/systemd/amg.service`,
-`Dockerfile`, `compose.yaml` and `scripts/package-server.sh`.
+Linux packaging is owned by `docs/development/server-packaging.md`, not duplicated
+here. It owns directory ownership, `systemctl`/compose steps, port mapping and the
+service-user cold-backup procedure, alongside `packaging/systemd/amg.service`, the
+repository's `Dockerfile`, `compose.yaml` and its `package-server.sh` script (in the
+repository's `scripts/` directory).
 
 The deployment contract this skill relies on:
 

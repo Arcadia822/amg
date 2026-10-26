@@ -69,6 +69,11 @@ type Options struct {
 	// without a composer is rejected rather than re-interpreted locally.
 	MessageComposer model.AppMessageComposer
 	Runtimes        model.RuntimeDirectory
+	// Vault owns this gateway's credentials and sensitive settings. A caller that
+	// composes the plugin registry first (it needs the vault to resolve a plugin
+	// process environment) opens it once and passes the same value here; Core opens
+	// its own below DataDir when this is nil.
+	Vault model.VaultAccess
 	// ScheduleMaxPerOwner caps one owner's active schedules. Zero uses
 	// DefaultScheduleMaxPerOwner.
 	ScheduleMaxPerOwner int
@@ -99,6 +104,7 @@ type Service struct {
 	composer   model.AppMessageComposer
 	runtimes   model.RuntimeDirectory
 	engine     storage.Engine
+	vault      model.VaultAccess
 	retention  time.Duration
 	dataDir    string
 	closed     bool
@@ -111,6 +117,17 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// dispatchMu guards the serialized dispatch queue. Every admission registers its
+	// own turn, in stream order, while it still holds pipelineMu; a single worker
+	// drains that queue, so a later event can never overtake an earlier one, and a
+	// publication made from inside a behavior queues after the events already queued
+	// instead of running immediately. dispatchWG holds a credit per registered turn,
+	// and Close drains the pipeline before waiting on it.
+	dispatchMu   sync.Mutex
+	dispatchQ    []*dispatchTurn
+	dispatchWake chan struct{}
+	dispatchStop chan struct{}
+	dispatchWG   sync.WaitGroup
 	// scheduler state: the due-fire loop, the per-owner callback registry, and
 	// the start time a recovered fire is compared against for its late marker.
 	stopScheduler       chan struct{}
@@ -176,6 +193,19 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}()
 	}
 
+	vault := opts.Vault
+	// A caller-supplied vault transfers with Options the same way the engine does: a
+	// failed New closes it exactly once, so a capability is never left usable by an
+	// unpublished Service.
+	vaultOwned := false
+	defer func() {
+		if vaultOwned {
+			return
+		}
+		if closer, ok := vault.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}()
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = ".amg/data"
@@ -209,6 +239,19 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// working tree for the database and broker it owns.
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create data dir: %w", err)
+	}
+
+	// The vault is opened here, before anything can ask Core for a secret, and it is
+	// refused rather than repaired later: a data directory whose master key cannot be
+	// trusted yields a sealed vault that fails every secret operation loudly, while the
+	// rest of the gateway still starts. Minting a replacement key would silently orphan
+	// every stored credential, so it is never done over existing vault data.
+	if vault == nil {
+		opened, err := OpenVault(dataDir)
+		if err != nil {
+			return nil, err
+		}
+		vault = opened
 	}
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
@@ -317,13 +360,18 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		scheduleMinInterval: scheduleMinInterval,
 		schedulerStartedAt:  time.Now().UTC(),
 		engine:              stateEngine,
+		vault:               vault,
 		factSubs:            make(map[string]*factSubscription),
 		ctx:                 svcCtx,
 		cancel:              cancel,
 	}
-	// The Service now owns the engine: Close releases it exactly once on every
-	// path below, so the deferred startup cleanup stops touching it.
+	svc.dispatchWake = make(chan struct{}, 1)
+	svc.dispatchStop = make(chan struct{})
+	go svc.dispatchLoop()
+	// The Service now owns the engine and the vault: Close releases both exactly once
+	// on every path below, so the deferred startup cleanup stops touching them.
 	engineOwned = true
+	vaultOwned = true
 
 	// The deadline callback is bound before the scheduler loop starts: a due fire
 	// of any subscription deadline is handed to this service's own lifecycle
@@ -372,16 +420,18 @@ func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
 	}
 
 	cutoff := time.Now().UTC().Add(-s.retention)
-	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	_, err = s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	return err
 }
 
 // Close stops accepting new work, drains the ingest pipeline, waits for in-flight
-// runtime deliveries, then releases the broker and database.
+// dispatch turns and runtime deliveries, then releases the broker and database.
 //
 // Ordering matters: closed/cancel are set first so no new Ingest can start, then
-// the pipeline is drained (which is the last place a delivery can be registered),
-// and only then is deliveryWG awaited. Waiting on deliveryWG before the drain would
-// race with a concurrent Add and leave the database closing under a live writer.
+// the pipeline is drained (which is the last place the next dispatch turn or
+// delivery can be registered), and only then are the wait groups awaited. Waiting
+// before the drain would race with a concurrent Add and leave the database closing
+// under a live writer.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -406,13 +456,18 @@ func (s *Service) Close() error {
 	// delivered anywhere afterwards. Facts already enqueued stay drainable and
 	// everything remains readable through SessionFact/SessionFacts.
 	s.closeSessionFactSubs()
-
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
-	//    delivery can be registered.
+	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()
 	s.pipelineMu.Unlock()
 
-	// 2. Wait for deliveries that were already registered.
+	// 2. Wait for the registered turns and deliveries, then stop the dispatch worker.
+	//    A behavior may publish again through an App scope; that publication sees a
+	//    closed service instead of the pipeline it would otherwise need. Turns already
+	//    registered are still dispatched by the worker, which is why it stops only
+	//    after dispatchWG drained.
+	s.dispatchWG.Wait()
+	close(s.dispatchStop)
 	s.deliveryWG.Wait()
 	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()
@@ -432,6 +487,11 @@ func (s *Service) Close() error {
 		s.ns.WaitForShutdown()
 	}
 	var errs []error
+	if closer, ok := s.vault.(interface{ Close() error }); ok {
+		// Core owns the vault capability: closing the service seals it, so a handle
+		// that outlives the service can no longer read a secret or write one.
+		errs = append(errs, closer.Close())
+	}
 	if s.engine != nil {
 		errs = append(errs, s.engine.Close())
 	}

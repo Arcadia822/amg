@@ -34,6 +34,13 @@ func (c *stubCatalog) Recognize(context.Context, map[string]string, json.RawMess
 }
 func (c *stubCatalog) Dispatch(context.Context, model.BehaviorEvent) error { return nil }
 
+// ValidateEvent is the same optional root-schema capability the real catalog
+// provides. These tests exercise authorization and lifecycle, not schema branches,
+// and a protected App requires this capability to admit anything at all, so the
+// stub answers the way an unconstrained real schema would: every envelope passes.
+// A test that needs the fail-closed path uses a catalog without this method.
+func (c *stubCatalog) ValidateEvent(string, model.Event) error { return nil }
+
 var errStubUnsupported = errors.New("stub does not support this operation")
 
 // stubResourceAuthorizer stands in for an App that protects its own resources with
@@ -200,17 +207,13 @@ func TestEventScopedBadgeClearMarksOnlyThatEvent(t *testing.T) {
 	}
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github", EnableNotify: true})
 
-	first, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "First", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	})
+	first, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "First", Body: "b"}, Data: json.RawMessage(`{"n":1}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest first event: %v", err)
 	}
-	second, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Second", Body: "b"}, Data: json.RawMessage(`{"n":2}`),
-	})
+	second, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Second", Body: "b"}, Data: json.RawMessage(`{"n":2}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest second event: %v", err)
 	}
@@ -275,10 +278,8 @@ func TestClearBadgesMarksSeenAndKeepsNotificationsIndependent(t *testing.T) {
 	// one that owns a state row, and badge clearing is defined on that state.
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github", EnableNotify: true})
 
-	event, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	})
+	event, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
@@ -588,10 +589,8 @@ func TestRetainedHistoryRequiresTheAppCapability(t *testing.T) {
 		t.Fatalf("failed to register session: %v", err)
 	}
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github"})
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 
@@ -1081,8 +1080,7 @@ func TestIngestStripsSourceCredentialsAndKeepsOpaqueData(t *testing.T) {
 		t.Fatalf("failed to register session: %v", err)
 	}
 	data := json.RawMessage(`{"secret":"kept-in-data","nested":{"n":1}}`)
-	event, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
+	event, err := svc.Ingest(ctx, model.Event{AppID: "github", Type: "push", Channel: "main",
 		Summary: model.Summary{Title: "Push", Body: "b"},
 		Data:    data,
 		Source: model.Source{Platform: "webhook", Headers: map[string]string{
@@ -1094,8 +1092,7 @@ func TestIngestStripsSourceCredentialsAndKeepsOpaqueData(t *testing.T) {
 			"X-AMG-Management-Key": "mgmt",
 			"X-Request-Id":         "req-1",
 			"X-GitHub-Delivery":    "delivery-1",
-		}},
-	})
+		}}})
 	if err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
@@ -1161,10 +1158,8 @@ func TestRuntimeReceiptNeverDowngradesStartedSession(t *testing.T) {
 		}, nil
 	}
 
-	event, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	})
+	event, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
@@ -1285,10 +1280,8 @@ func TestRuntimeDispatchUncertaintyIsUnknownNotFailed(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("failed to create subscription: %v", err)
 			}
-			if _, err := svc.Ingest(ctx, model.Event{
-				AppID: "github", Type: "push", Channel: "main",
-				Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-			}); err != nil {
+			if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+				Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 				t.Fatalf("failed to ingest event: %v", err)
 			}
 
@@ -1589,10 +1582,8 @@ func TestClearWithoutAppScopeAuthorizesOnlyReadableApps(t *testing.T) {
 		t.Fatalf("failed to register session: %v", err)
 	}
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github"})
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 	if _, err := svc.CreateSubscription(tokenContext("tok-1"), model.Subscription{
@@ -1674,10 +1665,8 @@ func TestFirstRegistrationBindsAnUnknownDispatch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to create subscription: %v", err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 
@@ -1745,10 +1734,8 @@ func TestManagedRegistrationRejectsRuntimeConflict(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to create subscription: %v", err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 	waitForTrigger(t, svc, func(status, _, _, _ string) bool { return status == TriggerStatusLaunching })
@@ -1815,10 +1802,8 @@ func TestNewSessionSetupKeepsTargetWorkspaceLiteral(t *testing.T) {
 		t.Fatalf("the frozen snapshot must record the target workspace literal, got %+v", created.NewSessionSetup)
 	}
 
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 	waitForTrigger(t, svc, func(status, _, receiptRef, _ string) bool {
@@ -1934,10 +1919,8 @@ func TestLaunchDiagnosticsMergeWithoutErasing(t *testing.T) {
 			Error:      "session created but initial instruction was not delivered: prompt rejected",
 		}, nil
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID: "github", Type: "push", Channel: "main",
-		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`),
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "push", Channel: "main",
+		Summary: model.Summary{Title: "Push", Body: "b"}, Data: json.RawMessage(`{"n":1}`)}); err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
 	waitForTrigger(t, svc, func(status, sessionID, receiptRef, deliveryErr string) bool {

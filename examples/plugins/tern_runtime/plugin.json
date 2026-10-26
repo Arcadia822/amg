@@ -9,7 +9,7 @@
     {
       "id": "tern-local",
       "name": "Local Tern",
-      "harnesses": ["omp"],
+      "harnesses": ["omp", "codex"],
       "description": "Local Tern runtime target"
     },
     {

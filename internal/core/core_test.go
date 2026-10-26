@@ -183,12 +183,9 @@ func TestSessionIsolation(t *testing.T) {
 	subscribeInSession(t, svc, sess2.ID, model.Subscription{App: "github", EnableNotify: true})
 
 	// 3. Ingest an event
-	evt, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "pull_request",
+	evt, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "PR #42", Body: "New feature"},
-		Data:    json.RawMessage(`{"action":"opened","number":42}`),
-	})
+		Data:    json.RawMessage(`{"action":"opened","number":42}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest event: %v", err)
 	}
@@ -253,20 +250,14 @@ func TestNotificationReplace(t *testing.T) {
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github", EnableNotify: true})
 
 	// Ingest event 1 with MergeKey
-	_, _ = svc.Ingest(ctx, model.Event{
-		AppID:    "github",
-		Type:     "ci_run",
+	_, _ = svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "ci_run",
 		MergeKey: "pr_101",
-		Summary:  model.Summary{Title: "CI Failed", Body: "Run 1 failed"},
-	})
+		Summary:  model.Summary{Title: "CI Failed", Body: "Run 1 failed"}})
 
 	// Ingest event 2 with same MergeKey
-	_, _ = svc.Ingest(ctx, model.Event{
-		AppID:    "github",
-		Type:     "ci_run",
+	_, _ = svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "ci_run",
 		MergeKey: "pr_101",
-		Summary:  model.Summary{Title: "CI Passed", Body: "Run 2 passed"},
-	})
+		Summary:  model.Summary{Title: "CI Passed", Body: "Run 2 passed"}})
 
 	// Notification should be replaced: only the latest notification is present
 	notifs, _ := svc.Notifications(ctx, sess.ID)
@@ -300,12 +291,9 @@ func TestDeduplicationAcrossRetention(t *testing.T) {
 	}
 	defer svc.Close()
 
-	evt1, err := svc.Ingest(ctx, model.Event{
-		AppID:    "linear",
-		Type:     "issue_created",
+	evt1, err := svc.Ingest(ctx, model.Event{AppID: "linear", Source: model.Source{Platform: "linear", Verified: true}, Type: "issue_created",
 		DedupKey: "issue_lin_99",
-		Summary:  model.Summary{Title: "Bug 99", Body: "Fix alignment"},
-	})
+		Summary:  model.Summary{Title: "Bug 99", Body: "Fix alignment"}})
 	if err != nil {
 		t.Fatalf("failed to ingest first event: %v", err)
 	}
@@ -313,12 +301,9 @@ func TestDeduplicationAcrossRetention(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// Ingest identical dedup key
-	evt2, err := svc.Ingest(ctx, model.Event{
-		AppID:    "linear",
-		Type:     "issue_created",
+	evt2, err := svc.Ingest(ctx, model.Event{AppID: "linear", Source: model.Source{Platform: "linear", Verified: true}, Type: "issue_created",
 		DedupKey: "issue_lin_99",
-		Summary:  model.Summary{Title: "Bug 99", Body: "Fix alignment (retry)"},
-	})
+		Summary:  model.Summary{Title: "Bug 99", Body: "Fix alignment (retry)"}})
 	if err != nil {
 		t.Fatalf("failed to ingest duplicate event: %v", err)
 	}
@@ -379,12 +364,9 @@ func TestPersistentTriggerLifecycle(t *testing.T) {
 	runtimes.createCb = registerOnTrigger(t, svc, "sess_omp_1")
 
 	// 3. Ingest matching event
-	evt, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "pull_request",
+	evt, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "PR #10 Reopened", Body: "Reopened by user"},
-		Data:    json.RawMessage(`{"action":"reopen"}`),
-	})
+		Data:    json.RawMessage(`{"action":"reopen"}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest matching event: %v", err)
 	}
@@ -472,11 +454,8 @@ func TestTriggerFailureVisibility(t *testing.T) {
 	_ = svc.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{Harness: "omp", Workspace: "/tmp/fail-ws"})
 	subscribeNewSession(t, svc, agentID, model.Subscription{App: "github"})
 
-	evt, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "ci",
-		Summary: model.Summary{Title: "Build Fail", Body: "Logs"},
-	})
+	evt, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "ci",
+		Summary: model.Summary{Title: "Build Fail", Body: "Logs"}})
 	if err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
@@ -582,11 +561,8 @@ func TestRestartRecovery(t *testing.T) {
 	sess, _ := svc1.RegisterSession(ctx, model.Subscriber{ID: "sess_recover", Title: "Recover Session"})
 	subscribeInSession(t, svc1, sess.ID, model.Subscription{App: "github", EnableNotify: true})
 
-	evt, _ := svc1.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "Issue 1", Body: "Text"},
-	})
+	evt, _ := svc1.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "Issue 1", Body: "Text"}})
 
 	_ = svc1.Close()
 
@@ -745,11 +721,8 @@ func TestCatalogValidation(t *testing.T) {
 // TestConditionPathEnvelope verifies that condition paths match against the full
 // Event envelope (such as 'type' or 'data.action') with no root fallback.
 func TestConditionPathEnvelope(t *testing.T) {
-	evt := model.Event{
-		AppID: "github",
-		Type:  "pull_request",
-		Data:  json.RawMessage(`{"action":"opened","number":101}`),
-	}
+	evt := model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
+		Data: json.RawMessage(`{"action":"opened","number":101}`)}
 
 	// Matching top-level envelope field 'type'
 	matched, err := MatchesConditions(evt, []model.Condition{
@@ -794,24 +767,17 @@ func TestCheckpointGapRecovery(t *testing.T) {
 	}
 
 	// Publish one normal indexed event so the checkpoint advances past seq 1.
-	if _, err := svc1.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "Indexed", Body: "ok"},
-	}); err != nil {
+	if _, err := svc1.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "Indexed", Body: "ok"}}); err != nil {
 		t.Fatalf("failed to ingest indexed event: %v", err)
 	}
 
 	// Simulate a publish that succeeded but whose indexing never happened.
-	orphan := model.Event{
-		ID:         "evt_orphan_1",
-		AppID:      "github",
-		Type:       "issue",
+	orphan := model.Event{ID: "evt_orphan_1", AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		Summary:    model.Summary{Title: "Orphan", Body: "not indexed"},
 		Data:       json.RawMessage(`{"action":"opened"}`),
 		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-	}
+		ReceivedAt: time.Now().UTC()}
 	rawBytes, err := json.Marshal(orphan)
 	if err != nil {
 		t.Fatalf("failed to marshal orphan: %v", err)
@@ -887,11 +853,8 @@ func TestSubscriptionBoundaryNoBackfill(t *testing.T) {
 
 	// The event arrives before any subscription exists: it is dispatched once, to
 	// nobody, and is never re-delivered when a subscription appears later.
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "Old Event", Body: "arrived before subscribe"},
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "Old Event", Body: "arrived before subscribe"}}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 
@@ -922,11 +885,8 @@ func TestSubscriptionBoundaryNoBackfill(t *testing.T) {
 
 	// The supplied creation time is recorded as a creation fact, never as the event
 	// boundary: the server stamps the effective time, so the next event does match.
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "New Event", Body: "arrived after subscribe"},
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "New Event", Body: "arrived after subscribe"}}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 	notifs, err = svc.Notifications(ctx, sess.ID)
@@ -1040,15 +1000,11 @@ func TestSubscriptionRevisionMatchesEventTime(t *testing.T) {
 
 	// Publish an orphan event (arrives while revision 1 is effective) that is not
 	// indexed, so the next start recovers it.
-	orphan := model.Event{
-		ID:         "evt_rev_1",
-		AppID:      "github",
-		Type:       "pull_request",
+	orphan := model.Event{ID: "evt_rev_1", AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary:    model.Summary{Title: "Opened PR", Body: "x"},
 		Data:       json.RawMessage(`{"action":"opened"}`),
 		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-	}
+		ReceivedAt: time.Now().UTC()}
 	rawBytes, _ := json.Marshal(orphan)
 	rawMsg := nats.NewMsg("amg.events.github.pull_request")
 	rawMsg.Data = rawBytes
@@ -1123,15 +1079,11 @@ func TestRecoveryDoesNotExecute(t *testing.T) {
 		Behaviors:    []string{"forward"},
 	})
 
-	orphan := model.Event{
-		ID:         "evt_rec_1",
-		AppID:      "github",
-		Type:       "issue",
+	orphan := model.Event{ID: "evt_rec_1", AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		Summary:    model.Summary{Title: "Orphan", Body: "x"},
 		Data:       json.RawMessage(`{"action":"opened"}`),
 		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-	}
+		ReceivedAt: time.Now().UTC()}
 	rawBytes, _ := json.Marshal(orphan)
 	rawMsg := nats.NewMsg("amg.events.github.issue")
 	rawMsg.Data = rawBytes
@@ -1188,11 +1140,8 @@ func TestBehaviorFailurePerBehaviorContinues(t *testing.T) {
 		Behaviors:    []string{"b_fail", "b_ok"},
 	})
 
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "T", Body: "B"},
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "T", Body: "B"}}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 
@@ -1273,16 +1222,12 @@ func TestDuplicateRetryCompletesIndexing(t *testing.T) {
 
 	// Simulate the earlier attempt: published to JetStream with the same dedup key
 	// but never indexed in SQLite.
-	orphan := model.Event{
-		ID:         "evt_dup_1",
-		AppID:      "github",
-		Type:       "issue",
+	orphan := model.Event{ID: "evt_dup_1", AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		DedupKey:   "dup-key-1",
 		Summary:    model.Summary{Title: "Dup", Body: "x"},
 		Data:       json.RawMessage(`{}`),
 		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-	}
+		ReceivedAt: time.Now().UTC()}
 	rawBytes, _ := json.Marshal(orphan)
 	rawMsg := nats.NewMsg("amg.events.github.issue")
 	rawMsg.Data = rawBytes
@@ -1300,13 +1245,10 @@ func TestDuplicateRetryCompletesIndexing(t *testing.T) {
 	}
 
 	// Retry with the same dedup key: JetStream reports Duplicate.
-	retried, err := svc.Ingest(ctx, model.Event{
-		AppID:    "github",
-		Type:     "issue",
+	retried, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		DedupKey: "dup-key-1",
 		Summary:  model.Summary{Title: "Dup", Body: "x"},
-		Data:     json.RawMessage(`{}`),
-	})
+		Data:     json.RawMessage(`{}`)})
 	if err != nil {
 		t.Fatalf("retry ingest failed: %v", err)
 	}
@@ -1699,12 +1641,9 @@ func TestLegacySubscriptionStorageMigration(t *testing.T) {
 	// snapshot. That snapshot predates runtime targets, so it cannot become a
 	// creation request: the trigger is recorded as an explicit failure naming the
 	// missing target, never guessed onto a default runner.
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "pull_request",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "Reopened", Body: "after migration"},
-		Data:    json.RawMessage(`{"action":"reopened"}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{"action":"reopened"}`)}); err != nil {
 		t.Fatalf("failed to ingest after migration: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -2076,12 +2015,9 @@ func TestNewSessionSubscriptionSurvivesCreator(t *testing.T) {
 
 	runtimes.createCb = registerOnTrigger(t, svc, "sess_durable_launched")
 	// Matching and launching continue after the creator is gone.
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "pull_request",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "Reopened", Body: "x"},
-		Data:    json.RawMessage(`{"action":"reopen"}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{"action":"reopen"}`)}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -2103,12 +2039,9 @@ func TestNewSessionSubscriptionSurvivesCreator(t *testing.T) {
 	if owned, err := svc.Subscriptions(ctx, sub.OwnerID); err != nil || len(owned) != 1 || owned[0].Status != model.SubscriptionStatusCancelled {
 		t.Fatalf("expected the cancelled subscription to stay readable as cancelled, got %+v (err %v)", owned, err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "pull_request",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "Reopened again", Body: "x"},
-		Data:    json.RawMessage(`{"action":"reopen"}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{"action":"reopen"}`)}); err != nil {
 		t.Fatalf("failed to ingest after cancel: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -2153,11 +2086,8 @@ func TestNewSessionSetupSnapshotFrozenPerRevision(t *testing.T) {
 
 	ingest := func(title string) model.Trigger {
 		t.Helper()
-		if _, err := svc.Ingest(ctx, model.Event{
-			AppID:   "github",
-			Type:    "issue",
-			Summary: model.Summary{Title: title, Body: "x"},
-		}); err != nil {
+		if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+			Summary: model.Summary{Title: title, Body: "x"}}); err != nil {
 			t.Fatalf("failed to ingest %s: %v", title, err)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -2234,11 +2164,8 @@ func TestNewSessionEnableNotifyAnnouncesInLaunchedSession(t *testing.T) {
 
 	runtimes.createCb = registerOnTrigger(t, svc, "sess_notified")
 
-	evt, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "Needs attention", Body: "x"},
-	})
+	evt, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "Needs attention", Body: "x"}})
 	if err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
@@ -2342,16 +2269,12 @@ func TestRecoveryDoesNotWakeLiveWaiters(t *testing.T) {
 	}
 	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "github", EnableNotify: true})
 
-	orphan := model.Event{
-		ID:         "evt_waiter_1",
-		AppID:      "github",
-		Type:       "issue",
+	orphan := model.Event{ID: "evt_waiter_1", AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		DedupKey:   "waiter-key-1",
 		Summary:    model.Summary{Title: "Orphan", Body: "x"},
 		Data:       json.RawMessage(`{}`),
 		OccurredAt: time.Now().UTC(),
-		ReceivedAt: time.Now().UTC(),
-	}
+		ReceivedAt: time.Now().UTC()}
 	rawBytes, _ := json.Marshal(orphan)
 	rawMsg := nats.NewMsg("amg.events.github.issue")
 	rawMsg.Data = rawBytes
@@ -2367,13 +2290,10 @@ func TestRecoveryDoesNotWakeLiveWaiters(t *testing.T) {
 	defer svc.removeWaiter(sess.ID, waiter)
 
 	// The retry completes the earlier admission through the recovery path.
-	retried, err := svc.Ingest(ctx, model.Event{
-		AppID:    "github",
-		Type:     "issue",
+	retried, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		DedupKey: "waiter-key-1",
 		Summary:  model.Summary{Title: "Orphan", Body: "x"},
-		Data:     json.RawMessage(`{}`),
-	})
+		Data:     json.RawMessage(`{}`)})
 	if err != nil || retried.ID != orphan.ID {
 		t.Fatalf("expected the retry to complete the original admission, got %q (err %v)", retried.ID, err)
 	}
@@ -2460,12 +2380,9 @@ func TestUnidentifiedSubscriptionsKeepDistinctAddressableIdentities(t *testing.T
 
 	ingest := func(action string) {
 		t.Helper()
-		if _, err := svc.Ingest(ctx, model.Event{
-			AppID:   "github",
-			Type:    "pull_request",
+		if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 			Summary: model.Summary{Title: action, Body: "x"},
-			Data:    json.RawMessage(`{"action":"` + action + `"}`),
-		}); err != nil {
+			Data:    json.RawMessage(`{"action":"` + action + `"}`)}); err != nil {
 			t.Fatalf("failed to ingest %s: %v", action, err)
 		}
 	}
@@ -2588,11 +2505,8 @@ func TestUnboundRegistrationMayRequestNewSessionLaunchContext(t *testing.T) {
 	}
 
 	// The requested context is what a matching event actually launches with.
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
-		Summary: model.Summary{Title: "Issue", Body: "x"},
-	}); err != nil {
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
+		Summary: model.Summary{Title: "Issue", Body: "x"}}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -2991,12 +2905,9 @@ func TestManagedRegistrationInheritsFrozenLaunchArguments(t *testing.T) {
 	if err := svc.PutAgent(ctx, model.Subscriber{ID: owner, Title: "Agent"}, model.AgentSettings{Runtime: testRuntimeID, Harness: "omp", Workspace: workspace, Args: []string{"--model", "changed"}}); err != nil {
 		t.Fatalf("failed to put agent: %v", err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		Summary: model.Summary{Title: "Issue", Body: "x"},
-		Data:    json.RawMessage(`{}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -3078,12 +2989,9 @@ func TestManagedRegistrationKeepsEmptyFrozenLaunchArguments(t *testing.T) {
 	if err := svc.PutAgent(ctx, model.Subscriber{ID: owner, Title: "Agent"}, model.AgentSettings{Runtime: testRuntimeID, Harness: "omp", Workspace: workspace, Args: []string{"--model", "default"}}); err != nil {
 		t.Fatalf("failed to put agent: %v", err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:   "github",
-		Type:    "issue",
+	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		Summary: model.Summary{Title: "Issue", Body: "x"},
-		Data:    json.RawMessage(`{}`),
-	}); err != nil {
+		Data:    json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -3333,13 +3241,10 @@ func TestTriggerNotificationInitializedOncePerAssociation(t *testing.T) {
 	// the first association of that session with that trigger.
 	runtimes.createCb = registerOnTrigger(t, svc, launchedSession)
 
-	evt, err := svc.Ingest(ctx, model.Event{
-		AppID:    "github",
-		Type:     "issue",
+	evt, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "issue",
 		MergeKey: "github:issue:acme/amg:61",
 		Summary:  model.Summary{Title: "Needs attention", Body: "x"},
-		Data:     json.RawMessage(`{}`),
-	})
+		Data:     json.RawMessage(`{}`)})
 	if err != nil {
 		t.Fatalf("failed to ingest: %v", err)
 	}

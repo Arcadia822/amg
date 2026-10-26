@@ -57,8 +57,11 @@ func putBudgetAgent(t *testing.T, svc *Service, agentID string) {
 func ingestGithubPush(t *testing.T, svc *Service) model.Event {
 	t.Helper()
 	event, err := svc.Ingest(context.Background(), model.Event{
-		AppID:   "github",
-		Type:    "push",
+		AppID: "github",
+		Type:  "push",
+		// A new-session dispatch only ever follows a verified inbound event, so the
+		// fixture has to be one.
+		Source:  model.Source{Platform: "github", Verified: true},
 		Summary: model.Summary{Title: "Push", Body: "launch budget"},
 		Data:    json.RawMessage(`{"action":"opened"}`),
 	})
@@ -840,6 +843,7 @@ func TestLaunchBudgetLegacyRevisionHistoryStillReceives(t *testing.T) {
 	other, err := svc.Ingest(ctx, model.Event{
 		AppID:   "webhook",
 		Type:    "push",
+		Source:  model.Source{Platform: "webhook", Verified: true},
 		Summary: model.Summary{Title: "Push", Body: "after the legacy revision"},
 	})
 	if err != nil || other.ID == "" {

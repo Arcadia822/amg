@@ -9,3 +9,4 @@ node_modules/
 .amg/data/
 __pycache__/
 *.pyc
+/amg

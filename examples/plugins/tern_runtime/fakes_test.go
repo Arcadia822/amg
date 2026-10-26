@@ -40,6 +40,12 @@ type fakeTernOptions struct {
 	// file and reports the listing. Without it a create would collide with the
 	// session its own fixture already describes.
 	CreatedMarker string
+	// Capture replaces the `capture` branch with the given shell statements, so a
+	// test can script what a pane shows over time (a starting TUI, then the
+	// composer, then the typed text). The default prints the ComposerText.
+	CaptureBody string
+	// ComposerText is what a default `capture` prints: the pane's visible text.
+	ComposerText string
 }
 
 // writeFakeTern writes a stand-in for the native CLI that answers the commands
@@ -61,6 +67,11 @@ func writeFakeTern(t *testing.T, opts fakeTernOptions) string {
 			"\telse\n\t\techo '{\"sessions\":[],\"detached\":[]}'\n\tfi\n"
 	}
 
+	captureBranch := "\techo " + shellQuote(opts.ComposerText) + "\n"
+	if opts.CaptureBody != "" {
+		captureBranch = opts.CaptureBody
+	}
+
 	body := `#!/bin/sh
 if [ -n "$FAKE_TERN_LOG" ]; then
 	printf '%s\036' "$@" >> "$FAKE_TERN_LOG"
@@ -79,6 +90,11 @@ AMG_EOF
 	;;
 new)
 ` + newBranch + `	;;
+capture)
+` + captureBranch + `	;;
+send)
+	# Recorded by the invocation log above; nothing to answer.
+	;;
 *)
 	echo "fake tern: unexpected arguments: $*" >&2
 	exit 2
@@ -186,10 +202,11 @@ func newTestProvider(t *testing.T, mutate ...func(*ProviderConfig)) (*Provider, 
 		LocalTernPath: "/fake/local/tern",
 		Targets: map[string]TargetConfig{
 			RuntimeIDLocal: {
-				ID:       RuntimeIDLocal,
-				Name:     "Local Tern",
-				TernPath: "tern",
-				OMPPath:  "omp",
+				ID:        RuntimeIDLocal,
+				Name:      "Local Tern",
+				TernPath:  "tern",
+				OMPPath:   "omp",
+				CodexPath: "/fake/codex",
 			},
 			RuntimeIDHostC1: {
 				ID:       RuntimeIDHostC1,
@@ -218,10 +235,11 @@ func newTestProvider(t *testing.T, mutate ...func(*ProviderConfig)) (*Provider, 
 func withLocalTern(path string, extraEnv [][2]string) func(*ProviderConfig) {
 	return func(cfg *ProviderConfig) {
 		cfg.Targets[RuntimeIDLocal] = TargetConfig{
-			ID:       RuntimeIDLocal,
-			OMPPath:  "/fake/omp",
-			TernPath: path,
-			ExtraEnv: extraEnv,
+			ID:        RuntimeIDLocal,
+			OMPPath:   "/fake/omp",
+			CodexPath: "/fake/codex",
+			TernPath:  path,
+			ExtraEnv:  extraEnv,
 		}
 	}
 }

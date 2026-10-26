@@ -1,0 +1,177 @@
+{
+  "run": "amg-fac55-end-r2-1793015336",
+  "at": "2026-10-26T19:49:45+0800",
+  "round": 2,
+  "head": "e862f2d04a1c433366bee2932979fce87a077b7c",
+  "codex_version": "codex-cli 0.163.0",
+  "tern_version": "tern 0.9.5 (2863c37)",
+  "plugin_binary_sha256": "f1b4ef8095e1476887dd3329b8c3b288e69b9451152c66047a255f7dc1395cc5",
+  "gateway": {
+    "kind": "logging fake gateway",
+    "url": "http://127.0.0.1:51937",
+    "endpoints": [
+      "POST /api/v1/sessions",
+      "POST /api/v1/sessions/{id}/end",
+      "GET /api/v1/tool-schemas"
+    ]
+  },
+  "driven_via": "the real plugin's stdio JSON-RPC runtime.create_session, as a gateway host would",
+  "session": {
+    "request_id": "rtreq_fac55endr21793015337",
+    "session_ref": "tern://tern-local/session/amg-rtreq_fac55endr21793015337/block/128423817117699",
+    "native_tern_session": "amg-rtreq_fac55endr21793015337",
+    "block": "128423817117699",
+    "codex_session_id": "01a1780a-db52-7ee1-be72-52e2dae69ee2"
+  },
+  "session_start": {
+    "request": {
+      "at": "2026-10-26T19:49:05+0800",
+      "method": "POST",
+      "path": "/api/v1/sessions",
+      "body": {
+        "id": "01a1780a-db52-7ee1-be72-52e2dae69ee2",
+        "kind": "session",
+        "title": "Codex Session 01a1780a",
+        "harness": "codex",
+        "workspace": "/tmp/amg-fac55-end-r2-1793015336/ws",
+        "status": "active",
+        "connected": true,
+        "launch_settings": {
+          "runtime": "tern-local",
+          "harness": "codex",
+          "workspace": "/tmp/amg-fac55-end-r2-1793015336/ws"
+        },
+        "launch_bound": true,
+        "trigger_id": "trg_fac55endr2"
+      }
+    },
+    "registered_status": "active"
+  },
+  "session_end": {
+    "request": {
+      "at": "2026-10-26T19:49:39+0800",
+      "method": "POST",
+      "path": "/api/v1/sessions/01a1780a-db52-7ee1-be72-52e2dae69ee2/end",
+      "body": {
+        "reason": "process-exited",
+        "exit_status": "0"
+      }
+    },
+    "count_after_first_quit": 1,
+    "count_after_second_quit": 1
+  },
+  "final_status": {
+    "01a1780a-db52-7ee1-be72-52e2dae69ee2": "ended"
+  },
+  "codex_exit": {
+    "trigger": "two ctrl+c keystrokes through tern send keys",
+    "pane_before_quit": "\n› [AMG] Event ID: evt_fac55endr2\n  [AMG] Source: app=fac55 type=exit.probe\n  [AMG] Summary: Exit round-trip 2\n  [AMG] Report your end.\n\n  Reply with exactly the word OK, then stop.\n\n\n• OK\n\n  Worked for 10s • 19:49\n\n\n› Ask Codex to do anything\n\n  ROLE-STANDARD · routing group high · /tmp/amg-fac55-end-r2-1793015336/ws\n  ? for shortcuts                                     ⚠ 5 warnings · f2 to view\n"
+  },
+  "user_config": {
+    "path": "~/.codex/config.toml",
+    "sha256_before": "b383a627b135f6f1ca02e6f924869423efd3a244ed1b562505c6ae70d1f194ed",
+    "sha256_after": "b383a627b135f6f1ca02e6f924869423efd3a244ed1b562505c6ae70d1f194ed",
+    "unchanged": true
+  },
+  "cleanup": {
+    "tern_kill": {
+      "code": 0,
+      "stdout": "{\n  \"session\": 128423817117697\n}"
+    },
+    "gateway_stopped": true
+  },
+  "gateway_requests": [
+    {
+      "at": "2026-10-26T19:49:00+0800",
+      "method": "GET",
+      "path": "/api/v1/tool-schemas",
+      "body": null
+    },
+    {
+      "at": "2026-10-26T19:49:05+0800",
+      "method": "POST",
+      "path": "/api/v1/sessions",
+      "body": {
+        "id": "01a1780a-db52-7ee1-be72-52e2dae69ee2",
+        "kind": "session",
+        "title": "Codex Session 01a1780a",
+        "harness": "codex",
+        "workspace": "/tmp/amg-fac55-end-r2-1793015336/ws",
+        "status": "active",
+        "connected": true,
+        "launch_settings": {
+          "runtime": "tern-local",
+          "harness": "codex",
+          "workspace": "/tmp/amg-fac55-end-r2-1793015336/ws"
+        },
+        "launch_bound": true,
+        "trigger_id": "trg_fac55endr2"
+      }
+    },
+    {
+      "at": "2026-10-26T19:49:39+0800",
+      "method": "POST",
+      "path": "/api/v1/sessions/01a1780a-db52-7ee1-be72-52e2dae69ee2/end",
+      "body": {
+        "reason": "process-exited",
+        "exit_status": "0"
+      }
+    }
+  ],
+  "stages": [
+    {
+      "at": "2026-10-26T19:48:56+0800",
+      "stage": "fake gateway listening",
+      "url": "http://127.0.0.1:51937"
+    },
+    {
+      "at": "2026-10-26T19:48:57+0800",
+      "stage": "create dispatched",
+      "request_id": "rtreq_fac55endr21793015337"
+    },
+    {
+      "at": "2026-10-26T19:48:58+0800",
+      "stage": "create replied",
+      "status": "created",
+      "error": null
+    },
+    {
+      "at": "2026-10-26T19:49:05+0800",
+      "stage": "authoritative registration observed",
+      "codex_session": "01a1780a-db52-7ee1-be72-52e2dae69ee2"
+    },
+    {
+      "at": "2026-10-26T19:49:11+0800",
+      "stage": "composer idle",
+      "idle": true
+    },
+    {
+      "at": "2026-10-26T19:49:13+0800",
+      "stage": "pane before quit",
+      "tail": "or 10s • 19:49\n\n\n› Ask Codex to do anything\n\n  ROLE-STANDARD · routing group high · /tmp/amg-fac55-end-r2-1793015336/ws\n  ? for shortcuts                                     ⚠ 5 warnings · f2 to view\n"
+    },
+    {
+      "at": "2026-10-26T19:49:39+0800",
+      "stage": "end report observed",
+      "count": 1,
+      "body": {
+        "reason": "process-exited",
+        "exit_status": "0"
+      }
+    },
+    {
+      "at": "2026-10-26T19:49:45+0800",
+      "stage": "cleanup",
+      "tern_kill": {
+        "code": 0,
+        "stdout": "{\n  \"session\": 128423817117697\n}"
+      },
+      "gateway_stopped": true
+    }
+  ],
+  "path_decision": {
+    "tested": "codex 0.163.0 never dispatches SessionEnd on a TUI quit",
+    "evidence": "a controlled hook probe (extensions/codex material contract) recorded the SessionStart payload for 01a177cc-9c4a-74c0-8982-2bd3797f3896 and wrote no SessionEnd payload at all across a real quit",
+    "chosen": "the provider's launch script owns the codex process and reports the end from its own observed exit (reason process-exited)"
+  }
+}

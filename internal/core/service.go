@@ -59,14 +59,19 @@ type dispatchTask struct {
 // targetSeq. It never skips an unindexed sequence: every sequence is either
 // indexed, or transactionally marked as processed when it is provably gone
 // (truncated prefix or expired message). The checkpoint never jumps with max().
-func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff time.Time, mode indexMode) error {
+//
+// Live gap filling returns the external work each committed sequence selected, one
+// batch per sequence in stream order. The caller runs those batches after it has
+// released the pipeline lock, so a gap event's notify and behavior stay together
+// and stay ahead of the event that closed the gap.
+func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff time.Time, mode indexMode) (batches []dispatchBatch, err error) {
 	cp, err := getCheckpoint(ctx, s.db)
 	if err != nil {
-		return fmt.Errorf("failed to get checkpoint: %w", err)
+		return nil, fmt.Errorf("failed to get checkpoint: %w", err)
 	}
 
 	if cp >= targetSeq {
-		return nil
+		return nil, nil
 	}
 
 	// Messages below the stream's FirstSeq were truncated by MaxAge and can never
@@ -81,14 +86,14 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			}
 			tx, txErr := s.db.BeginTx(ctx, nil)
 			if txErr != nil {
-				return txErr
+				return nil, txErr
 			}
 			if advErr := advanceCheckpoint(ctx, tx, jump); advErr != nil {
 				_ = tx.Rollback()
-				return advErr
+				return nil, advErr
 			}
 			if commitErr := tx.Commit(); commitErr != nil {
-				return commitErr
+				return nil, commitErr
 			}
 			cp = jump
 		}
@@ -99,21 +104,21 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 		if err != nil {
 			if errors.Is(err, nats.ErrMsgNotFound) {
 				if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-					return advErr
+					return batches, advErr
 				}
 				continue
 			}
-			return fmt.Errorf("jetstream error at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("jetstream error at seq %d: %w", seq, err)
 		}
 
 		var event model.Event
 		if err := json.Unmarshal(rawMsg.Data, &event); err != nil {
-			return fmt.Errorf("corrupted event JSON at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("corrupted event JSON at seq %d: %w", seq, err)
 		}
 
 		if event.ReceivedAt.Before(cutoff) {
 			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-				return advErr
+				return batches, advErr
 			}
 			continue
 		}
@@ -123,26 +128,26 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 		if err == nil && exists != "" {
 			// Already indexed: skip without re-running any distribution.
 			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-				return advErr
+				return batches, advErr
 			}
 			continue
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("failed to check indexed event at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("failed to check indexed event at seq %d: %w", seq, err)
 		}
 
 		tx, txErr := s.db.BeginTx(ctx, nil)
 		if txErr != nil {
-			return txErr
+			return batches, txErr
 		}
 
-		notifyTasks, dispatchTasks, runtimeTasks, err := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
-		if err != nil {
+		seqNotify, seqDispatch, seqRuntime, dispatchErr := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
+		if dispatchErr != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, err)
+			return batches, fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, dispatchErr)
 		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("failed to commit recovered event seq %d: %w", seq, err)
+		if commitErr := tx.Commit(); commitErr != nil {
+			return batches, fmt.Errorf("failed to commit recovered event seq %d: %w", seq, commitErr)
 		}
 
 		if mode == modeRecovery {
@@ -154,14 +159,15 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			continue
 		}
 
-		for _, task := range notifyTasks {
-			s.notifyWaiters(task.sessionID, &task.notification)
+		// One batch per sequence: the caller runs a sequence's notify, behavior and
+		// runtime delivery together, in stream order. Tasks for already-committed
+		// sequences stay owed even when a later sequence fails.
+		if len(seqNotify)+len(seqDispatch)+len(seqRuntime) > 0 {
+			batches = append(batches, dispatchBatch{notify: seqNotify, behavior: seqDispatch, runtime: seqRuntime})
 		}
-		s.runBehaviors(ctx, dispatchTasks)
-		s.deliverRuntimeRequests(runtimeTasks)
 	}
 
-	return nil
+	return batches, nil
 }
 
 func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
@@ -181,6 +187,10 @@ func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
 // outcome, and nothing is retried: an unavailable Runtime is a recorded failure,
 // never a reason to start a session locally.
 //
+// The caller registered one delivery credit per task while it still held the
+// pipeline lock, so every path here returns exactly the credits it was given and
+// Close never waits on work that was not started.
+//
 // A transport outcome the runtime never answered is deliberately not a failure. The
 // request may have been accepted before the answer was lost, so the trigger stays
 // resolving and is later settled by querying the original request id - never by
@@ -191,7 +201,12 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 	}
 	s.mu.Lock()
 	if s.closed {
+		// A closed gateway starts no creation; the rows stay pending and the credits
+		// are returned so shutdown never waits on work that was never dispatched.
 		s.mu.Unlock()
+		for range tasks {
+			s.deliveryWG.Done()
+		}
 		return
 	}
 	directory := s.runtimes
@@ -201,13 +216,13 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 		s.mu.Unlock()
 		for _, t := range tasks {
 			s.recordLaunchFailure(t.trigger.ID, "this gateway has no runtime directory")
+			s.deliveryWG.Done()
 		}
 		return
 	}
 	s.mu.Unlock()
 
 	for _, task := range tasks {
-		s.deliveryWG.Add(1)
 		go func(t runtimeTask) {
 			defer s.deliveryWG.Done()
 
@@ -242,39 +257,48 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 // runBehaviors executes every selected behavior independently, one dispatch call
 // per behavior, and records a per-subscriber, per-behavior result. A failing
 // behavior is recorded and never cancels the remaining selected behaviors;
-// failures are visible but nothing is retried automatically.
+// failures are visible but nothing is retried automatically. It runs after the
+// admitting caller has released the pipeline lock, so a behavior may publish again
+// through an App scope without waiting on a lock its own admission still held.
 func (s *Service) runBehaviors(ctx context.Context, tasks []dispatchTask) {
-	if s.catalog == nil {
-		return
-	}
 	for _, task := range tasks {
 		if task.behaviorID == "" {
 			continue
 		}
-		res := BehaviorResult{
-			ID:             generateID("bres"),
-			EventID:        task.event.ID,
-			SubscriberID:   task.subscriberID,
-			SubscriptionID: task.subscriptionID,
-			BehaviorID:     task.behaviorID,
-			Point:          task.point,
-			Status:         BehaviorAccepted,
-			CreatedAt:      time.Now().UTC(),
-		}
-		if err := s.insertBehaviorResult(ctx, res); err != nil {
-			continue
-		}
-
-		derr := s.catalog.Dispatch(ctx, model.BehaviorEvent{
-			Point:        task.point,
-			SubscriberID: task.subscriberID,
-			BehaviorIDs:  []string{task.behaviorID},
-			Event:        task.event,
-			Notification: task.notification,
-		})
-
-		_ = s.finishBehaviorResult(ctx, res.ID, behaviorStatus(derr), errorText(derr))
+		s.runBehavior(ctx, task)
 	}
+}
+
+// runBehavior executes one behavior and records its result. It runs inside the
+// admitting caller's dispatch turn, which Close waits for after the pipeline drain,
+// and the result is recorded synchronously and in task order.
+func (s *Service) runBehavior(ctx context.Context, task dispatchTask) {
+	if s.catalog == nil {
+		return
+	}
+	res := BehaviorResult{
+		ID:             generateID("bres"),
+		EventID:        task.event.ID,
+		SubscriberID:   task.subscriberID,
+		SubscriptionID: task.subscriptionID,
+		BehaviorID:     task.behaviorID,
+		Point:          task.point,
+		Status:         BehaviorAccepted,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := s.insertBehaviorResult(ctx, res); err != nil {
+		return
+	}
+
+	derr := s.catalog.Dispatch(ctx, model.BehaviorEvent{
+		Point:        task.point,
+		SubscriberID: task.subscriberID,
+		BehaviorIDs:  []string{task.behaviorID},
+		Event:        task.event,
+		Notification: task.notification,
+	})
+
+	_ = s.finishBehaviorResult(ctx, res.ID, behaviorStatus(derr), errorText(derr))
 }
 
 // behaviorStatus maps a downstream catalog dispatch outcome to the result
@@ -646,6 +670,27 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
+	// A new-session subscription is what an event buys; only a verified event may
+	// spend it. An unverified event is still admitted and readable, but an
+	// unauthenticated source can never launch anything.
+	var runtimeTasks []runtimeTask
+	if event.Source.Verified {
+		tasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		runtimeTasks = tasks
+	}
+
+	return notifyTasks, dispatchTasks, runtimeTasks, nil
+}
+
+// matchNewSessionsTx matches one verified event against the new-session
+// subscriptions that were in effect when it was received, so a later filter,
+// instruction or launch-setup change never applies retroactively to an older
+// event. The launch configuration is read from that revision, never from the
+// owner's current Agent settings.
+func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event model.Event, mode indexMode, summaryBytes []byte) ([]runtimeTask, error) {
 	type newSessionRow struct {
 		id          string
 		ownerID     string
@@ -657,10 +702,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		setup       model.NewSessionSetup
 		budgetJSON  string
 	}
-	// Match the subscription revision that was in effect when the event was
-	// received, so a later filter, instruction or launch-setup change never applies
-	// retroactively to an older event. The launch configuration is read from that
-	// revision, never from the owner's current Agent settings.
 	nRows, err := tx.QueryContext(ctx, `
 		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.once, rv.deadline, rv.budget_json
 		FROM subscription_revisions rv
@@ -676,7 +717,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		  )
 	`, model.SubscriptionModeNewSession, model.SubscriptionStatusActive, event.AppID, event.ReceivedAt, event.ReceivedAt)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
+		return nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
 	}
 
 	var pending []newSessionRow
@@ -687,7 +728,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var notifyInt, onceInt int
 		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &onceInt, &deadline, &budgetJSON); err != nil {
 			nRows.Close()
-			return nil, nil, nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
+			return nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
 		row.budgetJSON = budgetJSON.String
 		_ = json.Unmarshal([]byte(filtersJSON), &row.filters)
@@ -701,18 +742,21 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	if err := nRows.Err(); err != nil {
 		nRows.Close()
-		return nil, nil, nil, fmt.Errorf("new-session subscription rows error: %w", err)
+		return nil, fmt.Errorf("new-session subscription rows error: %w", err)
 	}
 	nRows.Close()
 
 	var runtimeTasks []runtimeTask
+	// dispatchNow is the single clock of this matching pass: an expiry and a
+	// once-consumption recorded for one event share one timestamp.
+	dispatchNow := time.Now().UTC()
 
 	for _, subscription := range pending {
 		if !subscriptionEventWithinDeadline(subscription.deadline, event.ReceivedAt) {
 			// The event arrived at or after this subscription's deadline, so no
 			// session is launched for it and the expiry is recorded now.
 			if _, err := expireSubscriptionTx(ctx, tx, subscription.id, subscription.deadline, dispatchNow); err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 			continue
 		}
@@ -729,7 +773,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			VALUES (?, ?, 0, 0, 0, 0)
 		`, subscription.ownerID, event.ID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to insert owner event state: %w", err)
+			return nil, fmt.Errorf("failed to insert owner event state: %w", err)
 		}
 
 		// One trigger per subscription and event: a re-delivered event never creates
@@ -782,7 +826,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			// why nothing was started, and no creation request is delivered.
 			refusal, charged, budgetErr := consumeLaunchBudgetTx(ctx, tx, subscription.id, subscription.budgetJSON)
 			if budgetErr != nil {
-				return nil, nil, nil, budgetErr
+				return nil, budgetErr
 			}
 			if refusal != "" {
 				status = "failed"
@@ -800,7 +844,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		`, trgID, event.ID, subscription.id, subscription.ownerID, string(settingsBytes), string(summaryBytes), subscription.instruction,
 			status, statusError, setup.Runtime, reqID, notifyInt, createdAt)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to insert trigger record: %w", err)
+			return nil, fmt.Errorf("failed to insert trigger record: %w", err)
 		}
 
 		// A once subscription ends with the event that selected it, whatever the
@@ -808,7 +852,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// trigger stays as the visible outcome, and no later window re-runs it.
 		if subscription.once {
 			if _, err := consumeSubscriptionTx(ctx, tx, subscription.id, event.ID, dispatchNow); err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 		}
 
@@ -852,7 +896,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		})
 	}
 
-	return notifyTasks, dispatchTasks, runtimeTasks, nil
+	return runtimeTasks, nil
 }
 
 // insertNotificationTx records one notification for one subscriber and one event,
@@ -909,11 +953,58 @@ func insertNotificationTx(ctx context.Context, tx *sql.Tx, subscriberID, eventID
 	}, nil
 }
 
-// Ingest admits an event: normalize, authorize the publication, deduplicate, publish
-// to JetStream, then index and distribute it. The whole publish -> checkpoint -> index
-// pipeline is serialized by pipelineMu so the persistent checkpoint always advances
-// strictly in stream order.
+// Ingest admits an event at Core's trusted boundary. Transport adapters and
+// internal composition call it after their own verification established the source;
+// an App publishing through its own scope enters through publishScoped, which
+// re-derives identity after normalization instead of trusting it.
 func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, error) {
+	return s.ingest(ctx, event, nil)
+}
+
+// appSourcePlatform is the one source platform Core stamps on events an App
+// publishes through its own scope. Source metadata is gateway-owned: an App never
+// declares its own verification or platform, so a publication through an App scope
+// can never pass itself off as a verified system entry (the agent channel, a signed
+// third-party webhook, or a trusted Inbox composition). Those entries keep their own
+// trusted context because they build the source after their own check instead of
+// publishing through this scope.
+const appSourcePlatform = "app"
+
+// publishScoped admits one event an App published through its own scope. Core
+// owns identity on both sides of normalization: the ordinary source descriptor is
+// applied before the catalog normalizer runs, so its trust gate treats the body as
+// an unverified external publication (a system "from" stays refused), and the
+// binding and descriptor are re-derived afterwards, so a normalizer that writes
+// them is overridden. A normalized event that names another App is refused rather
+// than silently rewritten. A normalizer may shape the payload, type and summary;
+// it never gets a channel to write identity.
+func (s *Service) publishScoped(ctx context.Context, appID string, event model.Event) (model.Event, error) {
+	event.Source.Platform = appSourcePlatform
+	event.Source.Verified = false
+	return s.ingest(ctx, event, func(normalized model.Event) (model.Event, error) {
+		if bound := strings.TrimSpace(normalized.AppID); bound != "" && bound != appID {
+			return normalized, fmt.Errorf("%w: app scope %q cannot publish an event normalized for app %q", ErrForbidden, appID, bound)
+		}
+		normalized.AppID = appID
+		normalized.Source.Platform = appSourcePlatform
+		normalized.Source.Verified = false
+		return normalized, nil
+	})
+}
+
+// ingest admits one event: normalize, authorize the publication, deduplicate,
+// publish to JetStream, then index and distribute it. The publish -> checkpoint ->
+// index pipeline is serialized by pipelineMu so the persistent checkpoint always
+// advances strictly in stream order.
+//
+// Only that pipeline holds the lock. The external work an admission selects - waiter
+// wakeups, behavior dispatches and runtime creation requests - is queued as one turn
+// while the lock is still held, so the queue is in stream order, and a single worker
+// drains it after the lock is released. A behavior may therefore publish through an
+// App context: that publication queues its own turn behind the events already queued
+// and returns its admission result, so it can neither overtake them nor wait for a
+// turn only it could dispatch.
+func (s *Service) ingest(ctx context.Context, event model.Event, afterNormalize func(model.Event) (model.Event, error)) (model.Event, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -922,22 +1013,170 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	s.mu.Unlock()
 
 	s.pipelineMu.Lock()
-	defer s.pipelineMu.Unlock()
+	admitted, batches, err := s.admitLocked(ctx, event, afterNormalize)
+	var turn *dispatchTurn
+	if len(batches) > 0 {
+		s.deliveryWG.Add(dispatchRuntimeCount(batches))
+		// The queued turn must outlive the admitting call: a behavior may publish
+		// with a context it cancels on return, and the caller of Publish may cancel
+		// as soon as the admission is back. Values still come from the admitting
+		// context, but cancellation is bounded by the service lifetime instead.
+		turn = &dispatchTurn{
+			ctx:     dispatchContext{values: ctx, lifetime: s.ctx},
+			batches: batches,
+			done:    make(chan struct{}),
+		}
+		s.dispatchMu.Lock()
+		s.dispatchQ = append(s.dispatchQ, turn)
+		s.dispatchMu.Unlock()
+		s.dispatchWG.Add(1)
+		s.wakeDispatch()
+	}
+	s.pipelineMu.Unlock()
 
+	if turn == nil {
+		return admitted, err
+	}
+	if inDispatchTurn(ctx) {
+		// A publication made from inside a behavior owns its admission, not the turn
+		// it is already running in: it is queued after the events that were already
+		// queued and returns now, so it can neither overtake them nor wait on itself.
+		return admitted, err
+	}
+	<-turn.done
+	return admitted, err
+}
+
+// dispatchTurn is the external work one committed sequence selected, waiting to be
+// drained in stream order by the dispatch worker.
+type dispatchTurn struct {
+	ctx     context.Context
+	batches []dispatchBatch
+	done    chan struct{}
+}
+
+// dispatchContext keeps the values of the admitting context but not its
+// cancellation: a caller may cancel right after Publish returns, while the queued
+// turn still has to run and record its results. Only the service lifetime bounds it,
+// which is also what lets Close cancel in-flight dispatches.
+type dispatchContext struct {
+	values   context.Context
+	lifetime context.Context
+}
+
+func (c dispatchContext) Deadline() (time.Time, bool) { return c.lifetime.Deadline() }
+func (c dispatchContext) Done() <-chan struct{}       { return c.lifetime.Done() }
+func (c dispatchContext) Err() error                  { return c.lifetime.Err() }
+func (c dispatchContext) Value(key any) any           { return c.values.Value(key) }
+
+// wakeDispatch nudges the worker without ever blocking an admission.
+func (s *Service) wakeDispatch() {
+	select {
+	case s.dispatchWake <- struct{}{}:
+	default:
+	}
+}
+
+// dispatchLoop drains queued turns one at a time. It stops only when Close has
+// stopped new work and every registered turn has been dispatched, which is what
+// keeps Close from closing the database under a live dispatch.
+func (s *Service) dispatchLoop() {
+	for {
+		s.dispatchMu.Lock()
+		if len(s.dispatchQ) == 0 {
+			s.dispatchMu.Unlock()
+			select {
+			case <-s.dispatchWake:
+				continue
+			case <-s.dispatchStop:
+				return
+			}
+		}
+		turn := s.dispatchQ[0]
+		s.dispatchQ[0] = nil
+		s.dispatchQ = s.dispatchQ[1:]
+		s.dispatchMu.Unlock()
+
+		s.dispatchBatches(turn.ctx, turn.batches)
+		close(turn.done)
+		s.dispatchWG.Done()
+	}
+}
+
+// dispatchBatch is the external work one committed sequence selected. Keeping one
+// batch per sequence, instead of grouping tasks by kind, is what keeps an earlier
+// event's notification observable to its own behavior but never to a later event's.
+type dispatchBatch struct {
+	notify   []notifyTask
+	behavior []dispatchTask
+	runtime  []runtimeTask
+}
+
+// dispatchTurnKey marks the context a behavior dispatch runs with, so a publication
+// made from that behavior is recognised as nested and is queued instead of waited on.
+type dispatchTurnKey struct{}
+
+func inDispatchTurn(ctx context.Context) bool {
+	turn, _ := ctx.Value(dispatchTurnKey{}).(bool)
+	return turn
+}
+
+// dispatchBatches runs one admitted event's external work in sequence order. The
+// worker is the only caller, so batches never run alongside another admission's, no
+// pipeline lock is held, and a behavior may publish again through an App scope.
+// Results are still recorded synchronously and in order.
+func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) {
+	turnCtx := context.WithValue(ctx, dispatchTurnKey{}, true)
+	for _, batch := range batches {
+		for _, task := range batch.notify {
+			s.notifyWaiters(task.sessionID, &task.notification)
+		}
+		s.runBehaviors(turnCtx, batch.behavior)
+		s.deliverRuntimeRequests(batch.runtime)
+	}
+}
+
+// dispatchRuntimeCount reports how many runtime delivery credits the batches owe.
+// The admitting caller registers them while it still holds the pipeline lock.
+func dispatchRuntimeCount(batches []dispatchBatch) int {
+	count := 0
+	for _, batch := range batches {
+		count += len(batch.runtime)
+	}
+	return count
+}
+
+// admitLocked runs the serialized admission pipeline. It indexes the event, closes
+// every earlier unindexed sequence first, and collects the external work the
+// committed sequences selected, one batch per sequence in stream order. The caller
+// holds pipelineMu and registers the batch work before releasing it.
+func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNormalize func(model.Event) (model.Event, error)) (model.Event, []dispatchBatch, error) {
 	// Close may have run while we were queued behind the pipeline lock.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return event, ErrClosed
+		return event, nil, ErrClosed
 	}
 	s.mu.Unlock()
+
+	var batches []dispatchBatch
 
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			return event, fmt.Errorf("normalize failed: %w", err)
+			return event, nil, fmt.Errorf("normalize failed: %w", err)
 		}
 		event = normalized
+	}
+	// Identity is Core's, not the catalog's: a normalizer shapes the payload, type
+	// and summary, and whatever it wrote into the binding or the source descriptor is
+	// re-derived here from the entry point that admitted the event.
+	if afterNormalize != nil {
+		rebound, err := afterNormalize(event)
+		if err != nil {
+			return event, nil, err
+		}
+		event = rebound
 	}
 
 	// The publication itself is authorized before anything is deduplicated, published
@@ -949,12 +1188,16 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	// another's. An App no catalog declares keeps the public behavior it had, because
 	// Core owns no rule that could prove it protected, and reading the stored event
 	// stays a separate decision: a publisher learns nothing it could not already read.
+	protectedApp := false
 	if event.AppID != "" {
 		s.mu.Lock()
 		_, publishErr := s.authorizePublish(ctx, event.AppID, event.Channel)
+		if app, declared := s.catalogAppLocked(event.AppID); declared {
+			protectedApp = app.Protected
+		}
 		s.mu.Unlock()
 		if publishErr != nil {
-			return event, publishErr
+			return event, nil, publishErr
 		}
 	}
 
@@ -965,6 +1208,22 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	}
 	if event.OccurredAt.IsZero() || event.OccurredAt.After(event.ReceivedAt) {
 		event.OccurredAt = event.ReceivedAt
+	}
+	if validator, ok := s.catalog.(model.AppEventValidator); ok && validator != nil {
+		if err := validator.ValidateEvent(event.AppID, event); err != nil {
+			// The App's compiled root schema is the same admission every publisher
+			// gets: a rejected envelope creates no event, no notification and no
+			// trigger, and "it came from this App" is never a substitute.
+			return event, nil, fmt.Errorf("event envelope rejected by app %q schema: %w", event.AppID, err)
+		}
+	} else if protectedApp {
+		// A protected App owes structural admission as well as the credential gate:
+		// authorization answers who may publish, never what may be published. A
+		// catalog that declares protection but provides no compiled root schema
+		// cannot prove the envelope, so the gateway fails closed instead of skipping
+		// the check. An App that declares no protection keeps the public behavior it
+		// had, because Core owns no rule that would make its body structural.
+		return event, nil, fmt.Errorf("protected app %q admits no event: the catalog provides no schema validation: %w", event.AppID, ErrForbidden)
 	}
 
 	// Admission sanitizes the caller-supplied source before anything is published or
@@ -994,18 +1253,18 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 			_ = json.Unmarshal([]byte(sourceJSON), &existing.Source)
 			rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", jsSeq)
 			if jsErr != nil {
-				return event, fmt.Errorf("failed to fetch deduplicated event payload from jetstream: %w", jsErr)
+				return event, nil, fmt.Errorf("failed to fetch deduplicated event payload from jetstream: %w", jsErr)
 			}
 			var fullEvt model.Event
 			if unmarshalErr := json.Unmarshal(rawMsg.Data, &fullEvt); unmarshalErr != nil {
-				return event, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
+				return event, nil, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
 			}
 			existing.Data = fullEvt.Data
 			existing.CorrelationID = fullEvt.CorrelationID
 			existing.ReplyTo = fullEvt.ReplyTo
-			return existing, nil
+			return existing, nil, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return event, fmt.Errorf("failed to query dedup: %w", err)
+			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
 		}
 	}
 
@@ -1013,7 +1272,7 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	msg := nats.NewMsg(subj)
 	msgBytes, err := json.Marshal(event)
 	if err != nil {
-		return event, fmt.Errorf("failed to marshal event: %w", err)
+		return event, nil, fmt.Errorf("failed to marshal event: %w", err)
 	}
 	msg.Data = msgBytes
 	if event.DedupKey != "" {
@@ -1024,25 +1283,26 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 
 	pubAck, err := s.js.PublishMsg(msg)
 	if err != nil {
-		return event, fmt.Errorf("jetstream publish failed: %w", err)
+		return event, nil, fmt.Errorf("jetstream publish failed: %w", err)
 	}
 
 	if pubAck.Duplicate {
 		// The message is already in JetStream but this attempt must still guarantee
 		// it ends up indexed: an earlier attempt may have published successfully and
-		// then failed before indexing. Complete it in strict order first.
+		// then failed before indexing. Complete it in strict order first. Recovery
+		// restores local state only, so it selects no external work.
 		rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", pubAck.Sequence)
 		if jsErr != nil {
-			return event, fmt.Errorf("failed to fetch duplicate pubAck original payload: %w", jsErr)
+			return event, nil, fmt.Errorf("failed to fetch duplicate pubAck original payload: %w", jsErr)
 		}
 		var origEvt model.Event
 		if unmarshalErr := json.Unmarshal(rawMsg.Data, &origEvt); unmarshalErr != nil {
-			return event, fmt.Errorf("failed to unmarshal duplicate pubAck original payload: %w", unmarshalErr)
+			return event, nil, fmt.Errorf("failed to unmarshal duplicate pubAck original payload: %w", unmarshalErr)
 		}
-		if catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
-			return origEvt, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
+		if _, catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
+			return origEvt, nil, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
 		}
-		return origEvt, nil
+		return origEvt, nil, nil
 	}
 
 	jsSeq := pubAck.Sequence
@@ -1050,34 +1310,32 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	// Never bypass an unindexed sequence: close every earlier gap first, then
 	// index this event. The checkpoint therefore advances strictly by one.
 	if jsSeq > 1 {
-		if catchUpErr := s.catchUpToSeq(ctx, jsSeq-1, cutoff, modeAdmission); catchUpErr != nil {
-			return event, fmt.Errorf("failed to catch up gaps before sequence %d: %w", jsSeq, catchUpErr)
+		gapBatches, catchUpErr := s.catchUpToSeq(ctx, jsSeq-1, cutoff, modeAdmission)
+		batches = append(batches, gapBatches...)
+		if catchUpErr != nil {
+			return event, batches, fmt.Errorf("failed to catch up gaps before sequence %d: %w", jsSeq, catchUpErr)
 		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return event, fmt.Errorf("failed to begin ingest tx: %w", err)
+		return event, batches, fmt.Errorf("failed to begin ingest tx: %w", err)
 	}
 
-	notifyTasks, dispatchTasks, runtimeTasks, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
+	ownNotify, ownDispatch, ownRuntime, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
 	if err != nil {
 		_ = tx.Rollback()
-		return event, err
+		return event, batches, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return event, fmt.Errorf("failed to commit ingest tx: %w", err)
+		return event, batches, fmt.Errorf("failed to commit ingest tx: %w", err)
 	}
 
-	for _, task := range notifyTasks {
-		s.notifyWaiters(task.sessionID, &task.notification)
+	if len(ownNotify)+len(ownDispatch)+len(ownRuntime) > 0 {
+		batches = append(batches, dispatchBatch{notify: ownNotify, behavior: ownDispatch, runtime: ownRuntime})
 	}
-
-	s.runBehaviors(ctx, dispatchTasks)
-	s.deliverRuntimeRequests(runtimeTasks)
-
-	return event, nil
+	return event, batches, nil
 }
 
 // RegisterSession records a session. A session is either standalone (registered by
@@ -1447,7 +1705,7 @@ func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.S
 			App:                "inbox",
 			Channel:            address,
 			Enabled:            true,
-		}); err != nil {
+		}, nil); err != nil {
 			// The App's own answer is authoritative: a gateway whose Inbox is
 			// disabled, uninstalled or protected without an authorizer keeps the
 			// session and simply serves no implicit address here.
@@ -1746,15 +2004,26 @@ func normalizeSubscriptionMode(mode string) (string, error) {
 // change is the server clock, so a client can never back-date or pre-date it, and an
 // event is always matched against the revision that was in effect when it arrived.
 func (s *Service) CreateSubscription(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
+	return s.createSubscription(ctx, sub, nil)
+}
+
+// createSubscription is the one subscription write path. accept, when non-nil, is
+// the lifecycle guard of a short-lived caller (an App tool call): Core invokes it
+// inside the service critical section, after the external authorizer has answered
+// and immediately before the record is written, and it holds the returned release
+// function until that write has committed or failed. The guard therefore nests
+// cleanly inside the writer lock without ever being held while an external App
+// decides, and Release has a single linearization point against acceptance.
+func (s *Service) createSubscription(ctx context.Context, sub model.Subscription, accept func() (func(), error)) (model.Subscription, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return sub, ErrClosed
 	}
-	return s.createSubscriptionLocked(ctx, sub)
+	return s.createSubscriptionLocked(ctx, sub, accept)
 }
 
-func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription) (model.Subscription, error) {
+func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription, accept func() (func(), error)) (model.Subscription, error) {
 	sub.App = strings.TrimSpace(sub.App)
 	if sub.App == "" {
 		return sub, fmt.Errorf("%w: app is required", ErrInvalid)
@@ -1834,6 +2103,21 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 			return sub, fmt.Errorf("%w: session %s has ended and can no longer create subscriptions", ErrAlreadyEnded, sub.CreatedBySessionID)
 		}
 		session = &loaded
+	}
+	// write performs the record write behind the caller's lifecycle guard. The
+	// guard's final check and the commit are one acceptance: a scope that ended
+	// while an external authorizer was deciding is refused here, and Release cannot
+	// interleave between the check and the committed record.
+	write := func(ownerWrites func(context.Context, *sql.Tx) error) (model.Subscription, error) {
+		if accept == nil {
+			return s.putSubscriptionLocked(ctx, sub, ownerWrites)
+		}
+		done, err := accept()
+		if err != nil {
+			return sub, err
+		}
+		defer done()
+		return s.putSubscriptionLocked(ctx, sub, ownerWrites)
 	}
 	switch sub.Mode {
 	case model.SubscriptionModeInSession:
@@ -1920,7 +2204,7 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		// The caller's own binding and the owner row it needs are committed in the
 		// same transaction as the subscription and its revision, so a failed write
 		// never leaves a half-applied ownership behind.
-		stored, err := s.putSubscriptionLocked(ctx, sub, func(writeCtx context.Context, tx *sql.Tx) error {
+		stored, err := write(func(writeCtx context.Context, tx *sql.Tx) error {
 			if adoptSessionID != "" {
 				if err := adoptOwnerTx(writeCtx, tx, adoptSessionID, sub.OwnerID); err != nil {
 					return err
@@ -1937,7 +2221,7 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		return s.storedSubscriptionLocked(ctx, stored.ID)
 	}
 
-	stored, err := s.putSubscriptionLocked(ctx, sub, nil)
+	stored, err := write(nil)
 	if err != nil {
 		return sub, err
 	}
@@ -2210,12 +2494,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 
 	var prevRev, prevEnabled, prevNotify, prevOnce int
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
-	var prevChannel, prevSetup, prevDeadline, prevBudget sql.NullString
+	var prevChannel, prevSetup, prevCreatedByApp, prevDeadline, prevBudget sql.NullString
 	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json
+		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget)
 	exists := false
 	if err == nil {
 		exists = true
@@ -2230,6 +2514,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		if prevOwner != sub.OwnerID {
 			return sub, fmt.Errorf("%w: subscription %s already belongs to owner %s", ErrInvalid, sub.ID, prevOwner)
 		}
+		// The creating App is provenance, not configuration: a later revision can
+		// neither transfer it nor claim a different creator.
+		if sub.CreatedByApp != "" && sub.CreatedByApp != prevCreatedByApp.String {
+			return sub, fmt.Errorf("%w: subscription %s was created by app %q", ErrInvalid, sub.ID, prevCreatedByApp.String)
+		}
+		sub.CreatedByApp = prevCreatedByApp.String
 		sameFilters := prevFilters == string(filtersJSON) || (emptyJSONList(prevFilters) && emptyJSONList(string(filtersJSON)))
 		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
 		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
@@ -2268,12 +2558,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		rev = prevRev + 1
 	}
 
-	var channelArg, setupArg, deadlineArg, budgetArg any
+	var channelArg, setupArg, createdByAppArg, deadlineArg, budgetArg any
 	if sub.Channel != "" {
 		channelArg = sub.Channel
 	}
 	if setupJSON != "" {
 		setupArg = setupJSON
+	}
+	if sub.CreatedByApp != "" {
+		createdByAppArg = sub.CreatedByApp
 	}
 	if sub.Deadline != "" {
 		deadlineArg = sub.Deadline
@@ -2295,8 +2588,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, once, deadline, budget_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, once, deadline, budget_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2311,7 +2604,7 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			once = excluded.once,
 			deadline = excluded.deadline,
 			budget_json = excluded.budget_json
-	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, sub.App, channelArg, string(filtersJSON), notifyInt,
+	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, createdByAppArg, sub.App, channelArg, string(filtersJSON), notifyInt,
 		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, onceInt, deadlineArg, budgetArg)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
@@ -2390,7 +2683,7 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	return s.terminateSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, once, deadline, status, expired_at, terminated_at, terminal_event_id, budget_json`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, once, deadline, status, expired_at, terminated_at, terminal_event_id, budget_json`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -2398,15 +2691,18 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	result := []model.Subscription{}
 	for rows.Next() {
 		var sub model.Subscription
-		var createdBy, channel, setup, instruction, deadline, status, expiredAt, terminatedAt, terminalEventID, budget sql.NullString
+		var createdBy, createdByApp, channel, setup, instruction, deadline, status, expiredAt, terminatedAt, terminalEventID, budget sql.NullString
 		var filtersJSON, behaviorsJSON string
 		var notifyInt, enabledInt, onceInt int
-		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &sub.App, &channel, &filtersJSON, &notifyInt,
+		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &createdByApp, &sub.App, &channel, &filtersJSON, &notifyInt,
 			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &onceInt, &deadline, &status, &expiredAt, &terminatedAt, &terminalEventID, &budget); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
 			sub.CreatedBySessionID = createdBy.String
+		}
+		if createdByApp.Valid {
+			sub.CreatedByApp = createdByApp.String
 		}
 		if channel.Valid {
 			sub.Channel = channel.String
@@ -3548,14 +3844,109 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	composed.ReplyTo = model.SessionAddress(sessionID)
 
 	accessCtx := model.AccessContextFrom(ctx)
-	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
-		tuple, _ := json.Marshal([]string{sessionID, opID})
-		hash := sha256.Sum256(tuple)
-		dedupKey := fmt.Sprintf("op_%x", hash)
-		if composed.DedupKey == "" {
-			composed.DedupKey = dedupKey
-		}
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
+		composed.DedupKey = operationDedupKey(sessionID, opID)
 	}
 
 	return s.Ingest(ctx, composed)
+}
+
+// operationDedupKey is the one derivation of a transport operation's persistent
+// identity. It is scoped to the calling session, so two sessions may use the same
+// operation ID without colliding, and one session + one ID always names the same
+// admitted event for the whole retention window.
+func operationDedupKey(sessionID, operationID string) string {
+	tuple, _ := json.Marshal([]string{sessionID, operationID})
+	hash := sha256.Sum256(tuple)
+	return fmt.Sprintf("op_%x", hash)
+}
+
+// OperationReceipt reports whether Core already admitted an event for this
+// caller's transport operation identity, inside the retention window that makes
+// the answer authoritative. It is the read-only counterpart of admission
+// deduplication: a publisher that lost its response can ask instead of guessing,
+// so a retry is never blind.
+//
+// The receipt never returns the stored payload and never requires the session to
+// still be active, so a crashed or ended caller can still learn what Core
+// committed. It cannot answer for an operation older than retention: where Core
+// no longer holds the fact it reports not-found rather than a stale guess, and
+// the caller must treat that outcome as unknown.
+func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID string) (model.OperationReceipt, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	operationID = strings.TrimSpace(operationID)
+	if sessionID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
+	}
+	if operationID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: operation ID is required", ErrInvalid)
+	}
+	receipt := model.OperationReceipt{
+		RetentionSeconds: int64(s.retention / time.Second),
+	}
+	if receipt.RetentionSeconds < 1 {
+		receipt.RetentionSeconds = 1
+	}
+	cutoff := time.Now().UTC().Add(-s.retention)
+	// The read scope is resolved into the statement itself, before the result set
+	// owns the single database connection. Authorizing row by row while the cursor
+	// is open would ask for a second connection the pool cannot give, the same
+	// starvation the notification path had; here it would simply time out.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return model.OperationReceipt{}, ErrClosed
+	}
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "")
+	s.mu.Unlock()
+	if err != nil {
+		return model.OperationReceipt{}, err
+	}
+	// An App that owns its dedup namespace keeps the transport key as the last
+	// segment of the stored key (for example the Inbox app scopes it to the
+	// instance), so the receipt matches the operation key itself and the same key
+	// carried as one App's final segment. A key the App replaced outright is not
+	// an admission fact this query can prove, and it reports not-found. Every
+	// match is filtered by the caller's own read authority, so holding one Inbox's
+	// token never reveals another Inbox's admission.
+	operationKey := operationDedupKey(sessionID, operationID)
+	query := `
+		SELECT id, app_id, type, channel, received_at
+		FROM events
+		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?`
+	args := []any{operationKey, "%:" + operationKey, cutoff}
+	if scopePredicate != "" {
+		query += " AND (" + scopePredicate + ")"
+		args = append(args, scopeArgs...)
+	}
+	query += `
+		ORDER BY received_at ASC, seq ASC
+		LIMIT 50
+	`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID, appID, typeName, channel string
+		var receivedAt time.Time
+		if err := rows.Scan(&eventID, &appID, &typeName, &channel, &receivedAt); err != nil {
+			return model.OperationReceipt{}, fmt.Errorf("failed to scan operation receipt: %w", err)
+		}
+		receipt.Matches++
+		if receipt.Found {
+			continue
+		}
+		receipt.Found = true
+		receipt.EventID = eventID
+		receipt.AppID = appID
+		receipt.Type = typeName
+		receipt.Channel = channel
+		receipt.ReceivedAt = receivedAt
+	}
+	if err := rows.Err(); err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	return receipt, nil
 }
