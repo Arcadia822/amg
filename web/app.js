@@ -20,8 +20,8 @@ const TOOLS = [
   ['amg_notifications', '拉取开启通知的事件概要列表（确定性模板，非模型摘要）'],
   ['amg_clear', '清除指定应用红点（标记为已读）或清除通知（不标已读）'],
   ['amg_wait', '异步阻塞等待下一条通知（补齐无 Monitor 机制的 Harness）'],
-  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
-  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
+  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知；once 首个匹配后终止，deadline 到期终止'],
+  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状），含 status/expired_at 生命周期事实'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
   ['amg_send', '使用 format、target、title、content、data 发送消息；发送身份由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
@@ -1334,6 +1334,22 @@ function renderPad(subId) {
       const ownerText = r.owner_id
         ? `归属: ${escapeHtml(r.owner_id)}${r.created_by_session_id ? ` · 创建会话: ${escapeHtml(r.created_by_session_id)}` : ''}`
         : '';
+      // 生命周期由服务端权威给出：once 在首个匹配事件后终止，deadline 到期终止；
+      // status 与 expired_at 只读呈现，页面对已终止订阅不再显示为监听中。
+      const status = r.status || '';
+      const onceTag = r.once ? '<span class="tag">单次</span>' : '';
+      const statusTag = status === 'consumed'
+        ? '<span class="tag ok">已触发一次</span>'
+        : status === 'expired'
+          ? '<span class="tag dot">已到期</span>'
+          : status === 'cancelled'
+            ? '<span class="tag">已取消</span>'
+            : '';
+      const lifecycleText = [
+        r.deadline ? `截止: ${escapeHtml(r.deadline)}` : '',
+        r.expired_at ? `到期: ${escapeHtml(r.expired_at)}` : '',
+        r.terminated_at ? `终止: ${escapeHtml(r.terminated_at)}${r.terminal_event_id ? ` · 事件 ${escapeHtml(r.terminal_event_id)}` : ''}` : '',
+      ].filter(Boolean).join(' · ');
 
       return `
         <div class="srule">
@@ -1344,8 +1360,11 @@ function renderPad(subId) {
               ${r.channel ? `<span class="tag">频道 ${escapeHtml(r.channel)}</span>` : ''}
               ${chips || (!r.channel ? '<span class="tag">全量匹配</span>' : '')}
               ${r['enable-notify'] ? '<span class="tag ok">通知</span>' : '<span class="tag dot">静默红点</span>'}
+              ${onceTag}
+              ${statusTag}
               ${isPersistent ? (r.enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag">已停用</span>') : ''}
             </div>
+            ${lifecycleText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${lifecycleText}</div>` : ''}
             ${ownerText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${ownerText}</div>` : ''}
             ${setupText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${setupText}</div>` : ''}
           </div>
@@ -1773,7 +1792,7 @@ GET /api/v1/runtimes</pre>
 amg session register --json '{"id":"REPLACE_WITH_HARNESS_UUID","kind":"session","title":"本地开发会话"}'</pre>
               </div>
             </div>
-            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关：</p>
+            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关；<code>once</code> 在首个匹配事件落地后终止（只停止未来动作，已启动会话不受影响），<code>deadline</code>（RFC3339，须在未来）到期即终止，事件只在到达时间早于截止时匹配：</p>
             <pre class="snip">amg tool amg_subscribe --session 4f2a --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"Arcadia822/amg"}],"enable-notify":true}'
 amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
           </div>

@@ -223,3 +223,33 @@ func captureStdout(t *testing.T, fn func()) string {
 	}
 	return string(out)
 }
+
+// TestConfigurationRefusesNullSubscriptionLifecycle pins the configuration entry
+// against the tool surface: an explicit null once or deadline is a stated invalid
+// value, not an omitted one, so a configuration file cannot silently fall back to
+// the default at startup, and the server-owned status stays refused as an unknown
+// field.
+func TestConfigurationRefusesNullSubscriptionLifecycle(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{
+			"null once",
+			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","once":null}]}`,
+			"once must be a boolean",
+		},
+		{
+			"null deadline",
+			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","deadline":null}]}`,
+			"deadline must be an RFC3339 timestamp",
+		},
+		{
+			"server-owned status",
+			`{"subscriptions":[{"id":"s1","mode":"in-session","owner_id":"sess","app":"github","status":"active"}]}`,
+			"unknown field",
+		},
+	} {
+		var cfg configuration
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("the configuration entry must refuse %s with %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}

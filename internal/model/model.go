@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -215,6 +216,18 @@ const (
 	SubscriptionModeNewSession = "new-session"
 )
 
+// Subscription lifecycle states. A subscription starts active and ends in exactly
+// one terminal state: consumed when a once subscription selects its first event,
+// expired when its deadline passes, or cancelled when it is unsubscribed. The
+// terminal state is a recorded fact: a later configuration write never revives it,
+// and only a new subscription id starts a new active record.
+const (
+	SubscriptionStatusActive    = "active"
+	SubscriptionStatusConsumed  = "consumed"
+	SubscriptionStatusExpired   = "expired"
+	SubscriptionStatusCancelled = "cancelled"
+)
+
 // NewSessionSetup is the launch snapshot of a new-session subscription: the
 // Runtime that owns session creation, the Harness configuration the Runtime is
 // asked to create the session with, and the instruction a launched session
@@ -243,9 +256,19 @@ type Subscription struct {
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       bool             `json:"enable-notify"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup,omitempty"`
+	Once               bool             `json:"once"`
+	Deadline           string           `json:"deadline,omitempty"`
 	Enabled            bool             `json:"enabled"`
 	Behaviors          []string         `json:"behaviors,omitempty"`
 	CreatedAt          time.Time        `json:"created_at"`
+	// Status and the terminal facts are server-owned lifecycle state. Status is
+	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
+	// an expired record, TerminatedAt when the terminal transition was recorded,
+	// and TerminalEventID the event a consumed record selected.
+	Status          string `json:"status"`
+	ExpiredAt       string `json:"expired_at,omitempty"`
+	TerminatedAt    string `json:"terminated_at,omitempty"`
+	TerminalEventID string `json:"terminal_event_id,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -261,10 +284,38 @@ type SubscriptionRequest struct {
 	Channel            string           `json:"channel"`
 	Filters            []Condition      `json:"filters"`
 	EnableNotify       *bool            `json:"enable-notify"`
+	Once               bool             `json:"once"`
+	Deadline           string           `json:"deadline"`
 	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
 	Enabled            *bool            `json:"enabled"`
 	Behaviors          []string         `json:"behaviors"`
 	CreatedAt          time.Time        `json:"created_at"`
+}
+
+// UnmarshalJSON keeps the management and configuration entries as strict as the
+// tool surface: an explicit null once or deadline is a stated invalid value, not
+// an omitted one - a decoded default cannot tell the two apart - and unknown
+// fields stay refused exactly as the decoding entries always refused them.
+func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if raw, ok := fields["once"]; ok && string(raw) == "null" {
+		return errors.New("once must be a boolean, got null")
+	}
+	if raw, ok := fields["deadline"]; ok && string(raw) == "null" {
+		return errors.New("deadline must be an RFC3339 timestamp, got null")
+	}
+	type plain SubscriptionRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var decoded plain
+	if err := dec.Decode(&decoded); err != nil {
+		return err
+	}
+	*r = SubscriptionRequest(decoded)
+	return nil
 }
 
 // Subscription builds the record for this request, applying the documented
@@ -287,6 +338,8 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		Once:               r.Once,
+		Deadline:           r.Deadline,
 		NewSessionSetup:    r.NewSessionSetup,
 		Enabled:            enabled,
 		Behaviors:          r.Behaviors,

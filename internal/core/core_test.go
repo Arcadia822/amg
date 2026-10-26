@@ -2100,8 +2100,8 @@ func TestNewSessionSubscriptionSurvivesCreator(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, later.ID, sub.ID); err != nil {
 		t.Fatalf("expected the same identity to cancel the subscription: %v", err)
 	}
-	if owned, err := svc.Subscriptions(ctx, sub.OwnerID); err != nil || len(owned) != 0 {
-		t.Fatalf("expected the cancelled subscription to be gone, got %+v (err %v)", owned, err)
+	if owned, err := svc.Subscriptions(ctx, sub.OwnerID); err != nil || len(owned) != 1 || owned[0].Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("expected the cancelled subscription to stay readable as cancelled, got %+v (err %v)", owned, err)
 	}
 	if _, err := svc.Ingest(ctx, model.Event{
 		AppID:   "github",
@@ -2509,8 +2509,15 @@ func TestUnidentifiedSubscriptionsKeepDistinctAddressableIdentities(t *testing.T
 		t.Fatalf("failed to cancel the opened subscription by its own id: %v", err)
 	}
 	remaining, err := svc.SubscriptionsForSubscriber(ctx, sess.ID)
-	if err != nil || len(remaining) != 1 || remaining[0].ID != closed.ID {
-		t.Fatalf("cancelling %q must leave only %q, got %+v (err %v)", opened.ID, closed.ID, remaining, err)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("cancelling one subscription must keep both records readable, got %+v (err %v)", remaining, err)
+	}
+	statuses := map[string]string{}
+	for _, record := range remaining {
+		statuses[record.ID] = record.Status
+	}
+	if statuses[opened.ID] != model.SubscriptionStatusCancelled || statuses[closed.ID] != model.SubscriptionStatusActive {
+		t.Fatalf("cancelling %q must leave it cancelled and %q active, got %+v", opened.ID, closed.ID, statuses)
 	}
 
 	// The cancelled subscription stops matching its own filter, and the surviving

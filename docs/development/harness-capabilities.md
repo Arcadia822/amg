@@ -119,8 +119,8 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | `amg_notifications` | — | 读通知概要，不改红点/已看 |
 | `amg_clear` | `target`* ∈ {`notifications`,`badges`}、`app_id`、`event_id` | 清除通知或红点；清红点将对应范围事件标为已读（`seen=true`），不再维护独立 `badge_cleared`；清通知不改变已看状态 |
 | `amg_wait` | `timeout_ms`（1 至 300000，默认 30000） | 有界等待下一条通知，不标已看 |
-| `amg_subscribe` | `app`*、`mode`（`in-session` 默认 / `new-session`）、`filters[]`(eq/in)、`enable-notify`、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知 |
-| `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`） |
+| `amg_subscribe` | `app`*、`mode`（`in-session` 默认 / `new-session`）、`filters[]`(eq/in)、`enable-notify`、`once`（默认 false）、`deadline`（RFC3339，须在未来）、`new-session-setup`（仅 new-session）、`channel`/`behaviors`（仅 in-session） | 创建统一订阅；默认静默红点，`enable-notify` 只决定通知；`once` / `deadline` 只终止未来动作 |
+| `amg_subscriptions` | — | 返回调用方可管理的订阅记录（含 `new-session`），带 `status` / `expired_at` 生命周期事实 |
 | `amg_unsubscribe` | `subscription_id`* | 取消任一模式的未来动作，做调用方归属校验 |
 | `amg_send` | `format`*、`target`*、`content`*、`title`、`data` | 发送五入参消息（`format`: `amg.message.v1`）；`target` 支持 `inbox.<id>`、`channel:<name>` 或已登记 Session；`title` 与 `data` 选填；调用方上下文绑定不可变 `from`，传输层 operation identity 经 HTTP `Idempotency-Key` / MCP `_meta["amg/operation-id"]` / CLI `--operation-id` 承载，不进入公开工具参数 |
 | `amg_catalog` | `app_id` | 发现事件类型、字段、模板及 App 公开资源（`resources`，如已公开的 Inbox 实例，不含 token） |
