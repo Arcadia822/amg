@@ -36,7 +36,9 @@ type ScheduleID = string
 // ScheduleSpec is one registration request. Exactly the fields the kind names
 // are meaningful: At and In are the absolute and relative forms of one kind and
 // are mutually exclusive; Every belongs to interval; Cron belongs to cron.
-// Payload is opaque business context the due callback receives unchanged.
+// Payload is opaque business context the due callback receives unchanged, and
+// the registration identity compares its submitted bytes, so two spellings of
+// the same JSON are two different requests.
 type ScheduleSpec struct {
 	Kind    ScheduleKind
 	At      time.Time
@@ -135,38 +137,44 @@ type fireHistoryEntry struct {
 
 // scheduleCronParser accepts standard five-field cron, an optional leading
 // seconds field, and @descriptor forms, which is the full standard range the
-// contract keeps. Cron evaluates against local wall-clock time, as a standard
-// crontab does.
+// contract keeps. An expression evaluates against wall-clock time as a standard
+// crontab does: the zone of a leading CRON_TZ=<zone> prefix, or the process's
+// local zone when the expression names none.
 var scheduleCronParser = cron.NewParser(
 	cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor,
 )
 
 // scheduleRequestIdentity is the canonical shape of one registration request.
 // In stays as submitted instead of resolved, so a retried relative one-shot
-// keeps one identity however much time passed between attempts.
+// keeps one identity however much time passed between attempts. The payload
+// enters as a digest: encoding a json.RawMessage would compact its whitespace
+// and make two different submissions look like one request.
 type scheduleRequestIdentity struct {
-	Kind    ScheduleKind    `json:"kind"`
-	At      *time.Time      `json:"at,omitempty"`
-	In      time.Duration   `json:"in,omitempty"`
-	Every   time.Duration   `json:"every,omitempty"`
-	Cron    string          `json:"cron,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	Kind          ScheduleKind  `json:"kind"`
+	At            *time.Time    `json:"at,omitempty"`
+	In            time.Duration `json:"in,omitempty"`
+	Every         time.Duration `json:"every,omitempty"`
+	Cron          string        `json:"cron,omitempty"`
+	PayloadDigest string        `json:"payload_sha256,omitempty"`
 }
 
 // scheduleRequestHash returns the identity an operation id may describe only
-// once. The payload is hashed as submitted bytes: a retry must resubmit the
-// identical request, not one that merely looks equal.
+// once. The payload is hashed as submitted bytes, so a retry must resubmit the
+// identical bytes and not one that merely looks equal.
 func scheduleRequestHash(spec ScheduleSpec) (string, error) {
 	identity := scheduleRequestIdentity{
-		Kind:    spec.Kind,
-		In:      spec.In,
-		Every:   spec.Every,
-		Cron:    spec.Cron,
-		Payload: spec.Payload,
+		Kind:  spec.Kind,
+		In:    spec.In,
+		Every: spec.Every,
+		Cron:  spec.Cron,
 	}
 	if !spec.At.IsZero() {
 		at := spec.At.UTC()
 		identity.At = &at
+	}
+	if len(spec.Payload) > 0 {
+		payload := sha256.Sum256(spec.Payload)
+		identity.PayloadDigest = hex.EncodeToString(payload[:])
 	}
 	encoded, err := json.Marshal(identity)
 	if err != nil {
@@ -176,15 +184,17 @@ func scheduleRequestHash(spec ScheduleSpec) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// scheduleCronMinGap returns a proven lower bound on the wall-clock gap between
-// any two consecutive firings, so the floor holds for every future interval
-// instead of only the first two occurrences. Firing times repeat inside one
-// wall-clock day and the fields repeat on every firing day, so the tightest
-// pair is either two firings of the same day or the last firing of a day
-// followed by the first firing of the next firing day; a schedule with one
-// firing a day therefore keeps at least 24h. proven is false for a schedule
-// type that states no bound, and the caller refuses those instead of guessing.
-func scheduleCronMinGap(sched cron.Schedule) (gap time.Duration, proven bool) {
+// scheduleCronWallMinGap returns a lower bound on the wall-clock gap between
+// any two consecutive firings of the parsed fields, ignoring the zone's offset
+// changes: firing times repeat inside one wall-clock day and the fields repeat
+// on every firing day, so the tightest pair is either two firings of the same
+// day or the last firing of a day followed by the first firing of the next
+// firing day. A real zone can shorten that wall-clock distance (a forward jump)
+// or repeat one of those wall-clock times (a fall-back), so this bound alone is
+// not the interval the schedule keeps; scheduleCronActualMinGap measures that.
+// proven is false for a schedule type that states no bound, and the caller
+// refuses those instead of guessing.
+func scheduleCronWallMinGap(sched cron.Schedule) (gap time.Duration, proven bool) {
 	switch parsed := sched.(type) {
 	case *cron.SpecSchedule:
 		hours := cronFieldValues(parsed.Hour, 0, 23)
@@ -226,6 +236,43 @@ func scheduleCronMinGap(sched cron.Schedule) (gap time.Duration, proven bool) {
 	}
 }
 
+const (
+	// cronVerificationHorizon is how far ahead registration walks a cron
+	// schedule's own occurrences before it leaves the rest to the dispatch
+	// guard. It spans more than one offset cycle in either hemisphere.
+	cronVerificationHorizon = 2 * 365 * 24 * time.Hour
+	// cronVerificationSteps bounds that walk so a dense expression cannot turn
+	// registration into a long scan.
+	cronVerificationSteps = 10000
+)
+
+// scheduleCronActualMinGap reports the tightest interval between consecutive
+// occurrences the schedule really produces inside cronVerificationHorizon,
+// measured with the same Next the dispatcher uses. Neither a zone that falls
+// back and repeats a wall-clock time nor one that jumps forward and shortens
+// the distance between two firings can be read off the expression fields alone.
+// complete is false when the step budget ran out first: a dense expression is
+// then left to the dispatch guard, which re-checks the interval on every real
+// step, instead of being refused for its density.
+func scheduleCronActualMinGap(sched cron.Schedule, now time.Time) (gap time.Duration, from time.Time, complete bool) {
+	previous := sched.Next(now)
+	if previous.IsZero() {
+		return 0, time.Time{}, true
+	}
+	limit := now.Add(cronVerificationHorizon)
+	for range cronVerificationSteps {
+		next := sched.Next(previous)
+		if next.IsZero() || next.After(limit) {
+			return gap, from, true
+		}
+		if between := next.Sub(previous); gap == 0 || between < gap {
+			gap, from = between, previous
+		}
+		previous = next
+	}
+	return gap, from, false
+}
+
 // cronFieldValues lists the values one parsed cron field allows. The parser
 // marks a star field with a bit outside the field's own range, so the scan
 // stays inside that range.
@@ -248,15 +295,27 @@ func cronFieldValues(mask uint64, min, max int) []int {
 // register only one-shot at/in entries: interval and cron outlive the call that
 // created them, so only background App scope may register those.
 //
+// A recurring schedule must keep the minimum interval between every two of its
+// fires, not only between the first two. Interval uses Every. A cron
+// expression is evaluated on the wall clock of its own zone, so its field set
+// only states the gap on an ordinary day: a fall-back repeats a wall-clock time
+// and a forward jump shortens the distance between two firings. Registration
+// therefore walks the schedule's own occurrences ahead of time and refuses one
+// whose measured gap is below the floor, reporting that gap; the dispatcher
+// re-checks the distance from the previous fire on every advance and skips an
+// occurrence that would come too soon, so a later zone-data change cannot bring
+// two fires closer than the floor either.
+//
 // operationID is the optional business operation identity, the same concept
 // transports carry as an idempotency key. Repeating a registration with the
 // same owner and operation id returns the original receipt instead of a second
 // schedule, so a retried or restarted registration stays one row. The replay
 // must be the identical request, meaning the same kind, the same submitted time
-// fields, and the same payload bytes; the same operation id with any difference
-// reports ErrScheduleConflict and leaves the original registration, including a
-// cancelled one, untouched. The identity is matched before the time validation,
-// so a retry that arrives after its absolute deadline recovers the original
+// fields, and the same payload bytes, compared as submitted: the same JSON with
+// other spacing is a different request. The same operation id with any
+// difference reports ErrScheduleConflict and leaves the original registration,
+// including a cancelled one, untouched. The identity is matched before the time
+// validation, so a retry that arrives after its absolute deadline recovers the
 // receipt instead of failing as an expired registration.
 // A cancelled schedule keeps its identity as a tombstone, so its replay
 // recovers the receipt and never arms a new timer. Either way the identity
@@ -321,14 +380,22 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 		if first.IsZero() {
 			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q never fires", ErrInvalid, expr)
 		}
-		gap, proven := scheduleCronMinGap(sched)
+		wallGap, proven := scheduleCronWallMinGap(sched)
 		if !proven {
 			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q states no minimum interval", ErrInvalid, expr)
 		}
-		if gap < s.scheduleMinInterval {
+		if wallGap < s.scheduleMinInterval {
 			return ScheduleReceipt{}, fmt.Errorf(
 				"%w: cron %q fires at its tightest every %v, below the minimum %v",
-				ErrInvalid, expr, gap, s.scheduleMinInterval)
+				ErrInvalid, expr, wallGap, s.scheduleMinInterval)
+		}
+		// The wall-clock bound holds on an ordinary day. A zone whose offset
+		// shifts can repeat or shorten one of those gaps, so the registration
+		// also has to keep the floor across the occurrences it really fires.
+		if actualGap, from, complete := scheduleCronActualMinGap(sched, now); complete && actualGap > 0 && actualGap < s.scheduleMinInterval {
+			return ScheduleReceipt{}, fmt.Errorf(
+				"%w: cron %q fires %v apart from %s, below the minimum %v",
+				ErrInvalid, expr, actualGap, from.Format(time.RFC3339), s.scheduleMinInterval)
 		}
 		spec.Cron = expr
 		record.Cron = expr
@@ -570,7 +637,7 @@ func (s *Service) fireDueSchedules() {
 				enabled = 0
 				break
 			}
-			nextFire = sched.Next(now.In(time.Local)).UTC()
+			nextFire = advanceCronFire(sched, row.nextFire, now, s.scheduleMinInterval)
 			if nextFire.IsZero() {
 				enabled = 0
 				break
@@ -615,6 +682,26 @@ func (s *Service) fireDueSchedules() {
 			c.handler(s.ctx, c.fire)
 		}(c)
 	}
+}
+
+// advanceCronFire returns the earliest occurrence after now that also keeps the
+// minimum interval from the fire being claimed now. Occurrences that passed
+// while nothing was running collapse instead of replaying, and a zone that
+// falls back and repeats a wall-clock time never produces two fires closer than
+// the floor: the repeated occurrence is skipped instead of fired again.
+func advanceCronFire(sched cron.Schedule, previous time.Time, now time.Time, minInterval time.Duration) time.Time {
+	next := sched.Next(now.In(time.Local))
+	if next.IsZero() {
+		return next
+	}
+	floor := previous.Add(minInterval)
+	for next.Before(floor) {
+		next = sched.Next(next)
+		if next.IsZero() {
+			return next
+		}
+	}
+	return next.UTC()
 }
 
 // advanceIntervalFire returns the first occurrence strictly after now.

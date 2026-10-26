@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -609,6 +610,16 @@ func TestScheduleOperationConflictOnDifferentRequest(t *testing.T) {
 		t.Fatalf("a changed time field must report a conflict, got %v", err)
 	}
 
+	// The same JSON with different spacing is a different request: the identity
+	// compares the submitted bytes, not their compacted form.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      time.Hour,
+		Payload: json.RawMessage(`{ "task": "A" }`),
+	}, "op-deadline"); !errors.Is(err, ErrScheduleConflict) {
+		t.Fatalf("a payload whose bytes differ must report a conflict, got %v", err)
+	}
+
 	// The identical request still recovers the original receipt: a relative
 	// one-shot keeps one identity even though the retry resolves a new instant.
 	again, err := svc.Schedule(ctx, ScheduleSpec{
@@ -775,5 +786,78 @@ func TestScheduleCancelledContextDoesNotRegister(t *testing.T) {
 	}
 	if rows != 0 {
 		t.Fatalf("a cancelled App context must not write a schedule, got %d rows", rows)
+	}
+}
+
+func TestScheduleCronFloorCoversRepeatedWallClockTime(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skipf("zone data for America/New_York is unavailable: %v", err)
+	}
+	const expr = "CRON_TZ=America/New_York 30 1 * * *"
+	sched, err := scheduleCronParser.Parse(expr)
+	if err != nil {
+		t.Fatalf("failed to parse the zoned cron expression: %v", err)
+	}
+
+	// The fall-back repeats 01:30 local time, so the schedule really fires an
+	// hour apart even though its fields state one firing a day.
+	first := sched.Next(time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC))
+	second := sched.Next(first)
+	if gap := second.Sub(first); gap != time.Hour {
+		t.Fatalf("the repeated wall-clock time must fire an hour apart, got %v (%v then %v)", gap, first, second)
+	}
+
+	svc := newTestService(t, Options{
+		DataDir:             t.TempDir(),
+		ScheduleMinInterval: 2 * time.Hour,
+		ScheduleMaxPerOwner: 8,
+	})
+	ctx := appOwner("app-cron-dst")
+	_, err = svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: expr}, "")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a cron whose real gap falls to 1h must be refused by a 2h floor, got %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "1h0m0s") {
+		t.Fatalf("the refusal must state the gap it measured, got %v", err)
+	}
+	// A daily schedule away from the repeated hour keeps at least 23h and passes.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "CRON_TZ=America/New_York 0 3 * * *"}, ""); err != nil {
+		t.Fatalf("a daily schedule away from the repeated hour must clear the floor: %v", err)
+	}
+	// The floor decides, not the zone: the same expression passes at a floor
+	// equal to the gap it really keeps.
+	hourly := newTestService(t, Options{
+		DataDir:             t.TempDir(),
+		ScheduleMinInterval: time.Hour,
+		ScheduleMaxPerOwner: 8,
+	})
+	if _, err := hourly.Schedule(appOwner("app-cron-dst"), ScheduleSpec{Kind: ScheduleKindCron, Cron: expr}, ""); err != nil {
+		t.Fatalf("the same expression must register at a floor equal to its real gap: %v", err)
+	}
+}
+
+func TestAdvanceCronFireSkipsTheRepeatedWallClockTime(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skipf("zone data for America/New_York is unavailable: %v", err)
+	}
+	sched, err := scheduleCronParser.Parse("CRON_TZ=America/New_York 30 1 * * *")
+	if err != nil {
+		t.Fatalf("failed to parse the zoned cron expression: %v", err)
+	}
+
+	// The fire being claimed is the 01:30 EDT occurrence; the next raw
+	// occurrence is the repeated 01:30 EST one, only an hour later.
+	previous := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
+	now := previous.Add(time.Minute)
+	if raw := sched.Next(now.In(time.Local)); raw.Sub(previous) != time.Hour {
+		t.Fatalf("the fixture must sit one hour before the repeated occurrence, got %v", raw.Sub(previous))
+	}
+	next := advanceCronFire(sched, previous, now, 2*time.Hour)
+	want := time.Date(2026, 11, 2, 6, 30, 0, 0, time.UTC)
+	if !next.Equal(want) {
+		t.Fatalf("the guard must skip the repeated occurrence, got %v", next)
+	}
+	if gap := next.Sub(previous); gap < 2*time.Hour {
+		t.Fatalf("the guard must keep at least the floor, got %v", gap)
 	}
 }
