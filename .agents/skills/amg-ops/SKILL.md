@@ -68,7 +68,14 @@ When multiple gateways exist, discover the URL from the process you own
 (`AMG_URL`, the `AMG listening http://…` log line, or the unit/compose config).
 Never probe a guessed port or host.
 
-## 3. Unknown Runtime, plugin, trigger, task or App state
+## 3. Install and wiring
+
+- `amg connect --harness HARNESS --session <real-session-id> --workspace PATH --url URL --output <config-path> [--token-file PATH]` verifies the gateway and session, then writes a host MCP config. A written file is not proof the host loaded it: prove an actual tool round trip.
+- `amg setup <harness> [--dry-run] [--json]` / `amg unsetup <harness>` and `amg config mcp show --host <harness>` land with FAC-28. Until merged, use `amg connect` and report setup as a dependency.
+- Install and enable a plugin with `amg plugin install <path>` and `amg plugin enable <id>`; uninstall with `amg plugin uninstall <id>`. Verify through `GET /api/v1/plugins` and the runtime directory; a started process is not a registered capability.
+- Installing or wiring must not run a model or register a business session as a success signal. The first owned demo belongs to FAC-30, not this skill.
+
+## 4. Unknown Runtime, plugin, trigger, task or App state
 
 Never turn an unknown into a success or a retry. Verify against the original
 authority:
@@ -84,7 +91,7 @@ authority:
 `doctor` exit 2 is a real finding. Fix the cited check or hand the human the exact
 code; do not rerun until the report looks green.
 
-## 4. Disk: whole-group cold backup and manual restore
+## 5. Disk: whole-group cold backup and manual restore
 
 AMG's data directory contains every authority needed to resume:
 
@@ -104,7 +111,7 @@ archive atomically (`.partial` then rename), sets it 0600, writes a `.sha256`
 sidecar, and reads file contents only to hash the config. It never prints
 `vault.key` or any token.
 
-### 4.1 Backup
+### 5.1 Backup
 
 ```sh
 # Plan only (default): no file is written.
@@ -128,7 +135,7 @@ python3 $H backup --data-dir /var/lib/amg --config /etc/amg/amg.json \
   needs `--allow-foreign` while running as that service user. Do not chown or
   escalate across users.
 
-### 4.2 Restore
+### 5.2 Restore
 
 ```sh
 # Plan only (default): verifies the checksum and manifest, writes nothing.
@@ -154,7 +161,7 @@ python3 $H restore --archive /secure/amg-backup-....tar.gz --data-dir /var/lib/a
 For a permanent failure, keep the `.pre-restore-*` tree until the human confirms
 the restored instance is good, then remove it in a separate approved step.
 
-## 5. Network: local and hub
+## 6. Network: local and hub
 
 | Mode | Listener | Boundary |
 |---|---|---|
@@ -174,7 +181,7 @@ the restored instance is good, then remove it in a separate approved step.
   entry points are documented in `skills/arcadia-coding` (Env) and the verify-amg
   skill; use those names as found, not as invented defaults.
 
-## 6. Upgrade and restart
+## 7. Upgrade and restart
 
 A patch upgrade is: verify the new artifact, replace the binary atomically, keep
 the data directory, start the same service, then prove `health`, `hello` and
@@ -187,7 +194,7 @@ current task explicitly authorizes operating this demo/dev instance; otherwise
 ask the human for the restart/deploy and name the exact command. Never edit the
 user's systemd unit, compose file or shell profile as part of a restart.
 
-## 7. Troubleshooting by doctor code
+## 8. Troubleshooting by doctor code
 
 `amg doctor --json` exits 2 when any check is `fail`. Read the report; do not
 mask it. `not_configured` is an intentionally absent feature, `unknown` is a fact
@@ -222,7 +229,7 @@ nobody could establish, and neither is success.
 | `storage.large` | Review `--retention` and prune expired state before the disk fills. |
 | `storage.unreadable`, `storage.not_a_directory` | Fix the path and its permissions. |
 
-## 8. M8 server deployment
+## 9. M8 server deployment
 
 Linux packaging is delivered by FAC-37 ([PR #1](https://github.com/Arcadia822/amg/pull/1)),
 not duplicated here. Read its canonical page
@@ -243,7 +250,7 @@ The deployment contract this skill relies on:
   JetStream has no external consumer to serve, and a second store would break the
   single-authority event model.
 
-## 9. Verification and evidence
+## 10. Verification and evidence
 
 Run the helper's disposable smoke after changing the helper, the gateway
 lifecycle or the backup format:
