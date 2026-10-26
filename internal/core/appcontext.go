@@ -189,7 +189,7 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 		t.mu.Lock()
 		if t.released || t.ctx.Err() != nil {
 			t.mu.Unlock()
-			return nil, ErrToolCallEnded
+			return nil, model.ErrToolCallEnded
 		}
 		if err := ctx.Err(); err != nil {
 			t.mu.Unlock()

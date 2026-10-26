@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	nats "github.com/nats-io/nats.go"
 )
 
