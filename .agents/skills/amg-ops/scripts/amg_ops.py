@@ -186,13 +186,17 @@ def is_serve_argv(argv):
 
 
 def serve_flag_value(argv, name):
-    """Last value of `-name`/`--name` in argv, as Go's flag package reads it."""
+    """The value of `-name`/`--name` in argv, in every form Go's flag reads it:
+    `-name VALUE`, `--name VALUE`, `-name=VALUE` and `--name=VALUE`.
+    The last occurrence wins, as it does for a Go string flag.
+    """
     value = None
     for index, token in enumerate(argv):
-        if token in ("-" + name, "--" + name) and index + 1 < len(argv):
-            value = argv[index + 1]
-        elif token.startswith("-" + name + "="):
-            value = token.split("=", 1)[1]
+        for prefix in ("--" + name, "-" + name):
+            if token == prefix and index + 1 < len(argv):
+                value = argv[index + 1]
+            elif token.startswith(prefix + "="):
+                value = token.split("=", 1)[1]
     return value
 
 
@@ -735,7 +739,9 @@ def apply_restore(archive, data_dir, config_out, manifest):
     the entries around them are swapped. One lock inode therefore guards the
     canonical path across the whole operation, so an instance starting mid-restore
     is refused by Core's own flock instead of acquiring a second lock on a new
-    inode. Every failure after the old entries move is rolled back together.
+    inode. Every failure after the old entries move rolls the data and the
+    config back together; a rollback that cannot finish names both preserved
+    paths under `recovery` in the error receipt.
     """
     target = Path(data_dir)
     if target.is_symlink():
@@ -750,7 +756,9 @@ def apply_restore(archive, data_dir, config_out, manifest):
     temp = Path(tempfile.mkdtemp(prefix=".amg-ops-restore-", dir=str(parent)))
     rollback = parent / (target.name + ".pre-restore-" + stamp())
     config_partial = None
+    config_backup = None
     destination = None
+    config_installed = False
     moved_in = []
     moved_out = []
     try:
@@ -762,7 +770,9 @@ def apply_restore(archive, data_dir, config_out, manifest):
         verify_extracted(extracted, manifest)
         set_permissions(extracted)
 
-        # Everything the config step needs is proven before the live tree moves.
+        # Everything the config step needs is proven before the live tree moves,
+        # including a private copy of the current config: the old config must
+        # survive until the whole swap, parent fsync included, has succeeded.
         if config_out:
             if not manifest.get("config"):
                 raise OpsError("archive has no config file to restore")
@@ -781,6 +791,15 @@ def apply_restore(archive, data_dir, config_out, manifest):
                 shutil.copyfileobj(body, handle)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if destination.is_file():
+                fd, backup_path = tempfile.mkstemp(
+                    prefix=destination.name + ".pre-restore-", suffix=".bak",
+                    dir=str(destination.parent))
+                config_backup = Path(backup_path)
+                with os.fdopen(fd, "wb") as handle, open(destination, "rb") as body:
+                    shutil.copyfileobj(body, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
 
         # Phase A: move the old tree aside, keeping appstate/LOCK in place.
         rollback.mkdir(mode=0o700)
@@ -819,23 +838,63 @@ def apply_restore(archive, data_dir, config_out, manifest):
 
         if config_partial is not None:
             os.replace(config_partial, destination)
-            fsync_dir(destination.parent)
+            config_installed = True
             config_partial = None
+            fsync_dir(destination.parent)
     except BaseException as error:
+        recovery = {"data": None, "config": None}
+        rollback_errors = []
+        if config_backup is not None:
+            if config_installed:
+                # The old config was preserved for exactly this: put it back
+                # over whatever the failed swap installed.
+                try:
+                    os.replace(config_backup, destination)
+                except OSError as config_error:
+                    # Only a copy still on disk is a recovery path worth naming.
+                    recovery["config"] = str(config_backup)
+                    rollback_errors.append(f"config rollback failed: {config_error}")
+                else:
+                    try:
+                        fsync_dir(destination.parent)
+                    except OSError as sync_error:
+                        rollback_errors.append(
+                            f"config rollback fsync failed: {sync_error}")
+            else:
+                # The live config never moved; the copy is redundant now.
+                try:
+                    config_backup.unlink()
+                except OSError:
+                    pass
+                config_backup = None
+        elif config_installed:
+            try:
+                destination.unlink()
+            except OSError as config_error:
+                rollback_errors.append(f"config cleanup failed: {config_error}")
         try:
             rollback_restore(moved_in, moved_out)
         except OSError as rollback_error:
-            raise OpsError(
-                f"{error}; rollback failed: {rollback_error}",
-                recovery=str(rollback)) from error
-        if moved_out:
+            recovery["data"] = str(rollback)
+            rollback_errors.append(f"data rollback failed: {rollback_error}")
+        if recovery["data"] is None and moved_out:
             shutil.rmtree(rollback, ignore_errors=True)
-        if not target_existed:
-            shutil.rmtree(target, ignore_errors=True)
-        elif not state_existed:
-            shutil.rmtree(target / APPSTATE_DIR, ignore_errors=True)
+        if recovery["data"] is None:
+            if not target_existed:
+                shutil.rmtree(target, ignore_errors=True)
+            elif not state_existed:
+                shutil.rmtree(target / APPSTATE_DIR, ignore_errors=True)
+        if rollback_errors:
+            raise OpsError(
+                f"{error}; " + "; ".join(rollback_errors), recovery=recovery) from error
         raise
     else:
+        if config_backup is not None:
+            # Old config stayed available through the whole swap; done now.
+            try:
+                config_backup.unlink()
+            except OSError:
+                pass
         if not moved_out:
             shutil.rmtree(rollback, ignore_errors=True)
         return {"rolled_back_from": str(rollback) if moved_out else None}
@@ -1086,7 +1145,7 @@ def cmd_restore(args):
     target = Path(args.data_dir)
     try:
         owned, unresolved = scan_serve_processes(target) if target.exists() else ([], [])
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         return fail(str(error))
     plan = {
         "schema": BACKUP_SCHEMA,
@@ -1123,7 +1182,7 @@ def cmd_restore(args):
 
 
 def start_gateway(binary, data_dir, web_dir, log_path):
-    args = [str(binary), "serve", "--data-dir", str(data_dir),
+    args = [str(binary), "serve", "--data-dir=" + str(data_dir),
             "--listen", "127.0.0.1:0", "--web-dir", str(web_dir)]
     log = open(log_path, "w")
     child = subprocess.Popen(args, cwd=str(REPO), stdout=log, stderr=log, start_new_session=True)

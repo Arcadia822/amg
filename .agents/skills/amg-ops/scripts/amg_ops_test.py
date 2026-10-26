@@ -204,6 +204,18 @@ class BackupRestoreTest(TempDirTest):
         self.assertEqual(code, 1, report)
         self.assertIn("owns this data dir", report["error"])
 
+    def test_running_instance_with_equals_form_data_dir_is_refused(self):
+        work = self.root / "work"
+        data = make_data(work / "data")
+        proc = start_fake_serve(work, ["--data-dir=" + str(data)])
+        self.addCleanup(stop_process, proc)
+        owned, unresolved = amg_ops.scan_serve_processes(data)
+        self.assertEqual(owned, [proc.pid])
+        code, report = self.backup(data, self.root / "backup.tar.gz")
+        self.assertEqual(code, 1, report)
+        self.assertIn("owns this data dir", report["error"])
+        self.assertIn(str(proc.pid), report["error"])
+
     def test_held_instance_lock_is_refused_without_any_ps_match(self):
         data = make_data(self.root / "data")
         (data / "appstate").mkdir(mode=0o700)
@@ -276,6 +288,33 @@ class BackupRestoreTest(TempDirTest):
         self.assertFalse(destination.exists())
         self.assertFalse(list(self.root.glob("target.pre-restore-*")))
 
+    def test_config_fsync_failure_restores_the_live_config_with_the_data(self):
+        data = make_data(self.root / "data")
+        config = self.root / "amg.json"
+        config.write_text('{"mode":"local"}')
+        archive = self.root / "backup.tar.gz"
+        self.assertEqual(self.backup(data, archive, config)[0], 0)
+        target = make_data(self.root / "target", marker=b"live")
+        destination = self.root / "etc" / "restored.json"
+        destination.parent.mkdir()
+        destination.write_text('{"mode":"live"}')
+        real_fsync_dir = amg_ops.fsync_dir
+
+        def failing_fsync(path):
+            if Path(path) == destination.parent:
+                raise OSError("injected config parent fsync fault")
+            real_fsync_dir(path)
+
+        with mock.patch.object(amg_ops, "fsync_dir", failing_fsync):
+            code, report = self.restore(archive, target, destination)
+        self.assertEqual(code, 1, report)
+        self.assertIn("injected config parent fsync", report["error"])
+        self.assertEqual(destination.read_text(), '{"mode":"live"}')
+        self.assertEqual((target / "amg.db").read_bytes(), b"live")
+        self.assertEqual((target / "apps" / "inbox.json").read_text(), '{"receiver":"token"}')
+        self.assertFalse(list(self.root.glob("target.pre-restore-*")))
+        self.assertFalse(list(destination.parent.glob(destination.name + ".pre-restore-*")))
+
     def test_partial_archive_is_private_from_the_moment_it_exists(self):
         data = make_data(self.root / "data")
         files, total = amg_ops.inventory(data)
@@ -289,28 +328,61 @@ class BackupRestoreTest(TempDirTest):
         self.assertEqual(partial.stat().st_mode & 0o777, 0o600)
         self.assertFalse(archive.exists())
 
-    def test_unrecoverable_failure_reports_the_preserved_tree(self):
+    def test_unrecoverable_failure_reports_both_preserved_paths(self):
         data = make_data(self.root / "data")
         config = self.root / "amg.json"
         config.write_text('{"mode":"local"}')
         archive = self.root / "backup.tar.gz"
         self.assertEqual(self.backup(data, archive, config)[0], 0)
         target = make_data(self.root / "target", marker=b"live")
-        destination = self.root / "restored.json"
+        destination = self.root / "etc" / "restored.json"
+        destination.parent.mkdir()
+        destination.write_text('{"mode":"live"}')
         real_replace = os.replace
+        real_fsync_dir = amg_ops.fsync_dir
+
+        def failing_fsync(path):
+            if Path(path) == destination.parent:
+                raise OSError("injected config parent fsync fault")
+            real_fsync_dir(path)
 
         def failing_replace(source, path, *args, **kwargs):
-            if os.fspath(path) == os.fspath(destination):
-                raise OSError("injected config install fault")
+            # The install must succeed; only the rollback of the old config fails.
+            if os.fspath(path) == os.fspath(destination) and os.fspath(source).endswith(".bak"):
+                raise OSError("injected config rollback fault")
             return real_replace(source, path, *args, **kwargs)
 
-        with mock.patch("os.replace", failing_replace), mock.patch.object(
-                amg_ops, "rollback_restore", side_effect=OSError("injected rollback fault")):
+        with mock.patch.object(amg_ops, "fsync_dir", failing_fsync), \
+                mock.patch("os.replace", failing_replace), \
+                mock.patch.object(amg_ops, "rollback_restore",
+                                  side_effect=OSError("injected data rollback fault")):
             code, report = self.restore(archive, target, destination)
         self.assertEqual(code, 1, report)
-        recovery = Path(report["recovery"])
-        self.assertTrue(recovery.is_dir())
-        self.assertEqual((recovery / "amg.db").read_bytes(), b"live")
+        recovery = report["recovery"]
+        preserved_data = Path(recovery["data"])
+        self.assertTrue(preserved_data.is_dir())
+        self.assertEqual((preserved_data / "amg.db").read_bytes(), b"live")
+        preserved_config = Path(recovery["config"])
+        self.assertTrue(preserved_config.is_file())
+        self.assertEqual(preserved_config.read_text(), '{"mode":"live"}')
+
+    def test_ps_scan_failure_is_a_json_receipt_not_a_traceback(self):
+        data = make_data(self.root / "data")
+        archive = self.root / "backup.tar.gz"
+        self.assertEqual(self.backup(data, archive)[0], 0)
+        target = make_data(self.root / "target", marker=b"live")
+        real_run = amg_ops.subprocess.run
+
+        def failing_run(command, *args, **kwargs):
+            if command and command[0] == "ps":
+                return subprocess.CompletedProcess(command, 1, "", "ps injected failure")
+            return real_run(command, *args, **kwargs)
+
+        with mock.patch.object(amg_ops.subprocess, "run", failing_run):
+            code, report = self.restore(archive, target)
+        self.assertEqual(code, 1, report)
+        self.assertFalse(report["ok"])
+        self.assertIn("ps injected failure", report["error"])
 
 
 class MaliciousArchiveTest(TempDirTest):
@@ -393,6 +465,20 @@ class MaliciousArchiveTest(TempDirTest):
         info.size = len(payload)
         info.mode = 0o600
         return info
+
+
+class ServeFlagTest(unittest.TestCase):
+    def test_every_go_data_dir_flag_form_is_understood(self):
+        for argv, raw in (
+            (["amg", "serve", "--data-dir", "/tmp/x"], "/tmp/x"),
+            (["amg", "serve", "-data-dir", "/tmp/x"], "/tmp/x"),
+            (["amg", "serve", "--data-dir=/tmp/x"], "/tmp/x"),
+            (["amg", "serve", "-data-dir=/tmp/x"], "/tmp/x"),
+        ):
+            self.assertEqual(amg_ops.argv_data_dir(argv), os.path.realpath(raw))
+        # Without a readable cwd a relative or default value is unknown, not ours.
+        self.assertIsNone(amg_ops.argv_data_dir(["amg", "serve"]))
+        self.assertIsNone(amg_ops.argv_data_dir(["amg", "serve", "--data-dir", "rel"]))
 
 
 class HelloProtocolTest(unittest.TestCase):

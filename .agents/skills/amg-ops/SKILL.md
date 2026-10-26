@@ -135,10 +135,11 @@ python3 $H backup --data-dir /var/lib/amg --config /etc/amg/amg.json \
 ```
 
 - `--pid` is required when a gateway still owns that `--data-dir`. The helper
-  reads `ps`, resolves each `amg serve` process's `-data-dir`/`--data-dir`
-  (including the default `.amg/data`) against that process's own cwd, and
-  refuses to signal a PID that is not `amg serve` for this exact tree. Without
-  `--pid`, a running owner is a hard error.
+  reads `ps`, resolves each `amg serve` process's data dir in every form Go
+  accepts — `-data-dir PATH`, `--data-dir PATH`, `-data-dir=PATH`,
+  `--data-dir=PATH` — plus the default `.amg/data`, against that process's own
+  cwd, and refuses to signal a PID that is not `amg serve` for this exact tree.
+  Without `--pid`, a running owner is a hard error.
 - A `ps` scan is not the cold proof by itself. Before archiving, the helper takes
   an exclusive `flock` on `<data-dir>/appstate/LOCK` — the same file the Core App
   engine locks for its lifetime — and holds it for the whole archive. A running
@@ -182,10 +183,14 @@ python3 $H restore --archive /secure/amg-backup-....tar.gz --data-dir /var/lib/a
   `<data-dir>` and `<data-dir>/appstate/LOCK` keep their inodes, so an instance
   started mid-restore is refused by Core's own flock instead of acquiring a
   second lock on a new inode.
-- `--config-out` is staged (0600, fsynced) before the swap. Any failure after
-  the data starts moving rolls the data and the staged config back together; a
-  failure that cannot be rolled back names the preserved tree under `recovery`
-  in the error receipt, and success is not reported unless every step passed.
+- `--config-out` is staged (0600, fsynced) before the swap, and the current
+  config is copied to `<config>.pre-restore-<stamp>.bak` beside it: the old
+  config stays available until the swap — parent fsync included — has fully
+  succeeded. Any later failure rolls the data and the config back together, so
+  a failed restore never leaves live data paired with an archived config. A
+  rollback that cannot finish names both preserved paths under `recovery.data`
+  and `recovery.config` in the error receipt, and success is not reported unless
+  every step passed.
 - Restore **does not start the gateway** and **calls no gateway API**. It never
   republishes stored events. Starting the gateway afterwards is a separate,
   explicit step: startup recovery indexes unindexed JetStream messages but records
@@ -194,8 +199,9 @@ python3 $H restore --archive /secure/amg-backup-....tar.gz --data-dir /var/lib/a
   available, and compare the subscriber/App state you expect. A restore is not
   complete until those reads pass.
 
-For a permanent failure, keep the `.pre-restore-*` tree until the human confirms
-the restored instance is good, then remove it in a separate approved step.
+For a permanent failure, keep the `.pre-restore-*` tree the receipt names — and
+the `<config>.pre-restore-*.bak` file when `recovery.config` names it — until the
+human confirms the instance is good, then remove them in a separate approved step.
 
 ## 6. Network: local and hub
 
@@ -295,12 +301,15 @@ python3 -m unittest discover -s .agents/skills/amg-ops/scripts -p 'amg_ops_test.
 ```
 
 They cover a real cold backup/restore round trip (data, modes, config, stable
-`appstate/LOCK` inode), refusal of a running instance with an explicit and with
-the default `--data-dir`, refusal while Core's `LOCK` is held, symlinked sources,
-config preflight and post-swap rollback, partial-archive mode, malicious archive
-members (links, absolute and traversal names, unexpected top-level members),
-incomplete or empty manifests, config name/hash mismatch, and the hello protocol
-boundary.
+`appstate/LOCK` inode), refusal of a running instance in each Go `--data-dir`
+form (explicit space form, `--data-dir=PATH`, and the default `.amg/data`),
+refusal while Core's `LOCK` is held, symlinked sources, config preflight,
+joint data+config rollback — including a parent-fsync failure after the config
+install and the two-path `recovery` receipt when a rollback cannot finish — a
+`ps` scan failure returning a JSON receipt instead of a stack trace, all four
+Go flag forms, partial-archive mode, malicious archive members (links, absolute
+and traversal names, unexpected top-level members), incomplete or empty
+manifests, config name/hash mismatch, and the hello protocol boundary.
 
 Then run the disposable smoke after changing the helper, the gateway lifecycle
 or the backup format:
@@ -315,12 +324,14 @@ It starts two ephemeral loopback gateways on OS-assigned ports and separate temp
 data directories, never the user's instance. It proves: `/health` and hello
 before and after, a real Inbox token and retained event survive a stop → whole-
 group backup → restore → start cycle, the subscriber set is preserved, a running
-instance and a held instance lock are both refused, an executable in the data
-dir survives as 0700, the archive is 0600, `vault.key` and `apps/inbox.json` are
-manifested as secrets and the restored key is 0600, and no token appears in the
-report. It also records whether `doctor`/`status` exist in the binary. Exit 0
-with `"ok": true` is the pass condition; `doctor`/`status` unavailable is
-reported as a FAC-24 dependency, not counted as a pass.
+instance and a held instance lock are both refused — the gateways are launched
+as `amg serve --data-dir=PATH`, so that refusal is proven against the real
+binary in the equals form — an executable in the data dir survives as 0700, the
+archive is 0600, `vault.key` and `apps/inbox.json` are manifested as secrets and
+the restored key is 0600, and no token appears in the report. It also records
+whether `doctor`/`status` exist in the binary. Exit 0 with `"ok": true` is the
+pass condition; `doctor`/`status` unavailable is reported as a FAC-24
+dependency, not counted as a pass.
 
 Evidence lives in the chosen directory: `smoke.json`, `gateway-a.log`,
 `gateway-b.log`, and `backup.tar.gz` plus its `.sha256`. The archive is a secret;
