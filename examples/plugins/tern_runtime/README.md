@@ -21,8 +21,47 @@ deliberately *not* the ids any other provider uses.
 | `tern-host-c1` | `host-c1` | `/root/.local/bin/tern` | `ssh host-c1` (existing SSH config alias) |
 | `tern-box-c1` | `box-c1` | `/opt/homebrew/bin/tern` | `ssh box-c1` (existing SSH config alias) |
 
-Supported Harness: `omp`. Every new-session snapshot must name a registered Runtime id
-explicitly, including the local one.
+Supported harnesses: `omp` on every target, and `codex` on `tern-local`. Every
+new-session snapshot must name a registered Runtime id explicitly, including the
+local one.
+
+## Codex harness (`tern-local`)
+
+A Codex session is a real interactive TUI in a Tern pane. Codex reads no
+redirected stdin (`stdin is not a terminal`), so the provider does not launch it
+with one:
+
+- The launch script execs `codex -C <workspace> --dangerously-bypass-hook-trust`
+  with three **command-scope** config overrides and nothing else:
+  - `hooks={SessionStart=[…session_start.sh],SessionEnd=[…session_end.sh]}`,
+    pointing at this run's own 0600 scripts;
+  - `mcp_servers.amg={command="python3",args=["…/amg_mcp_bridge.py"],…}`;
+  - `check_for_update_on_startup=false`, so an update dialog can never take typed
+    keystrokes.
+  Nothing is written to `~/.codex`, to a project `.codex/`, or to hook trust
+  state: `--dangerously-bypass-hook-trust` is the CLI's own per-invocation flag
+  for automation that already vets its hook sources.
+- The initial instruction is typed into the pane this provider just created:
+  the provider waits for Codex's composer to be visible (or refuses to type into
+  a blocking dialog), pastes, confirms the text is in the pane, then presses
+  Enter. The bound for that one argument is `maxCodexInputBytes` (128 KiB).
+- `extensions/codex/session_start.sh` registers the **authoritative** Codex
+  session id from the SessionStart payload with `/api/v1/sessions`, carrying the
+  frozen trigger id and launch settings, and writes the same id to a 0600 file
+  beside itself. `session_end.sh` reports the end through the official
+  `SessionEnd` event (the per-turn `Stop` hook is never used for that).
+- `extensions/codex/amg_mcp_bridge.py` is a small stdio MCP server. It answers
+  `initialize`/`tools/list` immediately from the gateway's own tool schemas
+  (Codex snapshots its tool catalog at turn start, so a late bridge would be
+  invisible to the first turn), and it binds every `tools/call` to the session id
+  Codex itself puts in `_meta["x-codex-turn-metadata"]["session_id"]` (falling
+  back to the hook's 0600 id file, bounded). It never invents or remembers an id.
+  Because Codex exposes MCP tools lazily, an instruction that wants `amg_open`
+  should ask the model to `tool_search` for it first.
+- Point the plugin at different shipped scripts with `AMG_CODEX_MATERIAL_PATH`
+  (a directory holding `session_start.sh`, `session_end.sh`,
+  `amg_mcp_bridge.py`).
+- The `amg` CLI is not needed on the target for the Codex harness.
 
 ## Prerequisites
 
