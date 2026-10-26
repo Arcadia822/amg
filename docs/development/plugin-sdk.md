@@ -211,25 +211,34 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 
 行分隔 JSON-RPC 2.0，stderr 透传日志。
 
-| 方法 | 参数 | 返回 | 时机 |
-| :--- | :--- | :--- | :--- |
-| `initialize` | `{protocol_version, plugin_id}` | `{protocol_version, plugin_id}` | 启动握手 |
-| `apps` | `null` | `[]model.App`（含 `schema` 与公开 `resources`） | 启动时一次性获取并缓存 |
-| `recognize` | `{headers, body}` | `{recognized, event?}` | 通用 Webhook 识别 |
-| `normalize` | `{app_id, event}` | `{event}` | 概要/去重/合并键加工 |
-| `dispatch` | `BehaviorEvent` | `{success, ...}` | 下游行为（真实副作用） |
-| `runtime.status` | `{runtime_id}` | `{online, state, detail}` | 运行时健康与心跳探测（后台持续调用，成功报告才推进 `last_heartbeat_at`） |
-| `runtime.create_session` | `RuntimeCreateRequest` | `RuntimeCreateResult` | 创建并托管新会话，返回真实 session_ref 与 entry |
-| `runtime.request_status` | `{request_id, runtime_id}` | `RuntimeCreateResult` | 查询未知结果创建请求的真实执行状态 |
-| `shutdown` | `null` | `{ok:true}` | 优雅退出 |
+| 方向 | 方法 | 参数 | 返回 | 时机 |
+| :--- | :--- | :--- | :--- | :--- |
+| host→plugin | `initialize` | `{protocol_version, plugin_id}` | `{protocol_version, capabilities}` | 启动握手；`capabilities.cancel` 表示接受 `ctx.cancel` 通知 |
+| host→plugin | `apps` | `null` | `[]model.App`（含 `schema` 与公开 `resources`） | 启动时一次性获取并缓存 |
+| host→plugin | `recognize` | `{headers, body}` | `{recognized, event?}` | 通用 Webhook 识别 |
+| host→plugin | `normalize` | `{app_id, event}` | `{event}` | 概要/去重/合并键加工；无 capability scope，不能反向发布/订阅 |
+| host→plugin | `dispatch` | `BehaviorEvent` | `{}` | 下游行为（真实副作用） |
+| host→plugin | `runtime.status` | `{runtime_id}` | `{online, state, detail}` | 运行时健康与心跳探测（后台持续调用，成功报告才推进 `last_heartbeat_at`） |
+| host→plugin | `runtime.create_session` | `RuntimeCreateRequest` | `RuntimeCreateResult` | 创建并托管新会话，返回真实 session_ref 与 entry |
+| host→plugin | `runtime.request_status` | `{request_id, runtime_id}` | `RuntimeCreateResult` | 查询未知结果创建请求的真实执行状态 |
+| host→plugin | `app.tools` | `null` | `{tools: [{app, name, description, input_schema}]}` | 激活时发现外部 App 工具，按 App 分组 |
+| host→plugin | `app.tool.call` | `{app_id, scope_id, name, input, caller{session_id, owner_id, operation_id}}` | 工具结果 | 工具调用；`scope_id` 由宿主绑定，插件不能自报 |
+| host→plugin | `ctx.activate` | `{app_id, scope_id}` | `{}` | Core 绑定 provider 并登记 App 后激活 background scope |
+| host→plugin | `ctx.deactivate` | `{app_id, scope_id}` | `{}` | 停用/卸载前撤销 background scope，worker 停止 |
+| host→plugin | `ctx.cancel` | `{id}`（通知，自身无 id） | 无 | 宿主放弃等待该请求时通知插件停止工作 |
+| plugin→host | `ctx.publish` | `{scope_id, app_id, input: Event, step_id?}` | 已接纳的 `Event` | 以绑定 App 走完整准入（Normalize → 根 Schema → 授权 → Ingest） |
+| plugin→host | `ctx.subscribe` | `{scope_id, app_id, input: SubscriptionRequest, step_id?}` | `model.Subscription` | 仅限存活工具 scope；background scope 无 caller，拒绝 |
+| plugin→host | `ctx.state.read` | `{scope_id, app_id, input: {doc}}` | `{revision, payload}` | 单文档读；缺失返回 `revision=0`、`payload=null` |
+| plugin→host | `ctx.state.commit` | `{scope_id, app_id, input: {doc, expected, payload}}` | `{revision}` | 单文档 CAS；`expected=0` 创建，冲突返回 typed 错误 |
+| host→plugin | `shutdown` | `null` | `{}` | 优雅退出 |
 
-请求按 JSON-RPC `id` 匹配响应，完成顺序可以不同于接收顺序。提供方须在长时间创建期间保持心跳与原请求状态查询可响应；创建结果不确定时保留原请求，不能用探测超时推断创建失败。Herdr 参考实现的只读探测边界与创建上下文见其 [部署说明](../../examples/plugins/herdr_runtime/README.md)，Tern 参考实现的配置、前提与操作见其 [部署说明](../../examples/plugins/tern_runtime/README.md)。
+双向请求都用 JSON-RPC `id` 配对，两个方向的 id 空间相互独立，同一数值不会互相串扰。`revision`/`expected` 在线上是十进制字符串，避免 JS 精度损失；文档载荷上限 `MaxDocBytes = 1MiB`，单帧上限 32MiB（与 `runtime.create_session` 的大载荷一致）。响应必须恰有 `result` 或 `error`，缺失 `id` 的 publish/subscribe/commit 不执行也不回成功。提供方须在长时间创建期间保持心跳与原请求状态查询可响应；创建结果不确定时保留原请求，不能用探测超时推断创建失败。
 
 ---
 
-## 7.1 App 通用扩展接口与鉴权（唯一权威来自 `internal/model`）
+## 7.1 App 通用扩展接口与鉴权（唯一权威来自公开包 `pkg/model`）
 
-文档不新建第二套数据或接口权威。依据 `internal/model` 落地声明：
+文档不新建第二套数据或接口权威。第三方插件只 import `github.com/arcadia/amg/pkg/model` 与 `pkg/plugin`，不依赖任何 `internal/` 包；`internal/model` 已整体迁入 `pkg/model`，不存在 alias 或平行类型。依据 `pkg/model` 落地声明：
 
 ```go
 // model.AccessContext 定义标准请求鉴权上下文
@@ -328,11 +337,12 @@ type RuntimeDirectory interface {
 5. **触发点**：`subscription_match` 或 `notification`；`behaviors` 只在 `in-session` 订阅上可用（`new-session` 订阅携带 `behaviors` 会被网关拒绝），静默订阅（`enable-notify: false`）在 `subscription_match` 依然派发。
 
 ### 8.1 单进程 RPC 与生命周期语义
-1. **每插件串行**：对同一插件的 RPC 一次只进行一轮请求/响应（进程内串行化），因此并发事件不会互相抢占响应。
-2. **按 id 配对**：响应必须与等待中的请求 id 一致，不一致直接报错，绝不把别人的结果当成自己的。
-3. **超时不遗留读取者**：超时路径先停掉坏流再返回，不会留下后台读取者去吞掉下一次响应；插件不可用会显式暴露，而不是错配。
-4. **启动竞态可见**：启动握手中若发生并发停用/卸载，启动以失败返回，绝不报告“已启动”而留下死管道。
-5. **生命周期不持目录锁**：安装、启用、停用、卸载、关闭在子进程操作期间不持有目录锁；一个缓慢或卡住的插件不会阻塞 `Apps()`/`Validate()`/`Normalize()`（目录查询与事件归一化）。启动握手期间 `Info()` 也不会被阻塞。
+1. **每代单 reader**：每个进程代际只有一个 stdin/stdout 读泵，帧按类型路由：响应送达登记同一 id 的等待者，插件发起的请求进入独立 handler lane，控制通知按名分发。任何一轮等待都不占用全局槽位。
+2. **按 id 配对**：响应必须与等待中的请求 id 一致；已放弃请求的迟到响应被丢弃一次，未知 id 报协议错误，绝不把别人的结果当成自己的。请求未发送等于未发生，完整帧发送后失去响应等于结果未知，二者不可混报。
+3. **取消与超时**：等待超时只放弃本次等待并（协商后）发送 `ctx.cancel`，不终止健康进程；写了一半的帧会让该代际停流。插件侧工具调用被 `ctx.cancel` 取消时，其 `ctx` 随之取消。
+4. **回调独立 lane**：工具调用受并发上限约束，饱和时异步以 `busy` 拒绝；normalize/recognize/dispatch/runtime 查询与反向请求的回调不受该上限约束，因此工具等待反向发布时占满 lane，回调仍能完成（必要再入）。
+5. **scope 生命周期**：工具 scope 在工具返回、调用 ctx 取消或 Session 结束时失效，之后的任何反向请求返回 `scope_expired`；background scope 没有 caller，不能订阅。非法的递归（回调内发布/订阅）结构性不可达，因为回调不获得 capability scope。
+6. **启动竞态可见**：启动握手中若发生并发停用/卸载，启动以失败返回，绝不报告“已启动”而留下死管道；生命周期操作在子进程操作期间不持有目录锁。
 
 ---
 
@@ -356,3 +366,6 @@ type RuntimeDirectory interface {
 
 - `examples/plugins/sentry_app/`：提供 App 与 2020-12 schema，含 nullable 字段与枚举，无平行 `fields`。
 - `examples/plugins/slack_forwarder/`：无 App（`apps: []`）、`behaviors: ["slack_forward"]`，真实 HTTP POST，缺端点显式报错。
+
+- 四个示例都已迁移到 `pkg/plugin`：sentry 提供工具（state CAS + caller 订阅）与 background outbox 发布，slack 通过 `Dispatch` 执行真实 HTTP，tern/herdr 的传输收口到同一 SDK 并保留 provider/journal 与创建串行语义。
+- 外部 App 工具在激活时发现并由 Registry 维护唯一所有权：工具名冲突时后来的声明被拒绝并记入插件错误，绝不覆盖内置或其他 App 的工具。

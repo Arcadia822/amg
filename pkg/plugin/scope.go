@@ -152,7 +152,12 @@ func (s remoteStore) Read(ctx context.Context, doc model.DocName) (model.DocRevi
 	if err != nil {
 		return model.RevisionAbsent, nil, fmt.Errorf("invalid revision %q: %w", result.Revision, err)
 	}
-	return model.DocRevision(rev), result.Payload, nil
+	payload := result.Payload
+	if len(payload) == 0 || string(payload) == "null" {
+		// A missing document carries no payload, not the JSON literal null.
+		payload = nil
+	}
+	return model.DocRevision(rev), payload, nil
 }
 
 func (s remoteStore) Commit(ctx context.Context, doc model.DocName, expected model.DocRevision, payload json.RawMessage) (model.DocRevision, error) {
