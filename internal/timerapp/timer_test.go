@@ -807,12 +807,12 @@ func TestCancelAcceptsTheSameStableOwnerAndRefusesAnother(t *testing.T) {
 func TestSetRejectsPayloadsOverTheLimits(t *testing.T) {
 	h := newHarness(t, model.CallerRef{SessionID: "sess_1"})
 	note := strings.Repeat("x", maxNoteBytes+1)
-	if _, err := h.set(`{"in":"1s","note":"` + note + `"}`); !errors.Is(err, ErrInvalidSchedule) {
-		t.Fatalf("expected an oversized note to be rejected, got %v", err)
+	if _, err := h.set(`{"in":"1s","note":"` + note + `"}`); !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("expected an oversized note to report timer_store_full, got %v", err)
 	}
 	data := strings.Repeat("y", maxDataBytes+1)
-	if _, err := h.set(`{"in":"1s","data":"` + data + `"}`); !errors.Is(err, ErrInvalidSchedule) {
-		t.Fatalf("expected an oversized payload to be rejected, got %v", err)
+	if _, err := h.set(`{"in":"1s","data":"` + data + `"}`); !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("expected an oversized payload to report timer_store_full, got %v", err)
 	}
 	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
 	if _, err := h.set(`{"at":"` + past + `"}`); !errors.Is(err, ErrInvalidSchedule) {
@@ -820,6 +820,141 @@ func TestSetRejectsPayloadsOverTheLimits(t *testing.T) {
 	}
 	if len(h.scope.schedules) != 0 || len(h.scope.subs) != 0 {
 		t.Fatalf("a rejected call created resources: %d/%d", len(h.scope.subs), len(h.scope.schedules))
+	}
+}
+
+// TestReplayOfAnAbsoluteTimerSurvivesItsDeadline pins that a committed operation
+// is answered from its receipt after the absolute deadline passed: the request
+// bytes are identical, so the future-time check belongs to the first call only.
+func TestReplayOfAnAbsoluteTimerSurvivesItsDeadline(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OperationID: "op_1"})
+	at := time.Now().UTC().Add(1100 * time.Millisecond).Format(time.RFC3339Nano)
+	args := `{"at":"` + at + `"}`
+	first, err := h.raw(toolSet, args)
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	replayed, err := h.raw(toolSet, args)
+	if err != nil {
+		t.Fatalf("a retry after the absolute deadline failed: %v", err)
+	}
+	if string(replayed) != string(first) {
+		t.Fatalf("the retry did not return the original receipt:\nfirst: %s\nretry: %s", first, replayed)
+	}
+	if timers := h.document().Timers; len(timers) != 1 {
+		t.Fatalf("the retry created a second timer: %d", len(timers))
+	}
+}
+
+// TestFullTimerStoreReclaimsExpiredTerminalTimers fixes the boundary the capacity
+// check runs at: a store already holding the maximum still makes room by
+// dropping exactly the expired terminal records, never an armed one.
+func TestFullTimerStoreReclaimsExpiredTerminalTimers(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1"})
+	for i := range maxTimers {
+		if _, err := h.set(fmt.Sprintf(`{"every":"5m","note":"t%d"}`, i)); err != nil {
+			t.Fatalf("set %d: %v", i, err)
+		}
+	}
+	expired := map[string]bool{}
+	if _, err := h.app.transact(context.Background(), func(doc *document) (bool, error) {
+		terminal := time.Now().UTC().Add(-terminalTimerRetention - time.Hour)
+		for id, record := range doc.Timers {
+			if len(expired) == maxTimers-28 {
+				break
+			}
+			record.Status = StatusCancelled
+			record.TerminalAt = terminal
+			record.UpdatedAt = terminal
+			record.Rev++
+			expired[id] = true
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("age the terminal timers: %v", err)
+	}
+	armed := map[string]bool{}
+	for id, record := range h.document().Timers {
+		if !expired[id] {
+			if record.Status != StatusArmed {
+				t.Fatalf("expected the remaining timers to be armed, got %q", record.Status)
+			}
+			armed[id] = true
+		}
+	}
+
+	created, err := h.set(`{"every":"5m","note":"new"}`)
+	if err != nil {
+		t.Fatalf("expected an expired terminal timer to make room, got %v", err)
+	}
+	doc := h.document()
+	if len(doc.Timers) != maxTimers {
+		t.Fatalf("expected the store to stay at its bound, got %d", len(doc.Timers))
+	}
+	for id := range armed {
+		if doc.Timers[id] == nil {
+			t.Fatalf("an armed timer was reclaimed: %s", id)
+		}
+	}
+	if record := doc.Timers[created.TimerID]; record == nil || record.Status != StatusArmed {
+		t.Fatalf("the new timer was not stored as armed: %+v", record)
+	}
+	kept := 0
+	for id := range expired {
+		if doc.Timers[id] != nil {
+			kept++
+		}
+	}
+	if kept != len(expired)-1 {
+		t.Fatalf("expected exactly one expired terminal timer reclaimed, kept %d of %d", kept, len(expired))
+	}
+}
+
+// TestFullOperationStoreReclaimsExpiredOperations is the symmetric bound on the
+// retry records: a full operation map still admits one more after dropping an
+// expired record, and the recent receipt of a live timer is never the casualty.
+func TestFullOperationStoreReclaimsExpiredOperations(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_1", OperationID: "op_recent"})
+	created, err := h.set(`{"every":"5m"}`)
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if _, err := h.app.transact(context.Background(), func(doc *document) (bool, error) {
+		stale := time.Now().UTC().Add(-terminalOpRetention - time.Hour)
+		for i := range maxOps - 1 {
+			doc.Ops[fmt.Sprintf("op_stale_%03d", i)] = &OpRecord{Tool: toolSet, ReqHash: "stale", TimerID: "tmr_gone", At: stale}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("fill the operation records: %v", err)
+	}
+	if ops := len(h.document().Ops); ops != maxOps {
+		t.Fatalf("expected a full operation map, got %d", ops)
+	}
+
+	next := newHarnessFor(h, model.CallerRef{SessionID: "sess_1", OperationID: "op_new"})
+	if _, err := next.set(`{"every":"5m","note":"new"}`); err != nil {
+		t.Fatalf("expected an expired operation record to make room, got %v", err)
+	}
+	doc := h.document()
+	if ops := len(doc.Ops); ops != maxOps {
+		t.Fatalf("expected the operation map to stay at its bound, got %d", ops)
+	}
+	staleKept, recentKept := 0, 0
+	for _, op := range doc.Ops {
+		switch op.TimerID {
+		case "tmr_gone":
+			staleKept++
+		case created.TimerID:
+			recentKept++
+		}
+	}
+	if staleKept != maxOps-2 {
+		t.Fatalf("expected exactly one expired operation reclaimed, kept %d", staleKept)
+	}
+	if recentKept != 1 {
+		t.Fatalf("the recent receipt of a live timer was reclaimed: %d", recentKept)
 	}
 }
 

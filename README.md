@@ -30,7 +30,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 内置应用 `timer` 让一次会话给自己（`target=session`，默认）或自身的稳定 owner（`target=agent`）安排定时，到期由 App 自己发布 `timer.fired` 事件，订阅仍是唯一交付方式：定时不会直接启动 Harness。工具只有 `amg_timer_set`（`at`/`in`/`every`/`cron` 恰一，另可带 `note`、任意 JSON `data`、`target`）与 `amg_timer_cancel`（`id`）；发现、详情和历史继续走 `amg_app`/`amg_open`，不新增 list/watch 工具。
 - 一次 `amg_timer_set` 先提交 preparing 记录与 operation，再由 caller scope 建固定身份订阅 `timer.sub.<timer_id>`（`created_by_app=timer`，filter `type eq timer.fired` + `data.timer_id eq`），最后由 App 后台 scope 持久登记调度并写入 `due_at`；同 operation 同请求重放返回首次提交的回执（不再回算，timer 之后触发或被取消也不改写），异请求报 `timer_conflict`。
 - 到期先 CAS 落 `fire{state:pending}`，再用 `dedup_key=timer.fired:<timer_id>:<due RFC3339Nano>` 发布（`data` 中的大整数等原始字节不经浮点丢失），最后置 confirmed。重启先绑回调，再用同一 operation 重放登记读取调度器当前下一次触发：若调度器已越过记录（claim 已提交而 App 未落事实），Timer 只补一次 late 并推进原节奏；停机错过多次也只补一次。取消只停未来触发并把条目留作 tombstone，已 claim 的触发不回滚。回执的 `next_fire_at` 只在 timer 仍 armed 时给出。
-- **显式限制**：Core 当前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此返回 `subscription_retained: true`；该订阅行仍会出现在 `amg_subscriptions` 中，且在本会话结束前不会收到该 timer 的任何事件，不冒充已退订。损坏的存储 failClosed，满上限报 `timer_store_full` 且不删除 active 定时。本节同时取代 README 其他位置“首版不做定时任务”的表述：通用工作流与集中问答仍不在交付内。
+- **显式限制**：Core 当前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此返回 `subscription_retained: true`；该订阅行仍会出现在 `amg_subscriptions` 中，且在本会话结束前不会收到该 timer 的任何事件，不冒充已退订。损坏的存储 failClosed；达到任一容量上限（条数或单条 note/data 字节数）报 `timer_store_full`，满额时只清理超出 30 天保留期的终结条目，active 定时不因容量被删。本节同时取代 README 其他位置“首版不做定时任务”的表述：通用工作流与集中问答仍不在交付内。
 
 
 ## 实现与验收状态（2026-10-16）

@@ -135,42 +135,49 @@ func decodeArgs(args json.RawMessage, target any) error {
 // committed first, then the caller-owned subscription, then the App-owned
 // schedule, and only then is the timer armed. Any step can be resumed by the
 // same caller retrying the same operation.
+//
+// An operation that already reported its timer is answered from the stored
+// receipt before any input or deadline validation runs. The request bytes are
+// already proven identical, so an absolute `at` that has passed since the first
+// call must not turn a successful timer into an error.
 func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
 	if call.Scope == nil {
 		return nil, fmt.Errorf("%w: a timer tool call requires the caller's scope", model.ErrForbidden)
 	}
 	caller := callerOf(call.Scope)
-	request, err := parseSetArgs(args)
-	if err != nil {
-		return nil, err
-	}
 	now := time.Now().UTC()
 	opKey, reqHash, err := operationIdentity(toolSet, caller, args)
 	if err != nil {
 		return nil, err
 	}
 
-	var record *Record
 	var replay json.RawMessage
+	var record *Record
 	if _, err := a.transact(ctx, func(doc *document) (bool, error) {
-		if opKey != "" {
-			if existing, ok := doc.Ops[opKey]; ok {
-				if existing.ReqHash != reqHash {
-					return false, fmt.Errorf("%w: operation %s already registered a different timer request", ErrConflict, caller.OperationID)
-				}
-				if len(existing.Result) > 0 {
-					// The operation already reported its timer. A retry gets that
-					// exact result, not a recomputed one: the timer may have fired
-					// or been cancelled since, and the call still means what it said.
-					replay = existing.Result
-					return false, nil
-				}
-				record = findTimer(doc, existing.TimerID)
-				if record == nil {
-					return false, fmt.Errorf("%w: the timer of operation %s is no longer stored", ErrConflict, caller.OperationID)
-				}
-				return false, nil
-			}
+		var err error
+		replay, record, err = existingOperation(doc, opKey, reqHash, caller.OperationID)
+		return false, err
+	}); err != nil {
+		return nil, err
+	}
+	if len(replay) > 0 {
+		return replay, nil
+	}
+	if record != nil {
+		return a.finishPreparation(ctx, call, record)
+	}
+
+	request, err := parseSetArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := a.transact(ctx, func(doc *document) (bool, error) {
+		// Another caller may have committed the same operation between the
+		// lookup and this transaction; converge on it instead of arming a
+		// second timer.
+		replay, record, err = existingOperation(doc, opKey, reqHash, caller.OperationID)
+		if err != nil || len(replay) > 0 || record != nil {
+			return false, err
 		}
 		id, err := newTimerID()
 		if err != nil {
@@ -205,15 +212,45 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 	}); err != nil {
 		return nil, err
 	}
-
-	// The operation record stores the result once the timer is armed, so a retry
-	// of a finished call converges on that result byte for byte.
 	if len(replay) > 0 {
 		return replay, nil
 	}
+	return a.finishPreparation(ctx, call, record)
+}
+
+// existingOperation resolves one operation key against the stored record. A
+// committed result wins outright; otherwise the timer it created is returned so
+// its remaining preparation steps can run. A different request under the same
+// operation is a conflict, and a vanished timer is not silently recreated.
+func existingOperation(doc *document, opKey, reqHash, operationID string) (json.RawMessage, *Record, error) {
+	if opKey == "" {
+		return nil, nil, nil
+	}
+	existing, ok := doc.Ops[opKey]
+	if !ok {
+		return nil, nil, nil
+	}
+	if existing.ReqHash != reqHash {
+		return nil, nil, fmt.Errorf("%w: operation %s already registered a different timer request", ErrConflict, operationID)
+	}
+	if len(existing.Result) > 0 {
+		return existing.Result, nil, nil
+	}
+	record := findTimer(doc, existing.TimerID)
+	if record == nil {
+		return nil, nil, fmt.Errorf("%w: the timer of operation %s is no longer stored", ErrConflict, operationID)
+	}
+	return nil, record, nil
+}
+
+// finishPreparation runs only the steps a recorded operation has not reached
+// yet. The stored record supplies every value, so an expired relative deadline
+// is not re-derived from this retry's clock.
+func (a *App) finishPreparation(ctx context.Context, call model.AppToolCall, record *Record) (any, error) {
 	if record.Status != StatusPreparing {
 		return responseFor(record), nil
 	}
+	var err error
 	if record.Prepare.Step == stepCreated {
 		record, err = a.subscribe(ctx, call, record.ID)
 		if err != nil {
@@ -261,14 +298,14 @@ func parseSetArgs(args json.RawMessage) (setRequest, error) {
 		return setRequest{}, fmt.Errorf("%w: target must be session or agent", ErrInvalidSchedule)
 	}
 	if len(request.Note) > maxNoteBytes {
-		return setRequest{}, fmt.Errorf("%w: note exceeds %d bytes", ErrInvalidSchedule, maxNoteBytes)
+		return setRequest{}, fmt.Errorf("%w: note exceeds %d bytes", ErrStoreFull, maxNoteBytes)
 	}
 	if data := bytes.TrimSpace(in.Data); len(data) > 0 {
 		if !json.Valid(data) {
 			return setRequest{}, fmt.Errorf("%w: data must be valid JSON", ErrInvalidSchedule)
 		}
 		if len(data) > maxDataBytes {
-			return setRequest{}, fmt.Errorf("%w: data exceeds %d bytes", ErrInvalidSchedule, maxDataBytes)
+			return setRequest{}, fmt.Errorf("%w: data exceeds %d bytes", ErrStoreFull, maxDataBytes)
 		}
 		if string(data) != "null" {
 			request.Data = json.RawMessage(data)

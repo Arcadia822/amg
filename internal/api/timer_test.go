@@ -445,3 +445,40 @@ func TestTimerCancelChecksTheStableOwner(t *testing.T) {
 		t.Fatalf("a refused cancel changed the timer: %q", status)
 	}
 }
+
+// TestTimerAbsoluteReplayAfterTheDeadline replays a committed absolute timer
+// through the ordinary boundary after its occurrence was delivered. The request
+// bytes are unchanged, so the receipt must come back instead of the future-time
+// validation the first call applied.
+func TestTimerAbsoluteReplayAfterTheDeadline(t *testing.T) {
+	env := newTimerEnv(t)
+	at := time.Now().UTC().Add(3 * time.Second).Truncate(time.Second).Format(time.RFC3339)
+	args := `{"at":"` + at + `","note":"absolute"}`
+	first, err := env.callRaw(t, env.session.ID, "op_absolute", "amg_timer_set", args)
+	if err != nil {
+		t.Fatalf("amg_timer_set: %v", err)
+	}
+	env.waitForEvents(t, 1)
+	replayed, err := env.callRaw(t, env.session.ID, "op_absolute", "amg_timer_set", args)
+	if err != nil {
+		t.Fatalf("a retry after the absolute deadline failed: %v", err)
+	}
+	if string(replayed) != string(first) {
+		t.Fatalf("the retry did not return the original receipt:\nfirst: %s\nretry: %s", first, replayed)
+	}
+}
+
+// TestTimerSetReportsStoreFullForOversizedPayloads pins the documented code for
+// the per-timer payload bounds: they are capacity limits of the store, not an
+// invalid schedule.
+func TestTimerSetReportsStoreFullForOversizedPayloads(t *testing.T) {
+	env := newTimerEnv(t)
+	note := strings.Repeat("x", 4097)
+	if _, err := env.call(t, "op_note", "amg_timer_set", `{"in":"1h","note":"`+note+`"}`); err == nil || !strings.Contains(err.Error(), "timer_store_full") {
+		t.Fatalf("expected timer_store_full for an oversized note, got %v", err)
+	}
+	data := strings.Repeat("y", 65537)
+	if _, err := env.call(t, "op_data", "amg_timer_set", `{"in":"1h","data":"`+data+`"}`); err == nil || !strings.Contains(err.Error(), "timer_store_full") {
+		t.Fatalf("expected timer_store_full for an oversized payload, got %v", err)
+	}
+}

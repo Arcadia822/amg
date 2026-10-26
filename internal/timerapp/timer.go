@@ -346,14 +346,14 @@ func pruneTerminal(doc *document, now time.Time, needTimers bool, needOps bool) 
 		}
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].at.Before(candidates[j].at) })
 		for _, candidate := range candidates {
-			if len(doc.Timers) <= maxTimers {
+			if len(doc.Timers) < maxTimers {
 				break
 			}
 			delete(doc.Timers, candidate.id)
 			delete(doc.Ops, opKeyOf(doc.Ops, candidate.id))
 		}
 	}
-	if needOps && len(doc.Ops) > maxOps {
+	if needOps {
 		type aged struct {
 			key string
 			at  time.Time
@@ -371,7 +371,7 @@ func pruneTerminal(doc *document, now time.Time, needTimers bool, needOps bool) 
 		}
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].at.Before(candidates[j].at) })
 		for _, candidate := range candidates {
-			if len(doc.Ops) <= maxOps {
+			if len(doc.Ops) < maxOps {
 				break
 			}
 			delete(doc.Ops, candidate.key)
