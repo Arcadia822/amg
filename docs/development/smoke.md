@@ -231,3 +231,11 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 文档同步：`docs/interfaces.md`（注册即收的初始化事务与完成点、发送目标 kind、同 owner 读取策略）与 `docs/data-model.md`（owner 关系读取、初始化标记）。
 
 聚焦真实执行（提交 `7e5b887` 后从干净工作树构建，二进制 `vcs.revision=7e5b887cbfc4`、`vcs.modified=false`）：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**（`smoke-results.json` 中 `ok=true`）。`go test ./...` 各包通过；`examples/plugins/herdr_runtime` 的 `TestLocalStatusAnswersAfterStalledRemoteProbe` 在整包并行负载下超时一次，单独重跑通过，本轮未改动该包。
+
+### 复验 P1 修复：通知列表不嵌套取连接（2026-10-26）
+
+复验在 `d83be8a` 上确认一处 P1：`Notifications` 在结果集未关闭时逐行调用 owner 关系授权（`ownerSessionChannelLocked`），而 Core 数据库只有一条连接，于是请求等待自己已占用的连接，同时持有 Core 互斥锁——同 owner 的通知读挂起、无关注册也被连带阻塞（复验 overlay `TestReviewSameOwnerNotificationRead` 251ms 超时 FAIL）。
+
+修复：读作用域在查询前解析为 SQL 谓词（`eventScopePredicateLocked`，与 `Clear` 同一“先解析谓词、再执行”的模式，并按需限定 events 别名），通知列表一次查询内完成过滤，不再有任何逐行授权。语义不放松：跨 owner 仍读不到通知，取消自己地址规则后旧事件仍 `401`、`retained` 排除该地址、清红点不改变其状态。
+
+回归 `TestSameOwnerNotificationReadCoversOwnerRelation`：同 owner 读到前任的那一条通知；跨 owner 为空；取消自己地址后 Detail `401`、`retained` 排除、`Clear` 后 `seen` 仍为 0；并发通知读与无关注册在超时内各自成功。复验者 overlay 同一用例在同源码上由超时 FAIL 变为 PASS；`go test -race ./internal/core ./internal/api` 通过。

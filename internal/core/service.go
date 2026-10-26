@@ -2950,42 +2950,47 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 	}
 
 	cutoff := s.retentionCutoff()
-	grants := s.resolveReadGrants(ctx)
+	// The read scope is part of the query, resolved before any result set opens:
+	// this database serves one connection, so authorizing row by row would have to
+	// wait for the connection the listing already holds while the request keeps
+	// the core mutex. One resolved predicate keeps exactly the notifications an
+	// authorized App and channel cover - including the owner relation - without
+	// that wait.
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "e")
+	if err != nil {
+		return nil, err
+	}
+	scopeClause := ""
+	if scopePredicate != "" {
+		scopeClause = " AND (" + scopePredicate + ")"
+	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at, e.channel
+		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at
 		FROM notifications n
 		JOIN event_states es ON n.subscriber_id = es.subscriber_id AND n.event_id = es.event_id
 		JOIN events e ON n.event_id = e.id
-		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?
+		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?`+scopeClause+`
 		ORDER BY n.received_at DESC
-	`, subscriberID, cutoff)
+	`, append([]any{subscriberID, cutoff}, scopeArgs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query notifications: %w", err)
 	}
+	defer rows.Close()
 
 	var result []model.Notification
 	for rows.Next() {
 		var notif model.Notification
-		var sumJSON, channel string
-		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt, &channel); err != nil {
-			rows.Close()
+		var sumJSON string
+		if err := rows.Scan(&notif.ID, &notif.EventID, &notif.AppID, &sumJSON, &notif.ReceivedAt); err != nil {
 			return nil, fmt.Errorf("failed to scan notification: %w", err)
-		}
-		// A notification is delivered and listed only for an App and channel the
-		// request currently authorizes: an entry that outlived its credential is not
-		// re-served just because its state row still exists.
-		if !s.grantAllowsChannelLocked(ctx, grants, notif.AppID, channel) {
-			continue
 		}
 		_ = json.Unmarshal([]byte(sumJSON), &notif.Summary)
 		result = append(result, notif)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, fmt.Errorf("notification rows error: %w", err)
 	}
-	rows.Close()
 
 	return result, nil
 }

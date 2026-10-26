@@ -205,13 +205,26 @@ func scopeChannelPredicate(scope model.AppAccessScope, alias string) (string, []
 // authorized: a caller cannot narrow a write into an App it cannot read. The
 // caller must hold s.mu.
 func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) (string, []any, error) {
+	return s.eventScopePredicateLocked(ctx, appID, "")
+}
+
+// eventScopePredicateLocked renders the same restriction over an events row a
+// joined statement reaches through alias, so a read can resolve its scope once -
+// before a result set owns the single database connection - instead of
+// authorizing row by row while that connection is busy. The caller must hold
+// s.mu.
+func (s *Service) eventScopePredicateLocked(ctx context.Context, appID, alias string) (string, []any, error) {
+	appColumn := "app_id"
+	if alias != "" {
+		appColumn = alias + ".app_id"
+	}
 	if appID = strings.TrimSpace(appID); appID != "" {
 		scope, err := s.authorizeAppRead(ctx, appID, "", nil)
 		if err != nil {
 			return "", nil, err
 		}
-		predicate, args := scopeChannelPredicate(scope, "")
-		return "app_id = ?" + predicate, append([]any{appID}, args...), nil
+		restriction, restrictionArgs := scopeChannelPredicate(scope, alias)
+		return appColumn + " = ?" + restriction, append([]any{appID}, restrictionArgs...), nil
 	}
 
 	grants := s.resolveReadGrants(ctx)
@@ -224,8 +237,8 @@ func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) 
 	)
 	for grantedApp := range grants.scopes {
 		appScope := grants.scopes[grantedApp]
-		restriction, restrictionArgs := scopeChannelPredicate(appScope, "")
-		clauses = append(clauses, "(app_id = ?"+restriction+")")
+		restriction, restrictionArgs := scopeChannelPredicate(appScope, alias)
+		clauses = append(clauses, "("+appColumn+" = ?"+restriction+")")
 		args = append(args, grantedApp)
 		args = append(args, restrictionArgs...)
 	}
