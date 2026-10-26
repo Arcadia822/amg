@@ -69,6 +69,11 @@ type conn struct {
 
 	ended chan struct{}
 
+	// stopped ends the read loop: a shutdown request closes it after its
+	// response, so Serve returns even while the gateway keeps stdin open.
+	stopped  chan struct{}
+	stopOnce sync.Once
+
 	toolLane chan struct{}
 }
 
@@ -110,6 +115,7 @@ func newConn(h *Handlers, in io.Reader, out io.Writer) (*conn, error) {
 		cancels:     make(map[int64]context.CancelFunc),
 		backgrounds: make(map[string]context.CancelFunc),
 		ended:       make(chan struct{}),
+		stopped:     make(chan struct{}),
 		toolLane:    make(chan struct{}, toolLane),
 	}, nil
 }
@@ -125,18 +131,42 @@ func Serve(h *Handlers) error {
 }
 
 func (c *conn) serve() error {
-	for {
-		line, err := c.readLine()
-		if len(line) > 0 {
-			c.route(line)
-		}
-		if err != nil {
-			c.fail(fmt.Errorf("%s: %w", ErrProcessExited, err))
-			if errors.Is(err, io.EOF) {
-				// The gateway closed stdin: a normal end of this process.
-				return nil
+	type readResult struct {
+		line string
+		err  error
+	}
+	incoming := make(chan readResult)
+	go func() {
+		for {
+			line, err := c.readLine()
+			select {
+			case incoming <- readResult{line: line, err: err}:
+			case <-c.stopped:
+				return
 			}
-			return err
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-c.stopped:
+			// The shutdown response was written; this process is done even
+			// though the gateway may keep stdin open.
+			return nil
+		case res := <-incoming:
+			if len(res.line) > 0 {
+				c.route(res.line)
+			}
+			if res.err != nil {
+				c.fail(fmt.Errorf("%s: %w", ErrProcessExited, res.err))
+				if errors.Is(res.err, io.EOF) {
+					// The gateway closed stdin: a normal end of this process.
+					return nil
+				}
+				return res.err
+			}
 		}
 	}
 }
@@ -171,7 +201,11 @@ func (c *conn) route(line string) {
 	}
 	switch {
 	case frame.Method != "" && frame.ID != nil:
-		go c.serveInbound(frame)
+		// The cancel slot exists before the handler starts, so a ctx.cancel
+		// that arrives in the same read as its request is never dropped.
+		ctx, cancel := context.WithCancel(context.Background())
+		c.registerCancel(*frame.ID, cancel)
+		go c.serveInbound(ctx, frame)
 	case frame.Method != "":
 		c.handleNotification(frame)
 	case frame.ID != nil:
@@ -356,8 +390,18 @@ func (c *conn) registerCancel(id int64, cancel context.CancelFunc) {
 
 func (c *conn) unregisterCancel(id int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	cancel := c.cancels[id]
 	delete(c.cancels, id)
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// stop ends the read loop so a shutdown response can be the last frame this
+// process handles while stdin stays open.
+func (c *conn) stop() {
+	c.stopOnce.Do(func() { close(c.stopped) })
 }
 
 func (c *conn) appByID(id string) *App {

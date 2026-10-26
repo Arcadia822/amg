@@ -11,7 +11,7 @@ import (
 // serveInbound executes one gateway request. Every request runs in its own
 // goroutine, so a tool handler that blocks waiting for a reverse response can
 // never stop normalize, authorize-adjacent callbacks or another tool.
-func (c *conn) serveInbound(frame wireFrame) {
+func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 	defer func() {
 		if r := recover(); r != nil {
 			id := *frame.ID
@@ -19,6 +19,7 @@ func (c *conn) serveInbound(frame wireFrame) {
 		}
 	}()
 	id := *frame.ID
+	defer c.unregisterCancel(id)
 
 	switch frame.Method {
 	case "initialize":
@@ -84,10 +85,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.respond(id, nil, invalidParams(err))
 			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		recognized, event := c.handlers.Recognize(ctx, params.Headers, params.Body)
 		c.respond(id, map[string]any{"recognized": recognized, "event": event}, nil)
 
@@ -106,10 +103,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			return
 		}
 		app := c.appByID(params.AppID)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		if app == nil || app.Normalize == nil {
 			c.respond(id, map[string]any{"event": event}, nil)
 			return
@@ -131,10 +124,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.respond(id, nil, invalidParams(err))
 			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		if err := c.handlers.Dispatch(ctx, event); err != nil {
 			c.respond(id, nil, WireErrorFrom(err))
 			return
@@ -154,10 +143,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.respond(id, nil, &WireError{Code: CodeInvalidParams, Message: fmt.Sprintf("runtime %q is not declared", params.RuntimeID)})
 			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		status := rt.Status(ctx)
 		c.respond(id, map[string]any{
 			"runtime_id": rt.ID,
@@ -184,10 +169,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("runtime %q cannot query request status", rt.ID)})
 			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		result, err := rt.RequestStatus(ctx, params.RequestID)
 		if err != nil {
 			c.respond(id, nil, WireErrorFrom(err))
@@ -210,10 +191,6 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("runtime %q cannot create sessions", rt.ID)})
 			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		c.registerCancel(id, cancel)
-		defer c.unregisterCancel(id)
 		result, err := rt.CreateSession(ctx, req)
 		if err != nil {
 			c.respond(id, nil, WireErrorFrom(err))
@@ -237,7 +214,7 @@ func (c *conn) serveInbound(frame wireFrame) {
 		c.respond(id, map[string]any{"tools": tools}, nil)
 
 	case "app.tool.call":
-		c.serveToolCall(frame)
+		c.serveToolCall(ctx, frame)
 
 	case "ctx.activate":
 		var params struct {
@@ -290,6 +267,7 @@ func (c *conn) serveInbound(frame wireFrame) {
 			c.handlers.Shutdown()
 		}
 		c.fail(fmt.Errorf("plugin shutdown requested"))
+		c.stop()
 
 	default:
 		c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("unknown method %q", frame.Method)})
@@ -305,7 +283,7 @@ func (c *conn) runtimeByID(id string) *Runtime {
 	return nil
 }
 
-func (c *conn) serveToolCall(frame wireFrame) {
+func (c *conn) serveToolCall(ctx context.Context, frame wireFrame) {
 	id := *frame.ID
 	var params struct {
 		AppID   string          `json:"app_id"`
@@ -344,8 +322,7 @@ func (c *conn) serveToolCall(frame wireFrame) {
 		return
 	}
 
-	callCtx, cancel := context.WithCancel(context.Background())
-	c.registerCancel(id, cancel)
+	callCtx, releaseCall := context.WithCancel(ctx)
 	scope := &remoteToolCall{
 		remoteApp: remoteApp{conn: c, scopeID: params.ScopeID, appID: params.AppID, ctx: callCtx},
 		caller: model.CallerRef{
@@ -353,24 +330,21 @@ func (c *conn) serveToolCall(frame wireFrame) {
 			OwnerID:     params.Caller.OwnerID,
 			OperationID: params.Caller.OperationID,
 		},
-		cancel: cancel,
+		cancel: releaseCall,
 	}
-	go func() {
-		defer func() { <-c.toolLane }()
-		defer c.unregisterCancel(id)
-		defer scope.Release()
-		defer func() {
-			if r := recover(); r != nil {
-				c.respond(id, nil, &WireError{Code: CodeInternalError, Message: fmt.Sprintf("panic: %v", r)})
-			}
-		}()
-		result, err := tool.Handler(callCtx, scope, params.Input)
-		if err != nil {
-			c.respond(id, nil, WireErrorFrom(err))
-			return
+	defer func() { <-c.toolLane }()
+	defer scope.Release()
+	defer func() {
+		if r := recover(); r != nil {
+			c.respond(id, nil, &WireError{Code: CodeInternalError, Message: fmt.Sprintf("panic: %v", r)})
 		}
-		c.respond(id, result, nil)
 	}()
+	result, err := tool.Handler(ctx, scope, params.Input)
+	if err != nil {
+		c.respond(id, nil, WireErrorFrom(err))
+		return
+	}
+	c.respond(id, result, nil)
 }
 
 func invalidParams(err error) *WireError {
