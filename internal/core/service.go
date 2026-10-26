@@ -1085,12 +1085,12 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	var storedKind, storedStatus, storedHarness, storedTitle, storedWorkspace string
 	var storedCreatedAt time.Time
 	var storedTriggerID, storedOwnerID, storedLaunchJSON sql.NullString
-	var storedLaunchBound int
+	var storedLaunchBound, storedInboxDefaultsDone int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound
+		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound, inbox_defaults_done
 		FROM subscribers WHERE id = ?
 	`, sub.ID).Scan(&storedKind, &storedStatus, &storedHarness, &storedTitle, &storedWorkspace, &storedCreatedAt,
-		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound)
+		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound, &storedInboxDefaultsDone)
 
 	var storedLaunch *model.AgentSettings
 	if storedLaunchJSON.Valid && storedLaunchJSON.String != "" {
@@ -1100,10 +1100,10 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
-	// Only a first registration establishes the session's implicit Inbox rules. A
-	// reconnect keeps whatever rules the session still holds: one its owner
-	// cancelled stays cancelled instead of being recreated under it.
-	fresh := errors.Is(err, sql.ErrNoRows)
+	// Whether the implicit Inbox rules still owe registration is decided by the
+	// durable completion marker read above, never by whether this call is the
+	// first: a completed registration never repeats, so a rule its owner
+	// cancelled stays cancelled, while an initialization that failed resumes.
 	switch {
 	case err == nil:
 		if storedKind != "session" {
@@ -1285,14 +1285,20 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		return sub, fmt.Errorf("failed to commit register session tx: %w", err)
 	}
 
-	// A first registration establishes the session's Inbox identity: its own
-	// default address and, when it has one, its owner's. Both rules are visible,
+	// A registration completes the session's Inbox identity: its own default
+	// address and, when it has one, its owner's. Both rules are visible,
 	// cancellable in-session subscriptions owned by this session, so dispatch
 	// reaches the session through them and the end of the session removes them with
 	// everything else it owned. They are subscriptions into a protected App, which
 	// only an authorizer can admit, so a gateway wired without one has no implicit
 	// addresses rather than an unguarded Inbox.
-	if fresh && s.apps != nil {
+	//
+	// The session row commits first because the App authorizer reads it as the
+	// registration fact behind the address; the rules themselves then register
+	// and record their own completion. A failure here returns the error with the
+	// marker still unset, so the next registration - first call or reconnect -
+	// resumes the remaining rules instead of trusting this call's outcome.
+	if s.apps != nil && storedInboxDefaultsDone == 0 {
 		if err := s.ensureDefaultInboxRulesLocked(ctx, sub); err != nil {
 			return sub, err
 		}
@@ -1301,11 +1307,13 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	return sub, nil
 }
 
-// ensureDefaultInboxRulesLocked gives one newly registered session its implicit
-// Inbox rules. A rule is the whole authority for a default address: dispatch
-// matches events against it and Inbox checks read scope against it, so a session
-// whose owner cancelled one stays without it. It runs only for a first
-// registration, never for a reconnect. The caller must hold s.mu.
+// ensureDefaultInboxRulesLocked completes the implicit Inbox rules a session
+// still owes. A rule is the whole authority for a default address: dispatch
+// matches events against it and Inbox checks read scope against it, so a rule
+// the session's owner cancelled is never recreated. It runs whenever the
+// session's durable completion marker is unset - a first registration or a
+// retry after a failed one - and records completion at the end, so a finished
+// initialization never runs again for a reconnect. The caller must hold s.mu.
 func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.Subscriber) error {
 	addresses := []string{model.SessionAddress(sub.ID)}
 	if sub.OwnerID != "" {
@@ -1314,9 +1322,11 @@ func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.S
 	ruleCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: sub.ID})
 	for _, address := range addresses {
 		var existing string
+		// Any stored row - enabled or left over - is the App's record for this
+		// address; only an absent one is created here.
 		err := s.db.QueryRowContext(ctx, `
 			SELECT id FROM subscriptions
-			WHERE mode = ? AND owner_id = ? AND app_id = ? AND channel = ? AND enabled = 1
+			WHERE mode = ? AND owner_id = ? AND app_id = ? AND channel = ?
 			LIMIT 1
 		`, model.SubscriptionModeInSession, sub.ID, "inbox", address).Scan(&existing)
 		if err == nil {
@@ -1341,6 +1351,14 @@ func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.S
 			}
 			return fmt.Errorf("failed to create the default Inbox rule for %s: %w", address, err)
 		}
+	}
+	// Every address the App admitted is now registered. Recording that point
+	// durably is what separates a failed initialization - resumed by the next
+	// registration - from a completed one, whose cancelled rules stay cancelled.
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE subscribers SET inbox_defaults_done = 1 WHERE id = ?
+	`, sub.ID); err != nil {
+		return fmt.Errorf("failed to record default Inbox rule initialization for %s: %w", sub.ID, err)
 	}
 	return nil
 }
@@ -2544,22 +2562,17 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 }
 
 // unreadCountLocked counts the unseen retained events of one authorized App. A
-// restricted scope counts only its own canonical channels, so a badge can never
+// restricted scope counts only the channels it authorizes, so a badge can never
 // exceed what the same credential may read. The caller must hold s.mu.
 func (s *Service) unreadCountLocked(ctx context.Context, subscriberID, appID string, cutoff time.Time, scope model.AppAccessScope) (int, error) {
+	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
 	query := `
 		SELECT count(*)
 		FROM event_states es
 		JOIN events e ON es.event_id = e.id
-		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?
+		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?` + channelPredicate + `
 	`
-	args := []any{subscriberID, appID, cutoff}
-	if !scope.Unrestricted && len(scope.Channels) > 0 {
-		query += ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
-		for _, channel := range scope.Channels {
-			args = append(args, channel)
-		}
-	}
+	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
 	var unread int
 	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&unread); err != nil {
 		return 0, fmt.Errorf("failed to count unread for app %s: %w", appID, err)
@@ -2615,16 +2628,9 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 		limit = 100
 	}
 
-	// A restricted authorized scope reads only its own canonical channels, so the
+	// A restricted authorized scope reads only the channels it authorizes, so the
 	// page can never contain an event from a resource the request does not hold.
-	channelPredicate := ""
-	var channelArgs []any
-	if !scope.Unrestricted && len(scope.Channels) > 0 {
-		channelPredicate = ` AND e.channel IN (` + placeholders(len(scope.Channels)) + `)`
-		for _, channel := range scope.Channels {
-			channelArgs = append(channelArgs, channel)
-		}
-	}
+	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
 
 	if !retained {
 		return s.receivedEventsLocked(ctx, subscriberID, appID, cursor, limit, cutoff, channelPredicate, channelArgs)
@@ -2636,7 +2642,7 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 	// another resource's stream.
 	cursorSeq := int64(0)
 	if cursor != "" {
-		boundSeq, err := decodeRetainedCursor(cursor, appID, scope.Channels)
+		boundSeq, err := decodeRetainedCursor(cursor, appID, scope)
 		if err != nil {
 			return model.EventPage{}, err
 		}
@@ -2708,7 +2714,7 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 
 	nextCursor := ""
 	if len(events) == limit {
-		nextCursor = encodeRetainedCursor(appID, scope.Channels, lastSeq)
+		nextCursor = encodeRetainedCursor(appID, scope, lastSeq)
 	}
 
 	return model.EventPage{
@@ -2969,7 +2975,7 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 		// A notification is delivered and listed only for an App and channel the
 		// request currently authorizes: an entry that outlived its credential is not
 		// re-served just because its state row still exists.
-		if !grants.allows(notif.AppID, channel) {
+		if !s.grantAllowsChannelLocked(ctx, grants, notif.AppID, channel) {
 			continue
 		}
 		_ = json.Unmarshal([]byte(sumJSON), &notif.Summary)
@@ -3157,7 +3163,7 @@ func (s *Service) notificationAuthorized(ctx context.Context, notif *model.Notif
 	if err := s.db.QueryRowContext(ctx, `SELECT channel FROM events WHERE id = ?`, notif.EventID).Scan(&channel); err != nil {
 		return false
 	}
-	return grants.allows(notif.AppID, channel)
+	return s.grantAllowsChannelLocked(ctx, grants, notif.AppID, channel)
 }
 
 func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Trigger, error) {
@@ -3287,14 +3293,20 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		}
 	}
 
-	// A session default address must name a session the gateway registered; an
-	// agent address needs no row, because an owner without a resident session is
-	// precisely the case that keeps its messages for later pickup. An ended
-	// session's address still accepts delivery: its rules died with it, so the
-	// message waits in retained history for a replacement of that owner.
+	// A session default address must name the Session the gateway registered: an
+	// Agent row behind the same prefix would take the message into an address no
+	// Session can ever claim, so the wrong kind is refused. An owner without a
+	// resident session keeps its agent address instead - that address needs no
+	// row, because it holds the message for later pickup - and an ended Session's
+	// address still accepts delivery: its rules died with it, so the message
+	// waits in retained history for a replacement of that owner.
 	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
-		if _, err := s.Subscriber(ctx, id); err != nil {
+		targetSub, err := s.Subscriber(ctx, id)
+		if err != nil {
 			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
+		}
+		if targetSub.Kind != "session" {
+			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
 		}
 	}
 

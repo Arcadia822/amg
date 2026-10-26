@@ -36,6 +36,16 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 	if s.apps != nil {
 		if access := model.AccessContextFrom(ctx); access.SessionID != "" && s.appUsesCallerFacts(req.App) {
 			req.Caller = s.appCallerFacts(ctx, access.SessionID, req.App)
+			// A read of one specific address is authorized by fact: the owner
+			// relation decides whether that address belongs to a same-owner
+			// session, so a known older address inside retention never falls out
+			// of a bounded sibling list.
+			if req.Operation == appReadOperation && req.Channel != "" && req.Caller.Registered && req.Caller.OwnerID != "" {
+				req.SameOwnerSessionChannel = s.ownerSessionChannelLocked(ctx, model.SameOwnerSessions{
+					Owner:  req.Caller.OwnerID,
+					Caller: req.Caller.SessionID,
+				}, req.Channel)
+			}
 		}
 		scope, err := s.apps.AuthorizeApp(ctx, req)
 		if err != nil {
@@ -79,23 +89,9 @@ func (s *Service) appCallerFacts(ctx context.Context, sessionID, appID string) m
 	}
 	facts.OwnerID = ownerID
 	facts.Registered = status != "ended"
-	if ownerID != "" {
-		sibRows, sibErr := s.db.QueryContext(ctx, `
-			SELECT id FROM subscribers
-			WHERE kind = 'session' AND owner_id = ? AND id != ?
-			ORDER BY created_at DESC LIMIT 128
-		`, ownerID, sessionID)
-		if sibErr == nil {
-			for sibRows.Next() {
-				var sibling string
-				if err := sibRows.Scan(&sibling); err != nil {
-					break
-				}
-				facts.SameOwnerSessions = append(facts.SameOwnerSessions, sibling)
-			}
-			sibRows.Close()
-		}
-	}
+	// The owner's other sessions are not materialized here: a read scope carries
+	// the owner relation instead, which Core resolves in SQL, so same-owner
+	// history inside retention is never capped by a sibling count.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT channel FROM subscriptions
 		WHERE mode = ? AND owner_id = ? AND app_id = ? AND enabled = 1
@@ -168,6 +164,41 @@ func placeholders(n int) string {
 	return out[:len(out)-1]
 }
 
+// scopeChannelPredicate renders the SQL restriction one authorized scope places
+// over an events channel column: its canonical channels, plus - when the scope
+// carries the owner relation - every session address that relation resolves in
+// the subscribers table, so same-owner history never needs a materialized
+// sibling list. alias is the events table alias, empty when the statement names
+// the column unqualified. An empty restriction means the scope restricts
+// nothing.
+func scopeChannelPredicate(scope model.AppAccessScope, alias string) (string, []any) {
+	if scope.Unrestricted {
+		return "", nil
+	}
+	column := "channel"
+	if alias != "" {
+		column = alias + ".channel"
+	}
+	var (
+		terms []string
+		args  []any
+	)
+	if len(scope.Channels) > 0 {
+		terms = append(terms, column+" IN ("+placeholders(len(scope.Channels))+")")
+		for _, channel := range scope.Channels {
+			args = append(args, channel)
+		}
+	}
+	if scope.SameOwnerSessions.Owner != "" {
+		terms = append(terms, column+" IN (SELECT '"+model.SessionAddressPrefix+"' || id FROM subscribers WHERE kind = 'session' AND owner_id = ? AND id != ?)")
+		args = append(args, scope.SameOwnerSessions.Owner, scope.SameOwnerSessions.Caller)
+	}
+	if len(terms) == 0 {
+		return "", nil
+	}
+	return " AND (" + strings.Join(terms, " OR ") + ")", args
+}
+
 // authorizedEventScopeLocked builds the SQL predicate restricting an event-keyed
 // statement to the events one request is authorized to read. It returns an empty
 // predicate when nothing restricts the request. An explicit app must itself be
@@ -179,15 +210,8 @@ func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) 
 		if err != nil {
 			return "", nil, err
 		}
-		predicate := `app_id = ?`
-		args := []any{appID}
-		if !scope.Unrestricted && len(scope.Channels) > 0 {
-			predicate += ` AND channel IN (` + placeholders(len(scope.Channels)) + `)`
-			for _, channel := range scope.Channels {
-				args = append(args, channel)
-			}
-		}
-		return predicate, args, nil
+		predicate, args := scopeChannelPredicate(scope, "")
+		return "app_id = ?" + predicate, append([]any{appID}, args...), nil
 	}
 
 	grants := s.resolveReadGrants(ctx)
@@ -200,15 +224,10 @@ func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) 
 	)
 	for grantedApp := range grants.scopes {
 		appScope := grants.scopes[grantedApp]
-		clause := `app_id = ?`
+		restriction, restrictionArgs := scopeChannelPredicate(appScope, "")
+		clauses = append(clauses, "(app_id = ?"+restriction+")")
 		args = append(args, grantedApp)
-		if !appScope.Unrestricted && len(appScope.Channels) > 0 {
-			clause += ` AND channel IN (` + placeholders(len(appScope.Channels)) + `)`
-			for _, channel := range appScope.Channels {
-				args = append(args, channel)
-			}
-		}
-		clauses = append(clauses, "("+clause+")")
+		args = append(args, restrictionArgs...)
 	}
 	if len(clauses) == 0 {
 		// Nothing is authorized, so the predicate must match nothing.
@@ -217,8 +236,9 @@ func (s *Service) authorizedEventScopeLocked(ctx context.Context, appID string) 
 	return strings.Join(clauses, " OR "), args, nil
 }
 
-// allows reports whether the request may read one App channel.
-func (g readGrants) allows(appID, channel string) bool {
+// grantAllowsChannelLocked reports whether the read grants of one request may
+// read one App channel. The caller must hold s.mu.
+func (s *Service) grantAllowsChannelLocked(ctx context.Context, g readGrants, appID, channel string) bool {
 	if g.all {
 		return true
 	}
@@ -226,14 +246,15 @@ func (g readGrants) allows(appID, channel string) bool {
 	if !ok {
 		return false
 	}
-	return scopeAllowsChannel(scope, channel)
+	return s.scopeAllowsChannelLocked(ctx, scope, channel)
 }
 
-// scopeAllowsChannel reports whether an authorized scope covers one channel. An
-// unrestricted scope covers every channel of its App; a restricted scope covers
-// exactly the canonical channels the authorizer returned, so a scope that names none
-// covers none.
-func scopeAllowsChannel(scope model.AppAccessScope, channel string) bool {
+// scopeAllowsChannelLocked reports whether an authorized scope covers one
+// channel. An unrestricted scope covers every channel of its App; a restricted
+// scope covers its canonical channels and, when it carries the owner relation,
+// the session addresses that relation resolves in the subscribers table - the
+// same fact the scope's SQL restriction evaluates. The caller must hold s.mu.
+func (s *Service) scopeAllowsChannelLocked(ctx context.Context, scope model.AppAccessScope, channel string) bool {
 	if scope.Unrestricted {
 		return true
 	}
@@ -242,7 +263,28 @@ func scopeAllowsChannel(scope model.AppAccessScope, channel string) bool {
 			return true
 		}
 	}
-	return false
+	return s.ownerSessionChannelLocked(ctx, scope.SameOwnerSessions, channel)
+}
+
+// ownerSessionChannelLocked reports whether one channel is the default session
+// address of a session registered under this owner relation, other than the
+// relation's own caller. The owner relation is a general fact Core owns, so the
+// answer is one indexed lookup instead of a bounded sibling list.
+func (s *Service) ownerSessionChannelLocked(ctx context.Context, relation model.SameOwnerSessions, channel string) bool {
+	if relation.Owner == "" {
+		return false
+	}
+	kind, id, ok := model.DefaultAddressParts(channel)
+	if !ok || kind != "session" || id == relation.Caller {
+		return false
+	}
+	var owner string
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT owner_id FROM subscribers WHERE id = ? AND kind = 'session'
+	`, id).Scan(&owner); err != nil {
+		return false
+	}
+	return owner == relation.Owner
 }
 
 // scopeGrantsAccess reports whether an authorized scope grants anything at all. An
@@ -250,7 +292,7 @@ func scopeAllowsChannel(scope model.AppAccessScope, channel string) bool {
 // neither widens to every channel nor names one is no grant over the App: it is
 // refused wherever a scope is consumed rather than read as authority.
 func scopeGrantsAccess(scope model.AppAccessScope) bool {
-	return scope.Unrestricted || len(scope.Channels) > 0
+	return scope.Unrestricted || len(scope.Channels) > 0 || scope.SameOwnerSessions.Owner != ""
 }
 
 // resolveReadGrants resolves the read authority of one request over the whole App
@@ -435,18 +477,25 @@ func (s *Service) authorizeRetained(ctx context.Context, appID, channel string, 
 }
 
 // retainedCursor is one page boundary of a retained history read. It is bound to the
-// App and to the canonical channels that authorized the page, so a cursor can only
-// ever continue the stream it was issued for: reusing another resource's cursor is
-// rejected instead of silently skipping or mis-gapping that resource's history.
+// App and to the scope that authorized the page - its canonical channels and the
+// owner relation it carries - so a cursor can only ever continue the stream it
+// was issued for: reusing another resource's cursor is rejected instead of
+// silently skipping or mis-gapping that resource's history.
 type retainedCursor struct {
-	App      string   `json:"app"`
-	Channels []string `json:"channels,omitempty"`
-	Seq      int64    `json:"seq"`
+	App               string                  `json:"app"`
+	Channels          []string                `json:"channels,omitempty"`
+	SameOwnerSessions model.SameOwnerSessions `json:"same_owner_sessions"`
+	Seq               int64                   `json:"seq"`
 }
 
 // encodeRetainedCursor renders one page boundary as an opaque token.
-func encodeRetainedCursor(appID string, channels []string, seq int64) string {
-	payload, err := json.Marshal(retainedCursor{App: appID, Channels: channels, Seq: seq})
+func encodeRetainedCursor(appID string, scope model.AppAccessScope, seq int64) string {
+	payload, err := json.Marshal(retainedCursor{
+		App:               appID,
+		Channels:          scope.Channels,
+		SameOwnerSessions: scope.SameOwnerSessions,
+		Seq:               seq,
+	})
 	if err != nil {
 		// A cursor that cannot be marshalled would be a programming error; the
 		// sequence alone is still a usable, verifiable boundary for this App.
@@ -456,8 +505,8 @@ func encodeRetainedCursor(appID string, channels []string, seq int64) string {
 }
 
 // decodeRetainedCursor reads one opaque page boundary and verifies it belongs to the
-// App and channel scope asking to continue.
-func decodeRetainedCursor(raw, appID string, channels []string) (int64, error) {
+// App and scope asking to continue.
+func decodeRetainedCursor(raw, appID string, scope model.AppAccessScope) (int64, error) {
 	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
 	if err != nil {
 		return 0, fmt.Errorf("%w: retained cursor is not a retained-history cursor", ErrInvalid)
@@ -469,7 +518,7 @@ func decodeRetainedCursor(raw, appID string, channels []string) (int64, error) {
 	if cursor.App != appID {
 		return 0, fmt.Errorf("%w: retained cursor belongs to app %q, not %q", ErrForbidden, cursor.App, appID)
 	}
-	if !sameStringSet(cursor.Channels, channels) {
+	if !sameStringSet(cursor.Channels, scope.Channels) || cursor.SameOwnerSessions != scope.SameOwnerSessions {
 		return 0, fmt.Errorf("%w: retained cursor was issued for a different channel scope", ErrForbidden)
 	}
 	return cursor.Seq, nil
