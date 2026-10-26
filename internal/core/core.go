@@ -136,6 +136,19 @@ func advanceCheckpoint(ctx context.Context, tx *sql.Tx, seq uint64) error {
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
+	// Ownership of a caller-supplied engine transfers with Options: a failed
+	// New must close it, so the cleanup is registered before the first fallible
+	// startup step — not after the data directory exists.
+	stateEngine := opts.DocumentEngine
+	engineOwned := false
+	if stateEngine != nil {
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
+	}
+
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = ".amg/data"
@@ -151,21 +164,20 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 
 	// The App document engine is opened before anything else: its exclusive lock
 	// on the engine directory is what refuses a second Core on the same data dir,
-	// and it must refuse before this process writes any state.
-	stateEngine := opts.DocumentEngine
+	// and it must refuse before this process writes any state. The data dir is
+	// also the durable boundary for the engine's directory flushes.
 	if stateEngine == nil {
-		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"))
+		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open app state engine: %w", err)
 		}
 		stateEngine = opened
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
 	}
-	engineOwned := false
-	defer func() {
-		if !engineOwned {
-			_ = stateEngine.Close()
-		}
-	}()
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -262,6 +274,9 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		cancel:      cancel,
 		engine:      stateEngine,
 	}
+	// The Service now owns the engine: Close releases it exactly once on every
+	// path below, so the deferred startup cleanup stops touching it.
+	engineOwned = true
 
 	// Completing a previously published-but-unindexed admission must not re-run
 	// historical side effects (no new Session, no downstream behavior execution).
@@ -275,8 +290,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// exactly as recorded, no new creation request is issued, and an outcome the
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
-
-	engineOwned = true
 
 	go svc.cleanupLoop()
 
