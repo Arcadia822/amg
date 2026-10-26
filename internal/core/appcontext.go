@@ -49,12 +49,17 @@ func (c *appContext) Store() model.DocumentStore { return c.store }
 // and an event that names none is stamped with the bound App. Admission itself is
 // the ordinary Core path, so normalization, the compiled root schema and publish
 // authorization all apply exactly as they do to any other publisher.
+//
+// Identity, however, is Core's: the publication enters the App-scope boundary,
+// which re-derives the source from this binding after the catalog normalizer ran.
+// A normalizer may shape the payload, type and summary, but its output can never
+// certify the event as a trusted system source or hand it to another App.
 func (c *appContext) Publish(ctx context.Context, event model.Event) (model.Event, error) {
 	if bound := strings.TrimSpace(event.AppID); bound != "" && bound != c.appID {
 		return event, fmt.Errorf("%w: app scope %q cannot publish an event of app %q", ErrForbidden, c.appID, bound)
 	}
 	event.AppID = c.appID
-	return c.svc.Ingest(ctx, event)
+	return c.svc.publishScoped(ctx, c.appID, event)
 }
 
 // toolCallScope is one App tool call. Core resolves the caller from the registered
@@ -151,6 +156,14 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 // creating session is refused rather than quietly rewritten. Delivery defaults,
 // mode declaration, schema and token authorization stay in the ordinary
 // subscription path, so an App gains no authority its caller did not have.
+//
+// The entry check alone is not enough: token authorization may wait on an external
+// App for an unbounded time, so the scope can end while it decides. Core therefore
+// receives a lifecycle guard, runs it after that decision and immediately before the
+// row is written, and keeps the returned release function until the write settles.
+// Release and the final check serialize on the scope mutex, so exactly one order
+// holds: a scope that already ended persists nothing, and one accepted before it
+// ended keeps the record it committed.
 func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionRequest) (model.Subscription, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.Subscription{}, err
@@ -170,7 +183,20 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 	sub.CreatedByApp = t.appID
 	sub.Enabled = true
 	sub.CreatedAt = time.Time{}
-	return t.svc.CreateSubscription(ctx, sub)
+	return t.svc.createSubscription(ctx, sub, func() (func(), error) {
+		// The guard is only taken at the acceptance boundary, never while an
+		// external authorizer runs, so a slow App decision can never block Release.
+		t.mu.Lock()
+		if t.released || t.ctx.Err() != nil {
+			t.mu.Unlock()
+			return nil, model.ErrToolCallEnded
+		}
+		if err := ctx.Err(); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+		return t.mu.Unlock, nil
+	})
 }
 
 // Store returns the bound document store behind a liveness guard, so a store

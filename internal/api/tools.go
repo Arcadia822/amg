@@ -102,6 +102,18 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 	}
 }
 
+// BuiltinToolNames returns every core tool name the API serves itself. The
+// plugin registry protects these names, so an external App can never shadow a
+// tool the gateway already answers.
+func BuiltinToolNames() []string {
+	specs := ToolSpecs(nil)
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
 // subscribeConditions states the mode-dependent requirements: a new-session
 // subscription needs its setup (with an instruction) and has no channel or
 // behaviors, while an in-session one never carries a setup. An explicit mode

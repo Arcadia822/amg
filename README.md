@@ -33,7 +33,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 ### 2026-10-26 App 存储后端（FAC-56）
 
-- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁、temp→file sync→rename→父目录 sync、损坏与未知版本 failClosed）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
 - **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）尚未接线，SDK 不得宣称已支持。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
 

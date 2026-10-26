@@ -466,7 +466,10 @@ func serve(args []string) error {
 		host = "127.0.0.1"
 	}
 	gatewayURL := "http://" + net.JoinHostPort(host, port)
-	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data})
+	registry, err := plugin.New(ctx, plugin.Options{
+		DataDir:           *data,
+		ReservedToolNames: api.BuiltinToolNames(),
+	})
 	if err != nil {
 		return err
 	}

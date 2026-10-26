@@ -28,7 +28,7 @@ func TestHelperStorageProcess(t *testing.T) {
 	dir := os.Getenv("AMG_STORAGE_DIR")
 	switch mode {
 	case "write":
-		eng, err := OpenFileEngine(dir)
+		eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 		if err != nil {
 			fmt.Printf("OPENERR:%v\n", err)
 			os.Exit(1)
@@ -42,7 +42,7 @@ func TestHelperStorageProcess(t *testing.T) {
 		fmt.Printf("RESULT:%d:%v\n", rev, err)
 		_ = eng.Close()
 	case "hold":
-		eng, err := OpenFileEngine(dir)
+		eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 		if err != nil {
 			fmt.Printf("OPENERR:%v\n", err)
 			os.Exit(1)
@@ -52,7 +52,7 @@ func TestHelperStorageProcess(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		_ = eng.Close()
 	case "try-open":
-		eng, err := OpenFileEngine(dir)
+		eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 		if err != nil {
 			if errors.Is(err, ErrEngineLocked) {
 				fmt.Println("LOCKED")
@@ -99,7 +99,7 @@ func TestCrossProcessRestart(t *testing.T) {
 		t.Fatalf("helper output = %s", out)
 	}
 
-	eng, err := OpenFileEngine(dir)
+	eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 	if err != nil {
 		t.Fatalf("open engine after helper exit: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestCrossProcessRestart(t *testing.T) {
 // directory is refused before it reads or writes anything.
 func TestCrossProcessLockRejected(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "appstate")
-	eng, err := OpenFileEngine(dir)
+	eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 	if err != nil {
 		t.Fatalf("open engine: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestCrossProcessChildHoldsLock(t *testing.T) {
 		t.Fatalf("helper never became ready; stderr: %s", stderr.String())
 	}
 
-	if _, err := OpenFileEngine(dir); !errors.Is(err, ErrEngineLocked) {
+	if _, err := OpenFileEngine(dir, filepath.Dir(dir)); !errors.Is(err, ErrEngineLocked) {
 		t.Fatalf("open while the child holds the lock = %v, want ErrEngineLocked", err)
 	}
 
@@ -184,7 +184,7 @@ func TestCrossProcessChildHoldsLock(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("helper exit: %v; stderr: %s", err, stderr.String())
 	}
-	eng, err := OpenFileEngine(dir)
+	eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 	if err != nil {
 		t.Fatalf("open after the child exited: %v", err)
 	}

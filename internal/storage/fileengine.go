@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -21,8 +23,10 @@ import (
 )
 
 // The on-disk layout is Core-internal: <dir>/LOCK holds the lifetime lock, and
-// <dir>/docs/<app>/<doc>.json holds one document each. Neither an App ID nor a
-// document name ever reaches a caller as a path.
+// <dir>/docs/<enc(app)>/<enc(doc)>.json holds one document each, where enc is
+// the case-collision-free component encoding below. Neither an App ID nor a
+// document name ever reaches a caller as a path, and the encoded form never
+// leaves this package.
 const (
 	lockFileName = "LOCK"
 	docsDirName  = "docs"
@@ -50,8 +54,12 @@ type FileEngine struct {
 	mu      sync.Mutex
 	dir     string
 	docsDir string
-	lock    *os.File
-	closed  bool
+	// syncLimit is the owner's data directory: the highest directory whose
+	// entries may need flushing when the engine creates a namespace level.
+	// Directory durability work never walks above it.
+	syncLimit string
+	lock      *os.File
+	closed    bool
 	// stopped records the first commit whose on-disk result could not be
 	// confirmed. Commits are then refused until the engine is closed and
 	// reopened, so an unclear result is never treated as "not committed" and
@@ -71,15 +79,26 @@ type commitHooks struct {
 
 // OpenFileEngine opens the engine rooted at dir, creating it if needed, and
 // takes its exclusive lock. A second process on the same directory is refused
-// before it can read or write anything.
-func OpenFileEngine(dir string) (*FileEngine, error) {
+// before it can read or write anything. limit is the owner's data directory:
+// the boundary for the directory flushes that make newly created namespace
+// levels durable, and dir must live strictly inside it.
+func OpenFileEngine(dir, limit string) (*FileEngine, error) {
+	return openFileEngine(dir, limit, commitHooks{})
+}
+
+// openFileEngine is OpenFileEngine with the durability hooks a test replaces
+// to observe or fail one phase.
+func openFileEngine(dir, limit string, h commitHooks) (*FileEngine, error) {
+	if err := requireUnder(limit, dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create app state directory %q: %w", dir, err)
 	}
 	if err := requireRealDir(dir); err != nil {
 		return nil, err
 	}
-	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName)}
+	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName), syncLimit: limit, hooks: h}
 	if err := e.acquireLock(); err != nil {
 		return nil, err
 	}
@@ -109,19 +128,23 @@ func (e *FileEngine) acquireLock() error {
 	return nil
 }
 
-// openDocs ensures the directory that holds App namespaces exists, durably.
+// openDocs ensures the directory that holds App namespaces exists, durably:
+// the docs root and every level holding it, up to the owner's data directory,
+// are flushed before any document can depend on them.
 func (e *FileEngine) openDocs() error {
-	if err := os.MkdirAll(e.docsDir, 0o700); err != nil {
+	if err := mkdirDurable(e.docsDir, e.syncLimit, e.syncDirFn()); err != nil {
 		return fmt.Errorf("create app state docs directory: %w", err)
 	}
-	if err := requireRealDir(e.docsDir); err != nil {
-		return err
+	return requireRealDir(e.docsDir)
+}
+
+// syncDirFn resolves the directory flush to use: the test hook when one is
+// installed, the real operation otherwise.
+func (e *FileEngine) syncDirFn() func(string) error {
+	if e.hooks.syncDir != nil {
+		return e.hooks.syncDir
 	}
-	// The namespace root must survive a crash before any document depends on it.
-	if err := syncDir(e.docsDir); err != nil {
-		return fmt.Errorf("sync app state docs directory: %w", err)
-	}
-	return nil
+	return syncDir
 }
 
 // Close releases the engine's lock and invalidates every handle it handed out.
@@ -178,7 +201,7 @@ func (e *FileEngine) read(ctx context.Context, app, doc string) (model.DocRevisi
 	if !validComponent(doc) {
 		return 0, nil, fmt.Errorf("%w: document name %q", model.ErrDocInvalid, doc)
 	}
-	appDir := filepath.Join(e.docsDir, app)
+	appDir := filepath.Join(e.docsDir, diskComponent(app))
 	info, err := os.Lstat(appDir)
 	switch {
 	case os.IsNotExist(err):
@@ -188,7 +211,7 @@ func (e *FileEngine) read(ctx context.Context, app, doc string) (model.DocRevisi
 	case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
 		return 0, nil, fmt.Errorf("%w: app directory %q is not a plain directory", model.ErrDocCorrupt, app)
 	}
-	return readSnapshot(filepath.Join(appDir, doc+docSuffix), doc)
+	return readSnapshot(filepath.Join(appDir, diskComponent(doc)+docSuffix), doc)
 }
 
 func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model.DocRevision, payload json.RawMessage) (model.DocRevision, error) {
@@ -217,7 +240,8 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 	if err != nil {
 		return 0, err
 	}
-	current, _, err := readSnapshot(filepath.Join(appDir, doc+docSuffix), doc)
+	docFile := diskComponent(doc) + docSuffix
+	current, _, err := readSnapshot(filepath.Join(appDir, docFile), doc)
 	if err != nil {
 		return 0, err
 	}
@@ -228,7 +252,7 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 	// A persisted revision is always in [1, max-1], so the next one never wraps
 	// into RevisionAbsent.
 	next := current + 1
-	installed, err := commitFile(appDir, doc+docSuffix, buildEnvelope(next, value), 0o600, e.hooks)
+	installed, err := commitFile(appDir, docFile, buildEnvelope(next, value), 0o600, e.hooks)
 	if err != nil {
 		if installed || errors.Is(err, errRenameUnclear) {
 			e.stopped = fmt.Errorf("%w: commit %q: %v", model.ErrDocUnknown, doc, err)
@@ -241,18 +265,16 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 
 // ensureAppDir returns the App's namespace directory, creating it on the first
 // commit so that a read never creates state. A link or a file where the directory
-// belongs is refused rather than followed.
+// belongs is refused rather than followed. A created directory and every level
+// holding it, up to the owner's data directory, are flushed before a document
+// can live inside — or a crash could keep the document while losing the tree
+// that holds it.
 func (e *FileEngine) ensureAppDir(app string) (string, error) {
-	dir := filepath.Join(e.docsDir, app)
+	dir := filepath.Join(e.docsDir, diskComponent(app))
 	info, err := os.Lstat(dir)
 	if os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := mkdirDurable(dir, e.syncLimit, e.syncDirFn()); err != nil {
 			return "", fmt.Errorf("%w: create app directory %q: %v", model.ErrDocUnavailable, app, err)
-		}
-		// The namespace entry must be durable before a document can live in it,
-		// or a crash could keep the document while losing its directory.
-		if err := syncDir(e.docsDir); err != nil {
-			return "", fmt.Errorf("%w: sync app state docs directory: %v", model.ErrDocUnavailable, err)
 		}
 		if info, err = os.Lstat(dir); err != nil {
 			return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
@@ -387,7 +409,7 @@ func isJSONSpace(r rune) bool {
 // validComponent accepts the one grammar both namespace components use: an ASCII
 // alphanumeric first byte, then alphanumerics, dot, dash or underscore, within
 // one path component's length. Rejecting separators and leading dots keeps the
-// mapping "<docs>/<app>/<doc>.json" stable and traversal-proof by construction.
+// encoded on-disk mapping stable and traversal-proof by construction.
 func validComponent(s string) bool {
 	if len(s) == 0 || len(s) > 128 {
 		return false
@@ -402,6 +424,58 @@ func validComponent(s string) bool {
 		}
 	}
 	return true
+}
+
+// componentEncoding is the on-disk encoding of one namespace component: RFC
+// 4648 base32hex of the exact UTF-8 bytes a caller passed, lowercased. It is
+// injective, so two logical components share a path only when they are
+// byte-equal — names differing only in ASCII case stay distinct files even on
+// a case-insensitive filesystem, where the raw names would have aliased onto
+// one file. validComponent's 128-byte limit bounds an encoded component to 208
+// characters of [0-9a-v], so a document file name stays within one path
+// component. Hex would need 256 characters at that limit and overflow it.
+var componentEncoding = base32.HexEncoding.WithPadding(base32.NoPadding)
+
+// diskComponent maps one logical App ID or document name to its on-disk path
+// component. The mapping is Core-internal: reads, writes and errors always
+// speak the logical name, so it never reaches a caller.
+func diskComponent(s string) string {
+	return strings.ToLower(componentEncoding.EncodeToString([]byte(s)))
+}
+
+// requireUnder refuses a target that is not strictly inside limit, so a
+// durable directory sync can never walk toward the filesystem root: the only
+// directories ever flushed are the target's own levels up to the owner's
+// boundary.
+func requireUnder(limit, target string) error {
+	rel, err := filepath.Rel(filepath.Clean(limit), filepath.Clean(target))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("directory %q is not under its durable boundary %q", target, limit)
+	}
+	return nil
+}
+
+// mkdirDurable creates dir and flushes it plus every ancestor up to and
+// including limit, so each directory level created on the way — including
+// dir's own entry in an already existing parent — is durable before the caller
+// reports success. Every level is flushed whether or not this call created it,
+// because MkdirAll does not report which components it created.
+func mkdirDurable(dir, limit string, syncFn func(string) error) error {
+	limit = filepath.Clean(limit)
+	if err := requireUnder(limit, dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		if err := syncFn(d); err != nil {
+			return err
+		}
+		if d == limit {
+			return nil
+		}
+	}
 }
 
 // requireRealDir refuses a path that is a link or not a directory, so a link

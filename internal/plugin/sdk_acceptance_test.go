@@ -1,6 +1,7 @@
 package plugin_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -104,7 +105,10 @@ func newSDKEnv(t *testing.T) *sdkEnv {
 	})
 
 	dir := t.TempDir()
-	registry, err := plugin.New(ctx, plugin.Options{DataDir: dir})
+	registry, err := plugin.New(ctx, plugin.Options{
+		DataDir:           dir,
+		ReservedToolNames: api.BuiltinToolNames(),
+	})
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -521,6 +525,10 @@ func main() {
 	h := &plugin.Handlers{
 		Apps: []plugin.App{{
 			ID: "thirdparty", Name: "Third Party", Schema: schema,
+			Delivery: model.AppDelivery{
+				Modes:       []string{model.SubscriptionModeInSession},
+				DefaultMode: model.SubscriptionModeInSession,
+			},
 			Tools: []plugin.Tool{{
 				Name: "thirdparty_log",
 				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
@@ -591,5 +599,181 @@ func main() {
 	result, ok := raw.(map[string]any)
 	if !ok || result["event_id"] == nil {
 		t.Fatalf("expected the external tool to publish an event, got %+v", raw)
+	}
+}
+
+// TestSDKProbeBuiltinToolCollisionRefused proves an external App cannot shadow
+// a built-in tool: the declaration is refused with a visible plugin error and
+// the built-in tool stays the only handler for its name.
+func TestSDKProbeBuiltinToolCollisionRefused(t *testing.T) {
+	env := newSDKEnv(t)
+	for _, def := range env.registry.AppTools() {
+		if def.Name == "amg_apps" {
+			t.Fatalf("a colliding external tool must not be registered, got %+v", def)
+		}
+	}
+	var reported string
+	for _, info := range env.registry.Plugins() {
+		if info.ID == "sdkprobe" {
+			reported = info.Error
+		}
+	}
+	if !strings.Contains(reported, "amg_apps") || !strings.Contains(reported, "collides") {
+		t.Fatalf("expected an explicit collision error for amg_apps, got %q", reported)
+	}
+	raw, err := env.tools.Call(context.Background(), env.session.ID, "amg_apps", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("the built-in amg_apps must still be routable: %v", err)
+	}
+	if shadowed, ok := raw.(map[string]any); ok {
+		if value, _ := shadowed["shadowed"].(bool); value {
+			t.Fatal("the external shadow handler ran instead of the built-in tool")
+		}
+	}
+}
+
+// TestSDKProbeAskDeclaredByHandshake proves the published catalog carries the
+// App capabilities the process declared at initialize, not a stale manifest
+// copy: the fixture's manifest has no ask declaration.
+func TestSDKProbeAskDeclaredByHandshake(t *testing.T) {
+	env := newSDKEnv(t)
+	for _, app := range env.registry.Apps() {
+		if app.ID != "sdkprobe" {
+			continue
+		}
+		if app.Ask == nil || app.Ask.AnswerType != "probe.event" {
+			t.Fatalf("expected the handshake ask declaration in the catalog, got %+v", app.Ask)
+		}
+		return
+	}
+	t.Fatal("the probe App was not published")
+}
+
+// TestSDKProbeShutdownExitsWithStdinOpen proves a real plugin process ends
+// itself after answering shutdown even though the gateway keeps stdin open.
+func TestSDKProbeShutdownExitsWithStdinOpen(t *testing.T) {
+	bin := buildPluginBinary(t, "./internal/plugin/testdata/sdkprobe", "sdkprobe")
+	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), "SDKPROBE_LATE_FILE="+filepath.Join(t.TempDir(), "late.json"))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start plugin: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	reader := bufio.NewReader(stdout)
+	send := func(frame string) {
+		t.Helper()
+		if _, err := stdin.Write([]byte(frame + "\n")); err != nil {
+			t.Fatalf("write frame: %v", err)
+		}
+	}
+	readFrame := func() map[string]any {
+		t.Helper()
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("decode frame: %v", err)
+		}
+		return frame
+	}
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}`)
+	if init := readFrame(); init["error"] != nil {
+		t.Fatalf("initialize failed: %v", init["error"])
+	}
+	send(`{"jsonrpc":"2.0","id":2,"method":"shutdown"}`)
+	if reply := readFrame(); reply["error"] != nil {
+		t.Fatalf("shutdown failed: %v", reply["error"])
+	}
+
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the plugin process did not exit after answering shutdown while stdin stayed open")
+	}
+}
+
+// TestSDKProbeRestoreUsesHandshakeDeclarations pins the restore convergence
+// point: after a Registry rebuild, the published catalog carries the final
+// handshake declarations (ask, name, delivery), not the manifest copy.
+func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
+	ctx := context.Background()
+	bin := buildPluginBinary(t, "./internal/plugin/testdata/sdkprobe", "sdkprobe")
+	manifestDir := writeManifest(t, "sdkprobe", bin, probeSchemaJSON, nil)
+	dir := t.TempDir()
+	reserved := api.BuiltinToolNames()
+
+	first, err := plugin.New(ctx, plugin.Options{DataDir: dir, ReservedToolNames: reserved})
+	if err != nil {
+		t.Fatalf("first registry: %v", err)
+	}
+	if err := first.Install(ctx, manifestDir); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first registry: %v", err)
+	}
+
+	restored, err := plugin.New(ctx, plugin.Options{DataDir: dir, ReservedToolNames: reserved})
+	if err != nil {
+		t.Fatalf("restore registry: %v", err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	svc, err := core.New(ctx, core.Options{
+		DataDir:         dir,
+		Catalog:         restored,
+		AppAuthorizer:   restored,
+		MessageComposer: restored,
+		Runtimes:        restored,
+	})
+	if err != nil {
+		t.Fatalf("restore core: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	restored.Activate(svc)
+
+	var published model.App
+	for _, app := range restored.Apps() {
+		if app.ID == "sdkprobe" {
+			published = app
+		}
+	}
+	if published.ID == "" {
+		t.Fatal("the restored plugin's App was not published")
+	}
+	if published.Name != "SDK Probe" {
+		t.Fatalf("expected the handshake name, got %q", published.Name)
+	}
+	if published.Ask == nil || published.Ask.AnswerType != "probe.event" {
+		t.Fatalf("expected the handshake ask declaration, got %+v", published.Ask)
+	}
+	if !published.Delivery.DefaultNotify {
+		t.Fatalf("expected the handshake delivery declaration, got %+v", published.Delivery)
+	}
+
+	for _, info := range restored.Plugins() {
+		if info.ID != "sdkprobe" {
+			continue
+		}
+		if len(info.Apps) != 1 || info.Apps[0].Name != published.Name || info.Apps[0].Ask == nil {
+			t.Fatalf("Plugins() and Apps() disagree after restore: %+v vs %+v", info.Apps, published)
+		}
 	}
 }

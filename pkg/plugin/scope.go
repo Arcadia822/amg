@@ -153,8 +153,9 @@ func (s remoteStore) Read(ctx context.Context, doc model.DocName) (model.DocRevi
 		return model.RevisionAbsent, nil, fmt.Errorf("invalid revision %q: %w", result.Revision, err)
 	}
 	payload := result.Payload
-	if len(payload) == 0 || string(payload) == "null" {
-		// A missing document carries no payload, not the JSON literal null.
+	if model.DocRevision(rev) == model.RevisionAbsent && (len(payload) == 0 || string(payload) == "null") {
+		// A missing document carries no payload. A stored JSON null keeps its
+		// bytes: the revision says the document exists.
 		payload = nil
 	}
 	return model.DocRevision(rev), payload, nil

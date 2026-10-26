@@ -323,7 +323,7 @@ func (s *Service) Ask(ctx context.Context, sessionID string, q model.AskQuestion
 		Enabled:            true,
 		EnableNotify:       true,
 		ExplicitNotify:     &forced,
-	})
+	}, nil)
 	if err != nil {
 		_ = s.deleteAskLocked(ctx, row.id)
 		s.mu.Unlock()
