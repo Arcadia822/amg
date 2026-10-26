@@ -54,6 +54,33 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 - 预算随订阅修订冻结：修改只影响之后收到的事件，已记录的触发保留自己的判断。预占发生在派发事务内、与创建请求的记录同生共死，因此重启不会凭空多出额度；只有确定未发出时（Runtime 在任何发送前就答复不可用）才把这一次退回它被预占的原窗口，发送后结果未知或发送后被拒绝都保留预占，因为那些请求可能已经创建了会话。退回按原窗口识别，窗口已结束或计数器已被替换时不会落到新窗口。升级前留下（尚无窗口期限）的旧计数器按订阅修订历史恢复计费窗口的期限并持久保存，缩短窗口永远不能刷新仍在运行的旧窗口；历史无法说明窗口时按默认窗口保守收束，不会永久锁死。
 - 超额事件保留原事件与可见失败且不补跑：窗口重置只接纳新事件，被拒事件不会在之后启动。取消订阅只停止未来匹配；尚未结束的窗口连同其用量继续保留，同一 ID 重建订阅不会刷新已经花掉的预算。
 
+### 投递保护：汇总窗口与免打扰
+
+`delivery-policy` 是订阅修订上的可选投递保护，缺省关闭并完全保持既有行为。它只影响唤醒时机，不改变事件原文、红点或已读状态；策略随订阅修订冻结，修改只影响之后收到的事件，已打开的窗口继续按其冻结策略判定。
+
+- 字段为 `window-seconds`（0 至 86400 的整数，0 表示不汇总）与 `dnd`（`start`、`end` 为 `HH:MM` 墙钟，`tz` 为必填 IANA 时区）。`dnd` 的三个字段缺一不可；`start == end`、非法时刻与未知时区被拒绝；未知键与显式 `null`（策略对象、`window-seconds`、`dnd` 或 `dnd` 的任一字段）在 HTTP、CLI、MCP 与配置文件入口一律拒绝，不会静默忽略或取默认值。工具 Schema 发布的字段与运行期解码保持一致。
+- 汇总窗口按 UTC epoch 对齐并固定翻滚：同一订阅修订、同一窗口内的匹配事件只产生一次唤醒。`in-session` 在窗口结束时写入一条汇总通知，标题说明事件条数，正文按收集顺序列出事件 ID（超过 100 条时内联前 100 条并给出剩余条数），等待中的 `amg_wait` 恰好返回这一次通知。窗口内每条事件仍是独立的未看红点，可分别 `amg_open`，打开一条不会标记其余事件。
+- `new-session` 的同一窗口只记录一个触发、扣减一次启动预算并向 Runtime 发一次创建请求；汇总概要、冻结的 instruction 与窗口内全部事件 ID 一起进入创建请求，不按事件逐个重复创建。
+- 免打扰在窗口到期时刻按 `tz` 的墙钟判定，区间为半开的 `[start, end)`，`end` 不晚于 `start` 表示跨午夜。到期落在时段内的窗口落 `blocked` 并记录可读原因：不唤醒、不启动新会话，时段结束后也不自动补发；`in-session` 的通知与红点保留可见，`new-session` 另在触发记录上记 `failed` 与同一原因且不扣预算。未配置汇总窗口的订阅在时段内仍生成通知/红点，但不唤醒等待方。
+- 取消订阅、停用或归属会话结束发生在窗口中途时，窗口在同一事务内落 `blocked`（原因为取消或结束），之后不会投递；已经投递的窗口不受影响。
+- 窗口到期由调度器以至多一次 claim 推进；进程在 claim 与决策之间退出时，启动对 `due`/`dispatching` 只恢复一次。停机期间到期的窗口在重启后按原事件 ID 顺序投递一次，再次重启不会重复。
+- 可见原因：`GET /api/v1/subscriptions?owner_id=<owner>` 的每条记录带只读 `delivery` 摘要（`state`、`window_ends_at`、`event_count`、`blocked_reason`），管理界面的订阅只读列表显示同一份字段；`new-session` 的投递阻止原因同时出现在对应触发记录的 `error`。五个运行期状态与原因来源见 [数据模型](data-model.md) 的投递窗口状态机。
+
+操作示例：
+
+```sh
+# 会话内订阅：60 秒汇总窗口 + Asia/Shanghai 22:00-08:00 免打扰
+curl -s -X POST "$AMG_URL/api/v1/subscriptions" -H 'Content-Type: application/json' -d '{
+  "owner_id":"<session id>","app":"github","mode":"in-session","enable-notify":true,
+  "delivery-policy":{"window-seconds":60,"dnd":{"start":"22:00","end":"08:00","tz":"Asia/Shanghai"}}
+}'
+# 同一个策略经 Agent 工具面创建
+amg tool amg_subscribe --session <session id> --json \
+  '{"app":"github","enable-notify":true,"delivery-policy":{"window-seconds":60}}'
+# 读取最新窗口状态与可见原因
+curl -s "$AMG_URL/api/v1/subscriptions?owner_id=<owner>" | jq '.[] | {id, delivery}'
+```
+
 ### 会话内的静默红点与通知
 
 会话内的事件交付借用手机的两种机制，支持从 `amg_apps`（未看计数）→ `amg_app` / `amg_notifications`（模板概要列表）→ `amg_open`（字段与分页原始详情）逐级披露：
@@ -79,14 +106,14 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 | `amg_notifications` | 下拉通知中心 | 当前通知的概要列表 | 无 |
 | `amg_clear` | 清除 | 按事件、应用或全部清除通知或红点 | 清通知不标已看；清红点将对应授权范围的事件标已看 |
 | `amg_wait` | 亮屏 | 有界等待下一条通知，返回通知概要和事件标识 | 无 |
-| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（默认 `in-session`，或 `new-session`）、`filters`、`enable-notify`；`new-session-setup` 与可选的 `launch-budget` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
+| `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（默认 `in-session`，或 `new-session`）、`filters`、`enable-notify`、可选的 `delivery-policy`；`new-session-setup` 与可选的 `launch-budget` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
 | `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为直达会话、频道广播或 Inbox 资源 | 写入事件，由普通订阅决定接收 |
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
-CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示，Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `new-session-setup`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
+CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示，Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `new-session-setup` / `delivery-policy` / `launch-budget`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
 
 ## 通知概要
 

@@ -352,9 +352,10 @@ type SubscriptionRequest struct {
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
-// tool surface: an explicit null launch-budget is a stated invalid budget, not
-// an omitted one - a pointer field alone cannot tell the two apart - and unknown
-// fields stay refused exactly as the decoding entries always refused them.
+// tool surface: an explicit null launch-budget or delivery-policy is a stated
+// invalid value, not an omitted one - a pointer field alone cannot tell the two
+// apart - and unknown fields stay refused exactly as the decoding entries always
+// refused them.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -362,6 +363,9 @@ func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	}
 	if raw, ok := fields["launch-budget"]; ok && string(raw) == "null" {
 		return errors.New("launch-budget must be a JSON object, got null")
+	}
+	if raw, ok := fields["delivery-policy"]; ok && string(raw) == "null" {
+		return errors.New("delivery-policy must be a JSON object, got null")
 	}
 	type plain SubscriptionRequest
 	dec := json.NewDecoder(bytes.NewReader(data))

@@ -13,6 +13,8 @@ title: 数据模型与 Schema 边界
 | Event | 带业务内容的 JSON 事件信封，归属且只归属一个应用 | `data` 可含结构化内容或文本，大型产物携带链接引用；全局每条事件唯一存储，不因多会话接收或触发新 Session 而复制 |
 | Agent 设定 | Agent 执行设定对象，由人在该订阅者 Pad 中配置 | 仅 Agent 级订阅者的 Pad 提供该入口，Session 级订阅者不显示；仅包含执行目标 `runtime` 与 `harness`、`workspace`、`args` 共四个字段；展示名称沿用订阅者标题，无独立名称或就绪状态字段；只在订阅创建时提供默认值，匹配时读取的是订阅快照而不是实时设置，因此修改不改变已创建订阅的启动配置，也不迁移会话事件状态 |
 | 订阅（Subscription，统一模型） | 由 Agent 用 `amg_subscribe` 创建的接收配置，`mode` 为 `in-session`（默认）或 `new-session` | 字段为 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`，以及既有的 `channel` / `behaviors`（仅 `in-session`）；`enable-notify` 只控制通知，不控制是否启动新会话；`new-session` 归属稳定 `owner_id`（不是会话行），生命周期独立于创建它的会话；`in-session` 归属创建它的会话，会话结束时失效；非法组合（`new-session` 带 `channel`/`behaviors`、`in-session` 带 `new-session-setup`、setup 中给 `args`）被拒绝；两种模式共用同一记录形状、发现与取消入口，在管理界面以只读列表展示，持久配置经 JSON 配置文件与 CLI 写入 |
+| 投递策略（delivery-policy） | 订阅修订上的可选投递保护 | 字段为 `window-seconds`（0 至 86400，0 表示不汇总）与 `dnd{start,end,tz}`；随修订冻结，只影响之后收到的事件；未知键、显式 `null`（策略对象或任一字段）、缺 `tz`、`start == end`、非法时刻与未知 IANA 时区在全部写入口被拒绝 |
+| 投递窗口（delivery_batches） | 某订阅修订在一个汇总窗口内收集的事件集合及其唯一唤醒决策 | 以 `subscription_id`、`revision`、`window_key` 唯一；窗口按 UTC epoch 对齐并固定翻滚；有序保存事件 ID、冻结策略、触发/通知引用与可见 `blocked_reason`；同一窗口至多一次 claim，业务事实与终态同事务提交，重启只恢复一次 |
 | 事件触发记录（Trigger） | `new-session` 订阅匹配事件并向 Runtime 请求创建 Session 的记录 | 保存稳定 request ID、Runtime、事件和订阅引用、冻结启动配置、概要与指令、真实会话引用和入口；状态取值分别为 `pending`（索引恢复时保留触发意图、不执行交付）、`launching`、`started`、`failed` 与 `unknown`，交付尝试、创建回执与 Harness 已开始是不同事实；同一事件对同一订阅不重复创建 |
 | 会话（Session） | Agent 在 Harness 中的一次工作上下文 | 人可直接启动；订阅触发的新会话由指定 Runtime 托管。Core 不运行 Harness；会话结束时仅使其自身的 `in-session` 订阅失效 |
 | 会话事件状态 | 某条事件对某个会话的独立关注和通知状态 | `seen`、通知已清除、通知已替换分别保存；红点由未看状态派生，运行期不再维护独立 `badge_cleared`。新 Session 关联事件时初始未看，Agent 打开或清红点后已看 |
@@ -24,6 +26,20 @@ title: 数据模型与 Schema 边界
 Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
 
 Event 是应用归属和内容的唯一全局记录，会话事件状态与事件触发记录是接收与触发视角。实现方式是：事件正文唯一保存在内嵌 JetStream 流中，SQLite 的 `events` 表只保存信封索引（含 `js_seq` 与概要/来源元数据），不为每个接收会话或新启动的 Session 复制全局事件；`event_states`、`triggers`、`behavior_results`、`notifications` 分别保存各会话的消费状态、触发关联与失败原因、行为执行结果与通知列表。订阅、迁移前的持久订阅规则及其修订在迁移时按事务与幂等要求合并为一张统一订阅表，保留 ID、启用与创建（含生效）时间、owner 归属与 `trigger.rule_id` 引用及唯一性；迁移代码可以解析旧列，但不保留旧的导出运行期类型或长期兼容层。
+
+## 投递策略与窗口状态机
+
+`delivery_batches` 是汇总策略的持久单元：一行代表某订阅修订在一个固定翻滚窗口里收集的事件，并以唯一索引 `(subscription_id, revision, window_key)` 防止同一窗口出现第二条记录。窗口按 UTC epoch 对齐，因此同一时刻在重启前后总落到同一个窗口；`policy_json` 冻结开窗时的策略，后续修订不能改变已打开窗口的判定。事件正文仍只存全局事件流，窗口只按收集顺序保存事件 ID。
+
+| 状态 | 含义 | 允许的迁移 |
+| --- | --- | --- |
+| `collecting` | 窗口尚未结束，匹配事件按 `received_at` 归入并保序追加 | 到期转 `due`；订阅取消/停用或归属会话结束可转 `blocked` |
+| `due` | 已到期、等待调度器 claim | claim 成功转 `dispatching`；取消/停用或会话结束可转 `blocked` |
+| `dispatching` | 已被单次 claim 占有，正在同一事务内落业务事实 | 决策成功后转 `dispatched`，不投递时转 `blocked`；进程中断时由启动恢复完成 |
+| `dispatched` | 已写入一次唤醒：`in-session` 的一条汇总通知，或 `new-session` 的一个 trigger 与一次 Runtime 创建请求 | 终态，重复扫描不再投递 |
+| `blocked` | 决策为不投递，`blocked_reason` 可见 | 终态，时段结束或预算窗口重置后都不补发 |
+
+可见原因来源：免打扰时段内到期、启动预算耗尽、订阅取消或停用、归属会话结束、窗口内原始事件已过保留期，以及重启恢复时无法证明唤醒未交付的窗口。`in-session` 的原因只出现在订阅列表的 `delivery.blocked_reason`；`new-session` 同时把它写入对应触发记录的 `error`（`status=failed`）且不扣启动预算。`dispatched` 的 `in-session` 窗口另存一条通知引用，`new-session` 窗口存一个 `batch_id` 唯一的 trigger 引用。
 
 ## 会话事件状态与事件触发关联
 
