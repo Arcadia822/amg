@@ -50,34 +50,22 @@ func (c *appContext) AppID() string { return c.appID }
 
 func (c *appContext) Store() model.DocumentStore { return c.store }
 
-// appSourcePlatform is the one source platform Core stamps on events an App
-// publishes through its own scope. Source metadata is gateway-owned: an App never
-// declares its own verification or platform, so a publication through an App scope
-// can never pass itself off as a verified system entry (the agent channel, a signed
-// third-party webhook, or a trusted Inbox composition). Those entries keep their own
-// trusted context because they build the source after their own check instead of
-// publishing through this scope.
-const appSourcePlatform = "app"
-
 // Publish admits one event of the bound App. The App ID is never taken from the
 // event: naming a different App is refused instead of being silently rewritten,
-// and an event that names none is stamped with the bound App. Core also owns the
-// source descriptor, so the publication is always an unverified App publication.
-// Admission itself is the ordinary Core path, so normalization, the compiled root
-// schema and publish authorization all apply exactly as they do to any other
-// publisher.
+// and an event that names none is stamped with the bound App. Admission itself is
+// the ordinary Core path, so normalization, the compiled root schema and publish
+// authorization all apply exactly as they do to any other publisher.
+//
+// Identity, however, is Core's: the publication enters the App-scope boundary,
+// which re-derives the source from this binding after the catalog normalizer ran.
+// A normalizer may shape the payload, type and summary, but its output can never
+// certify the event as a trusted system source or hand it to another App.
 func (c *appContext) Publish(ctx context.Context, event model.Event) (model.Event, error) {
 	if bound := strings.TrimSpace(event.AppID); bound != "" && bound != c.appID {
 		return event, fmt.Errorf("%w: app scope %q cannot publish an event of app %q", ErrForbidden, c.appID, bound)
 	}
 	event.AppID = c.appID
-	// Core owns the source descriptor. This scope is by definition an ordinary
-	// publication, so it is never verified and never claims a system platform: a
-	// caller-supplied Source must not be able to certify it as a trusted sender, and
-	// the normalizers must see it exactly as any other unverified external body.
-	event.Source.Platform = appSourcePlatform
-	event.Source.Verified = false
-	return c.svc.Ingest(ctx, event)
+	return c.svc.publishScoped(ctx, c.appID, event)
 }
 
 // toolCallScope is one App tool call. Core resolves the caller from the registered

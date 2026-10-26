@@ -57,14 +57,19 @@ type dispatchTask struct {
 // targetSeq. It never skips an unindexed sequence: every sequence is either
 // indexed, or transactionally marked as processed when it is provably gone
 // (truncated prefix or expired message). The checkpoint never jumps with max().
-func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff time.Time, mode indexMode) (notifyTasks []notifyTask, dispatchTasks []dispatchTask, runtimeTasks []runtimeTask, err error) {
+//
+// Live gap filling returns the external work each committed sequence selected, one
+// batch per sequence in stream order. The caller runs those batches after it has
+// released the pipeline lock, so a gap event's notify and behavior stay together
+// and stay ahead of the event that closed the gap.
+func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff time.Time, mode indexMode) (batches []dispatchBatch, err error) {
 	cp, err := getCheckpoint(ctx, s.db)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to get checkpoint: %w", err)
+		return nil, fmt.Errorf("failed to get checkpoint: %w", err)
 	}
 
 	if cp >= targetSeq {
-		return nil, nil, nil, nil
+		return nil, nil
 	}
 
 	// Messages below the stream's FirstSeq were truncated by MaxAge and can never
@@ -79,14 +84,14 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			}
 			tx, txErr := s.db.BeginTx(ctx, nil)
 			if txErr != nil {
-				return nil, nil, nil, txErr
+				return nil, txErr
 			}
 			if advErr := advanceCheckpoint(ctx, tx, jump); advErr != nil {
 				_ = tx.Rollback()
-				return nil, nil, nil, advErr
+				return nil, advErr
 			}
 			if commitErr := tx.Commit(); commitErr != nil {
-				return nil, nil, nil, commitErr
+				return nil, commitErr
 			}
 			cp = jump
 		}
@@ -97,21 +102,21 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 		if err != nil {
 			if errors.Is(err, nats.ErrMsgNotFound) {
 				if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-					return notifyTasks, dispatchTasks, runtimeTasks, advErr
+					return batches, advErr
 				}
 				continue
 			}
-			return notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("jetstream error at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("jetstream error at seq %d: %w", seq, err)
 		}
 
 		var event model.Event
 		if err := json.Unmarshal(rawMsg.Data, &event); err != nil {
-			return notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("corrupted event JSON at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("corrupted event JSON at seq %d: %w", seq, err)
 		}
 
 		if event.ReceivedAt.Before(cutoff) {
 			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-				return notifyTasks, dispatchTasks, runtimeTasks, advErr
+				return batches, advErr
 			}
 			continue
 		}
@@ -121,26 +126,26 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 		if err == nil && exists != "" {
 			// Already indexed: skip without re-running any distribution.
 			if advErr := s.advanceCheckpointOnly(ctx, seq); advErr != nil {
-				return notifyTasks, dispatchTasks, runtimeTasks, advErr
+				return batches, advErr
 			}
 			continue
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to check indexed event at seq %d: %w", seq, err)
+			return batches, fmt.Errorf("failed to check indexed event at seq %d: %w", seq, err)
 		}
 
 		tx, txErr := s.db.BeginTx(ctx, nil)
 		if txErr != nil {
-			return notifyTasks, dispatchTasks, runtimeTasks, txErr
+			return batches, txErr
 		}
 
 		seqNotify, seqDispatch, seqRuntime, dispatchErr := s.dispatchAndIndexTx(ctx, tx, seq, event, cutoff, mode)
 		if dispatchErr != nil {
 			_ = tx.Rollback()
-			return notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, dispatchErr)
+			return batches, fmt.Errorf("failed to dispatch recovered event seq %d: %w", seq, dispatchErr)
 		}
 		if commitErr := tx.Commit(); commitErr != nil {
-			return notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to commit recovered event seq %d: %w", seq, commitErr)
+			return batches, fmt.Errorf("failed to commit recovered event seq %d: %w", seq, commitErr)
 		}
 
 		if mode == modeRecovery {
@@ -152,16 +157,15 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			continue
 		}
 
-		// Live gap filling collects the same external work a direct admission does.
-		// The caller runs it after it has released the pipeline lock, in sequence
-		// order; tasks for already-committed sequences stay owed even when a later
-		// sequence fails.
-		notifyTasks = append(notifyTasks, seqNotify...)
-		dispatchTasks = append(dispatchTasks, seqDispatch...)
-		runtimeTasks = append(runtimeTasks, seqRuntime...)
+		// One batch per sequence: the caller runs a sequence's notify, behavior and
+		// runtime delivery together, in stream order. Tasks for already-committed
+		// sequences stay owed even when a later sequence fails.
+		if len(seqNotify)+len(seqDispatch)+len(seqRuntime) > 0 {
+			batches = append(batches, dispatchBatch{notify: seqNotify, behavior: seqDispatch, runtime: seqRuntime})
+		}
 	}
 
-	return notifyTasks, dispatchTasks, runtimeTasks, nil
+	return batches, nil
 }
 
 func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
@@ -241,20 +245,6 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 	}
 }
 
-// behaviorDispatchCount reports how many behavior dispatch credits a collected
-// task list owes. Only a task that names a behavior is dispatched, and the
-// admitting caller registers exactly one credit per such task while it still holds
-// the pipeline lock, so Close waits only for work that can no longer grow.
-func behaviorDispatchCount(tasks []dispatchTask) int {
-	count := 0
-	for _, task := range tasks {
-		if task.behaviorID != "" {
-			count++
-		}
-	}
-	return count
-}
-
 // runBehaviors executes every selected behavior independently, one dispatch call
 // per behavior, and records a per-subscriber, per-behavior result. A failing
 // behavior is recorded and never cancels the remaining selected behaviors;
@@ -270,11 +260,10 @@ func (s *Service) runBehaviors(ctx context.Context, tasks []dispatchTask) {
 	}
 }
 
-// runBehavior executes one behavior and releases the dispatch credit its admitting
-// caller registered under the pipeline lock. The result is still recorded
-// synchronously and in task order, so behavior outcomes stay deterministic.
+// runBehavior executes one behavior and records its result. It runs inside the
+// admitting caller's dispatch turn, which Close waits for after the pipeline drain,
+// and the result is recorded synchronously and in task order.
 func (s *Service) runBehavior(ctx context.Context, task dispatchTask) {
-	defer s.behaviorWG.Done()
 	if s.catalog == nil {
 		return
 	}
@@ -864,18 +853,57 @@ func insertNotificationTx(ctx context.Context, tx *sql.Tx, subscriberID, eventID
 	}, nil
 }
 
-// Ingest admits an event: normalize, authorize the publication, deduplicate, publish
-// to JetStream, then index and distribute it. The publish -> checkpoint -> index
-// pipeline is serialized by pipelineMu so the persistent checkpoint always advances
-// strictly in stream order.
+// Ingest admits an event at Core's trusted boundary. Transport adapters and
+// internal composition call it after their own verification established the source;
+// an App publishing through its own scope enters through publishScoped, which
+// re-derives identity after normalization instead of trusting it.
+func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, error) {
+	return s.ingest(ctx, event, nil)
+}
+
+// appSourcePlatform is the one source platform Core stamps on events an App
+// publishes through its own scope. Source metadata is gateway-owned: an App never
+// declares its own verification or platform, so a publication through an App scope
+// can never pass itself off as a verified system entry (the agent channel, a signed
+// third-party webhook, or a trusted Inbox composition). Those entries keep their own
+// trusted context because they build the source after their own check instead of
+// publishing through this scope.
+const appSourcePlatform = "app"
+
+// publishScoped admits one event an App published through its own scope. Core
+// owns identity on both sides of normalization: the ordinary source descriptor is
+// applied before the catalog normalizer runs, so its trust gate treats the body as
+// an unverified external publication (a system "from" stays refused), and the
+// binding and descriptor are re-derived afterwards, so a normalizer that writes
+// them is overridden. A normalized event that names another App is refused rather
+// than silently rewritten. A normalizer may shape the payload, type and summary;
+// it never gets a channel to write identity.
+func (s *Service) publishScoped(ctx context.Context, appID string, event model.Event) (model.Event, error) {
+	event.Source.Platform = appSourcePlatform
+	event.Source.Verified = false
+	return s.ingest(ctx, event, func(normalized model.Event) (model.Event, error) {
+		if bound := strings.TrimSpace(normalized.AppID); bound != "" && bound != appID {
+			return normalized, fmt.Errorf("%w: app scope %q cannot publish an event normalized for app %q", ErrForbidden, appID, bound)
+		}
+		normalized.AppID = appID
+		normalized.Source.Platform = appSourcePlatform
+		normalized.Source.Verified = false
+		return normalized, nil
+	})
+}
+
+// ingest admits one event: normalize, authorize the publication, deduplicate,
+// publish to JetStream, then index and distribute it. The publish -> checkpoint ->
+// index pipeline is serialized by pipelineMu so the persistent checkpoint always
+// advances strictly in stream order.
 //
 // Only that pipeline holds the lock. The external work an admission selects - waiter
 // wakeups, behavior dispatches and runtime creation requests - runs after the lock is
 // released, because a behavior may publish through an App context and that
-// publication needs the same lock. The wait counters are registered while the lock
-// is still held, so Close drains the pipeline and only then waits on work that can
-// no longer grow.
-func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, error) {
+// publication needs the same lock. Wait counters and the dispatch turn are registered
+// while the lock is still held, so turn order equals stream order and Close drains the
+// pipeline before waiting on work that can no longer grow.
+func (s *Service) ingest(ctx context.Context, event model.Event, afterNormalize func(model.Event) (model.Event, error)) (model.Event, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -884,45 +912,115 @@ func (s *Service) Ingest(ctx context.Context, event model.Event) (model.Event, e
 	s.mu.Unlock()
 
 	s.pipelineMu.Lock()
-	admitted, notifyTasks, dispatchTasks, runtimeTasks, err := s.admitLocked(ctx, event)
-	s.behaviorWG.Add(behaviorDispatchCount(dispatchTasks))
-	s.deliveryWG.Add(len(runtimeTasks))
+	admitted, batches, err := s.admitLocked(ctx, event, afterNormalize)
+	if len(batches) > 0 {
+		s.deliveryWG.Add(dispatchRuntimeCount(batches))
+	}
+	var prev <-chan struct{}
+	var next chan struct{}
+	if len(batches) > 0 && !inDispatchTurn(ctx) {
+		// Register this admission's turn while the pipeline lock is still held: turns
+		// are therefore handed off in stream order, and a later event's dispatch can
+		// never overtake an earlier event's unfinished dispatch.
+		s.dispatchMu.Lock()
+		prev = s.dispatchDone
+		next = make(chan struct{})
+		s.dispatchDone = next
+		s.dispatchMu.Unlock()
+		s.dispatchWG.Add(1)
+	}
 	s.pipelineMu.Unlock()
 
-	// Collected tasks belong to sequences that were already committed when they were
-	// collected, so they run in order even when a later step of this admission
-	// reports an error.
-	for _, task := range notifyTasks {
-		s.notifyWaiters(task.sessionID, &task.notification)
+	if len(batches) == 0 {
+		return admitted, err
 	}
-	s.runBehaviors(ctx, dispatchTasks)
-	s.deliverRuntimeRequests(runtimeTasks)
+	if next == nil {
+		// A publication made from inside a behavior belongs to the dispatch turn it
+		// is already running in; waiting for that turn would wait on itself.
+		s.dispatchBatches(ctx, batches)
+		return admitted, err
+	}
+	<-prev
+	defer close(next)
+	defer s.dispatchWG.Done()
+	s.dispatchBatches(ctx, batches)
 	return admitted, err
+}
+
+// dispatchBatch is the external work one committed sequence selected. Keeping one
+// batch per sequence, instead of grouping tasks by kind, is what keeps an earlier
+// event's notification observable to its own behavior but never to a later event's.
+type dispatchBatch struct {
+	notify   []notifyTask
+	behavior []dispatchTask
+	runtime  []runtimeTask
+}
+
+// dispatchTurnKey marks the context a behavior dispatch runs with, so a publication
+// made from that behavior stays inside the same turn instead of waiting for it.
+type dispatchTurnKey struct{}
+
+func inDispatchTurn(ctx context.Context) bool {
+	turn, _ := ctx.Value(dispatchTurnKey{}).(bool)
+	return turn
+}
+
+// dispatchBatches runs one admission's external work in strict sequence order. The
+// turn handoff in ingest guarantees it never runs alongside another admission's
+// batches, and no pipeline lock is held here, so a behavior may publish again
+// through an App scope. Results are still recorded synchronously and in order.
+func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) {
+	turnCtx := context.WithValue(ctx, dispatchTurnKey{}, true)
+	for _, batch := range batches {
+		for _, task := range batch.notify {
+			s.notifyWaiters(task.sessionID, &task.notification)
+		}
+		s.runBehaviors(turnCtx, batch.behavior)
+		s.deliverRuntimeRequests(batch.runtime)
+	}
+}
+
+// dispatchRuntimeCount reports how many runtime delivery credits the batches owe.
+// The admitting caller registers them while it still holds the pipeline lock.
+func dispatchRuntimeCount(batches []dispatchBatch) int {
+	count := 0
+	for _, batch := range batches {
+		count += len(batch.runtime)
+	}
+	return count
 }
 
 // admitLocked runs the serialized admission pipeline. It indexes the event, closes
 // every earlier unindexed sequence first, and collects the external work the
-// committed sequences selected in stream order. The caller holds pipelineMu and
-// registers the returned tasks before releasing it.
-func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Event, []notifyTask, []dispatchTask, []runtimeTask, error) {
+// committed sequences selected, one batch per sequence in stream order. The caller
+// holds pipelineMu and registers the batch work before releasing it.
+func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNormalize func(model.Event) (model.Event, error)) (model.Event, []dispatchBatch, error) {
 	// Close may have run while we were queued behind the pipeline lock.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return event, nil, nil, nil, ErrClosed
+		return event, nil, ErrClosed
 	}
 	s.mu.Unlock()
 
-	var notifyTasks []notifyTask
-	var dispatchTasks []dispatchTask
-	var runtimeTasks []runtimeTask
+	var batches []dispatchBatch
 
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			return event, nil, nil, nil, fmt.Errorf("normalize failed: %w", err)
+			return event, nil, fmt.Errorf("normalize failed: %w", err)
 		}
 		event = normalized
+	}
+	// Identity is Core's, not the catalog's: a normalizer shapes the payload, type
+	// and summary, and whatever it wrote into the binding or the source descriptor is
+	// re-derived here from the entry point that admitted the event.
+	if afterNormalize != nil {
+		rebound, err := afterNormalize(event)
+		if err != nil {
+			return event, nil, err
+		}
+		event = rebound
 	}
 
 	// The publication itself is authorized before anything is deduplicated, published
@@ -943,7 +1041,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 		}
 		s.mu.Unlock()
 		if publishErr != nil {
-			return event, nil, nil, nil, publishErr
+			return event, nil, publishErr
 		}
 	}
 
@@ -960,7 +1058,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 			// The App's compiled root schema is the same admission every publisher
 			// gets: a rejected envelope creates no event, no notification and no
 			// trigger, and "it came from this App" is never a substitute.
-			return event, nil, nil, nil, fmt.Errorf("event envelope rejected by app %q schema: %w", event.AppID, err)
+			return event, nil, fmt.Errorf("event envelope rejected by app %q schema: %w", event.AppID, err)
 		}
 	} else if protectedApp {
 		// A protected App owes structural admission as well as the credential gate:
@@ -969,7 +1067,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 		// cannot prove the envelope, so the gateway fails closed instead of skipping
 		// the check. An App that declares no protection keeps the public behavior it
 		// had, because Core owns no rule that would make its body structural.
-		return event, nil, nil, nil, fmt.Errorf("protected app %q admits no event: the catalog provides no schema validation: %w", event.AppID, ErrForbidden)
+		return event, nil, fmt.Errorf("protected app %q admits no event: the catalog provides no schema validation: %w", event.AppID, ErrForbidden)
 	}
 
 	// Admission sanitizes the caller-supplied source before anything is published or
@@ -999,16 +1097,16 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 			_ = json.Unmarshal([]byte(sourceJSON), &existing.Source)
 			rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", jsSeq)
 			if jsErr != nil {
-				return event, nil, nil, nil, fmt.Errorf("failed to fetch deduplicated event payload from jetstream: %w", jsErr)
+				return event, nil, fmt.Errorf("failed to fetch deduplicated event payload from jetstream: %w", jsErr)
 			}
 			var fullEvt model.Event
 			if unmarshalErr := json.Unmarshal(rawMsg.Data, &fullEvt); unmarshalErr != nil {
-				return event, nil, nil, nil, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
+				return event, nil, fmt.Errorf("failed to unmarshal deduplicated event payload: %w", unmarshalErr)
 			}
 			existing.Data = fullEvt.Data
-			return existing, nil, nil, nil, nil
+			return existing, nil, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return event, nil, nil, nil, fmt.Errorf("failed to query dedup: %w", err)
+			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
 		}
 	}
 
@@ -1016,7 +1114,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 	msg := nats.NewMsg(subj)
 	msgBytes, err := json.Marshal(event)
 	if err != nil {
-		return event, nil, nil, nil, fmt.Errorf("failed to marshal event: %w", err)
+		return event, nil, fmt.Errorf("failed to marshal event: %w", err)
 	}
 	msg.Data = msgBytes
 	if event.DedupKey != "" {
@@ -1027,7 +1125,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 
 	pubAck, err := s.js.PublishMsg(msg)
 	if err != nil {
-		return event, nil, nil, nil, fmt.Errorf("jetstream publish failed: %w", err)
+		return event, nil, fmt.Errorf("jetstream publish failed: %w", err)
 	}
 
 	if pubAck.Duplicate {
@@ -1037,16 +1135,16 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 		// restores local state only, so it selects no external work.
 		rawMsg, jsErr := s.js.GetMsg("AMG_EVENTS", pubAck.Sequence)
 		if jsErr != nil {
-			return event, nil, nil, nil, fmt.Errorf("failed to fetch duplicate pubAck original payload: %w", jsErr)
+			return event, nil, fmt.Errorf("failed to fetch duplicate pubAck original payload: %w", jsErr)
 		}
 		var origEvt model.Event
 		if unmarshalErr := json.Unmarshal(rawMsg.Data, &origEvt); unmarshalErr != nil {
-			return event, nil, nil, nil, fmt.Errorf("failed to unmarshal duplicate pubAck original payload: %w", unmarshalErr)
+			return event, nil, fmt.Errorf("failed to unmarshal duplicate pubAck original payload: %w", unmarshalErr)
 		}
-		if _, _, _, catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
-			return origEvt, nil, nil, nil, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
+		if _, catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
+			return origEvt, nil, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
 		}
-		return origEvt, nil, nil, nil, nil
+		return origEvt, nil, nil
 	}
 
 	jsSeq := pubAck.Sequence
@@ -1054,34 +1152,32 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event) (model.Eve
 	// Never bypass an unindexed sequence: close every earlier gap first, then
 	// index this event. The checkpoint therefore advances strictly by one.
 	if jsSeq > 1 {
-		gapNotify, gapDispatch, gapRuntime, catchUpErr := s.catchUpToSeq(ctx, jsSeq-1, cutoff, modeAdmission)
-		notifyTasks = append(notifyTasks, gapNotify...)
-		dispatchTasks = append(dispatchTasks, gapDispatch...)
-		runtimeTasks = append(runtimeTasks, gapRuntime...)
+		gapBatches, catchUpErr := s.catchUpToSeq(ctx, jsSeq-1, cutoff, modeAdmission)
+		batches = append(batches, gapBatches...)
 		if catchUpErr != nil {
-			return event, notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to catch up gaps before sequence %d: %w", jsSeq, catchUpErr)
+			return event, batches, fmt.Errorf("failed to catch up gaps before sequence %d: %w", jsSeq, catchUpErr)
 		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return event, notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to begin ingest tx: %w", err)
+		return event, batches, fmt.Errorf("failed to begin ingest tx: %w", err)
 	}
 
 	ownNotify, ownDispatch, ownRuntime, err := s.dispatchAndIndexTx(ctx, tx, jsSeq, event, cutoff, modeAdmission)
 	if err != nil {
 		_ = tx.Rollback()
-		return event, notifyTasks, dispatchTasks, runtimeTasks, err
+		return event, batches, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return event, notifyTasks, dispatchTasks, runtimeTasks, fmt.Errorf("failed to commit ingest tx: %w", err)
+		return event, batches, fmt.Errorf("failed to commit ingest tx: %w", err)
 	}
 
-	notifyTasks = append(notifyTasks, ownNotify...)
-	dispatchTasks = append(dispatchTasks, ownDispatch...)
-	runtimeTasks = append(runtimeTasks, ownRuntime...)
-	return event, notifyTasks, dispatchTasks, runtimeTasks, nil
+	if len(ownNotify)+len(ownDispatch)+len(ownRuntime) > 0 {
+		batches = append(batches, dispatchBatch{notify: ownNotify, behavior: ownDispatch, runtime: ownRuntime})
+	}
+	return event, batches, nil
 }
 
 // RegisterSession records a session. A session is either standalone (registered by
