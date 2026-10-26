@@ -27,17 +27,28 @@ messages) and stops at the deadline.
 
 ```sh
 amg demo run --session <session-id> --state-dir <dir> --data-dir <gateway-data-dir> --json
+amg demo run --session-file <file> --state-dir <dir> --data-dir <gateway-data-dir> --json
 amg demo status --state-dir <dir> --json
 amg demo cleanup --state-dir <dir> --data-dir <gateway-data-dir> --json
 ```
 
+`--session` names a session that already exists. `--session-file` is for a host whose
+authoritative session id only exists once the host starts (an extension registers its
+own id): the run creates its own resources first, then binds the id the host wrote to
+that file and verifies it is a registered, active session. It never invents an id and
+never ends the session under test.
+
 `amg demo run`:
-- checks the preconditions above and records each as a named check (`gateway.health`,
-  `session.registered`, `session.active`, `inbox.app`);
-- creates two run-owned Inbox instances through `amg_inbox_create` under the session's
-  own identity, and writes each receiver token to a `0600` file
-  (`<state-dir>/delivery.token`, `<state-dir>/receipt.token`) that a host bridge reads
-  by path with `--token-file`;
+- checks the gateway preconditions and records each as a named check (`gateway.health`,
+  `inbox.app`, then `session.registered`, `session.active`, and `session.resolved` when
+  the id came from a session file);
+- creates two run-owned Inbox instances through `amg_inbox_create` under the session
+  under test (or, with `--session-file`, under a session this run registers and owns),
+  and writes each receiver token to a `0600` file (`<state-dir>/delivery.token`,
+  `<state-dir>/receipt.token`) that a host bridge reads by path with `--token-file`.
+  An Inbox the gateway already created is recorded in the run state **before** its
+  token file is written, so a token-write failure is a failed run whose cleanup still
+  closes that Inbox;
 - creates one run-owned in-session subscription on the delivery Inbox with
   `enable-notify=true`, authorized by that Inbox's token and addressed by
   `data.inbox_id eq <id>`;
@@ -82,18 +93,28 @@ The run creates and owns exactly:
 
 - two Inbox instances (`AMG install demo delivery`, `AMG install demo receipt`);
 - one in-session subscription on the delivery Inbox;
-- its receiver token files and `run.json` in the run's state directory.
+- its receiver token files and `run.json` in the run's state directory;
+- with `--session-file`, the creator session it registered for its own Inboxes.
 
 It never clears or deletes another subscription, event or badge of the session
-under test, and it never ends the session (a session is only ever ended by its own
+under test, and it never ends that session (a session is only ever ended by its own
 owner). Cleanup:
 
-1. cancels the run-owned subscription;
+1. cancels the run-owned subscription (a second cleanup treats "already gone" as the
+   outcome, so cleanup is idempotent);
 2. closes both run-owned Inbox instances through the management surface
-   (`POST /api/v1/apps/inbox/resources/<id>/close`);
-3. removes the receiver token files;
-4. writes `<state-dir>/archive.json` recording the run identity, the closed
+   (`POST /api/v1/apps/inbox/resources/<id>/close`), and counts an Inbox closed only
+   when the response carries `status: closed`;
+3. ends the creator session when the run registered one itself;
+4. removes the receiver token files;
+5. writes `<state-dir>/archive.json` recording the run identity, the closed
    resources, the nonce, the reply event and the cleanup result.
+
+`cleanup.complete` is true only when **every recorded Inbox** is confirmed closed and
+the subscription/session state matches. A run that created an Inbox and then failed
+(for example a token file that cannot be written) still records that Inbox, so
+`amg demo cleanup` closes it; a cleanup that cannot reach the management key reports
+`complete=false` and leaves the truth in the archive instead of claiming success.
 
 AMG has no history delete API, so the two demo events are **not** physically
 deleted; they stay inside the gateway's finite retention window. Adding a
@@ -124,37 +145,51 @@ Keep the three statements separate in any report: *configuration ready*,
 
 ```sh
 # the install Skill's normal case: the requesting session performs the steps with
-# its own loaded bridge. The script prints the steps and then waits for the run to
-# finish, so start it in the background (or with --no-wait) and act from the
-# session itself.
-bash scripts/install-roundtrip-demo.sh --host manual
+# its own loaded bridge. --no-wait prints the steps and returns; the background run
+# keeps going, verifies the reply and cleans up.
+bash scripts/install-roundtrip-demo.sh --host manual --no-wait
 
-# automated receipt with a real host: a real model turn, a temporary MCP
-# configuration, and the machine's existing model login. `omp` reads its servers
-# from the project-root `.mcp.json`; `claude` takes a temporary --mcp-config.
+# acceptance receipt with a real host: `amg setup omp` into a temporary config root,
+# the host loads that installed extension, and a real model turn performs the five
+# steps with the machine's existing login.
 bash scripts/install-roundtrip-demo.sh --host omp --timeout 240
+
+# alternate: Claude Code with a temporary --mcp-config
 bash scripts/install-roundtrip-demo.sh --host claude --timeout 240
 ```
 
 The script builds `amg`, starts a throwaway gateway on an OS-assigned loopback
-port with a temporary data directory (or uses `--url` for a running gateway), runs
-`amg demo run` in the background, observes `run.json` until `awaitinghostread`,
-then either prints the host steps or launches the real model turn:
+port with a temporary data directory (or uses `--url` for a running gateway), and
+runs `amg demo run` in the background.
 
-- `--host omp` writes a temporary workspace whose `.mcp.json` starts
-  `amg mcp --url ... --session ... --token-file ...`, and runs
-  `omp -p "<the five steps>" --cwd <workspace> --auto-approve --no-extensions
-  --session-dir <temporary>`;
-- `--host claude` writes a temporary MCP config with `amg connect` and runs
+- `--host omp`: the run prepares its two Inboxes and waits for the host's session id
+  (`--session-file`). The script then runs
+  `amg setup omp --config-root <temporary> --state-dir <temporary> --url <gateway>
+  --token-file <delivery token> --extension-source <repo>/extensions`, and starts
+  `omp -p "<wait for the demo message, then read and reply>" --cwd <temporary
+  workspace> --auto-approve` with `PI_CODING_AGENT_DIR=<temporary>/.omp/agent`, so
+  extension discovery reads exactly the package `amg setup omp` wrote. There is no
+  `--no-extensions` and no substitute `.mcp.json`: the AMG tools and the session
+  registration come from the installed entry, and the run binds the id that entry
+  registered (`[AMG] session <id> registered`). The script asserts (a) the setup
+  report recorded the installed `extensions/amg/lib/omp/index.ts`, (b) that
+  registration line exists, and (c) the transcript shows the `amg_open`/`amg_send`
+  calls. Removing the installed package makes the receipt fail instead of silently
+  falling back to another tool source. Because a print-mode turn is busy while it
+  polls and the host's live notification injection into a busy turn is a separate
+  limitation, the script passes `--notify=false` and the host polls `amg_app`: the red
+  dot is proven as the unread badge, and the notification path is not claimed for this
+  batch receipt.
+- `--host claude`: writes a temporary MCP config with `amg connect` and runs
   `claude -p ... --mcp-config <temporary file> --allowedTools mcp__amg__*
-  --session-id <session>`.
+  --session-id <session>`. This proves the MCP bridge path, not the omp extension
+  path.
 
-Neither mode touches the user's harness configuration or the user's global install:
-only a temporary workspace/config file is written, and session storage is
-temporary. The real host must have working model access; a host whose provider is
-unreachable fails the receipt (the run then times out and is reported as such, never
-as a pass). The script exits `0` only when the final report is `replied` with
-`cleanup.complete=true`.
+No mode touches the user's harness configuration or global install: only temporary
+config roots, workspaces and session storage are written. The real host must have
+working model access; a host whose provider is unreachable fails the receipt (the
+run times out and is reported as such, never as a pass). The script exits `0` only
+when the final report is `replied` with `cleanup.complete=true`.
 
 ## Evidence to keep
 

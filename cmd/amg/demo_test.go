@@ -124,6 +124,7 @@ func startDemo(t *testing.T, gw *demoGateway, stateDir string, timeout time.Dura
 		dataDir:  gw.dataDir,
 		timeout:  timeout,
 		poll:     25 * time.Millisecond,
+		notify:   true,
 		client:   gw.server.Client(),
 	}
 	done := make(chan error, 1)
@@ -158,6 +159,220 @@ func writeToken(t *testing.T, path string) string {
 		t.Fatalf("read token file %s: %v", path, err)
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// toolCallAs performs one session tool call for an explicit session identity, as a
+// host whose own session is not the gateway's default test session does.
+func (g *demoGateway) toolCallAs(t *testing.T, session, name string, args any, bearer string) (int, []byte) {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	headers := map[string]string{"X-AMG-Session-ID": session}
+	if bearer != "" {
+		headers["Authorization"] = "Bearer " + bearer
+	}
+	return g.request(t, http.MethodPost, "/api/v1/tools/"+name, raw, headers)
+}
+
+// inboxStatus reports the status of one Inbox instance as the gateway publishes it.
+func (g *demoGateway) inboxStatus(t *testing.T, id string) string {
+	t.Helper()
+	status, body := g.request(t, http.MethodGet, "/api/v1/apps", nil, nil)
+	if status >= 300 {
+		t.Fatalf("GET /api/v1/apps -> %d", status)
+	}
+	var declared []struct {
+		Resources []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(body, &declared); err != nil {
+		t.Fatalf("decode apps: %v", err)
+	}
+	for _, app := range declared {
+		for _, res := range app.Resources {
+			if res.ID == id {
+				return res.Status
+			}
+		}
+	}
+	return ""
+}
+
+// sessionStatus reports one subscriber's status, or "" when it is not registered.
+func (g *demoGateway) sessionStatus(t *testing.T, id string) string {
+	t.Helper()
+	status, body := g.request(t, http.MethodGet, "/api/v1/subscribers", nil, nil)
+	if status >= 300 {
+		t.Fatalf("GET /api/v1/subscribers -> %d", status)
+	}
+	var subs []struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &subs); err != nil {
+		t.Fatalf("decode subscribers: %v", err)
+	}
+	for _, sub := range subs {
+		if sub.ID == id {
+			return sub.Status
+		}
+	}
+	return ""
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// TestDemoTokenWriteFailureStillCleansOwnedInbox pins the failure contract: a run
+// that created an Inbox at the gateway and then failed to write its token file must
+// record that Inbox, and cleanup must close it. Cleanup may never report complete
+// while a run-owned Inbox is still active.
+func TestDemoTokenWriteFailureStillCleansOwnedInbox(t *testing.T) {
+	gw := newDemoGateway(t)
+	stateDir := t.TempDir()
+	// Make the receipt token path unwritable: a directory cannot be replaced by the
+	// token file write.
+	if err := os.MkdirAll(filepath.Join(stateDir, demoReceiptTokenFile), 0o700); err != nil {
+		t.Fatalf("seed receipt token directory: %v", err)
+	}
+
+	d := &demoDriver{
+		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		timeout: 2 * time.Second, poll: 25 * time.Millisecond, client: gw.server.Client(),
+	}
+	if err := d.execute(false); err == nil {
+		t.Fatalf("a run whose token file cannot be written must fail")
+	}
+	run, err := loadDemoRun(stateDir)
+	if err != nil {
+		t.Fatalf("load run state: %v", err)
+	}
+	if run.State != demoStateFailed {
+		t.Fatalf("expected state %q, got %q", demoStateFailed, run.State)
+	}
+	if run.Delivery.ID == "" || run.Receipt.ID == "" {
+		t.Fatalf("both Inboxes the run created must be recorded, got %+v / %+v", run.Delivery, run.Receipt)
+	}
+	if got := gw.inboxStatus(t, run.Receipt.ID); got != "active" {
+		t.Fatalf("the Inbox whose token write failed must exist and be active before cleanup, got %q", got)
+	}
+
+	// Cleanup without the management credential must not claim completeness while a
+	// run-owned Inbox is still open.
+	blind := &demoDriver{
+		url: gw.url, session: gw.session, stateDir: stateDir,
+		keyFile: filepath.Join(stateDir, "no-such-management.key"), client: gw.server.Client(),
+	}
+	first := blind.cleanup(run)
+	if first.Complete {
+		t.Fatalf("cleanup without the management key must not report complete: %+v", first)
+	}
+	if got := gw.inboxStatus(t, run.Receipt.ID); got != "active" {
+		t.Fatalf("the unclosed Inbox must still be active, got %q", got)
+	}
+	if !fileExists(filepath.Join(stateDir, demoArchiveFileName)) {
+		t.Fatalf("a failed cleanup still writes the owned archive")
+	}
+
+	// The real cleanup closes both recorded Inboxes and reports complete.
+	reloaded, err := loadDemoRun(stateDir)
+	if err != nil {
+		t.Fatalf("reload run state: %v", err)
+	}
+	real := &demoDriver{
+		url: gw.url, session: gw.session, stateDir: stateDir, dataDir: gw.dataDir,
+		client: gw.server.Client(),
+	}
+	final := real.cleanup(reloaded)
+	if !final.Complete {
+		t.Fatalf("cleanup with the management key must complete: %+v", final)
+	}
+	for _, id := range []string{reloaded.Delivery.ID, reloaded.Receipt.ID} {
+		if got := gw.inboxStatus(t, id); got != "closed" {
+			t.Fatalf("recorded Inbox %s must be closed, got %q", id, got)
+		}
+	}
+	if len(final.ClosedInboxes) != 2 {
+		t.Fatalf("expected both recorded Inboxes closed, got %v", final.ClosedInboxes)
+	}
+}
+
+// TestDemoSessionFileBindsHostOwnSession proves the coordination a host whose
+// session id only exists at host start needs: the run creates its own resources
+// first, then binds the host's authoritative id from the session file, and the
+// roundtrip runs on that id - it never ends that session, only its own.
+func TestDemoSessionFileBindsHostOwnSession(t *testing.T) {
+	gw := newDemoGateway(t)
+	stateDir := t.TempDir()
+	const hostSession = "sess_host_extension_registered"
+	sessionFile := filepath.Join(stateDir, "session.id")
+
+	d := &demoDriver{
+		url: gw.url, sessionFile: sessionFile, stateDir: stateDir, dataDir: gw.dataDir,
+		timeout: 8 * time.Second, poll: 25 * time.Millisecond, client: gw.server.Client(),
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.execute(false) }()
+
+	prepared := waitForState(t, stateDir, demoStateConfigurationReady, 3*time.Second)
+	if prepared.RunSession == "" {
+		t.Fatalf("a run without a named session must own a creator session for its Inboxes")
+	}
+	if prepared.Session != "" {
+		t.Fatalf("no host session may be bound before the host registers, got %q", prepared.Session)
+	}
+
+	// The host registers its own id; only then does the run bind it.
+	status, body := gw.request(t, http.MethodPost, "/api/v1/sessions", mustJSON(t, map[string]any{
+		"id": hostSession, "kind": "session", "title": "host", "harness": "omp", "workspace": t.TempDir(),
+	}), nil)
+	if status >= 300 {
+		t.Fatalf("register host session -> %d %s", status, body)
+	}
+	if err := os.WriteFile(sessionFile, []byte(hostSession+"\n"), 0o600); err != nil {
+		t.Fatalf("write session file: %v", err)
+	}
+
+	run := waitForState(t, stateDir, demoStateAwaitingHostRead, 4*time.Second)
+	if run.Session != hostSession {
+		t.Fatalf("the run must bind the host's own session %q, got %q", hostSession, run.Session)
+	}
+	deliveryToken := writeToken(t, run.Delivery.TokenFile)
+	if status, body := gw.toolCallAs(t, hostSession, "amg_open", map[string]any{"event_id": run.DeliveryEventID}, deliveryToken); status >= 300 {
+		t.Fatalf("host amg_open -> %d %s", status, body)
+	}
+	if status, body := gw.toolCallAs(t, hostSession, "amg_send", map[string]any{
+		"format": "amg.message.v1", "target": run.Receipt.Channel,
+		"content": "install demo reply nonce " + run.Nonce,
+		"data":    map[string]any{"nonce": run.Nonce},
+	}, ""); status >= 300 {
+		t.Fatalf("host amg_send -> %d %s", status, body)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("session-file run failed: %v", err)
+	}
+	final, err := loadDemoRun(stateDir)
+	if err != nil {
+		t.Fatalf("load final run state: %v", err)
+	}
+	if final.State != demoStateReplied || final.VerifiedNonce != final.Nonce {
+		t.Fatalf("expected a verified reply, got %q verified=%q", final.State, final.VerifiedNonce)
+	}
+	if final.Cleanup == nil || !final.Cleanup.Complete {
+		t.Fatalf("cleanup must complete: %+v", final.Cleanup)
+	}
+	if final.Cleanup.EndedSession != final.RunSession {
+		t.Fatalf("cleanup must end the run-owned session %q, got %q", final.RunSession, final.Cleanup.EndedSession)
+	}
+	if got := gw.sessionStatus(t, final.RunSession); got != "ended" {
+		t.Fatalf("the run-owned session must be ended, got %q", got)
+	}
+	if got := gw.sessionStatus(t, hostSession); got == "ended" {
+		t.Fatalf("the session under test must never be ended by the demo")
+	}
 }
 
 // TestDemoRoundtripVerifiedAndCleaned is the accepted path: the host reads through

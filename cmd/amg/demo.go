@@ -87,12 +87,18 @@ type demoCheck struct {
 type demoCleanup struct {
 	Complete              bool     `json:"complete"`
 	ClosedInboxes         []string `json:"closed_inboxes"`
+	EndedSession          string   `json:"ended_session,omitempty"`
 	CancelledSubscription string   `json:"cancelled_subscription,omitempty"`
 	RemovedTokenFiles     []string `json:"removed_token_files"`
 	Archive               string   `json:"archive,omitempty"`
 	HistoryDelete         string   `json:"history_delete"`
 	Detail                string   `json:"detail,omitempty"`
 }
+
+// demoCreatorSessionID names the run-owned session a run without a pre-known host
+// session registers so it can create its Inboxes. It is ended by cleanup: the
+// demo owns it, so ending it is allowed, unlike the host session under test.
+func demoCreatorSessionID(runID string) string { return "demo-run-" + runID }
 
 // demoRun is the persisted run state. It is the single source for the expected
 // nonce, so a status read and a resumed run both see the same value.
@@ -103,6 +109,7 @@ type demoRun struct {
 	Harness         string       `json:"harness,omitempty"`
 	URL             string       `json:"url"`
 	StateDir        string       `json:"state_dir"`
+	RunSession      string       `json:"run_session,omitempty"`
 	State           string       `json:"state"`
 	Detail          string       `json:"detail,omitempty"`
 	StartedAt       time.Time    `json:"started_at"`
@@ -130,6 +137,7 @@ type demoReport struct {
 	Detail          string       `json:"detail,omitempty"`
 	Session         string       `json:"session"`
 	URL             string       `json:"url"`
+	RunSession      string       `json:"run_session,omitempty"`
 	StateDir        string       `json:"state_dir"`
 	ExpectedNonce   string       `json:"expected_nonce"`
 	VerifiedNonce   string       `json:"verified_nonce,omitempty"`
@@ -150,23 +158,25 @@ type demoReport struct {
 
 // demoDriver owns one run's HTTP conversation with the gateway.
 type demoDriver struct {
-	url       string
-	session   string
-	harness   string
-	workspace string
-	stateDir  string
-	dataDir   string
-	keyFile   string
-	timeout   time.Duration
-	poll      time.Duration
-	client    *http.Client
-	run       *demoRun
+	url         string
+	session     string
+	harness     string
+	workspace   string
+	stateDir    string
+	sessionFile string
+	dataDir     string
+	keyFile     string
+	timeout     time.Duration
+	poll        time.Duration
+	notify      bool
+	client      *http.Client
+	run         *demoRun
 }
 
 // runDemo implements `amg demo <run|status|cleanup> [flags]`.
 func runDemo(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG install roundtrip demo\n\nCommands:\n  run      --session ID [--state-dir DIR] [--json] [--timeout DURATION]\n  status   --state-dir DIR [--json]\n  cleanup  --state-dir DIR [--json]")
+		fmt.Println("AMG install roundtrip demo\n\nCommands:\n  run      --session ID | --session-file FILE --state-dir DIR [--json] [--timeout DURATION]\n  status   --state-dir DIR [--json]\n  cleanup  --state-dir DIR [--json]")
 		return nil
 	}
 	switch args[0] {
@@ -212,6 +222,7 @@ func runDemoRun(args []string) error {
 	f.SetOutput(os.Stderr)
 	f.StringVar(&url, "url", url, "Gateway URL")
 	f.StringVar(&session, "session", session, "Harness Session ID the demo demonstrates the roundtrip on")
+	sessionFile := f.String("session-file", "", "File the host's authoritative session ID is written to once the host starts; used instead of --session when the ID is only known at host start")
 	f.StringVar(&harness, "harness", harness, "Harness name used only when the session is not registered yet")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace registered with a session this run creates")
 	stateDirFlag := f.String("state-dir", "", "Directory holding this run's state, token files and archive")
@@ -219,6 +230,7 @@ func runDemoRun(args []string) error {
 	keyFile := f.String("management-key-file", "", "Management key file, instead of --data-dir")
 	timeout := f.Duration("timeout", 180*time.Second, "Deadline for the verified roundtrip")
 	poll := f.Duration("poll", time.Second, "Interval between observed state reads (never a fixed sleep guess)")
+	notify := f.Bool("notify", true, "Raise a notification for the delivered message (a batch host may need a silent delivery it polls itself)")
 	jsonOut := f.Bool("json", false, "Emit the machine JSON report on stdout")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -230,20 +242,22 @@ func runDemoRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(session) == "" {
-		return errors.New("--session (or AMG_SESSION_ID) is required: the demo must target the real session under test")
+	if strings.TrimSpace(session) == "" && strings.TrimSpace(*sessionFile) == "" {
+		return errors.New("--session (or AMG_SESSION_ID) or --session-file is required: the demo must target the real session under test")
 	}
 	d := &demoDriver{
-		url:       strings.TrimRight(strings.TrimSpace(url), "/"),
-		session:   strings.TrimSpace(session),
-		harness:   strings.TrimSpace(harness),
-		workspace: strings.TrimSpace(workspace),
-		stateDir:  dir,
-		dataDir:   strings.TrimSpace(*dataDir),
-		keyFile:   strings.TrimSpace(*keyFile),
-		timeout:   *timeout,
-		poll:      *poll,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		url:         strings.TrimRight(strings.TrimSpace(url), "/"),
+		session:     strings.TrimSpace(session),
+		sessionFile: strings.TrimSpace(*sessionFile),
+		harness:     strings.TrimSpace(harness),
+		workspace:   strings.TrimSpace(workspace),
+		stateDir:    dir,
+		dataDir:     strings.TrimSpace(*dataDir),
+		keyFile:     strings.TrimSpace(*keyFile),
+		timeout:     *timeout,
+		poll:        *poll,
+		notify:      *notify,
+		client:      &http.Client{Timeout: 30 * time.Second},
 	}
 	if d.poll <= 0 {
 		d.poll = time.Second
@@ -330,12 +344,20 @@ func (d *demoDriver) execute(jsonOut bool) error {
 	d.run = run
 
 	if !resumed {
-		if !d.checkConfiguration() {
+		if !d.checkGateway() {
 			d.finish(demoStateFailed, "configuration is not ready: see the failed checks")
 			return d.reportOutcome(jsonOut, nil)
 		}
 		if err := d.prepareRunResources(); err != nil {
 			d.finish(demoStateFailed, err.Error())
+			return d.reportOutcome(jsonOut, err)
+		}
+		if err := d.resolveTargetSession(); err != nil {
+			d.finish(demoStateFailed, err.Error())
+			return d.reportOutcome(jsonOut, err)
+		}
+		if err := d.subscribeDelivery(); err != nil {
+			d.finish(demoStateFailed, "bind the session to the delivery Inbox: "+err.Error())
 			return d.reportOutcome(jsonOut, err)
 		}
 		if err := d.publishNonce(); err != nil {
@@ -412,23 +434,55 @@ func (d *demoDriver) loadOrStartRun(now time.Time) (*demoRun, bool) {
 	return run, false
 }
 
-// checkConfiguration records the preconditions the install Skill has already
-// established (setup wrote the host entry, doctor passed, the gateway runs) and
-// thereby separates "configuration ready" from "host loaded" and "a real message
-// passed" - the last two only the observed roundtrip can prove.
-func (d *demoDriver) checkConfiguration() bool {
-	ok := true
-	add := func(name string, pass bool, detail string) {
-		d.run.Checks = append(d.run.Checks, demoCheck{Name: name, OK: pass, Detail: detail})
-		if !pass {
-			ok = false
+// addCheck records one named observation and reports whether every check so far
+// passed.
+func (d *demoDriver) addCheck(name string, pass bool, detail string) bool {
+	d.run.Checks = append(d.run.Checks, demoCheck{Name: name, OK: pass, Detail: detail})
+	for _, check := range d.run.Checks {
+		if !check.OK {
+			return false
 		}
 	}
+	return true
+}
 
+// checkGateway records the gateway-side preconditions the install Skill has
+// already established (setup wrote the host entry, doctor passed, the gateway
+// runs). "Configuration ready" is only this layer: the host loading its entry and
+// a real message passing are proven separately, by the host's own actions.
+func (d *demoDriver) checkGateway() bool {
+	ok := true
 	status, body, err := d.do(http.MethodGet, "/health", nil, nil)
-	add("gateway.health", err == nil && status == http.StatusOK, fmt.Sprintf("GET /health -> %d %s", status, truncateText(string(body), 160)))
+	if !d.addCheck("gateway.health", err == nil && status == http.StatusOK, fmt.Sprintf("GET /health -> %d %s", status, truncateText(string(body), 160))) {
+		ok = false
+	}
+	status, body, err = d.do(http.MethodGet, "/api/v1/apps", nil, nil)
+	inboxEnabled := false
+	if err == nil && status == http.StatusOK {
+		var apps []struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		}
+		if json.Unmarshal(body, &apps) == nil {
+			for _, app := range apps {
+				if app.ID == "inbox" {
+					inboxEnabled = true
+				}
+			}
+		}
+	}
+	if !d.addCheck("inbox.app", inboxEnabled, fmt.Sprintf("GET /api/v1/apps declares the inbox app (enabled=%v)", inboxEnabled)) {
+		ok = false
+	}
+	d.persist()
+	return ok
+}
 
-	status, body, err = d.do(http.MethodGet, "/api/v1/subscribers", nil, nil)
+// checkSession verifies that the target session is a registered, active session.
+// A session the caller named may be registered here when its harness is known; a
+// session discovered from a host's own registration is never invented or re-bound.
+func (d *demoDriver) checkSession() bool {
+	status, body, err := d.do(http.MethodGet, "/api/v1/subscribers", nil, nil)
 	var subscribers []struct {
 		ID        string `json:"id"`
 		Kind      string `json:"kind"`
@@ -452,45 +506,75 @@ func (d *demoDriver) checkConfiguration() bool {
 			harnessMismatch = fmt.Sprintf("session %q is registered with harness %q, this run expected %q", d.session, sub.Harness, d.harness)
 		}
 	}
+	ok := true
 	if harnessMismatch != "" {
-		add("session.harness", false, harnessMismatch)
+		ok = d.addCheck("session.harness", false, harnessMismatch) && ok
 	}
-	if err == nil && status == http.StatusOK && !registered {
-		if d.harness == "" {
-			add("session.registered", false, "session is not registered on the gateway and no --harness was given to register it")
-		} else {
-			regErr := d.registerSession()
-			add("session.registered", regErr == nil, "registered session "+d.session+": "+errText(regErr))
-			registered, active = regErr == nil, regErr == nil
-		}
-	} else if !registered {
-		add("session.registered", false, fmt.Sprintf("subscriber %q kind=session decode=%v status=%d", d.session, decodeErr, status))
+	switch {
+	case err != nil || status != http.StatusOK:
+		ok = d.addCheck("session.registered", false, fmt.Sprintf("GET /api/v1/subscribers -> %d decode=%v", status, decodeErr)) && ok
+	case !registered && d.harness != "":
+		regErr := d.registerSession()
+		ok = d.addCheck("session.registered", regErr == nil, "registered session "+d.session+": "+errText(regErr)) && ok
+		registered, active = regErr == nil, regErr == nil
+	case !registered:
+		ok = d.addCheck("session.registered", false, fmt.Sprintf("subscriber %q is not a registered session", d.session)) && ok
 	}
-	add("session.active", active, fmt.Sprintf("session %q is not ended", d.session))
-
-	status, body, err = d.do(http.MethodGet, "/api/v1/apps", nil, nil)
-	inboxEnabled := false
-	if err == nil && status == http.StatusOK {
-		var apps []struct {
-			ID      string `json:"id"`
-			Enabled bool   `json:"enabled"`
-		}
-		if json.Unmarshal(body, &apps) == nil {
-			for _, app := range apps {
-				if app.ID == "inbox" {
-					inboxEnabled = true
-				}
-			}
-		}
-	}
-	add("inbox.app", inboxEnabled, fmt.Sprintf("GET /api/v1/apps declares the inbox app (enabled=%v)", inboxEnabled))
+	ok = d.addCheck("session.active", active, fmt.Sprintf("session %q is registered and not ended", d.session)) && ok
 	d.persist()
 	return ok
+}
+
+// resolveTargetSession binds the run to the session under test. When the caller
+// named it, it is verified directly. When the host's authoritative id is only
+// known after the host starts (an extension registers its own session id), the run
+// waits for the session-file the install script writes and verifies the id it
+// finds there instead of inventing one.
+func (d *demoDriver) resolveTargetSession() error {
+	if d.session != "" {
+		if !d.checkSession() {
+			return fmt.Errorf("the session under test is not ready: see the failed checks")
+		}
+		return nil
+	}
+	if d.sessionFile == "" {
+		return errors.New("neither --session nor --session-file was given")
+	}
+	for time.Now().Before(d.run.Deadline) {
+		data, err := os.ReadFile(d.sessionFile)
+		if err == nil {
+			id := strings.TrimSpace(string(data))
+			if id != "" {
+				if id == d.run.RunSession {
+					return errors.New("the session file names the run's own creator session, not the host session under test")
+				}
+				d.session = id
+				d.run.Session = id
+				d.persist()
+				if !d.checkSession() {
+					return fmt.Errorf("the host session %q is not a registered active session", id)
+				}
+				if !d.addCheck("session.resolved", true, "host session id read from "+d.sessionFile) {
+					return errors.New("the resolved host session failed a check")
+				}
+				return nil
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("the host session did not appear in %s before the deadline", d.sessionFile)
 }
 
 // registerSession registers the session this run targets when the caller names its
 // harness, using the same registration shape the bridge itself uses.
 func (d *demoDriver) registerSession() error {
+	return d.registerSessionAs(d.session, d.harness)
+}
+
+// registerSessionAs registers one session identity on the gateway. Only identities
+// this run owns are registered here: a host's own id is read from the host, never
+// invented.
+func (d *demoDriver) registerSessionAs(id, harness string) error {
 	workspace := d.workspace
 	if workspace == "" {
 		workspace, _ = os.Getwd()
@@ -500,13 +584,13 @@ func (d *demoDriver) registerSession() error {
 		abs = workspace
 	}
 	body, err := json.Marshal(map[string]any{
-		"id":        d.session,
+		"id":        id,
 		"kind":      "session",
-		"title":     fmt.Sprintf("%s session", d.harness),
-		"harness":   d.harness,
+		"title":     fmt.Sprintf("%s session", harness),
+		"harness":   harness,
 		"workspace": abs,
 		"launch_settings": map[string]any{
-			"harness":   d.harness,
+			"harness":   harness,
 			"workspace": abs,
 		},
 	})
@@ -517,40 +601,77 @@ func (d *demoDriver) registerSession() error {
 	if err != nil {
 		return err
 	}
-	if status >= 300 {
+	if status >= 300 && !strings.Contains(string(resp), "exists") {
 		return fmt.Errorf("POST /api/v1/sessions -> %d %s", status, strings.TrimSpace(string(resp)))
 	}
 	return nil
 }
 
-// prepareRunResources creates the two run-owned Inboxes and the run-owned
-// in-session subscription the nonce is delivered through. Nothing else is touched.
+// prepareRunResources creates the two run-owned Inboxes. The in-session
+// subscription is created only after the session under test is resolved, because
+// the subscription belongs to that session. Nothing outside the run is touched.
 func (d *demoDriver) prepareRunResources() error {
-	delivery, err := d.createInbox("AMG install demo delivery", demoDeliveryTokenFile)
+	creator, err := d.creatorIdentity()
+	if err != nil {
+		return err
+	}
+	delivery, err := d.createInbox(creator, "AMG install demo delivery", demoDeliveryTokenFile)
+	if delivery.ID != "" {
+		// Record the instance before anything else can fail: a creation that
+		// reached the gateway is owned by this run and must be closed by cleanup,
+		// even when writing its token file failed.
+		d.run.Delivery = delivery
+		d.persist()
+	}
 	if err != nil {
 		return fmt.Errorf("create the delivery Inbox: %w", err)
 	}
-	d.run.Delivery = delivery
-	receipt, err := d.createInbox("AMG install demo receipt", demoReceiptTokenFile)
+	receipt, err := d.createInbox(creator, "AMG install demo receipt", demoReceiptTokenFile)
+	if receipt.ID != "" {
+		d.run.Receipt = receipt
+		d.persist()
+	}
 	if err != nil {
 		return fmt.Errorf("create the receipt Inbox: %w", err)
-	}
-	d.run.Receipt = receipt
-	if err := d.subscribeDelivery(); err != nil {
-		return fmt.Errorf("bind the session to the delivery Inbox: %w", err)
 	}
 	d.run.State = demoStateConfigurationReady
 	d.persist()
 	return nil
 }
 
-// createInbox creates one run-owned Inbox through the App tool under the tested
-// session's own identity, and writes its receiver token to a private file the host
-// bridge reads by path.
-func (d *demoDriver) createInbox(name, tokenFile string) (demoInbox, error) {
+// creatorIdentity returns the identity the run creates its resources under. A
+// caller-named session is used directly. When the host's id is only known after the
+// host starts, the run registers its own session (which it owns and will end) so
+// Inbox creation is authorized without inventing the host's identity.
+func (d *demoDriver) creatorIdentity() (string, error) {
+	if d.session != "" {
+		return d.session, nil
+	}
+	if d.run.RunSession == "" {
+		d.run.RunSession = demoCreatorSessionID(d.run.RunID)
+		d.persist()
+	}
+	if err := d.registerSessionAs(d.run.RunSession, "amg-demo"); err != nil {
+		return "", fmt.Errorf("register the run-owned session: %w", err)
+	}
+	return d.run.RunSession, nil
+}
+
+// createInbox creates one run-owned Inbox through the App tool, and writes its
+// receiver token to a private file the host bridge reads by path. The instance is
+// returned even when writing the token file fails: the caller records it so cleanup
+// closes the Inbox the gateway already created instead of leaking it.
+func (d *demoDriver) createInbox(creator, name, tokenFile string) (demoInbox, error) {
 	body, _ := json.Marshal(map[string]string{"name": name})
-	status, resp, err := d.do(http.MethodPost, "/api/v1/tools/amg_inbox_create", body, map[string]string{"X-AMG-Session-ID": d.session})
+	status, resp, err := d.do(http.MethodPost, "/api/v1/tools/amg_inbox_create", body, map[string]string{"X-AMG-Session-ID": creator})
 	if err != nil {
+		// A transport failure leaves the outcome unknown: the gateway may have
+		// created the Inbox before the connection broke. Reconcile against the
+		// catalog so such an instance is recorded and closed by cleanup instead of
+		// leaking.
+		if found, ok := d.reconcileCreatedInbox(name); ok {
+			return found, err
+		}
 		return demoInbox{}, err
 	}
 	if status >= 300 {
@@ -568,23 +689,64 @@ func (d *demoDriver) createInbox(name, tokenFile string) (demoInbox, error) {
 	if err := json.Unmarshal(resp, &created); err != nil {
 		return demoInbox{}, fmt.Errorf("decode amg_inbox_create result: %w", err)
 	}
+	instance := demoInbox{
+		ID:      created.Inbox.ID,
+		Name:    created.Inbox.Name,
+		Channel: created.Inbox.Channel,
+		Status:  created.Inbox.Status,
+	}
 	if created.Inbox.ID == "" || created.Inbox.Channel == "" {
-		return demoInbox{}, errors.New("amg_inbox_create returned no instance address")
+		return instance, errors.New("amg_inbox_create returned no instance address")
 	}
 	if created.Token == "" {
-		return demoInbox{}, errors.New("amg_inbox_create returned no receiver token")
+		return instance, errors.New("amg_inbox_create returned no receiver token")
 	}
 	path := filepath.Join(d.stateDir, tokenFile)
 	if err := os.WriteFile(path, []byte(created.Token), 0o600); err != nil {
-		return demoInbox{}, fmt.Errorf("write receiver token file: %w", err)
+		return instance, fmt.Errorf("write receiver token file: %w", err)
 	}
-	return demoInbox{
-		ID:        created.Inbox.ID,
-		Name:      created.Inbox.Name,
-		Channel:   created.Inbox.Channel,
-		TokenFile: path,
-		Status:    created.Inbox.Status,
-	}, nil
+	instance.TokenFile = path
+	return instance, nil
+}
+
+// reconcileCreatedInbox finds an Inbox this run created but never received a
+// response for. Only an active instance with the exact run name, created no earlier
+// than this run started, and not already recorded is adopted: a stale demo Inbox
+// from another run is never claimed.
+func (d *demoDriver) reconcileCreatedInbox(name string) (demoInbox, bool) {
+	status, body, err := d.do(http.MethodGet, "/api/v1/apps", nil, nil)
+	if err != nil || status >= 300 {
+		return demoInbox{}, false
+	}
+	var apps []struct {
+		ID        string `json:"id"`
+		Resources []struct {
+			ID        string    `json:"id"`
+			Name      string    `json:"name"`
+			Channel   string    `json:"channel"`
+			Status    string    `json:"status"`
+			CreatedAt time.Time `json:"created_at"`
+		} `json:"resources"`
+	}
+	if json.Unmarshal(body, &apps) != nil {
+		return demoInbox{}, false
+	}
+	recorded := map[string]bool{d.run.Delivery.ID: true, d.run.Receipt.ID: true}
+	for _, app := range apps {
+		if app.ID != "inbox" {
+			continue
+		}
+		for _, res := range app.Resources {
+			if res.Name != name || res.Status == "closed" || recorded[res.ID] {
+				continue
+			}
+			if res.CreatedAt.Before(d.run.StartedAt.Add(-5 * time.Second)) {
+				continue
+			}
+			return demoInbox{ID: res.ID, Name: res.Name, Channel: res.Channel, Status: res.Status}, true
+		}
+	}
+	return demoInbox{}, false
 }
 
 // subscribeDelivery creates the run-owned in-session subscription with
@@ -599,7 +761,7 @@ func (d *demoDriver) subscribeDelivery() error {
 		"mode":                  "in-session",
 		"app":                   "inbox",
 		"filters":               []map[string]any{{"path": "data.inbox_id", "op": "eq", "value": d.run.Delivery.ID}},
-		"enable-notify":         true,
+		"enable-notify":         d.notify,
 		"created_by_session_id": d.session,
 		"owner_id":              d.session,
 	})
@@ -909,8 +1071,44 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 			case status >= 300:
 				failures = append(failures, fmt.Sprintf("close Inbox %s -> %d %s", inbox.ID, status, strings.TrimSpace(string(body))))
 			default:
-				cleanup.ClosedInboxes = append(cleanup.ClosedInboxes, inbox.ID)
+				// Only a response that carries the closed state counts. A 200 that
+				// did not close the resource is not a cleanup.
+				var closed struct {
+					Resource struct {
+						ID     string `json:"id"`
+						Status string `json:"status"`
+					} `json:"resource"`
+				}
+				if json.Unmarshal(body, &closed) == nil && closed.Resource.Status == "closed" {
+					cleanup.ClosedInboxes = append(cleanup.ClosedInboxes, inbox.ID)
+				} else {
+					failures = append(failures, fmt.Sprintf("close Inbox %s reported status %q", inbox.ID, closed.Resource.Status))
+				}
 			}
+		}
+	}
+	// Every recorded Inbox must be confirmed closed, whatever else succeeded: an
+	// active demo Inbox left behind is not a complete cleanup.
+	closedSet := map[string]bool{}
+	for _, id := range cleanup.ClosedInboxes {
+		closedSet[id] = true
+	}
+	for _, inbox := range []demoInbox{run.Delivery, run.Receipt} {
+		if inbox.ID != "" && !closedSet[inbox.ID] {
+			failures = append(failures, fmt.Sprintf("Inbox %s is still not confirmed closed", inbox.ID))
+		}
+	}
+	if run.RunSession != "" {
+		// The run registered this session itself, so ending it is allowed. The
+		// session under test is never touched here.
+		status, body, err := d.do(http.MethodPost, "/api/v1/sessions/"+run.RunSession+"/end", []byte("{}"), nil)
+		switch {
+		case err != nil:
+			failures = append(failures, "end the run-owned session: "+err.Error())
+		case status >= 300 && !strings.Contains(string(body), "not found"):
+			failures = append(failures, fmt.Sprintf("end the run-owned session -> %d %s", status, strings.TrimSpace(string(body))))
+		default:
+			cleanup.EndedSession = run.RunSession
 		}
 	}
 	for _, tokenFile := range []string{run.Delivery.TokenFile, run.Receipt.TokenFile} {
@@ -932,6 +1130,7 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 	archive := map[string]any{
 		"run_id":            run.RunID,
 		"session":           run.Session,
+		"run_session":       run.RunSession,
 		"state":             run.State,
 		"expected_nonce":    run.Nonce,
 		"delivery_inbox":    run.Delivery.ID,
@@ -1098,6 +1297,7 @@ func (run *demoRun) report(command string) demoReport {
 		Detail:          run.Detail,
 		Session:         run.Session,
 		URL:             run.URL,
+		RunSession:      run.RunSession,
 		StateDir:        run.StateDir,
 		ExpectedNonce:   run.Nonce,
 		VerifiedNonce:   run.VerifiedNonce,

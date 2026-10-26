@@ -38,8 +38,9 @@ usage() {
 usage: install-roundtrip-demo.sh [options]
 
   --host claude|omp|manual  who performs the session side (default: manual);
-                         claude and omp launch a real model turn with a temporary
-                         MCP configuration and the machine's existing login
+                         omp loads the extension `amg setup omp` installed into a
+                         temporary config root (the acceptance proof); claude runs
+                         with a temporary MCP config; both use the existing login
   --url URL              use a running gateway; omit to start a throwaway one
   --data-dir DIR         gateway data directory (needed to close owned Inboxes;
                          defaults to the throwaway gateway's directory)
@@ -91,6 +92,7 @@ fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/amg-roundtrip.XXXXXX")
 GW_PID=""
 DEMO_PID=""
+OMP_PID=""
 cleanup() {
   # A detached manual run keeps its own gateway alive: the demo process still has
   # to reach it when it cleans up. Everything else is owned by this script.
@@ -98,6 +100,7 @@ cleanup() {
     printf 'kept: %s (gateway pid %s, demo pid %s)\n' "$TMP" "$GW_PID" "$DEMO_PID"
     return
   fi
+  if [ -n "$OMP_PID" ]; then kill "$OMP_PID" 2> /dev/null; wait "$OMP_PID" 2> /dev/null; fi
   if [ -n "$DEMO_PID" ]; then kill "$DEMO_PID" 2> /dev/null; wait "$DEMO_PID" 2> /dev/null; fi
   if [ -n "$GW_PID" ]; then kill "$GW_PID" 2> /dev/null; wait "$GW_PID" 2> /dev/null; fi
   if [ "$KEEP" = "0" ]; then rm -rf "$TMP"; else printf 'kept: %s\n' "$TMP"; fi
@@ -160,40 +163,57 @@ fi
 
 printf 'gateway: %s\ndata:    %s\nsession: %s\nstate:   %s\n' "$URL" "$DATA_DIR" "$SESSION" "$STATE_DIR"
 
-# In claude/omp mode this script registers the session itself, so the harness is
-# named; in manual mode the session under test is already registered by its own
-# host and must not be contradicted.
-HARNESS_ARG=""
-case "$HOST_MODE" in
-  claude) HARNESS_ARG="--harness claude-code" ;;
-  omp) HARNESS_ARG="--harness omp" ;;
-esac
-if [ -n "$HARNESS" ]; then
-  HARNESS_ARG="--harness $HARNESS"
+# Who names the session under test:
+#  - omp: the installed extension registers the host's own session id, so the run
+#    binds it from a session file the host banner provides (never invented).
+#  - claude: this script registers the session it launches.
+#  - manual: the requesting session is already registered by its own host.
+DEMO_SESSION_ARGS="--session $SESSION"
+RUN_WAIT_STATE="awaitinghostread"
+DEMO_NOTIFY_ARG=""
+if [ "$HOST_MODE" = "omp" ]; then
+  SESSION_FILE="$TMP/session.id"
+  DEMO_SESSION_ARGS="--session-file $SESSION_FILE"
+  RUN_WAIT_STATE="configurationready"
+  # A batch host's turn is busy while it polls, and live notification injection
+  # into a busy print-mode turn is a separate known limitation of the extension.
+  # The red dot is the unread badge, so the batch receipt uses a silent delivery
+  # the host polls itself; this is stated in the report, not passed off as a
+  # notification receipt.
+  DEMO_NOTIFY_ARG="--notify=false"
+elif [ "$HOST_MODE" = "claude" ]; then
+  DEMO_SESSION_ARGS="--session $SESSION --harness claude-code"
+elif [ -n "$HARNESS" ]; then
+  DEMO_SESSION_ARGS="--session $SESSION --harness $HARNESS"
 fi
-"$BIN" demo run --url "$URL" --session "$SESSION" $HARNESS_ARG \
+"$BIN" demo run --url "$URL" $DEMO_SESSION_ARGS $DEMO_NOTIFY_ARG \
   --workspace "$WORKSPACE" --data-dir "$DATA_DIR" --state-dir "$STATE_DIR" \
   --timeout "${TIMEOUT}s" --json > "$TMP/final.json" 2> "$TMP/demo.err" &
 DEMO_PID=$!
 
-# Observe the run's own persisted state instead of sleeping a guessed interval.
-AWAIT=""
-for _ in $(seq 1 400); do
-  if ! kill -0 "$DEMO_PID" 2> /dev/null; then break; fi
-  if [ -f "$STATE_DIR/run.json" ]; then
-    AWAIT=$(json_get "d.get('state','')" "$STATE_DIR/run.json" 2> /dev/null || true)
-    [ "$AWAIT" = "awaitinghostread" ] && break
-    case "$AWAIT" in
-      replied|failed|timeout) break ;;
-    esac
-  fi
-  sleep 0.1
-done
+# wait_state WANT TENTHS: observe the run's own persisted state instead of sleeping
+# a guessed interval. Returns 0 on the wanted state, 1 on a terminal state or the
+# tick budget, and sets AWAIT to the last observed state.
+wait_state() {
+  AWAIT=""
+  for _ in $(seq 1 "$2"); do
+    if [ -f "$STATE_DIR/run.json" ]; then
+      AWAIT=$(json_get "d.get('state','')" "$STATE_DIR/run.json" 2> /dev/null || true)
+      [ "$AWAIT" = "$1" ] && return 0
+      case "$AWAIT" in
+        replied|failed|timeout) return 1 ;;
+      esac
+    fi
+    if ! kill -0 "$DEMO_PID" 2> /dev/null; then break; fi
+    sleep 0.1
+  done
+  return 1
+}
 
-if [ "$AWAIT" != "awaitinghostread" ]; then
+if ! wait_state "$RUN_WAIT_STATE" 600; then
   wait "$DEMO_PID" 2> /dev/null
   DEMO_PID=""
-  printf 'the demonstration did not reach awaitinghostread; final report:\n'
+  printf 'the demonstration did not reach %s (state: %s); final report:\n' "$RUN_WAIT_STATE" "${AWAIT:-unknown}"
   cat "$TMP/final.json" 2> /dev/null
   sed -n '1,5p' "$TMP/demo.err" >&2
   exit 1
@@ -268,34 +288,96 @@ case "$HOST_MODE" in
       printf 'omp is not installed, cannot run a real host turn\n' >&2
       exit 2
     fi
-    # A project-root .mcp.json is omp's own documented MCP location, so the host
-    # reads the AMG bridge from a temporary workspace and the user's ~/.omp
-    # configuration is untouched. The machine's existing model login is used: only
-    # the session directory and the workspace are temporary.
+    # The acceptance host loads the extension this machine's `amg setup omp`
+    # installed: a temporary config root holds the install product, and the host's
+    # agent directory is relocated into it so extension discovery reads exactly that
+    # package. No --no-extensions, no substitute .mcp.json, and no write to the
+    # user's own ~/.omp.
+    OMP_HOME="$TMP/home"
+    OMP_AGENT_DIR="$OMP_HOME/.omp/agent"
     OMP_WS="$TMP/omp-workspace"
-    mkdir -p "$OMP_WS" "$TMP/omp-sessions"
-    cat > "$OMP_WS/.mcp.json" <<EOF
-{
-  "mcpServers": {
-    "amg": {
-      "command": "$BIN",
-      "args": ["mcp", "--url", "$URL", "--session", "$SESSION", "--token-file", "$DELIVERY_TOKEN"]
-    }
-  }
-}
-EOF
-    if ! omp -p "$HOST_PROMPT" --cwd "$OMP_WS" --auto-approve --no-extensions \
-      --session-dir "$TMP/omp-sessions" > "$TMP/omp.txt" 2> "$TMP/omp.err"; then
-      printf 'the real host turn failed:\n' >&2
-      sed -n '1,10p' "$TMP/omp.err" >&2
+    mkdir -p "$OMP_WS"
+    if ! "$BIN" setup omp --config-root "$OMP_HOME" --state-dir "$TMP/setup" \
+      --url "$URL" --token-file "$DELIVERY_TOKEN" \
+      --extension-source "$REPO/extensions" --json > "$TMP/setup.json" 2> "$TMP/setup.err"; then
+      printf 'amg setup omp failed:\n' >&2
+      sed -n '1,10p' "$TMP/setup.err" >&2
+      cat "$TMP/setup.json" >&2
+      exit 1
     fi
-    printf 'host transcript: %s\n' "$TMP/omp.txt"
+    SETUP_OK=$(json_get "str(d.get('status') in ('installed','unchanged') and any('extensions/amg/lib/omp/index.ts' in (c.get('path') or '') for c in d.get('changes',[])))" "$TMP/setup.json" 2> /dev/null || true)
+    if [ "$SETUP_OK" != "True" ]; then
+      printf 'amg setup omp did not record the installed extension entry:\n' >&2
+      cat "$TMP/setup.json" >&2
+      exit 1
+    fi
+    printf 'installed entry: %s\n' "$(json_get "[c['path'] for c in d.get('changes',[]) if 'extensions/amg/lib/omp/index.ts' in c.get('path','')][0]" "$TMP/setup.json" 2> /dev/null || true)"
+
+    # The extension registers the host's own session id and provides the AMG tools;
+    # the prompt only tells the host to wait for the demo message and answer it.
+    OMP_PROMPT="You are completing an AMG install verification. The AMG tools come from the installed AMG extension.
+1. Call amg_apps and report the inbox unread badge.
+2. Poll for the demo message: repeat up to 60 times - call amg_app with {\"app_id\":\"inbox\"} and look for an unread inbox.message; if there is none yet, run the shell command \"sleep 2\" and repeat.
+3. Once the inbox.message appears, call amg_open with its event_id. This marks it seen and clears the red dot.
+4. Read data.message.data.reply_to and data.message.data.nonce from that message, then call amg_send with:
+   {\"format\":\"amg.message.v1\",\"target\":\"<reply_to>\",\"title\":\"AMG install roundtrip reply\",\"content\":\"install demo reply nonce <nonce>\",\"data\":{\"nonce\":\"<nonce>\"}}
+Do not fabricate ids; use only what the tools return. Finish with a one-line summary."
+    PI_CODING_AGENT_DIR="$OMP_AGENT_DIR" omp -p "$OMP_PROMPT" --cwd "$OMP_WS" --auto-approve \
+      --session-dir "$TMP/omp-sessions" > "$TMP/omp.txt" 2> "$TMP/omp.err" &
+    OMP_PID=$!
+
+    # The extension prints its own registration line; that id is the host's
+    # authoritative session id and the only one the run may bind.
+    HOST_SESSION=""
+    for _ in $(seq 1 600); do
+      HOST_SESSION=$(sed -n 's/^\[AMG\] session \([^ ]*\) registered.*/\1/p' "$TMP/omp.txt" 2> /dev/null | sed -n '1p')
+      [ -n "$HOST_SESSION" ] && break
+      if ! kill -0 "$OMP_PID" 2> /dev/null; then break; fi
+      sleep 0.1
+    done
+    if [ -z "$HOST_SESSION" ]; then
+      printf 'the host did not load the installed AMG extension (no registration line); transcript:\n' >&2
+      sed -n '1,20p' "$TMP/omp.txt" >&2
+      sed -n '1,10p' "$TMP/omp.err" >&2
+      exit 1
+    fi
+    printf '[AMG] host session: %s\n' "$HOST_SESSION"
+    printf '%s\n' "$HOST_SESSION" > "$SESSION_FILE"
+    SESSION="$HOST_SESSION"
+
+    if ! wait_state awaitinghostread 600; then
+      printf 'the run did not reach awaitinghostread after the host registered (state: %s)\n' "${AWAIT:-unknown}" >&2
+    fi
     ;;
 esac
 
 wait "$DEMO_PID" 2> /dev/null
 DEMO_STATUS=$?
 DEMO_PID=""
+
+# Let the host finish its own turn (it may still be in a final amg_wait), then keep
+# its transcript for the load evidence.
+if [ -n "$OMP_PID" ]; then
+  for _ in $(seq 1 600); do
+    kill -0 "$OMP_PID" 2> /dev/null || break
+    sleep 0.1
+  done
+  kill "$OMP_PID" 2> /dev/null
+  wait "$OMP_PID" 2> /dev/null
+  OMP_PID=""
+fi
+if [ "$HOST_MODE" = "omp" ]; then
+  if ! grep -q '^\[AMG\] session .* registered' "$TMP/omp.txt" 2> /dev/null; then
+    printf 'no AMG extension registration line in the host transcript; the run did not load the installed entry\n' >&2
+    sed -n '1,20p' "$TMP/omp.txt" >&2
+  fi
+  if ! grep -q 'amg_open' "$TMP/omp.txt" 2> /dev/null || ! grep -q 'amg_send' "$TMP/omp.txt" 2> /dev/null; then
+    printf 'the host transcript does not show the amg_open/amg_send tool calls:\n' >&2
+    sed -n '1,40p' "$TMP/omp.txt" >&2
+  fi
+  printf 'installed entry: %s\n' "$(json_get "[c['path'] for c in d.get('changes',[]) if 'extensions/amg/lib/omp/index.ts' in c.get('path','')][0]" "$TMP/setup.json" 2> /dev/null || true)"
+  printf 'host transcript: %s\n' "$TMP/omp.txt"
+fi
 
 printf '\nfinal report:\n'
 cat "$TMP/final.json" 2> /dev/null
