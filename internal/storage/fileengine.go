@@ -1,0 +1,516 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"sync"
+	"syscall"
+
+	"github.com/arcadia/amg/internal/model"
+)
+
+// The on-disk layout is Core-internal: <dir>/LOCK holds the lifetime lock, and
+// <dir>/docs/<app>/<doc>.json holds one document each. Neither an App ID nor a
+// document name ever reaches a caller as a path.
+const (
+	lockFileName = "LOCK"
+	docsDirName  = "docs"
+	docSuffix    = ".json"
+
+	envelopeVersion = 1
+	// envelopeSlack bounds the envelope overhead over MaxDocBytes: braces, the
+	// format field, and a full-width revision.
+	envelopeSlack = 128
+)
+
+// tempNamePattern is the only name a commit creates besides a document, so a
+// leftover can be swept on reopen and can never be read as a document.
+var tempNamePattern = regexp.MustCompile(`^t[0-9a-f]{32}\.tmp$`)
+
+// FileEngine is the file snapshot engine: one versioned envelope per document,
+// replaced whole by temp write, file sync, rename, and parent directory sync.
+// Every operation runs under one engine mutex, so all Apps share a single writer
+// and no per-consumer lock can split it into several.
+type FileEngine struct {
+	mu      sync.Mutex
+	dir     string
+	docsDir string
+	lock    *os.File
+	closed  bool
+	// stopped records the first commit whose on-disk result could not be
+	// confirmed. Commits are then refused until the engine is closed and
+	// reopened, so an unclear result is never treated as "not committed" and
+	// written over.
+	stopped error
+	hooks   commitHooks
+}
+
+// commitHooks are the durability steps. A nil hook calls the real operation;
+// tests in this package replace one to fail that phase and observe the result.
+type commitHooks struct {
+	write    func(f *os.File, p []byte) (int, error)
+	syncFile func(f *os.File) error
+	rename   func(oldPath, newPath string) error
+	syncDir  func(path string) error
+}
+
+// OpenFileEngine opens the engine rooted at dir, creating it if needed, and
+// takes its exclusive lock. A second process on the same directory is refused
+// before it can read or write anything.
+func OpenFileEngine(dir string) (*FileEngine, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create app state directory %q: %w", dir, err)
+	}
+	if err := requireRealDir(dir); err != nil {
+		return nil, err
+	}
+	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName)}
+	if err := e.acquireLock(); err != nil {
+		return nil, err
+	}
+	if err := e.openDocs(); err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+	e.sweepTemps()
+	return e, nil
+}
+
+// acquireLock takes the engine directory's lifetime lock. The lock lives on an
+// open descriptor, so the kernel drops it when the process exits, crashed or not.
+func (e *FileEngine) acquireLock() error {
+	f, err := os.OpenFile(filepath.Join(e.dir, lockFileName), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("open app state lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("%w: %s", ErrEngineLocked, e.dir)
+		}
+		return fmt.Errorf("lock app state directory: %w", err)
+	}
+	e.lock = f
+	return nil
+}
+
+// openDocs ensures the directory that holds App namespaces exists, durably.
+func (e *FileEngine) openDocs() error {
+	if err := os.MkdirAll(e.docsDir, 0o700); err != nil {
+		return fmt.Errorf("create app state docs directory: %w", err)
+	}
+	if err := requireRealDir(e.docsDir); err != nil {
+		return err
+	}
+	// The namespace root must survive a crash before any document depends on it.
+	if err := syncDir(e.docsDir); err != nil {
+		return fmt.Errorf("sync app state docs directory: %w", err)
+	}
+	return nil
+}
+
+// Close releases the engine's lock and invalidates every handle it handed out.
+func (e *FileEngine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	if e.lock == nil {
+		return nil
+	}
+	err := e.lock.Close()
+	e.lock = nil
+	return err
+}
+
+// App binds one App namespace after validating the id against the same grammar a
+// document name uses.
+func (e *FileEngine) App(appID string) (model.DocumentStore, error) {
+	if !validComponent(appID) {
+		return nil, fmt.Errorf("%w: app id %q", model.ErrDocInvalid, appID)
+	}
+	return &scopedStore{engine: e, app: appID}, nil
+}
+
+// scopedStore is the App-bound handle. It holds no lock of its own: every
+// operation serializes on the engine, which is what keeps one writer per engine.
+type scopedStore struct {
+	engine *FileEngine
+	app    string
+}
+
+var _ model.DocumentStore = (*scopedStore)(nil)
+
+func (s *scopedStore) Read(ctx context.Context, doc model.DocName) (model.DocRevision, json.RawMessage, error) {
+	return s.engine.read(ctx, s.app, string(doc))
+}
+
+func (s *scopedStore) Commit(ctx context.Context, doc model.DocName, expected model.DocRevision, payload json.RawMessage) (model.DocRevision, error) {
+	return s.engine.commit(ctx, s.app, string(doc), expected, payload)
+}
+
+func (e *FileEngine) read(ctx context.Context, app, doc string) (model.DocRevision, json.RawMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, nil, fmt.Errorf("%w: engine closed", model.ErrDocUnavailable)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if !validComponent(doc) {
+		return 0, nil, fmt.Errorf("%w: document name %q", model.ErrDocInvalid, doc)
+	}
+	return readSnapshot(e.docPath(app, doc), doc)
+}
+
+func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model.DocRevision, payload json.RawMessage) (model.DocRevision, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, fmt.Errorf("%w: engine closed", model.ErrDocUnavailable)
+	}
+	if e.stopped != nil {
+		return 0, e.stopped
+	}
+	// A context cancelled before the sequence starts writes nothing. Once the
+	// sequence starts it runs to completion, and a completed sequence reports the
+	// new revision even if the caller has given up waiting.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !validComponent(doc) {
+		return 0, fmt.Errorf("%w: document name %q", model.ErrDocInvalid, doc)
+	}
+	value, err := normalizePayload(payload)
+	if err != nil {
+		return 0, err
+	}
+	appDir, err := e.ensureAppDir(app)
+	if err != nil {
+		return 0, err
+	}
+	docPath := filepath.Join(appDir, doc+docSuffix)
+
+	current, _, err := readSnapshot(docPath, doc)
+	if err != nil {
+		return 0, err
+	}
+	if current != expected {
+		return 0, &model.DocConflictError{Doc: model.DocName(doc), Expected: expected, Actual: current}
+	}
+
+	// A persisted revision is always in [1, max-1], so the next one never wraps
+	// into RevisionAbsent.
+	next := current + 1
+	envelope := buildEnvelope(next, value)
+
+	tmpPath, tmp, err := e.createTemp(appDir)
+	if err != nil {
+		return 0, err
+	}
+	writeFn := e.hooks.write
+	if writeFn == nil {
+		writeFn = writeFull
+	}
+	n, werr := writeFn(tmp, envelope)
+	if werr == nil && n != len(envelope) {
+		werr = io.ErrShortWrite
+	}
+	if werr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("%w: write temp for %q: %v", model.ErrDocUnavailable, doc, werr)
+	}
+	syncFile := e.hooks.syncFile
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := syncFile(tmp); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("%w: sync temp for %q: %v", model.ErrDocUnavailable, doc, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("%w: close temp for %q: %v", model.ErrDocUnavailable, doc, err)
+	}
+
+	// Everything up to here failed before the rename, so the document still holds
+	// its old snapshot. The rename is where the outcome stops being provable from
+	// the call's result: an error is not treated as "not committed", the engine
+	// stops writing, and a reopen re-reads the revision.
+	renameFn := e.hooks.rename
+	if renameFn == nil {
+		renameFn = os.Rename
+	}
+	if err := renameFn(tmpPath, docPath); err != nil {
+		e.stopped = fmt.Errorf("%w: rename for %q failed: %v", model.ErrDocUnknown, doc, err)
+		return 0, e.stopped
+	}
+	syncDirFn := e.hooks.syncDir
+	if syncDirFn == nil {
+		syncDirFn = syncDir
+	}
+	// The new snapshot is visible now; until the parent directory sync returns,
+	// its survival of a crash is unknown.
+	if err := syncDirFn(appDir); err != nil {
+		e.stopped = fmt.Errorf("%w: parent directory sync for %q failed: %v", model.ErrDocUnknown, doc, err)
+		return 0, e.stopped
+	}
+	return next, nil
+}
+
+func (e *FileEngine) docPath(app, doc string) string {
+	return filepath.Join(e.docsDir, app, doc+docSuffix)
+}
+
+// ensureAppDir returns the App's namespace directory, creating it on the first
+// commit so that a read never creates state. A link or a file where the
+// directory belongs is refused rather than followed.
+func (e *FileEngine) ensureAppDir(app string) (string, error) {
+	dir := filepath.Join(e.docsDir, app)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", fmt.Errorf("%w: create app directory %q: %v", model.ErrDocUnavailable, app, err)
+		}
+		// The namespace entry must be durable before a document can live in it,
+		// or a crash could keep the document while losing its directory.
+		if err := syncDir(e.docsDir); err != nil {
+			return "", fmt.Errorf("%w: sync app state docs directory: %v", model.ErrDocUnavailable, err)
+		}
+	}
+	if err := requireRealDir(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// readSnapshot reads one document file. A missing file is the absent document,
+// not an error; anything unreadable or undecodable fails closed instead of being
+// re-initialized as empty.
+func readSnapshot(path, doc string) (model.DocRevision, json.RawMessage, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	switch {
+	case err == nil:
+	case os.IsNotExist(err):
+		return model.RevisionAbsent, nil, nil
+	case errors.Is(err, syscall.ELOOP):
+		return 0, nil, fmt.Errorf("%w: document %q resolves through a symlink", model.ErrDocCorrupt, doc)
+	default:
+		return 0, nil, fmt.Errorf("%w: open document %q: %v", model.ErrDocUnavailable, doc, err)
+	}
+	defer f.Close()
+	return readEnvelope(f, doc)
+}
+
+func readEnvelope(f *os.File, doc string) (model.DocRevision, json.RawMessage, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: stat document %q: %v", model.ErrDocUnavailable, doc, err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, nil, fmt.Errorf("%w: document %q is not a regular file", model.ErrDocCorrupt, doc)
+	}
+	limit := int64(model.MaxDocBytes + envelopeSlack)
+	if info.Size() > limit {
+		return 0, nil, fmt.Errorf("%w: document %q exceeds the size limit", model.ErrDocCorrupt, doc)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: read document %q: %v", model.ErrDocUnavailable, doc, err)
+	}
+	if int64(len(data)) > limit {
+		return 0, nil, fmt.Errorf("%w: document %q exceeds the size limit", model.ErrDocCorrupt, doc)
+	}
+	rev, payload, err := parseEnvelope(data)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: document %q: %v", model.ErrDocCorrupt, doc, err)
+	}
+	return rev, payload, nil
+}
+
+// parseEnvelope decodes the persistence envelope: format version, revision, and
+// the App payload as opaque JSON bytes. Anything that does not decode — bad
+// syntax, an unknown version, an unusable revision — is corruption.
+func parseEnvelope(data []byte) (model.DocRevision, json.RawMessage, error) {
+	var env struct {
+		V       int             `json:"v"`
+		Rev     uint64          `json:"rev"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return 0, nil, fmt.Errorf("envelope does not decode: %v", err)
+	}
+	if env.V != envelopeVersion {
+		return 0, nil, fmt.Errorf("unknown envelope version %d", env.V)
+	}
+	if env.Rev == 0 || env.Rev == ^uint64(0) {
+		return 0, nil, fmt.Errorf("unusable revision %d", env.Rev)
+	}
+	if len(env.Payload) == 0 {
+		return 0, nil, errors.New("payload missing")
+	}
+	return model.DocRevision(env.Rev), env.Payload, nil
+}
+
+// buildEnvelope appends the payload verbatim, so the number literals a caller
+// committed are the bytes a later read returns; no decode ever touches them.
+func buildEnvelope(rev model.DocRevision, payload []byte) []byte {
+	env := make([]byte, 0, len(payload)+48)
+	env = append(env, `{"v":`...)
+	env = strconv.AppendInt(env, envelopeVersion, 10)
+	env = append(env, `,"rev":`...)
+	env = strconv.AppendUint(env, uint64(rev), 10)
+	env = append(env, `,"payload":`...)
+	env = append(env, payload...)
+	env = append(env, '}')
+	return env
+}
+
+// normalizePayload enforces the payload contract: exactly one valid JSON value
+// within the size limit. Outer JSON whitespace is trimmed so the bytes a commit
+// stores are the bytes a later read returns; everything inside the value is kept
+// as literal text.
+func normalizePayload(payload json.RawMessage) ([]byte, error) {
+	value := bytes.TrimFunc(payload, isJSONSpace)
+	if len(value) == 0 || !json.Valid(value) {
+		return nil, fmt.Errorf("%w: payload must be a single JSON value", model.ErrDocInvalid)
+	}
+	if len(value) > model.MaxDocBytes {
+		return nil, fmt.Errorf("%w: payload is %d bytes, limit is %d", model.ErrDocInvalid, len(value), model.MaxDocBytes)
+	}
+	return value, nil
+}
+
+func isJSONSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+}
+
+// validComponent accepts the one grammar both namespace components use: an ASCII
+// alphanumeric first byte, then alphanumerics, dot, dash or underscore, within
+// one path component's length. Rejecting separators and leading dots keeps the
+// mapping "<docs>/<app>/<doc>.json" stable and traversal-proof by construction.
+func validComponent(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := range s {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case i > 0 && (c == '.' || c == '-' || c == '_'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// requireRealDir refuses a path component that is a link or not a directory, so
+// a link planted where the engine's own directory belongs is never followed.
+func requireRealDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %q is not a plain directory", model.ErrDocCorrupt, path)
+	}
+	return nil
+}
+
+// createTemp creates an exclusive temp file in the App directory. It never
+// follows or truncates an existing entry.
+func (e *FileEngine) createTemp(appDir string) (string, *os.File, error) {
+	for range 3 {
+		name, err := tempName()
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: %v", model.ErrDocUnavailable, err)
+		}
+		path := filepath.Join(appDir, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		if err == nil {
+			return path, f, nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return "", nil, fmt.Errorf("%w: create temp file: %v", model.ErrDocUnavailable, err)
+		}
+	}
+	return "", nil, fmt.Errorf("%w: create temp file: name collision", model.ErrDocUnavailable)
+}
+
+func tempName() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("random temp name: %w", err)
+	}
+	return "t" + hex.EncodeToString(b[:]) + ".tmp", nil
+}
+
+// writeFull writes the whole buffer, so a short write is always a failure.
+func writeFull(f *os.File, p []byte) (int, error) {
+	written := 0
+	for written < len(p) {
+		n, err := f.Write(p[written:])
+		written += n
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
+		}
+	}
+	return written, nil
+}
+
+// syncDir flushes a directory entry through the directory's own descriptor, so a
+// rename that returned is durable and not only cached.
+func syncDir(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+// sweepTemps removes temp files a previous run left behind. It is best effort: a
+// remnant is never readable as a document because reads open the exact
+// "<doc>.json" name, so failing to clean one costs nothing but a stale file.
+func (e *FileEngine) sweepTemps() {
+	apps, err := os.ReadDir(e.docsDir)
+	if err != nil {
+		return
+	}
+	for _, app := range apps {
+		if !app.IsDir() {
+			continue
+		}
+		appDir := filepath.Join(e.docsDir, app.Name())
+		names, err := os.ReadDir(appDir)
+		if err != nil {
+			continue
+		}
+		for _, name := range names {
+			if tempNamePattern.MatchString(name.Name()) {
+				_ = os.Remove(filepath.Join(appDir, name.Name()))
+			}
+		}
+	}
+}
