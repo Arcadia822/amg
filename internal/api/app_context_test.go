@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 const probeToolName = "amg_test_probe"
