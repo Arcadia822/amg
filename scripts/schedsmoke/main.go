@@ -193,6 +193,12 @@ func runRegister(dataDir string) {
 	register(svc, "interval", core.ScheduleSpec{Kind: core.ScheduleKindInterval, Every: time.Second, Payload: payloadOf("interval")}, "")
 	register(svc, "cron", core.ScheduleSpec{Kind: core.ScheduleKindCron, Cron: "* * * * * *", Payload: payloadOf("cron")}, "")
 
+	// This absolute one-shot is replayed after it fires: the request identity
+	// must be matched before the lead-time check, or the retry would be
+	// refused as an expired registration.
+	absoluteAt := time.Now().UTC().Add(2500 * time.Millisecond)
+	absolute := register(svc, "absolute", core.ScheduleSpec{Kind: core.ScheduleKindAt, At: absoluteAt, Payload: payloadOf("absolute")}, "op-absolute")
+
 	// One-shot registration with the same operation id returns the original
 	// schedule instead of a second row.
 	if again, err := svc.Schedule(appCtx(), core.ScheduleSpec{Kind: core.ScheduleKindAt, In: 2 * time.Second, Payload: payloadOf("oneshot")}, "op-onseshot"); err != nil {
@@ -203,6 +209,14 @@ func runRegister(dataDir string) {
 		pass("operation_id_replay", "same operation returned "+again.ID)
 	}
 
+	// The same operation id with a different payload is a conflict, not a
+	// second registration of the changed request.
+	if _, err := svc.Schedule(appCtx(), core.ScheduleSpec{Kind: core.ScheduleKindAt, In: 2 * time.Second, Payload: payloadOf("other")}, "op-onseshot"); !errors.Is(err, core.ErrScheduleConflict) {
+		fail("operation_conflict", fmt.Sprintf("expected ErrScheduleConflict, got %v", err))
+	} else {
+		pass("operation_conflict", "a changed payload was refused under the original operation")
+	}
+
 	// The default floor refuses a sub-second interval.
 	if _, err := svc.Schedule(appCtx(), core.ScheduleSpec{Kind: core.ScheduleKindInterval, Every: 500 * time.Millisecond}, ""); !errors.Is(err, core.ErrInvalid) {
 		fail("default_min_interval", fmt.Sprintf("expected ErrInvalid for 500ms, got %v", err))
@@ -211,7 +225,7 @@ func runRegister(dataDir string) {
 	}
 
 	// Every kind fires exactly once per observed occurrence before this run exits.
-	want := map[string]bool{"oneshot": false, "interval": false, "cron": false, "tool-at": false}
+	want := map[string]bool{"oneshot": false, "interval": false, "cron": false, "tool-at": false, "absolute": false}
 	deadline := time.After(8 * time.Second)
 collect:
 	for {
@@ -239,6 +253,18 @@ collect:
 		} else {
 			fail(name+"_fired", "no fire observed before the first run exited")
 		}
+	}
+
+	// The identical absolute request replayed after its deadline recovers the
+	// original receipt instead of failing as an expired registration.
+	replayed, err := svc.Schedule(appCtx(), core.ScheduleSpec{Kind: core.ScheduleKindAt, At: absoluteAt, Payload: payloadOf("absolute")}, "op-absolute")
+	switch {
+	case err != nil:
+		fail("operation_expired_replay", fmt.Sprintf("expected the original receipt, got %v", err))
+	case replayed.ID != absolute.ID:
+		fail("operation_expired_replay", fmt.Sprintf("replay created %s instead of %s", replayed.ID, absolute.ID))
+	default:
+		pass("operation_expired_replay", "the expired absolute replay recovered "+replayed.ID)
 	}
 
 	// This one is registered last and comes due only while the process is gone:
@@ -325,7 +351,7 @@ func runRecover(dataDir string) {
 
 	// Cancellation stops future fires only: this schedule fires once, is
 	// canceled, and must stay silent for several periods afterwards.
-	cancelled := register(svc, "cancel", core.ScheduleSpec{Kind: core.ScheduleKindInterval, Every: time.Second, Payload: payloadOf("cancel")}, "")
+	cancelled := register(svc, "cancel", core.ScheduleSpec{Kind: core.ScheduleKindInterval, Every: time.Second, Payload: payloadOf("cancel")}, "op-cancel")
 	firstCancel, ok := recvCase(fires, "cancel", 3*time.Second)
 	if !ok {
 		fail("cancel_then_silent", "the cancel-case schedule never fired")
@@ -343,6 +369,27 @@ func runRecover(dataDir string) {
 			fail("cancel_then_silent", fmt.Sprintf("%d fires after the cancel", afterCancel))
 		} else {
 			pass("cancel_then_silent", "no fire after the cancel")
+			// The cancelled registration replays into its tombstone: the
+			// original receipt comes back and the timer stays off.
+			replayed, err := svc.Schedule(appCtx(), core.ScheduleSpec{Kind: core.ScheduleKindInterval, Every: time.Second, Payload: payloadOf("cancel")}, "op-cancel")
+			switch {
+			case err != nil:
+				fail("cancel_operation_tombstone", fmt.Sprintf("replay failed: %v", err))
+			case replayed.ID != cancelled.ID:
+				fail("cancel_operation_tombstone", fmt.Sprintf("replay created %s instead of %s", replayed.ID, cancelled.ID))
+			default:
+				rearmed := 0
+				for _, fire := range drainWindow(fires, 1500*time.Millisecond) {
+					if caseOf(fire) == "cancel" {
+						rearmed++
+					}
+				}
+				if rearmed != 0 {
+					fail("cancel_operation_tombstone", fmt.Sprintf("%d fires after the replay", rearmed))
+				} else {
+					pass("cancel_operation_tombstone", "the cancelled operation kept its tombstone and stayed silent")
+				}
+			}
 		}
 	}
 

@@ -145,12 +145,14 @@ const schemaTables = `
 		spec_json TEXT NOT NULL,
 		payload_json TEXT NOT NULL DEFAULT '',
 		operation_id TEXT NOT NULL DEFAULT '',
+		request_hash TEXT NOT NULL DEFAULT '',
 		next_fire_at TIMESTAMP NOT NULL,
 		enabled INTEGER NOT NULL DEFAULT 1,
 		fire_count INTEGER NOT NULL DEFAULT 0,
 		fire_history_json TEXT NOT NULL DEFAULT '[]',
 		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
+		updated_at TIMESTAMP NOT NULL,
+		canceled_at TIMESTAMP
 	);
 
 `
@@ -193,6 +195,8 @@ func initSchema(db *sql.DB) error {
 		{"triggers", "runtime_request_id", "TEXT"},
 		{"triggers", "runtime_session_ref", "TEXT"},
 		{"triggers", "runtime_entry_json", "TEXT"},
+		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"app_schedules", "canceled_at", "TIMESTAMP"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err

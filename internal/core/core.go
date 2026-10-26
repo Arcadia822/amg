@@ -36,6 +36,10 @@ var (
 	ErrHistoryGap      = model.ErrHistoryGap
 	// ErrScheduleLimit reports an owner's active schedule quota as reached.
 	ErrScheduleLimit = errors.New("schedule limit reached")
+	// ErrScheduleConflict reports one operation id resubmitted with a different
+	// request: the original registration stands, and the caller must not treat
+	// its changed payload as registered.
+	ErrScheduleConflict = errors.New("schedule operation conflict")
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).

@@ -577,3 +577,203 @@ func TestScheduleAfterClose(t *testing.T) {
 		t.Fatalf("callback binding after close must report ErrClosed, got %v", err)
 	}
 }
+
+func TestScheduleOperationConflictOnDifferentRequest(t *testing.T) {
+	svc := newTestService(t, fastScheduleOptions(t))
+	ctx := appOwner("app-conflict")
+
+	first, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      time.Hour,
+		Payload: json.RawMessage(`{"task":"A"}`),
+	}, "op-deadline")
+	if err != nil {
+		t.Fatalf("failed to register the first request: %v", err)
+	}
+
+	// A different payload under the same operation reports a conflict instead
+	// of returning the other request's schedule.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      time.Hour,
+		Payload: json.RawMessage(`{"task":"B"}`),
+	}, "op-deadline"); !errors.Is(err, ErrScheduleConflict) {
+		t.Fatalf("a changed payload must report a conflict, got %v", err)
+	}
+	// A different time field is a different request too.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      2 * time.Hour,
+		Payload: json.RawMessage(`{"task":"A"}`),
+	}, "op-deadline"); !errors.Is(err, ErrScheduleConflict) {
+		t.Fatalf("a changed time field must report a conflict, got %v", err)
+	}
+
+	// The identical request still recovers the original receipt: a relative
+	// one-shot keeps one identity even though the retry resolves a new instant.
+	again, err := svc.Schedule(ctx, ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		In:      time.Hour,
+		Payload: json.RawMessage(`{"task":"A"}`),
+	}, "op-deadline")
+	if err != nil {
+		t.Fatalf("the identical request must recover the receipt: %v", err)
+	}
+	if again.ID != first.ID || !again.NextFireAt.Equal(first.NextFireAt) {
+		t.Fatalf("the identical request must return the original receipt, got %+v then %+v", first, again)
+	}
+	var rows int
+	if err := svc.db.QueryRow(
+		`SELECT COUNT(*) FROM app_schedules WHERE owner_id = ? AND operation_id = ?`, "app-conflict", "op-deadline",
+	).Scan(&rows); err != nil {
+		t.Fatalf("failed to count the operation rows: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("a conflicting operation must stay one row, got %d", rows)
+	}
+}
+
+func TestScheduleExpiredDeadlineReplayReturnsOriginal(t *testing.T) {
+	svc := newTestService(t, fastScheduleOptions(t))
+	fires := bindScheduleHandler(t, svc, "app-expired")
+	ctx := appOwner("app-expired")
+	spec := ScheduleSpec{
+		Kind:    ScheduleKindAt,
+		At:      time.Now().UTC().Add(150 * time.Millisecond),
+		Payload: json.RawMessage(`{"task":"deadline"}`),
+	}
+
+	first, err := svc.Schedule(ctx, spec, "op-expired")
+	if err != nil {
+		t.Fatalf("failed to register the absolute deadline: %v", err)
+	}
+	if fire := waitForFire(t, fires, 3*time.Second); fire.ScheduleID != first.ID {
+		t.Fatalf("unexpected fire %+v", fire)
+	}
+
+	// The same request replayed after the deadline recovers the original
+	// receipt instead of failing the lead-time validation as a new entry.
+	again, err := svc.Schedule(ctx, spec, "op-expired")
+	if err != nil {
+		t.Fatalf("a replay after the deadline must recover the receipt, got %v", err)
+	}
+	if again.ID != first.ID || again.NextFireAt != first.NextFireAt {
+		t.Fatalf("the expired replay must return the original schedule, got %+v then %+v", first, again)
+	}
+	assertNoFire(t, fires, 300*time.Millisecond)
+}
+
+func TestScheduleCancelKeepsOperationTombstone(t *testing.T) {
+	svc := newTestService(t, fastScheduleOptions(t))
+	fires := bindScheduleHandler(t, svc, "app-tombstone")
+	ctx := appOwner("app-tombstone")
+	spec := ScheduleSpec{
+		Kind:    ScheduleKindInterval,
+		Every:   150 * time.Millisecond,
+		Payload: json.RawMessage(`{"task":"tick"}`),
+	}
+
+	receipt, err := svc.Schedule(ctx, spec, "op-tick")
+	if err != nil {
+		t.Fatalf("failed to register the interval: %v", err)
+	}
+	if fire := waitForFire(t, fires, 3*time.Second); fire.ScheduleID != receipt.ID {
+		t.Fatalf("unexpected fire %+v", fire)
+	}
+	if err := svc.CancelSchedule(ctx, receipt.ID); err != nil {
+		t.Fatalf("failed to cancel the schedule: %v", err)
+	}
+
+	// Replaying the cancelled registration must not arm a new timer or create
+	// a second row: the original receipt comes back and the tombstone stays.
+	again, err := svc.Schedule(ctx, spec, "op-tick")
+	if err != nil {
+		t.Fatalf("a replay of the cancelled operation must return the original receipt: %v", err)
+	}
+	if again.ID != receipt.ID {
+		t.Fatalf("the replay must not create a new schedule, got %s then %s", receipt.ID, again.ID)
+	}
+	var (
+		rows     int
+		active   int
+		canceled int
+	)
+	if err := svc.db.QueryRow(
+		`SELECT COUNT(*), SUM(enabled), SUM(canceled_at IS NOT NULL) FROM app_schedules WHERE owner_id = ? AND operation_id = ?`,
+		"app-tombstone", "op-tick",
+	).Scan(&rows, &active, &canceled); err != nil {
+		t.Fatalf("failed to inspect the operation row: %v", err)
+	}
+	if rows != 1 || active != 0 || canceled != 1 {
+		t.Fatalf("cancel must leave one inactive tombstone, got rows=%d active=%d canceled=%d", rows, active, canceled)
+	}
+	assertNoFire(t, fires, 400*time.Millisecond)
+	if err := svc.CancelSchedule(ctx, receipt.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a repeated cancel must report not found, got %v", err)
+	}
+}
+
+func TestScheduleCronFloorCoversEveryGap(t *testing.T) {
+	svc := newTestService(t, Options{
+		DataDir:             t.TempDir(),
+		ScheduleMinInterval: 90 * time.Second,
+		ScheduleMaxPerOwner: 8,
+	})
+	ctx := appOwner("app-cron-floor")
+
+	// Adjacent minutes repeat every hour: where the registration lands in the
+	// hour must not hide the 1m gap behind one longer first interval.
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "5,6 * * * *"}, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a recurring 1m gap must be refused below the 90s floor, got %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "*/5 * * * *"}, ""); err != nil {
+		t.Fatalf("a five-minute cadence must clear the floor: %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "* * * * * *"}, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a per-second cron must be refused below the 90s floor, got %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "@every 60s"}, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("@every below the floor must be refused, got %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "@every 90s"}, ""); err != nil {
+		t.Fatalf("@every at the floor must register: %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "0 0 * * *"}, ""); err != nil {
+		t.Fatalf("a daily schedule keeps 24h between fires and must clear the floor: %v", err)
+	}
+}
+
+func TestScheduleAcceptsTheMinimumLeadTime(t *testing.T) {
+	svc := newTestService(t, Options{DataDir: t.TempDir()})
+	ctx := appOwner("app-min-lead")
+
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindAt, In: DefaultScheduleMinInterval}, ""); err != nil {
+		t.Fatalf("a one-shot exactly at the minimum lead must register: %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindAt, In: DefaultScheduleMinInterval - 10*time.Millisecond}, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a one-shot inside the minimum lead must be refused, got %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindInterval, Every: DefaultScheduleMinInterval}, ""); err != nil {
+		t.Fatalf("an interval exactly at the minimum must register: %v", err)
+	}
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindCron, Cron: "* * * * * *"}, ""); err != nil {
+		t.Fatalf("a per-second cron exactly at the minimum must register: %v", err)
+	}
+}
+
+func TestScheduleCancelledContextDoesNotRegister(t *testing.T) {
+	svc := newTestService(t, fastScheduleOptions(t))
+	ctx, cancel := context.WithCancel(appOwner("app-cancelled"))
+	cancel()
+
+	if _, err := svc.Schedule(ctx, ScheduleSpec{Kind: ScheduleKindAt, In: time.Hour}, "op-cancelled"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled App context must not register, got %v", err)
+	}
+	var rows int
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM app_schedules WHERE owner_id = ?`, "app-cancelled").Scan(&rows); err != nil {
+		t.Fatalf("failed to count the owner's rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("a cancelled App context must not write a schedule, got %d rows", rows)
+	}
+}

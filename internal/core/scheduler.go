@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +59,11 @@ type ScheduleReceipt struct {
 // ScheduleFire is one due occurrence handed to the owner's callback. The pair
 // (ScheduleID, DueAt) identifies the occurrence: the scheduler claims it in the
 // same transaction that advances the schedule, so one occurrence invokes at most
-// one callback even across a restart. Late reports that the occurrence came due
+// one callback even across a restart. The claim records that the occurrence was
+// handed over, never that the App acted on it: no business result is durable
+// until the App commits one itself, and a crash inside the callback loses that
+// delivery. Payload is the registration payload unchanged, so the App can match
+// the claim to its own operation. Late reports that the occurrence came due
 // while no scheduler was running.
 type ScheduleFire struct {
 	ScheduleID ScheduleID      `json:"schedule_id"`
@@ -69,7 +75,12 @@ type ScheduleFire struct {
 	Payload    json.RawMessage `json:"payload,omitempty"`
 }
 
-// ScheduleHandler receives the owner's due fires. The scheduler may invoke it
+// ScheduleHandler receives the owner's due fires. Delivery is at most once per
+// occurrence: the claim commits before the callback runs, so the scheduler does
+// not redeliver an occurrence whose callback died, crashed, or never finished.
+// The App owns the commit of any business result; reconciling unfinished work
+// against its own durable deadlines is the App's job, and the fire history is
+// not evidence that the work happened. The scheduler may invoke the handler
 // concurrently for different occurrences, and it always runs outside the
 // service lock. The context is cancelled when the service shuts down.
 type ScheduleHandler func(context.Context, ScheduleFire)
@@ -130,6 +141,104 @@ var scheduleCronParser = cron.NewParser(
 	cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor,
 )
 
+// scheduleRequestIdentity is the canonical shape of one registration request.
+// In stays as submitted instead of resolved, so a retried relative one-shot
+// keeps one identity however much time passed between attempts.
+type scheduleRequestIdentity struct {
+	Kind    ScheduleKind    `json:"kind"`
+	At      *time.Time      `json:"at,omitempty"`
+	In      time.Duration   `json:"in,omitempty"`
+	Every   time.Duration   `json:"every,omitempty"`
+	Cron    string          `json:"cron,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+// scheduleRequestHash returns the identity an operation id may describe only
+// once. The payload is hashed as submitted bytes: a retry must resubmit the
+// identical request, not one that merely looks equal.
+func scheduleRequestHash(spec ScheduleSpec) (string, error) {
+	identity := scheduleRequestIdentity{
+		Kind:    spec.Kind,
+		In:      spec.In,
+		Every:   spec.Every,
+		Cron:    spec.Cron,
+		Payload: spec.Payload,
+	}
+	if !spec.At.IsZero() {
+		at := spec.At.UTC()
+		identity.At = &at
+	}
+	encoded, err := json.Marshal(identity)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode the schedule request identity: %w", err)
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// scheduleCronMinGap returns a proven lower bound on the wall-clock gap between
+// any two consecutive firings, so the floor holds for every future interval
+// instead of only the first two occurrences. Firing times repeat inside one
+// wall-clock day and the fields repeat on every firing day, so the tightest
+// pair is either two firings of the same day or the last firing of a day
+// followed by the first firing of the next firing day; a schedule with one
+// firing a day therefore keeps at least 24h. proven is false for a schedule
+// type that states no bound, and the caller refuses those instead of guessing.
+func scheduleCronMinGap(sched cron.Schedule) (gap time.Duration, proven bool) {
+	switch parsed := sched.(type) {
+	case *cron.SpecSchedule:
+		hours := cronFieldValues(parsed.Hour, 0, 23)
+		minutes := cronFieldValues(parsed.Minute, 0, 59)
+		seconds := cronFieldValues(parsed.Second, 0, 59)
+		if len(hours) == 0 || len(minutes) == 0 || len(seconds) == 0 {
+			return 0, false
+		}
+		var (
+			first, last, previous time.Duration
+			fires                 int
+			sameDay               time.Duration
+		)
+		for _, hour := range hours {
+			for _, minute := range minutes {
+				for _, second := range seconds {
+					at := time.Duration(hour)*time.Hour +
+						time.Duration(minute)*time.Minute +
+						time.Duration(second)*time.Second
+					if fires == 0 {
+						first = at
+					} else if between := at - previous; sameDay == 0 || between < sameDay {
+						sameDay = between
+					}
+					previous, last = at, at
+					fires++
+				}
+			}
+		}
+		nextDay := 24*time.Hour - (last - first)
+		if sameDay == 0 || nextDay < sameDay {
+			return nextDay, true
+		}
+		return sameDay, true
+	case cron.ConstantDelaySchedule:
+		return parsed.Delay, true
+	default:
+		return 0, false
+	}
+}
+
+// cronFieldValues lists the values one parsed cron field allows. The parser
+// marks a star field with a bit outside the field's own range, so the scan
+// stays inside that range.
+func cronFieldValues(mask uint64, min, max int) []int {
+	values := make([]int, 0, max-min+1)
+	for value := min; value <= max; value++ {
+		if mask&(1<<uint(value)) != 0 {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
 // Schedule registers one durable schedule for the App bound to ctx and returns
 // its receipt.
 //
@@ -142,12 +251,24 @@ var scheduleCronParser = cron.NewParser(
 // operationID is the optional business operation identity, the same concept
 // transports carry as an idempotency key. Repeating a registration with the
 // same owner and operation id returns the original receipt instead of a second
-// schedule, so a retried or restarted registration stays one row.
+// schedule, so a retried or restarted registration stays one row. The replay
+// must be the identical request, meaning the same kind, the same submitted time
+// fields, and the same payload bytes; the same operation id with any difference
+// reports ErrScheduleConflict and leaves the original registration, including a
+// cancelled one, untouched. The identity is matched before the time validation,
+// so a retry that arrives after its absolute deadline recovers the original
+// receipt instead of failing as an expired registration.
+// A cancelled schedule keeps its identity as a tombstone, so its replay
+// recovers the receipt and never arms a new timer. Either way the identity
+// lives as long as its row, which the data retention window bounds.
 func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID string) (ScheduleReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ScheduleReceipt{}, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return ScheduleReceipt{}, fmt.Errorf("schedule registration on a cancelled App context: %w", err)
 	}
 	appID, ok := AppScopeFrom(ctx)
 	if !ok {
@@ -172,15 +293,6 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 		if hasAt == hasIn {
 			return ScheduleReceipt{}, fmt.Errorf("%w: kind at requires exactly one of At or In", ErrInvalid)
 		}
-		if hasIn {
-			spec.At = now.Add(spec.In)
-		}
-		if !spec.At.After(now.Add(s.scheduleMinInterval)) {
-			return ScheduleReceipt{}, fmt.Errorf("%w: the first fire must be at least %v away", ErrInvalid, s.scheduleMinInterval)
-		}
-		at := spec.At.UTC()
-		record.At = &at
-		nextFire = at
 	case ScheduleKindInterval:
 		if !spec.At.IsZero() || spec.In != 0 || spec.Cron != "" {
 			return ScheduleReceipt{}, fmt.Errorf("%w: kind interval uses Every only", ErrInvalid)
@@ -209,13 +321,16 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 		if first.IsZero() {
 			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q never fires", ErrInvalid, expr)
 		}
-		if second := sched.Next(first); !second.IsZero() {
-			if gap := second.Sub(first); gap < s.scheduleMinInterval {
-				return ScheduleReceipt{}, fmt.Errorf(
-					"%w: cron %q fires at its tightest every %v, below the minimum %v",
-					ErrInvalid, expr, gap, s.scheduleMinInterval)
-			}
+		gap, proven := scheduleCronMinGap(sched)
+		if !proven {
+			return ScheduleReceipt{}, fmt.Errorf("%w: cron expression %q states no minimum interval", ErrInvalid, expr)
 		}
+		if gap < s.scheduleMinInterval {
+			return ScheduleReceipt{}, fmt.Errorf(
+				"%w: cron %q fires at its tightest every %v, below the minimum %v",
+				ErrInvalid, expr, gap, s.scheduleMinInterval)
+		}
+		spec.Cron = expr
 		record.Cron = expr
 		nextFire = first.UTC()
 	default:
@@ -225,23 +340,46 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 		return ScheduleReceipt{}, fmt.Errorf("%w: the payload must be valid JSON", ErrInvalid)
 	}
 
+	requestHash, err := scheduleRequestHash(spec)
+	if err != nil {
+		return ScheduleReceipt{}, err
+	}
 	if operationID != "" {
 		var (
 			existingID    string
-			existingKind  string
-			existingNext  time.Time
 			existingOwner string
+			existingKind  string
+			existingHash  string
+			existingNext  time.Time
 		)
 		err := s.db.QueryRow(
-			`SELECT id, owner_id, kind, next_fire_at FROM app_schedules WHERE owner_id = ? AND operation_id = ?`,
+			`SELECT id, owner_id, kind, request_hash, next_fire_at FROM app_schedules WHERE owner_id = ? AND operation_id = ?`,
 			appID, operationID,
-		).Scan(&existingID, &existingOwner, &existingKind, &existingNext)
+		).Scan(&existingID, &existingOwner, &existingKind, &existingHash, &existingNext)
 		if err == nil {
+			// A row stored before request hashes existed carries no identity
+			// to contradict, so it stays recoverable.
+			if existingHash != "" && existingHash != requestHash {
+				return ScheduleReceipt{}, fmt.Errorf(
+					"%w: operation %q is already registered with a different request", ErrScheduleConflict, operationID)
+			}
 			return ScheduleReceipt{ID: existingID, Owner: existingOwner, Kind: ScheduleKind(existingKind), NextFireAt: existingNext}, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return ScheduleReceipt{}, fmt.Errorf("failed to look up the schedule operation: %w", err)
 		}
+	}
+
+	if spec.Kind == ScheduleKindAt {
+		if spec.In != 0 {
+			spec.At = now.Add(spec.In)
+		}
+		if spec.At.Before(now.Add(s.scheduleMinInterval)) {
+			return ScheduleReceipt{}, fmt.Errorf("%w: the first fire must be at least %v away", ErrInvalid, s.scheduleMinInterval)
+		}
+		at := spec.At.UTC()
+		record.At = &at
+		nextFire = at
 	}
 
 	var active int
@@ -263,19 +401,22 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 	id := generateID("sch")
 	if _, err := s.db.Exec(`
 		INSERT INTO app_schedules
-			(id, owner_id, kind, spec_json, payload_json, operation_id, next_fire_at, enabled, fire_count, fire_history_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '[]', ?, ?)
-	`, id, appID, string(spec.Kind), string(specJSON), string(payload), operationID, nextFire, now, now); err != nil {
+			(id, owner_id, kind, spec_json, payload_json, operation_id, request_hash, next_fire_at, enabled, fire_count, fire_history_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '[]', ?, ?)
+	`, id, appID, string(spec.Kind), string(specJSON), string(payload), operationID, requestHash, nextFire, now, now); err != nil {
 		return ScheduleReceipt{}, fmt.Errorf("failed to store the schedule: %w", err)
 	}
 	return ScheduleReceipt{ID: id, Owner: appID, Kind: spec.Kind, NextFireAt: nextFire}, nil
 }
 
 // CancelSchedule stops every future fire of one schedule owned by the App bound
-// to ctx. It deletes the schedule row, which frees the owner's quota, and it
-// never retracts callbacks that already fired: those were claimed in their own
-// transaction. An unknown id reports ErrNotFound and another owner's schedule
-// reports ErrInvalid instead of silently ignoring the request.
+// to ctx. The row stays behind as a tombstone: it leaves the owner's active
+// quota and never fires again, while the schedule id and operation identity
+// survive, so a replay of the original registration request returns the
+// original receipt instead of arming the timer a second time. Callbacks that
+// already fired stay untouched: those were claimed in their own transaction. An
+// unknown id and an already-cancelled schedule report ErrNotFound, and another
+// owner's schedule reports ErrInvalid instead of silently ignoring the request.
 func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -287,7 +428,8 @@ func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) err
 		return fmt.Errorf("%w: schedule cancellation requires App scope", ErrUnauthorized)
 	}
 	var owner string
-	if err := s.db.QueryRow(`SELECT owner_id FROM app_schedules WHERE id = ?`, scheduleID).Scan(&owner); err != nil {
+	var canceledAt sql.NullTime
+	if err := s.db.QueryRow(`SELECT owner_id, canceled_at FROM app_schedules WHERE id = ?`, scheduleID).Scan(&owner, &canceledAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: schedule %s", ErrNotFound, scheduleID)
 		}
@@ -296,7 +438,11 @@ func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) err
 	if owner != appID {
 		return fmt.Errorf("%w: schedule %s belongs to %s", ErrInvalid, scheduleID, owner)
 	}
-	if _, err := s.db.Exec(`DELETE FROM app_schedules WHERE id = ?`, scheduleID); err != nil {
+	if canceledAt.Valid {
+		return fmt.Errorf("%w: schedule %s", ErrNotFound, scheduleID)
+	}
+	now := time.Now().UTC()
+	if _, err := s.db.Exec(`UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ? WHERE id = ?`, now, now, scheduleID); err != nil {
 		return fmt.Errorf("failed to cancel the schedule: %w", err)
 	}
 	return nil
