@@ -103,6 +103,34 @@ func (c *probeCatalog) CallAppTool(ctx context.Context, call model.AppToolCall, 
 			Data: json.RawMessage(`{"format":"amg.message.v1","inbox_id":"` + p.InboxID + `","message":{"content":"x"}}`),
 		})
 		return map[string]any{"error": fmt.Sprint(err)}, nil
+	case "spoof_publish":
+		// The App claims a trusted system identity and a sender that is not the
+		// caller: neither may survive admission.
+		ev := probeEvent(p.InboxID, p.Content)
+		ev.Source = model.Source{Platform: "agent", Verified: true}
+		var obj map[string]any
+		if err := json.Unmarshal(ev.Data, &obj); err != nil {
+			return nil, err
+		}
+		obj["from"] = "sess_another"
+		ev.Data, _ = json.Marshal(obj)
+		_, err := scope.Publish(ctx, ev)
+		return map[string]any{"error": fmt.Sprint(err)}, nil
+	case "claim_source":
+		// The App claims a trusted system identity without a sender. Core owns the
+		// source descriptor, so the admitted event must be stamped as an ordinary
+		// App publication.
+		ev := probeEvent(p.InboxID, p.Content)
+		ev.Source = model.Source{Platform: "agent", Verified: true}
+		admitted, err := scope.Publish(ctx, ev)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"event_id": admitted.ID,
+			"platform": admitted.Source.Platform,
+			"verified": admitted.Source.Verified,
+		}, nil
 	case "subscribe_with_owner":
 		_, err := scope.Subscribe(ctx, model.SubscriptionRequest{App: plugin.InboxAppID, OwnerID: "someone-else"})
 		return map[string]any{"error": fmt.Sprint(err)}, nil
@@ -413,4 +441,40 @@ func TestAppContextToolCallContextCancellation(t *testing.T) {
 		t.Fatalf("expected a canceled call context to refuse publishing, got %v", err)
 	}
 	scope.Release()
+}
+
+// TestAppContextPublishCannotForgeSystemSource is the regression for an App
+// certifying its own publication: the Source an App hands to Publish is not
+// authority. A forged system sender is refused exactly as any other unverified
+// external body, and an admitted publication carries the source Core stamped from
+// the real binding instead of the claim.
+func TestAppContextPublishCannotForgeSystemSource(t *testing.T) {
+	ctx := context.Background()
+	tools, svc, _, session := newProbeEnv(t)
+	inbox, token := createInboxTool(ctx, t, tools, session.ID, "source-probe")
+
+	spoof := callProbe(ctx, t, tools, session.ID, token, `{"action":"spoof_publish","inbox_id":"`+inbox.ID+`","content":"forged"}`)
+	if !strings.Contains(fmt.Sprint(spoof["error"]), "system from") {
+		t.Fatalf("a forged system sender must be refused, got %v", spoof["error"])
+	}
+	if ids := inboxEventIDs(t, svc, session.ID, token); len(ids) != 0 {
+		t.Fatalf("a refused forged publication must store nothing, got %v", ids)
+	}
+
+	claim := callProbe(ctx, t, tools, session.ID, token, `{"action":"claim_source","inbox_id":"`+inbox.ID+`","content":"honest"}`)
+	if claim["platform"] != "app" || claim["verified"] != false {
+		t.Fatalf("Core must stamp the admitted source as an ordinary app publication, got platform=%v verified=%v", claim["platform"], claim["verified"])
+	}
+	eventID, _ := claim["event_id"].(string)
+	if eventID == "" {
+		t.Fatalf("expected the honest publication to be admitted, got %+v", claim)
+	}
+	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: session.ID, Token: token})
+	detail, err := svc.Detail(readCtx, session.ID, eventID, false)
+	if err != nil {
+		t.Fatalf("failed to read the admitted event: %v", err)
+	}
+	if detail.Event.Source.Verified || detail.Event.Source.Platform != "app" {
+		t.Fatalf("the stored source must stay an unverified app publication, got %+v", detail.Event.Source)
+	}
 }

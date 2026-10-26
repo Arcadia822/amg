@@ -315,6 +315,7 @@ type RuntimeDirectory interface {
 - 状态取值：`RuntimeStatusCreated = "created"`、`RuntimeStatusRejected = "rejected"`、`RuntimeStatusUnknown = "unknown"`。
 - 交付错误：`model.RuntimeDeliveryError{Dispatched: bool, Err: error}` 明确区分发送前离线（`Dispatched=false`）与发送后不确定（`Dispatched=true`）。
 - **M5 已实现**：`AppContext`（Publish + Store，无 caller）与 `ToolCallScope`（真实 caller + 代建订阅，Release 后失效）由 Core 按目录解析的 App 与登记 Session 绑定；App 工具经 `AppToolCall` 统一分派，订阅写入 `created_by_app`。发布与所有入站路径共用 Normalize、编译根 Schema 校验、发布授权和 Core Ingest；普通 document store 不返回 secret。
+- **准入与 scope 边界**：App scope 的发布由 Core 生成来源元数据——每次都是普通 App 发布，固定 `verified=false`、platform 由 Core 标记，不能自称系统来源，也不能在载荷中提供系统 `from`；第三方验签入站（webhook/github/linear 识别与受信 Inbox 组合）仍在各自校验后构建自己的 source，不经 App scope 改变。声明 `Protected` 的 App 必须在目录侧提供根 Schema 校验能力，缺失时发布 fail closed，授权通过不能替代结构校验；未声明保护的 App 保持原有公共准入，不为其伪造结构错误。`ToolCallScope.Subscribe` 在落库边界与 `Release`/调用 context 取消原子线性化：等待外部 App 授权时不持有 scope guard，最终检查通过后才写入，先结束的 scope 不落任何订阅。下游行为在入站 pipeline 锁释放后派发，因此 behavior 内可再次经 App ctx 发布而不会死锁；`Close` 在 drain pipeline 后等待已登记的行为派发与 runtime 投递。
 - **M7 未暴露**：调度、取消、生命周期钩子、会话事实查询与凭据（Credential）尚无 ctx 方法。FAC-31/32/34 的后端落地前不提供空 stub，也不在 M5 接口里占位。
 
 ---

@@ -99,6 +99,10 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// behaviorWG tracks behavior dispatches registered by an admission while it
+	// still holds pipelineMu. They run after that lock is released, so Close drains
+	// the pipeline first and then waits on them (see Close).
+	behaviorWG sync.WaitGroup
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -306,16 +310,19 @@ func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
 	}
 
 	cutoff := time.Now().UTC().Add(-s.retention)
-	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	_, _, _, err = s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	return err
 }
 
 // Close stops accepting new work, drains the ingest pipeline, waits for in-flight
-// runtime deliveries, then releases the broker and database.
+// behavior dispatches and runtime deliveries, then releases the broker and
+// database.
 //
 // Ordering matters: closed/cancel are set first so no new Ingest can start, then
-// the pipeline is drained (which is the last place a delivery can be registered),
-// and only then is deliveryWG awaited. Waiting on deliveryWG before the drain would
-// race with a concurrent Add and leave the database closing under a live writer.
+// the pipeline is drained (which is the last place the next behavior dispatch or
+// delivery can be registered), and only then are the wait groups awaited. Waiting
+// before the drain would race with a concurrent Add and leave the database closing
+// under a live writer.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -330,11 +337,14 @@ func (s *Service) Close() error {
 	s.mu.Unlock()
 
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
-	//    delivery can be registered.
+	//    behavior dispatch or runtime delivery can be registered.
 	s.pipelineMu.Lock()
 	s.pipelineMu.Unlock()
 
-	// 2. Wait for deliveries that were already registered.
+	// 2. Wait for behavior dispatches and deliveries that were already registered.
+	//    A behavior may publish again through an App scope; that publication sees a
+	//    closed service instead of the pipeline it would otherwise need.
+	s.behaviorWG.Wait()
 	s.deliveryWG.Wait()
 	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()

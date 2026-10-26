@@ -50,16 +50,33 @@ func (c *appContext) AppID() string { return c.appID }
 
 func (c *appContext) Store() model.DocumentStore { return c.store }
 
+// appSourcePlatform is the one source platform Core stamps on events an App
+// publishes through its own scope. Source metadata is gateway-owned: an App never
+// declares its own verification or platform, so a publication through an App scope
+// can never pass itself off as a verified system entry (the agent channel, a signed
+// third-party webhook, or a trusted Inbox composition). Those entries keep their own
+// trusted context because they build the source after their own check instead of
+// publishing through this scope.
+const appSourcePlatform = "app"
+
 // Publish admits one event of the bound App. The App ID is never taken from the
 // event: naming a different App is refused instead of being silently rewritten,
-// and an event that names none is stamped with the bound App. Admission itself is
-// the ordinary Core path, so normalization, the compiled root schema and publish
-// authorization all apply exactly as they do to any other publisher.
+// and an event that names none is stamped with the bound App. Core also owns the
+// source descriptor, so the publication is always an unverified App publication.
+// Admission itself is the ordinary Core path, so normalization, the compiled root
+// schema and publish authorization all apply exactly as they do to any other
+// publisher.
 func (c *appContext) Publish(ctx context.Context, event model.Event) (model.Event, error) {
 	if bound := strings.TrimSpace(event.AppID); bound != "" && bound != c.appID {
 		return event, fmt.Errorf("%w: app scope %q cannot publish an event of app %q", ErrForbidden, c.appID, bound)
 	}
 	event.AppID = c.appID
+	// Core owns the source descriptor. This scope is by definition an ordinary
+	// publication, so it is never verified and never claims a system platform: a
+	// caller-supplied Source must not be able to certify it as a trusted sender, and
+	// the normalizers must see it exactly as any other unverified external body.
+	event.Source.Platform = appSourcePlatform
+	event.Source.Verified = false
 	return c.svc.Ingest(ctx, event)
 }
 
@@ -157,6 +174,14 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 // creating session is refused rather than quietly rewritten. Delivery defaults,
 // mode declaration, schema and token authorization stay in the ordinary
 // subscription path, so an App gains no authority its caller did not have.
+//
+// The entry check alone is not enough: token authorization may wait on an external
+// App for an unbounded time, so the scope can end while it decides. Core therefore
+// receives a lifecycle guard, runs it after that decision and immediately before the
+// row is written, and keeps the returned release function until the write settles.
+// Release and the final check serialize on the scope mutex, so exactly one order
+// holds: a scope that already ended persists nothing, and one accepted before it
+// ended keeps the record it committed.
 func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionRequest) (model.Subscription, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.Subscription{}, err
@@ -176,7 +201,20 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 	sub.CreatedByApp = t.appID
 	sub.Enabled = true
 	sub.CreatedAt = time.Time{}
-	return t.svc.CreateSubscription(ctx, sub)
+	return t.svc.createSubscription(ctx, sub, func() (func(), error) {
+		// The guard is only taken at the acceptance boundary, never while an
+		// external authorizer runs, so a slow App decision can never block Release.
+		t.mu.Lock()
+		if t.released || t.ctx.Err() != nil {
+			t.mu.Unlock()
+			return nil, ErrToolCallEnded
+		}
+		if err := ctx.Err(); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+		return t.mu.Unlock, nil
+	})
 }
 
 // Store returns the bound document store behind a liveness guard, so a store
