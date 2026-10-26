@@ -224,12 +224,13 @@ nobody could establish, and neither is success.
 
 ## 8. M8 server deployment
 
-Linux packaging is delivered by FAC-37, not duplicated here. After that PR
-merges, use its canonical page [server-packaging.md](../../../docs/development/server-packaging.md)
-(until then, read it on the `fac-37-server-packaging` branch) and the shipped
-`packaging/systemd/amg.service`, `Dockerfile`, `compose.yaml` and
-`scripts/package-server.sh`. That page owns directory ownership, `systemctl`
-steps, compose port mapping and the cold-backup procedure for a service user.
+Linux packaging is delivered by FAC-37 ([PR #1](https://github.com/Arcadia822/amg/pull/1)),
+not duplicated here. Read its canonical page
+[server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md)
+now; after that PR merges the same file lives at `docs/development/server-packaging.md`.
+It owns directory ownership, `systemctl`/compose steps, port mapping and the
+service-user cold-backup procedure, alongside `packaging/systemd/amg.service`,
+`Dockerfile`, `compose.yaml` and `scripts/package-server.sh`.
 
 The deployment contract this skill relies on:
 
