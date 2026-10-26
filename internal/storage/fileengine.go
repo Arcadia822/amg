@@ -31,6 +31,11 @@ const (
 	lockFileName = "LOCK"
 	docsDirName  = "docs"
 	docSuffix    = ".json"
+	// ceilingRecordName is the engine's durable record of how far its directory
+	// flush chain reaches. It is written before the namespace work of a first
+	// open, so a failed initialization cannot narrow the obligation a retry
+	// inherits.
+	ceilingRecordName = "CEILING"
 
 	envelopeVersion = 1
 	// envelopeSlack bounds the envelope overhead over MaxDocBytes: braces, the
@@ -109,7 +114,7 @@ func openFileEngine(dir, limit string, h commitHooks) (*FileEngine, error) {
 	// The chain's top is decided before anything is created: levels this open
 	// may create, up to and including the owner's data directory and its own
 	// created ancestors, must all be covered by the flushes below.
-	ceiling, err := durableCeiling(limit)
+	computed, err := durableCeiling(limit)
 	if err != nil {
 		return nil, err
 	}
@@ -119,8 +124,12 @@ func openFileEngine(dir, limit string, h commitHooks) (*FileEngine, error) {
 	if err := requireRealDir(dir); err != nil {
 		return nil, err
 	}
-	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName), syncCeiling: ceiling, hooks: h}
+	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName), syncCeiling: computed, hooks: h}
 	if err := e.acquireLock(); err != nil {
+		return nil, err
+	}
+	if err := e.adoptCeilingRecord(limit); err != nil {
+		_ = e.Close()
 		return nil, err
 	}
 	if err := e.openDocs(); err != nil {
@@ -129,6 +138,67 @@ func openFileEngine(dir, limit string, h commitHooks) (*FileEngine, error) {
 	}
 	e.sweepTemps()
 	return e, nil
+}
+
+// adoptCeilingRecord reconciles the flush range with the durable record an
+// earlier initialization may have left: the record names the range the engine
+// owes from before its first creation, and a fresh computation can only come
+// out narrower — directories a failed attempt created already exist. The wider
+// obligation wins, and it is recorded before any namespace work, so no failure
+// order can drop the ancestors a retry still has to flush.
+func (e *FileEngine) adoptCeilingRecord(limit string) error {
+	recorded, ok, err := readCeilingRecord(e.dir)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if filepath.Clean(recorded) != filepath.Clean(limit) {
+			if err := requireUnder(recorded, limit); err != nil {
+				return fmt.Errorf("%w: durable sync range record %q does not cover %q", model.ErrDocCorrupt, recorded, limit)
+			}
+		}
+		e.syncCeiling = shallowest(e.syncCeiling, recorded)
+	}
+	if !ok || filepath.Clean(recorded) != filepath.Clean(e.syncCeiling) {
+		if _, err := CommitFile(e.dir, ceilingRecordName, []byte(e.syncCeiling), 0o600); err != nil {
+			return fmt.Errorf("record durable sync range: %w", err)
+		}
+	}
+	return nil
+}
+
+// readCeilingRecord reads the engine's recorded flush range. A missing record
+// is a first open, not an error; an unreadable or empty one fails closed.
+func readCeilingRecord(dir string) (string, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, ceilingRecordName))
+	switch {
+	case os.IsNotExist(err):
+		return "", false, nil
+	case err != nil:
+		return "", false, fmt.Errorf("read durable sync range record: %w", pathFree(err))
+	}
+	recorded := strings.TrimSpace(string(raw))
+	if recorded == "" {
+		return "", false, fmt.Errorf("%w: durable sync range record is empty", model.ErrDocCorrupt)
+	}
+	return recorded, true, nil
+}
+
+// shallowest returns the ancestor closer to the filesystem root. Both inputs
+// lie on one ancestor chain, and the wider one bounds the flush range.
+func shallowest(a, b string) string {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return a
+	}
+	rel, err := filepath.Rel(a, b)
+	if err != nil {
+		return a
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return b
+	}
+	return a
 }
 
 // acquireLock takes the engine directory's lifetime lock. The lock lives on an

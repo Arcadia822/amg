@@ -153,19 +153,18 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if dataDir == "" {
 		dataDir = ".amg/data"
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create data dir: %w", err)
-	}
 
 	retention := opts.Retention
 	if retention <= 0 {
 		retention = 30 * 24 * time.Hour
 	}
 
-	// The App document engine is opened before anything else: its exclusive lock
-	// on the engine directory is what refuses a second Core on the same data dir,
-	// and it must refuse before this process writes any state. The data dir is
-	// also the durable boundary for the engine's directory flushes.
+	// The App document engine is opened before this process creates anything:
+	// its exclusive lock on the engine directory is what refuses a second Core
+	// on the same data dir, and the engine must decide how far its durable
+	// directory chain reaches on the directory tree as it exists now — before
+	// Core's own creation of the data dir could narrow that range. The data dir
+	// is also the boundary for the engine's directory flushes.
 	if stateEngine == nil {
 		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
 		if err != nil {
@@ -177,6 +176,12 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 				_ = stateEngine.Close()
 			}
 		}()
+	}
+	// A default engine created the data dir as part of its durable chain; an
+	// injected engine manages its own storage, so Core keeps creating the
+	// working tree for the database and broker it owns.
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create data dir: %w", err)
 	}
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)

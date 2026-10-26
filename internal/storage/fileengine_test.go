@@ -930,3 +930,54 @@ func TestErrorsSpeakOnlyLogicalNames(t *testing.T) {
 		check("commit", err)
 	}
 }
+
+// TestFailedOpenKeepsAncestorObligation pins the other half of the flush
+// range: an open that creates mk1/mk2/data/appstate/docs and then fails at the
+// docs flush must not let a later open shrink the range to the directories the
+// failed attempt left behind. The retry has to flush the whole chain — the
+// levels the failed attempt created and the root that already existed — before
+// it reports ready.
+func TestFailedOpenKeepsAncestorObligation(t *testing.T) {
+	root := t.TempDir()
+	limit := filepath.Join(root, "mk1", "mk2")
+	dir := filepath.Join(limit, "appstate")
+	docsDir := filepath.Join(dir, docsDirName)
+
+	faulty := commitHooks{syncDir: func(p string) error {
+		if p == docsDir {
+			return syscall.EIO
+		}
+		return syncDir(p)
+	}}
+	if _, err := openFileEngine(dir, limit, faulty); err == nil {
+		t.Fatal("open with a failing docs flush succeeded")
+	}
+	// The same fault must keep failing: never a success that hides the
+	// unflushed ancestors.
+	if _, err := openFileEngine(dir, limit, faulty); err == nil {
+		t.Fatal("second open under the same fault succeeded")
+	}
+	// The failed attempts left the directory tree behind; the obligation to
+	// flush the chain that holds it is recorded on disk.
+	for _, p := range []string{dir, docsDir} {
+		if info, err := os.Stat(p); err != nil || !info.IsDir() {
+			t.Fatalf("failed open did not leave %q for the retry: %v, %v", p, info, err)
+		}
+	}
+
+	var synced []string
+	eng, err := openFileEngine(dir, limit, commitHooks{syncDir: syncRecorder(&synced)})
+	if err != nil {
+		t.Fatalf("reopen after the fault was removed: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	for _, p := range []string{docsDir, dir, limit, filepath.Join(root, "mk1"), root} {
+		if !slices.Contains(synced, p) {
+			t.Fatalf("reopened engine never flushed %q; flushed %v", p, synced)
+		}
+	}
+	store := openTestStore(t, eng, "case")
+	if got := mustCommit(t, store, "doc", model.RevisionAbsent, `{"v":1}`); got != 1 {
+		t.Fatalf("commit after the repaired open = %d, want 1", got)
+	}
+}
