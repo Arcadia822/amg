@@ -58,7 +58,7 @@ Agent 可以通过 AMG 申请命名 Inbox。Inbox 是内置应用（`inbox`）�
 
 创建与鉴权契约严格遵循最小权限与职责分离：
 1. **专属创建工具**：仅提供 `amg_inbox_create` 工具，入参仅需展示名 `name`，直接返回资源元数据及用于接收订阅的密码学随机 Bearer token；创建过程无需审批或 token 交换。网关不提供专用 Inbox 发送或接收工具，发送复用 `amg_send`（五入参 `format`, `target`, `title`, `content`, `data`，`target` 解析直达 Inbox），独立程序也可通过现有事件发布接口直投。
-2. **私有凭据与接收订阅**：创建者在创建时获得 token，其他接收者必须通过外部私有渠道取得，网关与普通工具绝不提供 token 的反查、提取或补发；人在管理界面查看 token 需使用私有的独立管理凭据（`management.key`，0600 权限），该管理鉴权绝不成为 Agent 自动化操作的前置条件，普通会话 ID 或来源主机亦无法绕过。所有接收者统一在每次 `amg_subscribe`（`in-session` 模式，按 `data.inbox_id eq` 过滤）请求中携带 Bearer token，服务端按每次请求凭据动态验证，不得将凭据缓存为持久 Session 身份权限。
+2. **私有凭据与接收订阅**：创建者在创建时获得 token，其他接收者必须通过外部私有渠道取得，网关与普通工具绝不提供 token 的反查、提取或补发；人在管理界面查看 token 通过受信任网络边界下的管理面（`GET /api/v1/apps/{app}/resources/{id}/credential`，无全局管理密钥门禁）执行，该查看行为绝不成为 Agent 自动化操作的前置条件。所有接收者统一在每次 `amg_subscribe`（`in-session` 模式，按 `data.inbox_id eq` 过滤）请求中携带 Bearer token，服务端按每次请求凭据动态验证，不得将凭据缓存为持久 Session 身份权限。
 3. **历史补取与已读独立**：已保存消息与投递地址独立于接收 Session。新 Session 携带有效 token 重新订阅后，不扫描回放历史红点，也不重复生成旧 notification，而是通过 `amg_app`（显式指定 `scope: "retained"`）主动补取保留期内升序排列的历史事件；超出保留期返回明确的历史缺口（`ErrHistoryGap`）。清红点统一置 `seen=true`（标已读），不再维护独立 `badge_cleared`；清通知与已读独立；打开或清除红点绝不代表业务已完成。
 ### GitHub、Linear 的事件进入本地 Agent
 

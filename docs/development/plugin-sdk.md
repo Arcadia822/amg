@@ -76,9 +76,9 @@ Runtime 插件负责与 AMG 建立连接、报告心跳、接收新会话创建�
 
 ---
 
-## 3. 条件校验（`eq` / `in`）
+## 3. 条件校验与过滤操作符
 
-条件项为 `path` / `op` / `value`，`op` 仅 `eq`、`in`。
+条件项为 `path` / `op` / `value`，`op` 仅 `eq`、`in`、`exists`、`gte`、`lte`、`prefix`。其他操作符显式拒绝，不按“永不匹配”静默接受。这份操作符表（`internal/model.ConditionOperators`）同时驱动 Core matcher、插件校验与匹配器以及 `amg_subscribe` 对外发布的输入 schema：schema 按字段声明类型给出可满足的操作符与对应 value 形状，不会只在运行时一侧新增操作符。发布的 value 是操作符形状与字段自身类型/枚举的交集（例如 `type` 的 `prefix` 只能是枚举成员，`string|integer` 的 actor id 上 `gte`/`lte` 边界必须是整数）；交集为空的 (字段, 操作符) 组合不发布，因此 `tools/list` 与运行期校验对同一请求给出一致结论。
 
 1. **路径必须已声明**：未在目录中的路径 → 拒绝。不存在 root 缺 `data.` 前缀的平行 fallback。
 2. **值由编译子 schema 校验**——不由手写类型判断：
@@ -87,7 +87,10 @@ Runtime 插件负责与 AMG 建立连接、报告心跳、接收新会话创建�
    - nullable 字段仅在 schema 允许 `null` 时接受 `null`；
    - 数值用 `json.Number` 精确比较。
 3. **`in`**：非空 JSON 数组，**逐元素**校验。
-4. **缺失 vs null**：事件缺字段 → 永不匹配；字段为 `null` → 仅与显式 `null` 匹配。
+4. **`exists`**：值必须是 JSON 布尔。字段存在（包括显式 `null`）匹配 `true`，路径缺失匹配 `false`。它是唯一能匹配缺失字段的操作符，其余操作符遇到缺失字段一律不匹配。
+5. **`gte` / `lte`**：值必须是 JSON number，并按字段子 schema 校验，所以字段本身必须允许数字且边界值不能越过字段声明的枚举/上下界。字段实际值不是数字则不匹配；比较把两个字面量规范化为符号、有效数字与十进制指数后精确比较，既不转 float64 也不构造有理数，因此 2^53 以上的整数、长小数以及 `1e1000001` 这类超出有理数指数上限的字面量都按数学值比较，不会解析失败、静默漏投或依赖某个特殊指数。
+6. **`prefix`**：值必须是 JSON string，并按字段子 schema 校验（字段必须允许字符串）；字段不是字符串则不匹配。
+7. **缺失 vs null**：事件缺字段 → 除 `exists false` 外永不匹配；字段为 `null` → 仅与显式 `null` 匹配，`exists` 视为存在。
 
 ### 3.1 事件级分支约束
 `Registry.ValidateEvent(appID, event)` 用根 schema 校验完整信封，使「选定 `type` 后的分支约束」真正生效；`Registry.Validate(appID, conditions)` 用字段子 schema 校验规则条件。二者共享同一份编译结果。
@@ -143,39 +146,48 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 
 ```json
 {
-  "id": "sentry",
-  "name": "Sentry Error Monitoring",
+  "id": "probe",
+  "name": "Probe App",
   "version": "1.0.0",
   "protocol_version": 1,
   "command": "go",
   "args": ["run", "main.go"],
-  "env": { "SENTRY_WEBHOOK_SECRET": "secret_abc" },
   "apps": [
     {
-      "id": "sentry",
-      "name": "Sentry",
-      "icon": "sentry.png",
+      "id": "probe",
+      "name": "Probe",
+      "icon": "probe.png",
+      "delivery": {
+        "modes": ["in-session", "new-session"],
+        "default_mode": "in-session",
+        "default_notify": false,
+        "by_event_type": { "probe.closed": ["in-session"] }
+      },
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "type": { "type": "string", "enum": ["issue.created", "issue.resolved"] },
+          "type": { "type": "string", "enum": ["probe.opened", "probe.closed"] },
           "data": {
             "type": "object",
             "properties": {
-              "action": { "type": "string", "enum": ["created", "resolved"] },
-              "issue": {
-                "type": "object",
-                "properties": {
-                  "id": { "type": "string" },
-                  "title": { "type": ["string", "null"] },
-                  "level": { "type": ["string", "null"], "enum": ["fatal", "error", "warning", "info", null] }
-                }
-              }
+              "action": { "type": "string", "enum": ["opened", "closed"] },
+              "subject": { "type": "string" }
             }
           }
         }
-      }
+      },
+      "templates": [
+        {
+          "id": "probe_opened",
+          "title": "Probe opened",
+          "parameters": [{ "path": "data.subject", "type": "string", "description": "Subject" }],
+          "conditions": [
+            { "path": "type", "op": "eq", "value": "probe.opened" },
+            { "path": "data.subject", "op": "eq", "value": "{{data.subject}}" }
+          ]
+        }
+      ]
     }
   ],
   "behaviors": [],
@@ -195,10 +207,14 @@ GitHub 显式声明 `data.check_run.head_sha`、`data.workflow_run.head_sha`、`
 | `protocol_version` | 是 | 当前仅 `1`；不匹配拒绝 |
 | `command` / `args` | 否 | 外部进程启动方式；缺省为纯声明式插件 |
 | `env` | 否 | 追加到子进程环境（与继承环境合并） |
-| `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` |
+| `apps` | 否 | 无 App 写 `[]`；每个 App 必须带 `schema` 与 `delivery`（`modes`、`default_mode`、`default_notify`，可选 `by_event_type` 按事件类型收窄） |
+| `apps[].templates` | 否 | 规则模板，参数与条件都按同一份编译 schema 校验 |
 | `behaviors` | 否 | 下游行为标识符列表 |
 | `runtimes` | 否 | 声明支持的 Runtime 列表（ID、名称、支持的 Harness 及环境约束） |
-App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。
+
+App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复声明 `fields`/`event_types`——它们由 `schema` 派生。`delivery` 必须显式声明：缺声明、未知模式、`default_mode` 不在 `modes`、`by_event_type` 的模式越出 `modes` 或事件类型不在 Schema 派生目录，安装/加载即失败，没有兼容默认。订阅时由 Core 按该声明统一校验，`amg_subscribe` 的工具 schema 也按它收窄可选 `mode`。
+
+声明式插件以清单 `apps` 为准；带 `command` 的进程插件以握手后 `apps` RPC 为准，清单 `apps` 只作握手前的兜底，因此一份 schema 应只维护在一处。Sentry 告警包的 `plugin.json` 用 `//go:embed` 编进插件进程并由 `apps` RPC 原样返回，是“清单即唯一来源”的参考实现。
 
 ---
 
@@ -245,7 +261,7 @@ type AppToolCatalog interface {
     CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
 }
 
-// model.AppResourceManager 提供受保护资源的管理接口（需 Management 凭据）
+// model.AppResourceManager 提供受保护资源的管理接口（在受信任的网络边界内直接执行，无管理凭据要求）
 type AppResourceManager interface {
     ManageResource(ctx context.Context, app, resourceID, action string) (any, error)
 }
@@ -311,5 +327,5 @@ type RuntimeDirectory interface {
 
 - `examples/plugins/tern_runtime/`：第二个 Runtime 提供方，按同一 stdio JSON-RPC 协议实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`，manifest 使用独立 ID `tern-local` / `tern-host-c1` / `tern-box-c1` 映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，故不复用 Herdr 的 ID。其创建回执把 `session_ref` 写作 `tern://<runtime id>/session/amg-<request_id>/block/<native block id>`（权威取值是上面的 Runtime ID 本身），`entry` 对本机与远端同形：本机 Tern 的 `ctl session switch <会话名>`，使一个形状既能打开本机会话也能打开远端会话。提供方自身的部署与配置说明见该目录的 README。该实现正按已批准通用协议实施，真实验收证据待主协调器在完成的 E2E 运行后补齐。
 
-- `examples/plugins/sentry_app/`：提供 App 与 2020-12 schema，含 nullable 字段与枚举，无平行 `fields`。
+- `examples/plugins/sentry_app/`：可安装的 Sentry issue 告警包。`plugin.json` 是 schema、模板与 delivery 的单一来源（`//go:embed` 进进程并由 `apps` RPC 原样返回）。只认领官方 issue Webhook 的三种状态：`created` → `issue.created`、`unresolved` + `regressed` → `issue.regressed`、`resolved` → `issue.resolved`；其余官方动作返回 `recognized:false` 交给普通 Webhook App。`merge_key` 锚定 Sentry issue id（source 的归并身份），`dedup_key` 追加 action/substatus/lastSeen 使重放幂等而新回归独立。包内 README 说明真实 Sentry 凭据与验签（FAC-35/FAC-34）未就绪时的验收缺口。
 - `examples/plugins/slack_forwarder/`：无 App（`apps: []`）、`behaviors: ["slack_forward"]`，真实 HTTP POST，缺端点显式报错。

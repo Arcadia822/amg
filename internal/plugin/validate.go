@@ -11,6 +11,10 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// The validator accepts exactly the operators model.ConditionOperators declares;
+// an operator outside it is rejected instead of being accepted and silently
+// matching nothing.
+
 // ValidateCompiledConditions validates conditions against the compiled app catalog.
 // Field values are validated by the compiled subschemas themselves, so declared
 // types, nullable type arrays, enums, const, items/minItems and numeric bounds are
@@ -19,8 +23,8 @@ func ValidateCompiledConditions(c *CompiledApp, conditions []model.Condition) er
 	selected := selectedBranches(c, conditions)
 
 	for i, cond := range conditions {
-		if cond.Op != "eq" && cond.Op != "in" {
-			return fmt.Errorf("condition[%d]: invalid operator %q, only \"eq\" and \"in\" are supported", i, cond.Op)
+		if _, supported := model.SupportedConditionOp(cond.Op); !supported {
+			return fmt.Errorf("condition[%d]: invalid operator %q, supported operators are %s", i, cond.Op, model.ConditionOperatorList())
 		}
 		if cond.Path == "" {
 			return fmt.Errorf("condition[%d]: empty field path", i)
@@ -158,6 +162,12 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
+// validateConditionValue checks one condition value against a field validator.
+// eq and in keep their strict schema semantics. exists carries the predicate
+// itself, so it only has to be an explicit boolean. gte/lte require a JSON
+// number and prefix requires a JSON string, and the bound is then validated by
+// the compiled subschemas exactly like an eq value, so a bound a field could
+// never hold is refused at subscription time.
 func validateConditionValue(idx int, path, op string, fv *FieldValidator, raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -186,10 +196,27 @@ func validateConditionValue(idx int, path, op string, fv *FieldValidator, raw js
 
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(trimmed))
 	if err != nil {
-		return fmt.Errorf("condition[%d] (%s eq): value is not valid JSON: %w", idx, path, err)
+		return fmt.Errorf("condition[%d] (%s %s): value is not valid JSON: %w", idx, path, op, err)
 	}
+
+	switch op {
+	case "exists":
+		if _, ok := value.(bool); !ok {
+			return fmt.Errorf("condition[%d] (%s exists): operator \"exists\" requires a JSON boolean, got %s", idx, path, string(trimmed))
+		}
+		return nil
+	case "gte", "lte":
+		if _, ok := value.(json.Number); !ok {
+			return fmt.Errorf("condition[%d] (%s %s): operator %q requires a JSON number, got %s", idx, path, op, op, string(trimmed))
+		}
+	case "prefix":
+		if _, ok := value.(string); !ok {
+			return fmt.Errorf("condition[%d] (%s prefix): operator \"prefix\" requires a JSON string, got %s", idx, path, string(trimmed))
+		}
+	}
+
 	if err := fv.Validate(value); err != nil {
-		return fmt.Errorf("condition[%d] (%s eq): value %s violates schema: %w", idx, path, string(trimmed), err)
+		return fmt.Errorf("condition[%d] (%s %s): value %s violates schema: %w", idx, path, op, string(trimmed), err)
 	}
 	return nil
 }
@@ -338,18 +365,23 @@ func ExtractPathValue(event model.Event, path string) (any, bool) {
 }
 
 // MatchCondition evaluates a condition against an event. A missing field never
-// matches; a present null only matches an explicit null value.
+// matches an eq, in, gte, lte or prefix condition; a present null only matches
+// an explicit null value. exists reports presence, so a present null exists and
+// only an absent path is missing.
 func MatchCondition(cond model.Condition, event model.Event) bool {
-	actual, exists := ExtractPathValue(event, cond.Path)
-	if !exists {
-		return false
-	}
+	actual, present := ExtractPathValue(event, cond.Path)
 
 	switch cond.Op {
+	case "exists":
+		return matchExists(present, cond.Value)
 	case "eq":
-		return matchEqual(actual, cond.Value)
+		return present && matchEqual(actual, cond.Value)
 	case "in":
-		return matchIn(actual, cond.Value)
+		return present && matchIn(actual, cond.Value)
+	case "gte", "lte":
+		return matchOrder(present, actual, cond.Value, cond.Op)
+	case "prefix":
+		return matchPrefix(present, actual, cond.Value)
 	default:
 		return false
 	}
@@ -383,16 +415,80 @@ func matchIn(actual any, expectedRaw json.RawMessage) bool {
 	return false
 }
 
-// equalJSON compares JSON values without using Go == on maps/slices.
-// Numbers compare numerically; everything else compares by canonical encoding.
+// matchExists reports whether the field's presence equals the declared boolean.
+func matchExists(present bool, expectedRaw json.RawMessage) bool {
+	var want bool
+	if err := json.Unmarshal(expectedRaw, &want); err != nil {
+		return false
+	}
+	return present == want
+}
+
+// matchOrder compares a numeric field with a numeric bound exactly, without any
+// float64 conversion. A non-numeric field or bound never matches.
+func matchOrder(present bool, actual any, expectedRaw json.RawMessage, op string) bool {
+	if !present {
+		return false
+	}
+	bound, ok := decodeJSONNumber(expectedRaw)
+	if !ok {
+		return false
+	}
+	number, ok := toJSONNumber(actual)
+	if !ok {
+		return false
+	}
+	cmp, ok := model.CompareJSONNumbers(number, bound)
+	if !ok {
+		return false
+	}
+	if op == "gte" {
+		return cmp >= 0
+	}
+	return cmp <= 0
+}
+
+// matchPrefix matches a string field against a string prefix; another JSON type
+// on either side never matches.
+func matchPrefix(present bool, actual any, expectedRaw json.RawMessage) bool {
+	if !present {
+		return false
+	}
+	var prefix string
+	if err := json.Unmarshal(expectedRaw, &prefix); err != nil {
+		return false
+	}
+	text, ok := actual.(string)
+	if !ok {
+		return false
+	}
+	return strings.HasPrefix(text, prefix)
+}
+
+// decodeJSONNumber decodes a raw JSON literal that must be a number.
+func decodeJSONNumber(raw json.RawMessage) (json.Number, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return "", false
+	}
+	n, ok := v.(json.Number)
+	return n, ok
+}
+
+// equalJSON compares JSON values without using Go == on maps/slices. Numbers
+// compare exactly, with no float64 conversion, so integers beyond 2^53 never
+// conflate; everything else compares by canonical encoding.
 func equalJSON(a, b any) bool {
 	an, aIsNum := toJSONNumber(a)
 	bn, bIsNum := toJSONNumber(b)
-	if aIsNum && bIsNum {
-		af, errA := an.Float64()
-		bf, errB := bn.Float64()
-		if errA == nil && errB == nil {
-			return af == bf
+	if aIsNum || bIsNum {
+		if !aIsNum || !bIsNum {
+			return false
+		}
+		if cmp, ok := model.CompareJSONNumbers(an, bn); ok {
+			return cmp == 0
 		}
 		return an.String() == bn.String()
 	}

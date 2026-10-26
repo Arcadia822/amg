@@ -100,7 +100,12 @@ func BuildLinearApp() (*CompiledApp, error) {
 		Icon:     "linear.png",
 		PluginID: "linear",
 		Enabled:  true,
-		Schema:   linearSchema,
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeInSession,
+			DefaultNotify: false,
+		},
+		Schema: linearSchema,
 		Templates: []model.RuleTemplate{
 			{
 				ID:    "issue_created",
