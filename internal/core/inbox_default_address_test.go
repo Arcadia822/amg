@@ -3,8 +3,11 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
@@ -417,5 +420,279 @@ func TestDefaultAddressSendKeepsBusinessPayload(t *testing.T) {
 	}
 	if detail.Event.ReplyTo != model.SessionAddress(sender.ID) {
 		t.Fatalf("the detail must carry the automatic reply address, got %q", detail.Event.ReplyTo)
+	}
+}
+
+// TestSameOwnerHistoryBeyondSiblingLimit covers the owner relation as the read
+// authority: a replacement reads its predecessor's address and history no matter
+// how many newer sessions the same owner registered afterwards, while a session
+// of another owner still gets nothing.
+func TestSameOwnerHistoryBeyondSiblingLimit(t *testing.T) {
+	svc := newInboxCore(t)
+	ctx := context.Background()
+
+	const ownerID = "agent_many_sessions"
+	predecessor, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_many_old", Title: "Predecessor", Harness: "omp", Workspace: "/tmp/many", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the predecessor: %v", err)
+	}
+	sender, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_many_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/many-sender", OwnerID: "agent_many_sender"})
+	if err != nil {
+		t.Fatalf("failed to register the sender: %v", err)
+	}
+	sent, err := svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress(predecessor.ID), Content: "unfinished", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatalf("failed to send to the predecessor address: %v", err)
+	}
+	if err := svc.EndSession(ctx, predecessor.ID); err != nil {
+		t.Fatalf("failed to end the predecessor: %v", err)
+	}
+	// More sessions than any bounded sibling list would keep: the older address
+	// must stay readable by fact, not by position in a list.
+	for i := range 130 {
+		if _, err := svc.RegisterSession(ctx, model.Subscriber{
+			ID:        fmt.Sprintf("sess_many_%03d", i),
+			Title:     "Sibling",
+			Harness:   "omp",
+			Workspace: "/tmp/many",
+			OwnerID:   ownerID,
+		}); err != nil {
+			t.Fatalf("failed to register sibling %d: %v", i, err)
+		}
+	}
+
+	replacement, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_many_replacement", Title: "Replacement", Harness: "omp", Workspace: "/tmp/many", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the replacement: %v", err)
+	}
+	retained, err := svc.EventsRetained(inboxCaller(replacement.ID), replacement.ID, "inbox", "", 100)
+	if err != nil {
+		t.Fatalf("failed to read retained history as the replacement: %v", err)
+	}
+	if !eventIDs(retained)[sent.ID] {
+		t.Fatalf("retained history must not silently drop the predecessor's message, got %+v", retained.Events)
+	}
+	detail, err := svc.Detail(inboxCaller(replacement.ID), replacement.ID, sent.ID, false)
+	if err != nil {
+		t.Fatalf("a known predecessor event must be readable by fact: %v", err)
+	}
+	if detail.Event.ID != sent.ID {
+		t.Fatalf("opened event %s, want %s", detail.Event.ID, sent.ID)
+	}
+
+	outsider, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_many_outsider", Title: "Outsider", Harness: "omp", Workspace: "/tmp/many-outsider", OwnerID: "agent_many_outsider"})
+	if err != nil {
+		t.Fatalf("failed to register the outsider: %v", err)
+	}
+	if _, err := svc.Detail(inboxCaller(outsider.ID), outsider.ID, sent.ID, false); !errors.Is(err, model.ErrUnauthorized) {
+		t.Fatalf("a session of another owner must not open the predecessor event, got %v", err)
+	}
+	otherRetained, err := svc.EventsRetained(inboxCaller(outsider.ID), outsider.ID, "inbox", "", 100)
+	if err != nil {
+		t.Fatalf("failed to read the outsider's retained history: %v", err)
+	}
+	if eventIDs(otherRetained)[sent.ID] {
+		t.Fatal("a session of another owner must not read the predecessor's messages")
+	}
+}
+
+// TestDefaultRuleInitializationResumesAfterFailure covers a registration whose
+// second default rule write failed after the session row was committed: the next
+// registration must resume the missing rule instead of trusting a "first
+// registration" flag. Once initialization is complete, a cancelled rule still
+// stays cancelled across reconnects.
+func TestDefaultRuleInitializationResumesAfterFailure(t *testing.T) {
+	svc := newInboxCore(t)
+	ctx := context.Background()
+
+	sub := model.Subscriber{ID: "sess_init_retry", Title: "Init retry", Harness: "omp", Workspace: "/tmp/init-retry"}
+	if _, err := svc.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_default_agent_rule BEFORE INSERT ON subscriptions
+		WHEN NEW.channel LIKE 'agent.%'
+		BEGIN
+			SELECT RAISE(ABORT, 'injected default rule failure');
+		END
+	`); err != nil {
+		t.Fatalf("failed to install the failure trigger: %v", err)
+	}
+	if _, err := svc.RegisterSession(ctx, sub); err == nil {
+		t.Fatal("a failed default rule write must fail the registration")
+	}
+	partial := inboxRuleChannels(t, svc, sub.ID)
+	if _, ok := partial[model.SessionAddress(sub.ID)]; !ok || len(partial) != 1 {
+		t.Fatalf("only the session address rule must exist after the failed write, got %+v", partial)
+	}
+	if _, err := svc.db.ExecContext(ctx, `DROP TRIGGER fail_default_agent_rule`); err != nil {
+		t.Fatalf("failed to drop the failure trigger: %v", err)
+	}
+
+	registered, err := svc.RegisterSession(ctx, sub)
+	if err != nil {
+		t.Fatalf("the retry must complete the registration: %v", err)
+	}
+	rules := inboxRuleChannels(t, svc, registered.ID)
+	for _, address := range []string{model.SessionAddress(registered.ID), model.AgentAddress(registered.OwnerID)} {
+		if _, ok := rules[address]; !ok {
+			t.Fatalf("the retry must register the missing default rule %s, got %+v", address, rules)
+		}
+	}
+	if len(rules) != 2 {
+		t.Fatalf("a resumed registration must hold exactly the two default rules, got %+v", rules)
+	}
+
+	// A completed initialization never re-runs, so the cancellation survives.
+	if err := svc.Unsubscribe(inboxCaller(registered.ID), registered.ID, rules[model.AgentAddress(registered.OwnerID)].ID); err != nil {
+		t.Fatalf("failed to cancel the owner's default rule: %v", err)
+	}
+	if _, err := svc.RegisterSession(ctx, sub); err != nil {
+		t.Fatalf("failed to reconnect the session: %v", err)
+	}
+	if left := inboxRuleChannels(t, svc, registered.ID); len(left) != 1 {
+		t.Fatalf("a cancelled default rule must stay cancelled across reconnects, got %+v", left)
+	} else if _, ok := left[model.SessionAddress(registered.ID)]; !ok {
+		t.Fatalf("the remaining default rule must be the session address, got %+v", left)
+	}
+}
+
+// TestSessionAddressTargetRequiresSessionKind covers the target behind a session
+// default address: an Agent row behind the same prefix is refused, because no
+// Session can ever own that address, while an ended Session's address still
+// accepts delivery for a replacement of its owner.
+func TestSessionAddressTargetRequiresSessionKind(t *testing.T) {
+	svc := newInboxCore(t)
+	ctx := context.Background()
+
+	sender, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_target_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/target-sender"})
+	if err != nil {
+		t.Fatalf("failed to register the sender: %v", err)
+	}
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: "agent_target_only", Title: "Agent only"}, model.AgentSettings{Harness: "omp", Workspace: "/tmp/target-agent"}); err != nil {
+		t.Fatalf("failed to register the agent: %v", err)
+	}
+	_, err = svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress("agent_target_only"), Content: "must not be admitted", Data: json.RawMessage(`{}`)})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "not a session") {
+		t.Fatalf("an Agent row behind a session address must be refused as the wrong kind, got %v", err)
+	}
+
+	ended, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_target_ended", Title: "Ended", Harness: "omp", Workspace: "/tmp/target-ended"})
+	if err != nil {
+		t.Fatalf("failed to register the session to end: %v", err)
+	}
+	if err := svc.EndSession(ctx, ended.ID); err != nil {
+		t.Fatalf("failed to end the session: %v", err)
+	}
+	if _, err := svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress(ended.ID), Content: "waits for a replacement", Data: json.RawMessage(`{}`)}); err != nil {
+		t.Fatalf("an ended session's address must still accept delivery: %v", err)
+	}
+}
+
+// TestSameOwnerNotificationReadCoversOwnerRelation covers a same-owner read of a
+// predecessor's notifications: it returns the authorized entries without waiting
+// on the connection the listing itself holds, and it never widens what the caller
+// may read - another owner sees nothing, and a cancelled own address stays
+// unread.
+func TestSameOwnerNotificationReadCoversOwnerRelation(t *testing.T) {
+	svc := newInboxCore(t)
+	ctx := context.Background()
+
+	const ownerID = "agent_notify_team"
+	predecessor, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_old", Title: "Predecessor", Harness: "omp", Workspace: "/tmp/notify-team", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the predecessor: %v", err)
+	}
+	sender, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/notify-sender", OwnerID: "agent_notify_sender"})
+	if err != nil {
+		t.Fatalf("failed to register the sender: %v", err)
+	}
+	replacement, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_replacement", Title: "Replacement", Harness: "omp", Workspace: "/tmp/notify-team", OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("failed to register the replacement: %v", err)
+	}
+
+	// The default rule is the delivery rule, so enabling notify on it is what
+	// makes the delivered message a notification the listing has to authorize.
+	rule := inboxRuleChannels(t, svc, predecessor.ID)[model.SessionAddress(predecessor.ID)]
+	rule.EnableNotify = true
+	if _, err := svc.CreateSubscription(inboxCaller(predecessor.ID), rule); err != nil {
+		t.Fatalf("failed to enable notify on the default rule: %v", err)
+	}
+	sent, err := svc.Send(ctx, sender.ID, model.SendRequest{Target: model.SessionAddress(predecessor.ID), Content: "notify me", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatalf("failed to send to the predecessor: %v", err)
+	}
+
+	own, err := svc.Notifications(inboxCaller(predecessor.ID), predecessor.ID)
+	if err != nil || len(own) != 1 || own[0].EventID != sent.ID {
+		t.Fatalf("own notifications = %+v (err %v), want one for %s", own, err, sent.ID)
+	}
+
+	// The same owner reads the predecessor's notification through the owner
+	// relation; the read must not wait on a connection it already holds.
+	readCtx, cancelRead := context.WithTimeout(inboxCaller(replacement.ID), 5*time.Second)
+	defer cancelRead()
+	shared, err := svc.Notifications(readCtx, predecessor.ID)
+	if err != nil || len(shared) != 1 || shared[0].EventID != sent.ID {
+		t.Fatalf("same-owner notification read = %+v (err %v, context %v), want the predecessor's notification %s", shared, err, readCtx.Err(), sent.ID)
+	}
+
+	outsider, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_outsider", Title: "Outsider", Harness: "omp", Workspace: "/tmp/notify-outsider", OwnerID: "agent_notify_outsider"})
+	if err != nil {
+		t.Fatalf("failed to register the outsider: %v", err)
+	}
+	if foreign, err := svc.Notifications(inboxCaller(outsider.ID), predecessor.ID); err != nil || len(foreign) != 0 {
+		t.Fatalf("another owner's notification read = %+v (err %v), want nothing", foreign, err)
+	}
+
+	// A listing must not block unrelated core work behind the connection it holds.
+	done := make(chan error, 2)
+	go func() {
+		_, err := svc.Notifications(inboxCaller(replacement.ID), predecessor.ID)
+		done <- err
+	}()
+	go func() {
+		_, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_notify_concurrent", Title: "Concurrent", Harness: "omp", Workspace: "/tmp/notify-concurrent", OwnerID: "agent_notify_concurrent"})
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a concurrent notification read and registration must both succeed: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a notification read and an unrelated registration must not block each other")
+		}
+	}
+
+	// Cancelling the address the message arrived on narrows reads back: the
+	// session no longer reads it, retained history excludes it, and a clear over
+	// the remaining scope leaves its delivered state untouched.
+	if err := svc.Unsubscribe(inboxCaller(predecessor.ID), predecessor.ID, rule.ID); err != nil {
+		t.Fatalf("failed to cancel the predecessor's own address rule: %v", err)
+	}
+	if _, err := svc.Detail(inboxCaller(predecessor.ID), predecessor.ID, sent.ID, false); !errors.Is(err, model.ErrUnauthorized) {
+		t.Fatalf("a cancelled own address must stay unreadable, got %v", err)
+	}
+	if foreign, err := svc.Notifications(inboxCaller(predecessor.ID), predecessor.ID); err != nil || len(foreign) != 0 {
+		t.Fatalf("a cancelled own address must not serve its notifications, got %+v (err %v)", foreign, err)
+	}
+	retained, err := svc.EventsRetained(inboxCaller(predecessor.ID), predecessor.ID, "inbox", "", 100)
+	if err != nil {
+		t.Fatalf("failed to read retained history after the cancellation: %v", err)
+	}
+	if eventIDs(retained)[sent.ID] {
+		t.Fatal("retained history must not include a cancelled own address")
+	}
+	if err := svc.Clear(inboxCaller(predecessor.ID), predecessor.ID, model.ClearRequest{Target: "badges", AppID: "inbox"}); err != nil {
+		t.Fatalf("clearing badges over the remaining scope failed: %v", err)
+	}
+	var seen int
+	if err := svc.db.QueryRowContext(ctx, `
+		SELECT seen FROM event_states WHERE subscriber_id = ? AND event_id = ?
+	`, predecessor.ID, sent.ID).Scan(&seen); err != nil {
+		t.Fatalf("failed to read the delivered state: %v", err)
+	}
+	if seen != 0 {
+		t.Fatal("a clear must not mark an event from a cancelled own address seen")
 	}
 }

@@ -43,8 +43,7 @@
 
 import { readFileSync } from "node:fs";
 import { Type } from "@sinclair/typebox";
-import {
-	createInitialAttentionState,
+import { createInitialAttentionState,
 	selectUnreadHint,
 	canAttachUnreadContext,
 	attachUnreadContext,
@@ -55,8 +54,7 @@ import {
 	resetAttentionOnSessionChange,
 	buildLocalCapabilitiesReport,
 	CHECK_INTERVAL_MS,
-	BADGE_QUERY_TIMEOUT_MS,
-} from "../shared/hints.js";
+	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl } from "../shared/hints.js";
 interface PiExtensionContext {
 	sessionManager: {
 		getSessionId(): string;
@@ -304,7 +302,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		return;
 	}
 
-	const gatewayUrl = rawGatewayUrl.replace(/\/+$/, "");
+	const gatewayUrl = normalizeGatewayUrl(rawGatewayUrl) ?? rawGatewayUrl.replace(/\/+$/, "");
 	const triggerId = process.env.AMG_TRIGGER_ID || "";
 	// Stable Agent identity of the session that launched this one. Absent for a
 	// standalone plugin session, where the gateway derives the owner from the

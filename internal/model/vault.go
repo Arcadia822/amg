@@ -80,6 +80,10 @@ type VaultEntry struct {
 	// so a stale compare-and-set can never operate on a later value.
 	Rev       uint64    `json:"rev"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	// Deleted marks a tombstone: the metadata is listed so a management surface can
+	// publish the revision a re-save must match, but it is never a stored value.
+	// Value and ResolveSpawnValues refuse a tombstone exactly like an absent name.
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 // VaultRef is one declaration resolved for a plugin process: the App that owns the
@@ -104,6 +108,11 @@ type VaultDeclaration struct {
 	Present   bool      `json:"present"`
 	Rev       uint64    `json:"rev"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	// TombstoneRev is the revision a revoked name is compare-and-set against when it
+	// is stored again. Present stays false — a tombstone is not a value — but without
+	// this revision a client that only ever saw the list could never re-save: the
+	// CAS boundary survives while the management surface stays usable.
+	TombstoneRev uint64 `json:"tombstone_rev,omitempty"`
 	// KindConflict marks a stored record whose kind no longer matches the manifest
 	// declaration (a credential re-declared as a setting, or the reverse). The
 	// stored record keeps its stored kind; rewriting it under the other kind is

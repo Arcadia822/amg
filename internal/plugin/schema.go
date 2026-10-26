@@ -198,7 +198,6 @@ func validateAppSignature(app model.App) error {
 	}
 	return nil
 }
-
 func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

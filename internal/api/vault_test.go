@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -132,13 +133,17 @@ func buildSmokePlugin(t *testing.T, dir, endpoint string) string {
 		"behaviors":        []string{"smoke.login"},
 		"apps": []any{map[string]any{
 			"id": "smokeapp", "name": "Smoke App",
-			"delivery": map[string]any{"modes": []string{"in-session"}, "default_mode": "in-session", "default_notify": false},
 			"schema": map[string]any{
 				"$schema": "https://json-schema.org/draft/2020-12/schema",
 				"type":    "object",
 				"properties": map[string]any{
 					"type": map[string]any{"type": "string", "enum": []string{"smoke.ping"}},
 				},
+			},
+			"delivery": map[string]any{
+				"modes":          []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+				"default_mode":   model.SubscriptionModeInSession,
+				"default_notify": true,
 			},
 			"credentials": []any{map[string]any{
 				"name": "api_token", "env": "SMOKE_API_TOKEN", "required": true,
@@ -357,11 +362,27 @@ func TestVaultCredentialDrivesRealPluginThenRevokeStopsIt(t *testing.T) {
 		t.Fatalf("data directory scan: %v", err)
 	}
 
-	// 7. Reveal is the one explicit human action that returns the value, and it does so only
-	// for a stored record. The revoke above left a tombstone at revision 2, so the
-	// re-created value continues at revision 3 instead of restarting at 1.
-	if _, err := registry.PutVaultValue(ctx2mgmt(), "smokeapp", "api_token", smokeSecret, 2); err != nil {
-		t.Fatalf("re-store value: %v", err)
+	// 7. Re-save through the management list: after a revoke the name is not present
+	// and carries no value, but the list still publishes the tombstone revision a
+	// metadata-only client needs to recreate the value, and the re-created value
+	// continues above the tombstone instead of restarting at 1.
+	rec = call(http.MethodGet, "/api/v1/apps/smokeapp/vault", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list after revoke returned HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var afterRevoke []model.VaultDeclaration
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterRevoke); err != nil {
+		t.Fatalf("decode list after revoke: %v", err)
+	}
+	if len(afterRevoke) != 1 || afterRevoke[0].Present || afterRevoke[0].Rev != 0 || afterRevoke[0].TombstoneRev != 2 {
+		t.Fatalf("revoked listing = %+v", afterRevoke)
+	}
+	if _, err := registry.PutVaultValue(ctx2mgmt(), "smokeapp", "api_token", smokeSecret, afterRevoke[0].TombstoneRev); err != nil {
+		t.Fatalf("re-save via the published tombstone revision: %v", err)
+	}
+	// A stale revision is still refused: the compare-and-set boundary did not move.
+	if _, err := registry.PutVaultValue(ctx2mgmt(), "smokeapp", "api_token", "stale", 1); !errors.Is(err, model.ErrVaultConflict) {
+		t.Fatalf("stale re-save returned %v, want a conflict", err)
 	}
 	rec = call(http.MethodGet, "/api/v1/apps/smokeapp/vault/api_token/reveal", nil)
 	if rec.Code != http.StatusOK {

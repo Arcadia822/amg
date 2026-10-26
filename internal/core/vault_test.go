@@ -123,8 +123,8 @@ func TestVaultRoundTripKeepsPlaintextOffDisk(t *testing.T) {
 		t.Fatalf("revoked value read returned %v", err)
 	}
 	entries, err = v.Entries(ctx, "feishu")
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("revoked entry still listed: %+v, %v", entries, err)
+	if err != nil || len(entries) != 1 || !entries[0].Deleted || entries[0].Rev != 3 {
+		t.Fatalf("revoked entry metadata = %+v, %v", entries, err)
 	}
 }
 
@@ -635,8 +635,10 @@ func TestVaultTombstoneKeepsRevisionsMonotonic(t *testing.T) {
 		t.Fatalf("the tombstone still carries ciphertext")
 	}
 
-	// A tombstone is not a value: nothing lists it, reveals it or injects it.
-	if entries, err := v.Entries(ctx, "slack"); err != nil || len(entries) != 0 {
+	// A tombstone is not a value: it is listed as metadata with Deleted set and its
+	// tombstone revision, so a management surface can publish what a re-save must
+	// match, but nothing ever reveals or injects it.
+	if entries, err := v.Entries(ctx, "slack"); err != nil || len(entries) != 1 || !entries[0].Deleted || entries[0].Rev != 2 {
 		t.Fatalf("entries after revoke = %+v, %v", entries, err)
 	}
 	if value, err := v.Value(ctx, "slack", "bot_token"); !errors.Is(err, model.ErrVaultUnknown) || value != "" {

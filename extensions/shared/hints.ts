@@ -23,6 +23,37 @@ export const SNAPSHOT_FRESHNESS_MS = 120_000;
 export const DISPLAY_THROTTLE_MS = 600_000;
 export const BADGE_QUERY_TIMEOUT_MS = 15_000;
 
+// normalizeGatewayUrl resolves the shared AMG_URL value into a base URL the
+// extension can append gateway paths to. An operator commonly copies the
+// host:port form from the `amg serve` log, which fetch() rejects without a
+// scheme, so http is assumed; a value that already carries http/https is
+// normalized and its trailing slashes removed. Credentials, a query or a
+// fragment are not part of a gateway base URL: returning null keeps the caller
+// on its previous value instead of silently rewriting what the operator wrote.
+export function normalizeGatewayUrl(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return null;
+	}
+	const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+	try {
+		const parsed = new URL(candidate);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			return null;
+		}
+		if (!parsed.hostname) {
+			return null;
+		}
+		if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+			return null;
+		}
+		const path = parsed.pathname.replace(/\/+$/, "");
+		return `${parsed.protocol}//${parsed.host}${path}`;
+	} catch {
+		return null;
+	}
+}
+
 export function createInitialAttentionState(): AttentionState {
 	return {
 		snapshot: null,

@@ -361,6 +361,14 @@ func (r *Registry) VaultDeclarations(ctx context.Context, appID string) ([]model
 	for i := range out {
 		index[out[i].Name] = i
 		if e, has := stored[out[i].Name]; has {
+			if e.Deleted {
+				// A revoked name is not present, but its tombstone revision is what a
+				// re-save must be compare-and-set against. Publishing it keeps "save
+				// after revoke" possible without weakening the CAS contract: a stale
+				// client still needs the revision the store actually holds.
+				out[i].TombstoneRev = e.Rev
+				continue
+			}
 			out[i].Present = true
 			out[i].Rev = e.Rev
 			out[i].UpdatedAt = e.UpdatedAt
@@ -375,14 +383,15 @@ func (r *Registry) VaultDeclarations(ctx context.Context, appID string) ([]model
 		if _, declared := index[e.Name]; declared {
 			continue
 		}
-		orphans = append(orphans, model.VaultDeclaration{
-			App:       appID,
-			Name:      e.Name,
-			Kind:      e.Kind,
-			Present:   true,
-			Rev:       e.Rev,
-			UpdatedAt: e.UpdatedAt,
-		})
+		orphan := model.VaultDeclaration{App: appID, Name: e.Name, Kind: e.Kind, UpdatedAt: e.UpdatedAt, Present: !e.Deleted}
+		if e.Deleted {
+			// A tombstone orphan keeps its revision in TombstoneRev, never in Rev:
+			// there is no stored value, and the revision names the CAS boundary.
+			orphan.TombstoneRev = e.Rev
+		} else {
+			orphan.Rev = e.Rev
+		}
+		orphans = append(orphans, orphan)
 	}
 	sort.Slice(orphans, func(i, j int) bool { return orphans[i].Name < orphans[j].Name })
 	return append(out, orphans...), nil
