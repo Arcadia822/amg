@@ -65,7 +65,31 @@ Rules in both branches:
 - Default binding is loopback. A non-loopback listener has no authentication by design: `hello.trusted_network` says so and `serve` prints a startup warning, so the trusted private network is the whole boundary and the address must be one the user chose.
 - Single node only: no HA, no clustering, no second broker; embedded JetStream does not replicate. Back up the whole data directory as one group with the service stopped: `vault.key`, `apps/` including `apps/inbox.json`, `plugins.json`, `jetstream/`, `amg.db` with its `-wal`/`-shm` files, and the `--config` file. `vault.key` and `apps/inbox.json` are 0600 secrets and so is the archive; `amg.db` alone loses every event body.
 
-When the user picks a server, review the commands from the FAC-37 packaging branch with them ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after that PR merges the same page lives at `docs/development/server-packaging.md`): `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz` carrying `systemd/amg.service`, `Dockerfile`, `compose.yaml`, and the [packaging script](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/scripts/package-server.sh), and the page carries the systemd install lines, the compose mapping pinned to `127.0.0.1:17890`, and the stop-first backup. Reviewing those commands with the user is this skill; running them on a real host is the human's step.
+When the user picks a server, work from the FAC-37 packaging page ([server-packaging.md](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/docs/development/server-packaging.md); after that PR merges, `docs/development/server-packaging.md`): `make package-server` yields `dist/server/amg-server-linux-{amd64,arm64}.tar.gz` with `systemd/amg.service`, `Dockerfile`, `compose.yaml`, and the [packaging script](https://github.com/Arcadia822/amg/blob/fac-37-server-packaging/scripts/package-server.sh).
+
+The review copy of the host steps, matching the FAC-37 package layout. Show it, review it line by line, and let the user run it; do not run it yourself.
+
+```sh
+# Systemd: unpack the delivery tarball, install binary/web/config, create the amg user
+mkdir -p /opt/amg && tar -xzf amg-server-linux-amd64.tar.gz -C /opt/amg
+cp /opt/amg/bin/amg /usr/local/bin/amg
+mkdir -p /usr/local/share/amg && cp -R /opt/amg/web /usr/local/share/amg/web
+mkdir -p /etc/amg && cp /opt/amg/config/amg.json /etc/amg/amg.json
+useradd -r -s /usr/sbin/nologin -d /var/lib/amg amg
+mkdir -p /var/lib/amg && chown -R amg:amg /var/lib/amg && chmod 700 /var/lib/amg
+cp /opt/amg/systemd/amg.service /etc/systemd/system/amg.service
+systemctl daemon-reload && systemctl enable --now amg
+
+# Docker: same package, host port stays on loopback (127.0.0.1:17890:17890)
+docker compose up -d
+
+# Whole-group cold backup: stop first, archive the entire data directory
+systemctl stop amg   # or: docker compose stop amg
+tar -czf "amg-backup-$(date +%Y%m%d%H%M%S).tar.gz" -C /var/lib/amg .
+systemctl start amg  # or: docker compose start amg
+```
+
+The unit's `ExecStart` already binds `127.0.0.1:17890`. Any non-loopback `--listen` is a separate, human-owned change to that unit or compose file.
 
 ## 0. Record preflight facts
 
