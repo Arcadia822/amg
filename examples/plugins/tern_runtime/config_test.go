@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -57,6 +58,11 @@ func TestRuntimeIDsAreThisPluginsOwnFrozenIdentities(t *testing.T) {
 	// reusing another provider's ids would reassign its snapshots.
 	otherProviderIDs := map[string]bool{"local": true, "host-c1": true, "box-c1": true}
 	seen := map[string]bool{}
+	wantHarnesses := map[string][]string{
+		RuntimeIDLocal:  {"omp", "codex"},
+		RuntimeIDHostC1: {"omp"},
+		RuntimeIDBoxC1:  {"omp"},
+	}
 	for _, spec := range provider.Runtimes() {
 		if otherProviderIDs[spec.ID] {
 			t.Errorf("runtime id %q belongs to another provider's frozen identities", spec.ID)
@@ -65,8 +71,11 @@ func TestRuntimeIDsAreThisPluginsOwnFrozenIdentities(t *testing.T) {
 			t.Errorf("runtime id %q is declared twice", spec.ID)
 		}
 		seen[spec.ID] = true
-		if len(spec.Harnesses) != 1 || spec.Harnesses[0] != "omp" {
-			t.Errorf("runtime %q must declare exactly the omp harness, got %v", spec.ID, spec.Harnesses)
+		want, ok := wantHarnesses[spec.ID]
+		if !ok {
+			t.Errorf("runtime %q declares an unexpected harness set %v", spec.ID, spec.Harnesses)
+		} else if !slices.Equal(spec.Harnesses, want) {
+			t.Errorf("runtime %q must declare harnesses %v, got %v", spec.ID, want, spec.Harnesses)
 		}
 		if !spec.Enabled {
 			t.Errorf("runtime %q must be enabled", spec.ID)

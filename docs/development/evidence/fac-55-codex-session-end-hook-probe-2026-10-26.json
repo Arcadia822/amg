@@ -1,0 +1,33 @@
+{
+  "run": "codex-sessionend-hook-probe-2026-10-26",
+  "at": "2026-10-26T18:36:00+0800",
+  "purpose": "Does codex 0.163.0 dispatch the SessionEnd hook when the TUI quits?",
+  "codex_version": "codex-cli 0.163.0",
+  "harness": "interactive TUI in a PTY, the same command-scope hook contract the provider uses",
+  "config": "hooks={SessionStart=[{hooks=[{type=\"command\",command=\"bash …/start.sh\",timeout=30}]}],SessionEnd=[{hooks=[{type=\"command\",command=\"bash …/end.sh\",timeout=3}]}]}",
+  "hooks": {
+    "session_start_payload": {
+      "session_id": "01a177cc-9c4a-74c0-8982-2bd3797f3896",
+      "transcript_path": "/Users/arcadia/.codex/sessions/2026/10/26/rollout-2026-10-26T18-41-00-01a177cc-9c4a-74c0-8982-2bd3797f3896.jsonl",
+      "cwd": "/tmp/amg-exp/ws",
+      "hook_event_name": "SessionStart",
+      "model": "group/role-standard",
+      "permission_mode": "default",
+      "source": "startup"
+    },
+    "session_end_payload": null,
+    "note": "start.sh wrote its stdin payload to start.json; end.sh never ran, so end.json was never created"
+  },
+  "quit": {
+    "keystrokes": "two ctrl+c in the pane",
+    "pane_tail": "ew - review any changes and find issueshigh · /tmp/amg-exp/ws4\u001b]7501;state=idle:app=codex\u001b\\Say OK             › SayOKAsk Codex to do anything?forshortcuts\u001b]7501;state=working:app=codex\u001b\\•Working(0s • esc to interrupt)◦1•◦2•◦3•4◦•5◦•6◦7•◦8•◦9•10s • esc to interupt)◦•1◦•25◦ · Running hooks3•◦4•◦5•◦6•7\u001b[?2026h24LoadNwledge Mem context...·⠴◦5•⠋⠙⠹⠸⠼⠋›Shutting down...\u001b[<1u\u001b[<1u\u001b[<u\u001b[>4;0m\u001b[0 q\u001b]7501;state=clear\u001b\\\u001b[0 qTo continue this session, run:\r\n  codex resume 01a177cc-9c4a-74c0-8982-2bd3797f3896\r\n",
+    "log": [
+      "1793011315.0 session_start hook seen=True",
+      "1793011324.2 pre-quit screen_tail=b' SayOKAsk Codex to do anything?forshortcuts\\x1b]7501;state=working:app=codex\\x1b\\\\\\xe2\\x80\\xa2Working(0s \\xe2\\x80\\xa2 esc to interrupt)\\xe2\\x97\\xa61\\xe2\\x80\\xa2\\xe2\\x97\\xa62\\xe2\\x80\\xa2\\xe2\\x97\\xa63\\xe2\\x80\\xa24\\xe2\\x97\\xa6\\xe2\\x80\\xa25\\xe2\\x97\\xa6\\xe2\\x80\\xa26\\xe2\\x97\\xa67\\xe2\\x80\\xa2\\xe2\\x97\\xa68\\xe2\\x80\\xa2\\xe2\\x97\\xa69\\xe2\\x80\\xa210s \\xe2\\x80\\xa2 esc to interupt)\\xe2\\x97\\xa6\\xe2\\x80\\xa21\\xe2\\x97\\xa6\\xe2\\x80\\xa225\\xe2\\x97\\xa6 \\xc2\\xb7 Running hooks3\\xe2\\x80\\xa2\\xe2\\x97\\xa64\\xe2\\x80\\xa2\\xe2\\x97\\xa65\\xe2\\x80\\xa2\\xe2\\x97\\xa66\\xe2\\x80\\xa27\\x1b[?2026h24LoadNwledge Mem context...\\xc2\\xb7\\xe2\\xa0\\xb4\\xe2\\x97\\xa65\\xe2\\x80\\xa2'",
+      "1793011325.0 quit sent",
+      "1793011356.2 exited code=0 screen_tail=b'\\xa2 esc to interupt)\\xe2\\x97\\xa6\\xe2\\x80\\xa21\\xe2\\x97\\xa6\\xe2\\x80\\xa225\\xe2\\x97\\xa6 \\xc2\\xb7 Running hooks3\\xe2\\x80\\xa2\\xe2\\x97\\xa64\\xe2\\x80\\xa2\\xe2\\x97\\xa65\\xe2\\x80\\xa2\\xe2\\x97\\xa66\\xe2\\x80\\xa27\\x1b[?2026h24LoadNwledge Mem context...\\xc2\\xb7\\xe2\\xa0\\xb4\\xe2\\x97\\xa65\\xe2\\x80\\xa2\\xe2\\xa0\\x8b\\xe2\\xa0\\x99\\xe2\\xa0\\xb9\\xe2\\xa0\\xb8\\xe2\\xa0\\xbc\\xe2\\xa0\\x8b\\xe2\\x80\\xbaShutting down...\\x1b[<1u\\x1b[<1u\\x1b[<u\\x1b[>4;0m\\x1b[0 q\\x1b]7501;state=clear\\x1b\\\\\\x1b[0 qTo continue this session, run:\\r\\n  codex resume 01a177cc-9c4a-74c0-8982-2bd3797f3896\\r\\n'"
+    ],
+    "observed": "the TUI printed 'Shutting down…' and then 'To continue this session, run: codex resume <same session id>' and exited 0 about 31s after the quit; no SessionEnd dispatch occurred"
+  },
+  "conclusion": "the SessionEnd hook is accepted by codex 0.163.0 but never dispatched on the TUI quit path; a provider-owned process-exit report is the authoritative end for a managed session"
+}

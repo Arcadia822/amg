@@ -25,7 +25,7 @@ title: 数据模型与 Schema 边界
 
 取消只停止未来触发。Core 目前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此带 `subscription_retained=true`：`timer.sub.<timer_id>` 订阅行仍会出现在 `amg_subscriptions` 中，只是不会再收到该 timer 的事件，创建会话结束后才随 `in-session` 订阅一起失效。不新增退订 API，也不把该行伪装成已退订。
 
-Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
+Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `correlation_id`（由拥有请求-回答关系的工具填写）/ `reply_to`（Core 按已登记发送会话填成 `session.<sender_id>`）/ `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
 
 Event 是应用归属和内容的唯一全局记录，会话事件状态与事件触发记录是接收与触发视角。实现方式是：事件正文唯一保存在内嵌 JetStream 流中，SQLite 的 `events` 表只保存信封索引（含 `js_seq` 与概要/来源元数据），不为每个接收会话或新启动的 Session 复制全局事件；`event_states`、`triggers`、`behavior_results`、`notifications` 分别保存各会话的消费状态、触发关联与失败原因、行为执行结果与通知列表。订阅、迁移前的持久订阅规则及其修订在迁移时按事务与幂等要求合并为一张统一订阅表，保留 ID、启用与创建（含生效）时间、owner 归属与 `trigger.rule_id` 引用及唯一性；迁移代码可以解析旧列，但不保留旧的导出运行期类型或长期兼容层。
 
@@ -72,9 +72,9 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 任务等待时长不影响保存期，因为结果到达前事件尚未进入网关。事件发生时间和 AMG 接收时间语义不同，不能用补读或转发时间重置保留期限。
 
-订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。
+订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。Inbox 的同 owner 会话地址按 owner 关系这一登记事实授权（Core 在会话表上以通用事实查询判定，不物化、也不截断 sibling 列表），因此已知旧事件与保存期内的同 owner 历史都可补取。
 
-`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。
+`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。默认地址规则的登记属于 Session 初始化：会话行先提交，规则随后逐条经 App 授权写入，完成时在会话行留下持久完成标记；写入失败返回错误并在下次登记时补齐，已完成的初始化不再重跑，重连不复活已取消的规则。
 
 ## 来源与授权
 

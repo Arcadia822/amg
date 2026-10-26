@@ -1,0 +1,95 @@
+{
+  "run": "fac55-codex-managed-1793007989",
+  "head": "8be93d73e04b5ff8f5234ceab6848a68d91246d2",
+  "gateway_binary_sha256": "c57a58544456ca92eb016d339611a5acca98f0abbfe67b6e5265e6cea45692d4",
+  "codex_version": "codex-cli 0.163.0",
+  "tern_version": "tern 0.9.5",
+  "runtime": {
+    "id": "tern-local",
+    "plugin_id": "tern_runtime",
+    "harness": "codex",
+    "declared_harnesses_after_fix": ["omp", "codex"]
+  },
+  "caller_session": "fac55-caller",
+  "owner_agent": "fac55-owner",
+  "subscription": {
+    "id": "fac55-codex-managed",
+    "mode": "new-session",
+    "app": "agent_message",
+    "workspace": "/tmp/amg-fac55-managed-1793007989/ws"
+  },
+  "event": {
+    "id": "evt_93a59e5a3a3fd9525f862032",
+    "nonce": "997124fcfa7609b2",
+    "report_path": "report.txt",
+    "report_count": 12,
+    "report_sum": 318,
+    "report_sha256": "4fb6a4843b136d581eb73726cf6f85aa360c5cd73d3c655a5024eada705fba63"
+  },
+  "trigger": {
+    "id": "trg_510db6cd6d14a1469131f9cd",
+    "runtime_request_id": "rtreq_3228827614ff49ada11d03fa",
+    "runtime_session_ref": "tern://tern-local/session/amg-rtreq_3228827614ff49ada11d03fa/block/127375845097475",
+    "entry": {
+      "kind": "command",
+      "command": ["/Users/arcadia/.local/bin/tern", "ctl", "session", "switch", "amg-rtreq_3228827614ff49ada11d03fa"]
+    },
+    "status_recorded": "started"
+  },
+  "harness_registration": {
+    "codex_session_id": "01a1779b-0c02-7931-9712-1408089eedc8",
+    "originator": "codex-tui",
+    "source": "cli",
+    "cli_version": "0.163.0",
+    "registered_harness": "codex",
+    "trigger_id_matches": true,
+    "launch_settings_runtime": "tern-local"
+  },
+  "initial_input": {
+    "nonce_occurrences": 1,
+    "summary_title_occurrences": 1,
+    "summary_body_occurrences": 1,
+    "delivery": "tern native paste into the Codex composer, confirmed by the composite's own paste placeholder, then Enter"
+  },
+  "model_turn": {
+    "tool_search_calls": 10,
+    "amg_open_calls": 1,
+    "amg_open_marked_seen": true,
+    "amg_send_calls": 1,
+    "report_read_shell_calls": 1,
+    "computed": {"nonce": "997124fcfa7609b2", "count": 12, "sum": 318, "sha256_match": true},
+    "published_event_id": "evt_a930fe617c12d76efa86e8ac",
+    "published_from": "01a1779b-0c02-7931-9712-1408089eedc8",
+    "published_target": "fac55-caller"
+  },
+  "followup": {
+    "delivered_via": "tern send paste + Enter on the same returned entry's session/block",
+    "answer": "FOLLOWUP nonce=997124fcfa7609b2 count_plus_11=23 sum_plus_1000=1318",
+    "verified": true,
+    "amg_open_calls_total": 1
+  },
+  "session_end": {
+    "committed": false,
+    "observed": "Ctrl+C at 17:52:56 shut the TUI down; the codex process exited at 30s and printed 'To continue this session, run: codex resume 01a177a0...', but no POST /api/v1/sessions/<id>/end reached the gateway; the registered session stayed status=active",
+    "independent_rehearsal": "a logging fake gateway recorded the SessionStart POST and the MCP tool-schemas GET for the same launch, and no /end POST on TUI exit"
+  },
+  "user_config": {
+    "path": "~/.codex/config.toml",
+    "sha256_before": "b383a627b135f6f1ca02e6f924869423efd3a244ed1b562505c6ae70d1f194ed",
+    "sha256_after": "b383a627b135f6f1ca02e6f924869423efd3a244ed1b562505c6ae70d1f194ed",
+    "unchanged": true
+  },
+  "production_fixes_found_by_this_run": [
+    {
+      "file": "examples/plugins/tern_runtime/provider.go",
+      "issue": "the provider's runtimes RPC declared only the omp harness for tern-local while plugin.json declared codex too; the gateway refused every codex new-session snapshot with 'runtime \"tern-local\" does not declare harness \"codex\"'",
+      "fix": "tern-local now declares [omp, codex]; the remote targets stay omp-only"
+    },
+    {
+      "file": "examples/plugins/tern_runtime/provider.go",
+      "issue": "delivery confirmation looked only for the literal first line of the instruction, but Codex 0.163 renders a multi-line paste as '[Pasted Content N chars]'; every real composed input was reported as an unconfirmed delivery and never submitted",
+      "fix": "the echo check also accepts the composer's own paste placeholder when its character count equals this exact payload, then presses Enter"
+    }
+  ],
+  "local_evidence_dir": ".amg/logs/verify-amg/fac55-codex-managed-1793007989"
+}

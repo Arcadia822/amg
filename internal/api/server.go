@@ -15,19 +15,24 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Server struct {
-	Core      *core.Service
-	Plugins   *plugin.Registry
-	Tools     *Tools
-	Mode      string
-	Loopback  bool
-	Version   string
-	Protocol  string
-	mux       *http.ServeMux
+	Core     *core.Service
+	Plugins  *plugin.Registry
+	Tools    *Tools
+	Mode     string
+	Loopback bool
+	Version  string
+	Protocol string
+	// Hosts is the reverse-runtime directory. The host endpoints exist only
+	// where a directory is wired, so a local-only gateway never publishes a
+	// transport it cannot serve.
+	Hosts *runtime.Directory
+	mux   *http.ServeMux
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
@@ -50,6 +55,14 @@ func WithLoopback(loopback bool) ServerOption {
 func WithVersion(v string) ServerOption {
 	return func(s *Server) {
 		s.Version = v
+	}
+}
+
+// WithHostDirectory serves the three host transport endpoints through the one
+// runtime directory that owns local and remote runtime ids.
+func WithHostDirectory(dir *runtime.Directory) ServerOption {
+	return func(s *Server) {
+		s.Hosts = dir
 	}
 }
 
@@ -152,10 +165,18 @@ func reply(w http.ResponseWriter, value any, err error) {
 		switch {
 		case errors.Is(err, model.ErrUnauthorized):
 			status = http.StatusUnauthorized
-		case errors.Is(err, model.ErrForbidden):
+		case errors.Is(err, model.ErrForbidden), errors.Is(err, model.ErrVaultForbidden):
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
+		case errors.Is(err, model.ErrVaultConflict):
+			status = http.StatusConflict
+		case errors.Is(err, model.ErrVaultUnknown):
+			status = http.StatusNotFound
+		case errors.Is(err, model.ErrVaultSealed), errors.Is(err, model.ErrVaultCorrupt):
+			// A sealed or corrupt vault is the gateway's state to report, not a bad
+			// request: the caller's input was fine and retrying it changes nothing.
+			status = http.StatusServiceUnavailable
 		}
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
@@ -218,6 +239,14 @@ func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Hello(), nil) })
 	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, Definitions(s.Plugins), nil) })
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Core.Runtimes(), nil) })
+	if s.Hosts != nil {
+		// The reverse-runtime transport: one whole-batch registration, one
+		// command stream per generation, one result channel. They are one
+		// versioned surface and are registered together.
+		s.mux.HandleFunc("POST /api/v1/hosts/register", s.hostRegister)
+		s.mux.HandleFunc("GET /api/v1/hosts/{host_id}/commands", s.hostCommands)
+		s.mux.HandleFunc("POST /api/v1/hosts/{host_id}/results", s.hostResults)
+	}
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
@@ -449,6 +478,10 @@ func (s *Server) routes() error {
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))
 	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/close", manageResource("close"))
+	// Credentials and settings are stored through their own management surface: the
+	// App is part of the path, listing is metadata only, and reveal is one explicit
+	// action per value.
+	s.registerVaultRoutes()
 	// The MCP endpoint derives its authorization from the same headers as the HTTP
 	// surface, so both transports reach the same tools by the same caller contract.
 	// A transport that carries no request headers at all keeps the authorization the

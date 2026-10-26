@@ -33,7 +33,9 @@ const schemaTables = `
 		launch_settings_json TEXT,
 		launch_bound INTEGER NOT NULL DEFAULT 0,
 		settings_json TEXT,
-		trigger_id TEXT
+		trigger_id TEXT,
+		inbox_defaults_done INTEGER NOT NULL DEFAULT 0,
+		ended_at TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS subscriptions (
@@ -52,7 +54,8 @@ const schemaTables = `
 		enabled_at TIMESTAMP NOT NULL,
 		revision INTEGER NOT NULL DEFAULT 1,
 		setup_json TEXT,
-		instruction TEXT NOT NULL DEFAULT ''
+		instruction TEXT NOT NULL DEFAULT '',
+		budget_json TEXT
 	);
 
 	CREATE TABLE IF NOT EXISTS subscription_revisions (
@@ -67,6 +70,7 @@ const schemaTables = `
 		instruction TEXT NOT NULL DEFAULT '',
 		enabled INTEGER NOT NULL,
 		setup_json TEXT,
+		budget_json TEXT,
 		effective_at TIMESTAMP NOT NULL,
 		PRIMARY KEY (subscription_id, revision)
 	);
@@ -156,6 +160,12 @@ const schemaTables = `
 		canceled_at TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS launch_budget_counters (
+		subscription_id TEXT PRIMARY KEY,
+		window_start TIMESTAMP NOT NULL,
+		expires_at TIMESTAMP,
+		count INTEGER NOT NULL
+	);
 `
 
 const schemaIndexes = `
@@ -191,6 +201,8 @@ func initSchema(db *sql.DB) error {
 		{"subscribers", "owner_id", "TEXT"},
 		{"subscribers", "launch_settings_json", "TEXT"},
 		{"subscribers", "launch_bound", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscribers", "inbox_defaults_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscribers", "ended_at", "TIMESTAMP"},
 		{"triggers", "notify", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscriptions", "created_by_app", "TEXT"},
 		{"triggers", "runtime", "TEXT"},
@@ -199,6 +211,9 @@ func initSchema(db *sql.DB) error {
 		{"triggers", "runtime_entry_json", "TEXT"},
 		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"app_schedules", "canceled_at", "TIMESTAMP"},
+		{"subscriptions", "budget_json", "TEXT"},
+		{"subscription_revisions", "budget_json", "TEXT"},
+		{"launch_budget_counters", "expires_at", "TIMESTAMP"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
@@ -627,7 +642,8 @@ const canonicalSubscriptionsTable = `
 		enabled_at TIMESTAMP NOT NULL,
 		revision INTEGER NOT NULL DEFAULT 1,
 		setup_json TEXT,
-		instruction TEXT NOT NULL DEFAULT ''
+		instruction TEXT NOT NULL DEFAULT '',
+		budget_json TEXT
 	);
 `
 
@@ -644,6 +660,7 @@ const canonicalSubscriptionRevisionsTable = `
 		instruction TEXT NOT NULL DEFAULT '',
 		enabled INTEGER NOT NULL,
 		setup_json TEXT,
+		budget_json TEXT,
 		effective_at TIMESTAMP NOT NULL,
 		PRIMARY KEY (subscription_id, revision)
 	);
@@ -764,7 +781,7 @@ func reconcileSubscriptionRevisions(ctx context.Context, db *sql.DB) error {
 // now, matching only future events.
 func migrateSubscriptionMessagePaths(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `
-		SELECT s.id, s.owner_id, s.app_id, s.channel, s.filters_json, s.notify, s.behaviors_json, s.instruction, s.enabled, s.revision, s.setup_json
+		SELECT s.id, s.owner_id, s.app_id, s.channel, s.filters_json, s.notify, s.behaviors_json, s.instruction, s.enabled, s.revision, s.setup_json, s.budget_json
 		FROM subscriptions s
 		WHERE s.app_id IN ('agent_message', 'inbox')
 	`)
@@ -783,6 +800,7 @@ func migrateSubscriptionMessagePaths(ctx context.Context, db *sql.DB) error {
 		enabled     int
 		revision    int
 		setupJSON   sql.NullString
+		budgetJSON  sql.NullString
 		newFilters  string
 	}
 
@@ -790,7 +808,7 @@ func migrateSubscriptionMessagePaths(ctx context.Context, db *sql.DB) error {
 	for rows.Next() {
 		var m subMigration
 		var rawFilters string
-		if err := rows.Scan(&m.id, &m.ownerID, &m.appID, &m.channel, &rawFilters, &m.notify, &m.behaviors, &m.instruction, &m.enabled, &m.revision, &m.setupJSON); err != nil {
+		if err := rows.Scan(&m.id, &m.ownerID, &m.appID, &m.channel, &rawFilters, &m.notify, &m.behaviors, &m.instruction, &m.enabled, &m.revision, &m.setupJSON, &m.budgetJSON); err != nil {
 			rows.Close()
 			return fmt.Errorf("failed to scan subscription for message path migration: %w", err)
 		}
@@ -840,21 +858,24 @@ func migrateSubscriptionMessagePaths(ctx context.Context, db *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE subscriptions SET revision = ?, filters_json = ? WHERE id = ?`, newRev, m.newFilters, m.id); err != nil {
 			return fmt.Errorf("failed to update subscription %s: %w", m.id, err)
 		}
-		var channelArg, setupArg any
+		var channelArg, setupArg, budgetArg any
 		if m.channel.Valid {
 			channelArg = m.channel.String
 		}
 		if m.setupJSON.Valid {
 			setupArg = m.setupJSON.String
 		}
+		if m.budgetJSON.Valid && m.budgetJSON.String != "" {
+			budgetArg = m.budgetJSON.String
+		}
 		behaviors := m.behaviors.String
 		if behaviors == "" {
 			behaviors = "[]"
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, effective_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, m.id, newRev, m.ownerID, m.appID, channelArg, m.newFilters, m.notify, behaviors, m.instruction, m.enabled, setupArg, now); err != nil {
+			INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, budget_json, effective_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, m.id, newRev, m.ownerID, m.appID, channelArg, m.newFilters, m.notify, behaviors, m.instruction, m.enabled, setupArg, budgetArg, now); err != nil {
 			return fmt.Errorf("failed to insert migrated revision for %s: %w", m.id, err)
 		}
 	}

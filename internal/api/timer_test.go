@@ -41,7 +41,6 @@ func newTimerEnv(t *testing.T) *timerEnv {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
