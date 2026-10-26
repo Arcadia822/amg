@@ -99,6 +99,13 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// dispatchMu and dispatchDone hand the external work of admissions from one
+	// stream sequence to the next. Every admission registers its turn while it holds
+	// pipelineMu, so turn order equals stream order; dispatchWG holds a credit for
+	// each registered turn, and Close drains the pipeline before waiting on it.
+	dispatchMu   sync.Mutex
+	dispatchDone chan struct{}
+	dispatchWG   sync.WaitGroup
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -136,6 +143,19 @@ func advanceCheckpoint(ctx context.Context, tx *sql.Tx, seq uint64) error {
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
+	// Ownership of a caller-supplied engine transfers with Options: a failed
+	// New must close it, so the cleanup is registered before the first fallible
+	// startup step — not after the data directory exists.
+	stateEngine := opts.DocumentEngine
+	engineOwned := false
+	if stateEngine != nil {
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
+	}
+
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = ".amg/data"
@@ -151,21 +171,20 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 
 	// The App document engine is opened before anything else: its exclusive lock
 	// on the engine directory is what refuses a second Core on the same data dir,
-	// and it must refuse before this process writes any state.
-	stateEngine := opts.DocumentEngine
+	// and it must refuse before this process writes any state. The data dir is
+	// also the durable boundary for the engine's directory flushes.
 	if stateEngine == nil {
-		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"))
+		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open app state engine: %w", err)
 		}
 		stateEngine = opened
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
 	}
-	engineOwned := false
-	defer func() {
-		if !engineOwned {
-			_ = stateEngine.Close()
-		}
-	}()
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -262,6 +281,13 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		cancel:      cancel,
 		engine:      stateEngine,
 	}
+	// The first admission has no predecessor: its turn starts already handed off.
+	handedOff := make(chan struct{})
+	close(handedOff)
+	svc.dispatchDone = handedOff
+	// The Service now owns the engine: Close releases it exactly once on every
+	// path below, so the deferred startup cleanup stops touching it.
+	engineOwned = true
 
 	// Completing a previously published-but-unindexed admission must not re-run
 	// historical side effects (no new Session, no downstream behavior execution).
@@ -275,8 +301,6 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// exactly as recorded, no new creation request is issued, and an outcome the
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
-
-	engineOwned = true
 
 	go svc.cleanupLoop()
 
@@ -293,16 +317,18 @@ func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
 	}
 
 	cutoff := time.Now().UTC().Add(-s.retention)
-	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	_, err = s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	return err
 }
 
 // Close stops accepting new work, drains the ingest pipeline, waits for in-flight
-// runtime deliveries, then releases the broker and database.
+// dispatch turns and runtime deliveries, then releases the broker and database.
 //
 // Ordering matters: closed/cancel are set first so no new Ingest can start, then
-// the pipeline is drained (which is the last place a delivery can be registered),
-// and only then is deliveryWG awaited. Waiting on deliveryWG before the drain would
-// race with a concurrent Add and leave the database closing under a live writer.
+// the pipeline is drained (which is the last place the next dispatch turn or
+// delivery can be registered), and only then are the wait groups awaited. Waiting
+// before the drain would race with a concurrent Add and leave the database closing
+// under a live writer.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -317,11 +343,14 @@ func (s *Service) Close() error {
 	s.mu.Unlock()
 
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
-	//    delivery can be registered.
+	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()
 	s.pipelineMu.Unlock()
 
-	// 2. Wait for deliveries that were already registered.
+	// 2. Wait for the registered turns and deliveries. A behavior may publish again
+	//    through an App scope; that publication sees a closed service instead of the
+	//    pipeline it would otherwise need.
+	s.dispatchWG.Wait()
 	s.deliveryWG.Wait()
 	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()
