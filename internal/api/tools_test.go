@@ -195,6 +195,7 @@ func catalogFixture() *stubCatalog {
 	return &stubCatalog{apps: []model.App{
 		{
 			ID: "github", Name: "GitHub", Enabled: true, EventTypes: []string{"pull_request"},
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, DefaultMode: model.SubscriptionModeInSession},
 			Fields: []model.Field{
 				{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"pull_request"`)}},
 				{Path: "data.action", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"opened"`), json.RawMessage(`"closed"`)}},
@@ -205,6 +206,7 @@ func catalogFixture() *stubCatalog {
 		},
 		{
 			ID: "linear", Name: "Linear", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
 			Fields: []model.Field{
 				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"todo"`)}},
 			},
@@ -302,14 +304,15 @@ func (c *compiledToolSchema) rejects(t *testing.T, request string) {
 // TestSubscribeSchemaValidatesRequests holds the subscribe schema to the contract a
 // model is given: filters may only name the paths the chosen app declares and the
 // values those paths declare, an untyped path still takes custom values, a disabled app
-// is not subscribable, the setup is required and non-empty for new-session, and
-// channel/behaviors belong to in-session.
+// is not subscribable, the setup is required and non-empty for new-session, channel
+// and behaviors belong to in-session, and a null enable-notify stays accepted.
 func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 	schema := compileTool(t, Definitions(catalogFixture()), "amg_subscribe")
 
 	for _, request := range []string{
 		`{"app":"github"}`,
 		`{"app":"github","mode":"in-session"}`,
+		`{"app":"linear","mode":"in-session"}`,
 		`{"app":"github","mode":"in-session","enable-notify":true,"channel":"amg.github","behaviors":["b1"]}`,
 		`{"app":"github","mode":"in-session","filters":[{"path":"data.action","op":"eq","value":"opened"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"in","value":["opened","closed"]}]}`,
@@ -321,6 +324,8 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"linear","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","enable-notify":null}`,
+		`{"app":"github","enable-notify":false}`,
 	} {
 		schema.accepts(t, request)
 	}
@@ -333,6 +338,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app_id":"github"}`,
 		`{"app":"github","enabled":false}`,
 		`{"app":"github","mode":"sometimes"}`,
+		`{"app":"linear","mode":"new-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
 		`{"app":"linear","filters":[{"path":"data.action","op":"eq","value":"opened"}]}`,
 		`{"app":"github","filters":[{"path":"data.action","op":"eq","value":"merged"}]}`,
@@ -355,6 +361,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":"bug"}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":["bug"]}]}`,
 		`{"app":"github","filters":[{"path":"data.payload","op":"in","value":"opened"}]}`,
+		`{"app":"github","enable-notify":"sometimes"}`,
 	} {
 		schema.rejects(t, request)
 	}
@@ -799,6 +806,120 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 	}
 	if _, err := tools.Call(ctx, session.ID, "amg_unsubscribe", json.RawMessage(`{}`)); err == nil {
 		t.Fatalf("expected a missing subscription_id to be refused")
+	}
+}
+
+// TestCallSubscribeAdoptsAppDeliveryDefaults verifies an omitted mode and an
+// explicit-null enable-notify fall through to the App's declared delivery
+// defaults instead of being pre-folded into in-session and false.
+func TestCallSubscribeAdoptsAppDeliveryDefaults(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogFixture()
+	catalog.apps = append(catalog.apps, model.App{
+		ID: "alerts", Name: "Alerts", Enabled: true, EventTypes: []string{"alert.created"},
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeNewSession,
+			DefaultNotify: true,
+		},
+		Fields: []model.Field{
+			{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"alert.created"`)}},
+		},
+	})
+	tools, _, session := newToolEnvWith(t, catalog)
+
+	// An omitted mode inherits the new-session default, so it carries the same
+	// requirements as an explicit mode=new-session.
+	created, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","new-session-setup":{"instruction":"watch it"}}`))
+	if err != nil {
+		t.Fatalf("expected an omitted mode to inherit the App default, got %v", err)
+	}
+	if record := created.(model.Subscription); record.Mode != model.SubscriptionModeNewSession || record.NewSessionSetup.Instruction != "watch it" {
+		t.Fatalf("expected a new-session record from the App default, got %+v", record)
+	}
+	if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts"}`)); err == nil || !strings.Contains(err.Error(), "requires new-session-setup") {
+		t.Fatalf("expected the new-session default to demand its setup, got %v", err)
+	}
+
+	// An explicit null carries no preference: the App's declared default
+	// notification applies, while an explicit false stays off.
+	notified, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","mode":"in-session","enable-notify":null}`))
+	if err != nil {
+		t.Fatalf("expected enable-notify null to be accepted, got %v", err)
+	}
+	if record := notified.(model.Subscription); !record.EnableNotify {
+		t.Fatalf("expected null enable-notify to take the App default true, got %+v", record)
+	}
+	silent, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","mode":"in-session","enable-notify":false}`))
+	if err != nil {
+		t.Fatalf("expected enable-notify false to be accepted, got %v", err)
+	}
+	if record := silent.(model.Subscription); record.EnableNotify {
+		t.Fatalf("expected an explicit false to stay off, got %+v", record)
+	}
+}
+
+// TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults holds the published schema to
+// the call path: an omitted mode follows the App's declared default in both, so a
+// new-session default accepts the setup an in-session default refuses, an explicit
+// mode overrides the default, and a null enable-notify is a value both accept. Each
+// row states one expectation and both surfaces are checked against it, so the schema
+// cannot drift from the call again.
+func TestSubscribeSchemaAgreesWithCallOnDeliveryDefaults(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogFixture()
+	catalog.apps = append(catalog.apps, model.App{
+		ID: "alerts", Name: "Alerts", Enabled: true, EventTypes: []string{"alert.created"},
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeNewSession,
+			DefaultNotify: true,
+		},
+		Fields: []model.Field{
+			{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"alert.created"`)}},
+		},
+	})
+	schema := compileTool(t, Definitions(catalog), "amg_subscribe")
+	tools, _, session := newToolEnvWith(t, catalog)
+
+	for _, tc := range []struct {
+		name   string
+		args   string
+		accept bool
+	}{
+		{"new-session default takes an omitted mode with setup", `{"app":"alerts","new-session-setup":{"instruction":"watch it"}}`, true},
+		{"new-session default refuses an omitted mode without setup", `{"app":"alerts"}`, false},
+		{"new-session default refuses channel with the omitted mode", `{"app":"alerts","new-session-setup":{"instruction":"watch it"},"channel":"ci"}`, false},
+		{"in-session default refuses an omitted mode with setup", `{"app":"github","new-session-setup":{"instruction":"x"}}`, false},
+		{"in-session default takes an omitted mode without setup", `{"app":"github"}`, true},
+		{"explicit in-session overrides the new-session default", `{"app":"alerts","mode":"in-session"}`, true},
+		{"explicit in-session still refuses setup", `{"app":"alerts","mode":"in-session","new-session-setup":{"instruction":"x"}}`, false},
+		{"explicit new-session overrides the in-session default", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"}}`, true},
+		{"explicit new-session still demands its setup", `{"app":"alerts","mode":"new-session"}`, false},
+		{"a mode outside the App declaration is refused", `{"app":"linear","mode":"new-session","new-session-setup":{"instruction":"x"}}`, false},
+		{"null enable-notify is accepted", `{"app":"alerts","mode":"in-session","enable-notify":null}`, true},
+		{"false enable-notify is accepted", `{"app":"alerts","mode":"in-session","enable-notify":false}`, true},
+		{"a non-boolean enable-notify is refused", `{"app":"alerts","mode":"in-session","enable-notify":"yes"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schemaErr := schema.validate(t, tc.args)
+			created, callErr := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
+			if tc.accept {
+				if schemaErr != nil {
+					t.Fatalf("the published schema must accept %s, got %v", tc.args, schemaErr)
+				}
+				if callErr != nil {
+					t.Fatalf("the call must accept %s, got %v", tc.args, callErr)
+				}
+				return
+			}
+			if schemaErr == nil {
+				t.Fatalf("the published schema must reject %s, but it accepted it", tc.args)
+			}
+			if callErr == nil {
+				t.Fatalf("the call must reject %s, but it returned %+v", tc.args, created)
+			}
+		})
 	}
 }
 
