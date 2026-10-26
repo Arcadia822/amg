@@ -47,24 +47,47 @@ func normalizeGatewayURL(raw string) (string, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid gateway URL %q: %w", raw, err)
+		// url.Parse errors quote their input, so a rejection must not wrap the
+		// nested error: a malformed URL may carry userinfo, a query secret or an
+		// unsafe percent-escape that would otherwise reach stderr verbatim.
+		return "", errors.New("invalid gateway URL: not a parseable http(s) URL (use http://host:port)")
 	}
 	switch parsed.Scheme {
 	case "http", "https":
 	default:
-		return "", fmt.Errorf("invalid gateway URL %q: unsupported scheme %q (use http://host:port)", raw, parsed.Scheme)
+		return "", errors.New("invalid gateway URL: unsupported scheme (use http://host:port)")
 	}
 	if parsed.Host == "" {
-		return "", fmt.Errorf("invalid gateway URL %q: missing host", raw)
+		return "", errors.New("invalid gateway URL: missing host (use http://host:port)")
 	}
 	if parsed.User != nil {
 		return "", errors.New("invalid gateway URL: credentials in a URL are not supported; remove the userinfo and use --token-file or AMG_TOKEN_FILE")
 	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("invalid gateway URL %q: must not carry a query or fragment", raw)
+		return "", errors.New("invalid gateway URL: must not carry a query or fragment")
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return parsed.String(), nil
+}
+
+// gatewayURLDiagnostic describes a rejected gateway URL for a report without
+// echoing the input: the parsed host when url.Parse can prove one, otherwise a
+// fixed marker. Host is the component url.Parse itself splits from userinfo,
+// query and fragment, so a credential cannot appear in the result — the same
+// parse-boundary rule the doctor redaction helper applies to free text.
+func gatewayURLDiagnostic(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "[redacted-url]"
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return "[redacted-url]"
+	}
+	return parsed.Host
 }
 
 // probeGatewayHello fetches the gateway identity and validates it. It is the

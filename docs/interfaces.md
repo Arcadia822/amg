@@ -40,7 +40,7 @@ Runtime 提供方是独立可选插件，互不依赖，Core 不依赖任一具�
 
 `amg serve --mode local|hub`（或 `AMG_MODE`）只声明部署语义，不引入鉴权：`local` 为默认，`hub` 表示一台常开 Hub。两种模式共用同一管理面与工具面；`hub` 只体现在 `GET /api/v1/hello` 的 `mode` 与运维告警上，本阶段不代表反向执行能力。
 
-- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `trusted_network`。`amg connect` 在登记会话前先核验 `name = "amg"` 与协议一致，否则以 stage `connection` 失败；`trusted_network` 在非 loopback 监听时为无鉴权告警，客户端必须原样报告。
+- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `trusted_network`。`amg connect` 在登记会话前先做兼容性探测（`name = "amg"` 且协议一致），否则以 stage `connection` 失败；该探测不是身份认证，不能证明服务身份可信。`trusted_network` 在非 loopback 监听时为无鉴权告警，客户端必须原样报告。
 - 监听地址只由 `amg serve --listen` 决定，CLI 是唯一写入入口。管理 API 不提供配置导入/恢复入口，也不能改变监听地址，因此不存在经 API 远程开启对外监听的路径；需要对外监听必须在本机重启进程。
 - 非 loopback 监听时 `serve` 在 stderr 与 `hello` 同时给出无鉴权告警。`--mode hub` 却绑定 loopback、或绑定 `0.0.0.0` / `::` 通配地址时另有明确告警：远端客户端必须使用该主机的具体可达地址，而不是 loopback 或通配地址。
 - 远端客户端以同一 `AMG_URL`（或 `--url`）指向 Hub，CLI、stdio MCP、OMP/Pi 扩展与 `amg setup` / `amg doctor` 共用该地址；省略 scheme 时按 `http://` 补全，URL 不接受 userinfo 凭据（凭据只走 `AMG_TOKEN_FILE`）。

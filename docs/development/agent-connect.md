@@ -5,7 +5,7 @@
 2. **只读核验与防覆盖保护**：已有会话严格只读比对原有绑定与生命周期状态（`active` vs `ended`），不覆盖已有记录；已存在且内容不一致的配置文件显式拒绝并失败，不覆盖用户配置。
 3. **结构化报告与明确未决项**：配置生成不等于宿主已加载或已授权；报告明确列出阶段、缺失条件（`Missing`）及可执行下一步（`NextSteps`），保持状态为 `setup-prepared`，不把配置生成伪称为模型调用已验收。
 4. **stdio 保真与操作去重**：stdio MCP 网关桥接使用 `json.RawMessage` 保持响应原文完整无损，避免 64 位大整数在 `float64` 转换中精度丢失；重试去重严格由传输层 `Idempotency-Key` / MCP `_meta["amg/operation-id"]` 承载，绝不伪造随机 key，两次同内容发送视为独立合法操作。
-5. **远端地址即接入**：`AMG_URL` / `--url` 是 CLI、MCP 桥接、Harness 扩展与 setup 共用的唯一入口地址；指向 Hub 时无需邀请码、登录或加入流程。网关身份以 `GET /api/v1/hello` 证明，不以 SSH 或 TCP 可连替代。
+5. **远端地址即接入**：`AMG_URL` / `--url` 是 CLI、MCP 桥接、Harness 扩展与 setup 共用的唯一入口地址；指向 Hub 时无需邀请码、登录或加入流程。网关兼容性以 `GET /api/v1/hello` 兼容性探测确认，不以 SSH 或 TCP 可连替代；该探测不是身份认证，只能说明对端是协议兼容的 AMG 网关，不证明服务身份可信。
 
 ---
 
@@ -36,7 +36,7 @@ amg connect \
 | `--output` | string | 是 | 无 | 独立生成的 MCP 配置文件输出路径（如 `.claude/amg-mcp.json`） |
 | `--token-file` | string | 否 | `AMG_TOKEN_FILE` | 包含 Bearer Token 的私有凭据文件路径（权限须为 `0600`） |
 
-地址规范化：`--url` / `AMG_URL` 只接受 `http` / `https`，主机部分必填；省略 scheme 时按 `http://` 补全（`amg serve` 启动日志打印的是 `host:port` 形式，可直接复制）。URL 中不接受 userinfo 凭据、查询串或片段：凭据只走私有 token 文件，避免进入命令行、日志或错误文本。
+地址规范化：`--url` / `AMG_URL` 只接受 `http` / `https`，主机部分必填；省略 scheme 时按 `http://` 补全（`amg serve` 启动日志打印的是 `host:port` 形式，可直接复制）。URL 中不接受 userinfo 凭据、查询串或片段：凭据只走私有 token 文件，避免进入命令行、日志或错误文本。拒绝时错误与报告只给出解析后的 host 或 `[redacted-url]`，不回显原始输入；`url.Parse` 的嵌套错误也不透传，userinfo、查询串与非法转义都不会进入 stdout/stderr。
 
 ---
 
@@ -45,13 +45,13 @@ amg connect \
 `amg connect` 严格按以下阶段顺序执行，任何阶段失败均返回结构化失败报告并指出具体原因：
 
 ```text
-[地址规范化] ──► [网关身份探测] ──► [会话核验/登记] ──► [工具发现与只读探测] ──► [独立配置生成] ──► [结构化报告]
+[地址规范化] ──► [网关兼容性探测] ──► [会话核验/登记] ──► [工具发现与只读探测] ──► [独立配置生成] ──► [结构化报告]
 ```
 
-### 1. 网关身份探测（Gateway Identity Check）
-- 先向目标地址发送 `GET /api/v1/hello`，要求返回 `name = "amg"` 且 `protocol` 与本机 `plugin.SupportedProtocolVersion` 一致；`mode`、`trusted_network` 原样记入报告。
+### 1. 网关兼容性探测（Gateway Compatibility Probe）
+- 先向目标地址发送 `GET /api/v1/hello`，要求返回 `name = "amg"` 且 `protocol` 与本机 `plugin.SupportedProtocolVersion` 一致；`mode`、`trusted_network` 原样记入报告。这是兼容性探测，不是身份认证：`hello` 可被任意服务模仿，探测通过不能作为服务身份或可信度的证明。
 - 探测使用独立的 10s 超时：TCP 可连但 HTTP 不响应的地址必须快速失败，不能以 SSH 成功或端口开放冒充网关可达。
-- 非 200、非 AMG 服务、协议不一致或文档无效都返回 stage `connection` 错误，并在 `missing` 中列出缺失的网关身份；**在核验通过前不登记会话、不写配置**。
+- 非 200、非 AMG 服务、协议不一致或文档无效都返回 stage `connection` 错误，并在 `missing` 中列出缺失的兼容网关（只含解析后的 host 或 `[redacted-url]`，不回显原始 URL）；**在探测通过前不登记会话、不写配置**。
 - 紧接着通过 `GET /api/v1/subscribers` 确认管理面可达；未运行或网络不可达时同样在 `next_steps` 中建议启动 `amg serve` 或核对 `--url`。
 
 ### 2. 会话核验或最小登记（Session Verification / Minimal Registration）
@@ -154,7 +154,7 @@ amg connect \
 ### 字段权威语义
 
 1. **`gateway_url`**：本次实际使用的规范化基地址；所有请求与生成的 MCP 配置都以它为基准，不把 `host:port` 原样透传到下游。
-2. **`gateway`**：网关 `GET /api/v1/hello` 的身份事实。`mode` 为 `local` 或 `hub`；`trusted_network` 是网关对自己监听边界的说明，客户端不得静默丢弃。
+2. **`gateway`**：网关 `GET /api/v1/hello` 返回的兼容性事实（不是身份认证）。`mode` 为 `local` 或 `hub`；`trusted_network` 是网关对自己监听边界的说明，客户端不得静默丢弃。
 3. **`binding`**：会话在网关的绑定状态，分为 `verified (existing ...)` 或 `registered (new ...)`。失败时标明失败阶段。
 4. **`transport`**：明确说明通用 stdio MCP 是拉取式查询传输（pull-based query），不虚构双向流式。
 5. **`weak_hint`**：由于通用 stdio MCP 宿主（如 Claude Code）在标准 MCP 传输中未暴露普通轮次的 context 拦截钩子，如实报告 `none`，明确指示模型通过 `amg_apps` 主动查询，不虚标轻提醒支持。

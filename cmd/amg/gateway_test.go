@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/arcadia/amg/internal/model"
@@ -47,6 +48,8 @@ func TestNormalizeGatewayURL(t *testing.T) {
 		{name: "host and port without scheme", in: "100.90.73.69:58088", want: "http://100.90.73.69:58088"},
 		{name: "trailing slash trimmed", in: "http://100.90.73.69:58088/", want: "http://100.90.73.69:58088"},
 		{name: "path preserved and trimmed", in: "http://hub.example:17890/prefix/", want: "http://hub.example:17890/prefix"},
+		{name: "ipv6 host and port without scheme", in: "[::1]:17890", want: "http://[::1]:17890"},
+		{name: "ipv6 with scheme and path", in: "http://[::1]:17890/prefix/", want: "http://[::1]:17890/prefix"},
 		{name: "https accepted", in: "https://hub.example", want: "https://hub.example"},
 		{name: "empty rejected", in: "  ", err: "empty"},
 		{name: "credentials rejected", in: "http://user:pass@hub.example:17890", err: "credentials in a URL are not supported"},
@@ -300,5 +303,79 @@ func TestConnectRejectsCredentialsInURL(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "pass") {
 		t.Fatalf("error must not echo the credential: %v", err)
+	}
+}
+
+// TestConnectURLRejectionKeepsSecretsOutOfOutput pins the consumer contract of
+// amg connect: a URL rejected at validation appears in neither the JSON report
+// printed to stdout nor the returned error, the gateway sees no request, and no
+// MCP configuration is written. The report may name only the parsed host, or
+// [redacted-url] when no host can be proven.
+func TestConnectURLRejectionKeepsSecretsOutOfOutput(t *testing.T) {
+	// userinfoSecret stays inside the characters net/url accepts in userinfo so
+	// the credential is parsed and then rejected, not masked as an unparseable
+	// URL; secret exercises query and fragment paths, and braces make url.Parse
+	// itself fail, which is the nested-error leak the report must swallow too.
+	const secret = "{{SECRET_fac36_zz9}}"
+	const userinfoSecret = "s3cr3t-fac36"
+
+	var requests int32
+	server := httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		http.NotFound(w, r)
+	})))
+	t.Cleanup(server.Close)
+	hostPort := strings.TrimPrefix(server.URL, "http://")
+
+	for _, tc := range []struct {
+		name       string
+		url        string
+		secret     string
+		wantReport string
+	}{
+		{name: "userinfo", url: "http://user:" + userinfoSecret + "@" + hostPort, secret: userinfoSecret, wantReport: hostPort},
+		{name: "userinfo with raw at", url: "http://user:p@ss@" + userinfoSecret + "@" + hostPort, secret: userinfoSecret, wantReport: hostPort},
+		{name: "userinfo url.Parse rejects", url: "http://user:" + secret + "@" + hostPort, secret: secret, wantReport: "[redacted-url]"},
+		{name: "userinfo with bad port", url: "http://user:" + userinfoSecret + "@127.0.0.1:notaport", secret: userinfoSecret, wantReport: "[redacted-url]"},
+		{name: "query token", url: server.URL + "/?token=" + secret, secret: secret, wantReport: hostPort},
+		{name: "fragment", url: server.URL + "/#" + secret, secret: secret, wantReport: hostPort},
+		{name: "invalid percent escape", url: server.URL + "/%zz", wantReport: "[redacted-url]"},
+		{name: "invalid percent escape with userinfo", url: "http://user:" + userinfoSecret + "@" + hostPort + "/%zz", secret: userinfoSecret, wantReport: "[redacted-url]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atomic.StoreInt32(&requests, 0)
+			outFile := filepath.Join(t.TempDir(), "amg-mcp.json")
+			report, err := connect(context.Background(), ConnectOptions{
+				Harness:   "claude-code",
+				Session:   "sess_url_secret",
+				Workspace: t.TempDir(),
+				URL:       tc.url,
+				Output:    outFile,
+			})
+			if err == nil {
+				t.Fatalf("connect(%q) must be rejected", tc.url)
+			}
+			if report == nil || !strings.Contains(report.Binding, "failed (stage: validation)") {
+				t.Fatalf("failure must be reported at the validation stage, got %+v", report)
+			}
+			b, marshalErr := json.MarshalIndent(report, "", "  ")
+			if marshalErr != nil {
+				t.Fatalf("marshal report: %v", marshalErr)
+			}
+			for _, out := range []string{string(b), err.Error()} {
+				if tc.secret != "" && strings.Contains(out, tc.secret) {
+					t.Fatalf("consumer output must not echo the secret: %s", out)
+				}
+			}
+			if !strings.Contains(string(b), tc.wantReport) {
+				t.Fatalf("report must describe the URL as %q, got %s", tc.wantReport, b)
+			}
+			if n := atomic.LoadInt32(&requests); n != 0 {
+				t.Fatalf("rejected URL must send no request, spy saw %d", n)
+			}
+			if _, statErr := os.Stat(outFile); statErr == nil {
+				t.Fatalf("rejected URL must not write %s", outFile)
+			}
+		})
 	}
 }

@@ -171,7 +171,7 @@ func connect(ctx context.Context, options ConnectOptions) (*ConnectReport, error
 	baseURL, urlErr := normalizeGatewayURL(options.URL)
 	if urlErr != nil {
 		report.Binding = "failed (stage: validation)"
-		report.Missing = append(report.Missing, fmt.Sprintf("valid gateway URL (got %q)", options.URL))
+		report.Missing = append(report.Missing, fmt.Sprintf("valid gateway URL (got %s)", gatewayURLDiagnostic(options.URL)))
 		report.NextSteps = append(report.NextSteps, "pass --url http://host:port or set AMG_URL to the address printed by 'amg serve --listen'")
 		return report, urlErr
 	}
