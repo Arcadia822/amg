@@ -34,8 +34,9 @@ func main() {
 			// published catalog proves where the capability came from.
 			Ask: &model.AppAsk{AnswerType: "probe.event"},
 			Delivery: model.AppDelivery{
-				Modes:       []string{model.SubscriptionModeInSession},
-				DefaultMode: model.SubscriptionModeInSession,
+				Modes:         []string{model.SubscriptionModeInSession},
+				DefaultMode:   model.SubscriptionModeInSession,
+				DefaultNotify: true,
 			},
 			Normalize: func(_ context.Context, event model.Event) (model.Event, error) {
 				event.Summary.Title = "normalized:" + event.Type

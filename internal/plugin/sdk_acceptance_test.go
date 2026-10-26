@@ -709,3 +709,71 @@ func TestSDKProbeShutdownExitsWithStdinOpen(t *testing.T) {
 		t.Fatal("the plugin process did not exit after answering shutdown while stdin stayed open")
 	}
 }
+
+// TestSDKProbeRestoreUsesHandshakeDeclarations pins the restore convergence
+// point: after a Registry rebuild, the published catalog carries the final
+// handshake declarations (ask, name, delivery), not the manifest copy.
+func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
+	ctx := context.Background()
+	bin := buildPluginBinary(t, "./internal/plugin/testdata/sdkprobe", "sdkprobe")
+	manifestDir := writeManifest(t, "sdkprobe", bin, probeSchemaJSON, nil)
+	dir := t.TempDir()
+	reserved := api.BuiltinToolNames()
+
+	first, err := plugin.New(ctx, plugin.Options{DataDir: dir, ReservedToolNames: reserved})
+	if err != nil {
+		t.Fatalf("first registry: %v", err)
+	}
+	if err := first.Install(ctx, manifestDir); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first registry: %v", err)
+	}
+
+	restored, err := plugin.New(ctx, plugin.Options{DataDir: dir, ReservedToolNames: reserved})
+	if err != nil {
+		t.Fatalf("restore registry: %v", err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	svc, err := core.New(ctx, core.Options{
+		DataDir:         dir,
+		Catalog:         restored,
+		AppAuthorizer:   restored,
+		MessageComposer: restored,
+		Runtimes:        restored,
+	})
+	if err != nil {
+		t.Fatalf("restore core: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	restored.Activate(svc)
+
+	var published model.App
+	for _, app := range restored.Apps() {
+		if app.ID == "sdkprobe" {
+			published = app
+		}
+	}
+	if published.ID == "" {
+		t.Fatal("the restored plugin's App was not published")
+	}
+	if published.Name != "SDK Probe" {
+		t.Fatalf("expected the handshake name, got %q", published.Name)
+	}
+	if published.Ask == nil || published.Ask.AnswerType != "probe.event" {
+		t.Fatalf("expected the handshake ask declaration, got %+v", published.Ask)
+	}
+	if !published.Delivery.DefaultNotify {
+		t.Fatalf("expected the handshake delivery declaration, got %+v", published.Delivery)
+	}
+
+	for _, info := range restored.Plugins() {
+		if info.ID != "sdkprobe" {
+			continue
+		}
+		if len(info.Apps) != 1 || info.Apps[0].Name != published.Name || info.Apps[0].Ask == nil {
+			t.Fatalf("Plugins() and Apps() disagree after restore: %+v vs %+v", info.Apps, published)
+		}
+	}
+}

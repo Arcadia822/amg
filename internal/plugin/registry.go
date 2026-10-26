@@ -251,6 +251,22 @@ func (r *Registry) restoreLocked(ctx context.Context, state StateFile) error {
 			continue
 		}
 
+		// The child is started before the catalog is published: the initialize
+		// handshake replaces the manifest declarations, and only the final
+		// declarations may become the catalog entry. This is the same
+		// convergence point an install uses.
+		var startErr error
+		var demoteCause error
+		if host.isEnabled() {
+			if err := host.Start(ctx); err != nil {
+				host.recordErr(err)
+				startErr = err
+			} else if err := r.revalidateRuntimeOwnership(host); err != nil {
+				_ = host.Stop()
+				demoteCause = err
+			}
+		}
+
 		if err := r.commitHostLocked(host, pending, p); err != nil {
 			// A manifest that was read but could not be published is still an
 			// installed plugin, so its path is recorded too; dropping it here would
@@ -258,23 +274,14 @@ func (r *Registry) restoreLocked(ctx context.Context, state StateFile) error {
 			r.retainUnavailable(host, p, err)
 			continue
 		}
-		if !host.isEnabled() {
+		if demoteCause != nil {
+			r.demoteUnavailable(host, demoteCause)
 			continue
 		}
-		if err := host.Start(ctx); err != nil {
-			host.recordErr(err)
+		if startErr != nil || !host.isEnabled() {
 			continue
 		}
-		// The initialize handshake replaces the declared execution targets, so
-		// ownership is only final after it: a plugin whose manifest declared no
-		// conflict must not become routable by claiming another owner's runtime
-		// id while starting.
-		if err := r.revalidateRuntimeOwnership(host); err != nil {
-			_ = host.Stop()
-			r.demoteUnavailable(host, err)
-		} else {
-			r.activateHost(host)
-		}
+		r.activateHost(host)
 	}
 
 	// One final write keeps the state file truthful about everything that was
