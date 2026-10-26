@@ -13,21 +13,24 @@ import (
 	nats "github.com/nats-io/nats.go"
 )
 
-// gateAuthorizer holds one subscribe authorization until the test releases it, so
-// the window between a scope's entry check and its persistence boundary is real and
-// the test can end the scope while the external App is still deciding.
+// gateAuthorizer holds the subscribed App's authorization until the test releases
+// it, so the window between a scope's entry check and its persistence boundary is
+// real and the test can end the scope while the external App is still deciding.
+// Only the App under test is gated: registration completes the session's implicit
+// Inbox rules through the same authorizer, and that bootstrap must not block.
 type gateAuthorizer struct {
+	app     string
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func newGateAuthorizer() *gateAuthorizer {
-	return &gateAuthorizer{entered: make(chan struct{}), release: make(chan struct{})}
+func newGateAuthorizer(app string) *gateAuthorizer {
+	return &gateAuthorizer{app: app, entered: make(chan struct{}), release: make(chan struct{})}
 }
 
 func (a *gateAuthorizer) AuthorizeApp(_ context.Context, req model.AppAccessRequest) (model.AppAccessScope, error) {
-	if req.Operation == "subscribe" {
+	if req.Operation == appSubscribeOperation && req.App == a.app {
 		a.once.Do(func() { close(a.entered) })
 		<-a.release
 	}
@@ -44,7 +47,7 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 	for _, end := range []string{"release", "cancel_call", "cancel_request", "accept"} {
 		t.Run(end, func(t *testing.T) {
 			ctx := context.Background()
-			gate := newGateAuthorizer()
+			gate := newGateAuthorizer("github")
 			svc := newTestService(t, Options{
 				Catalog:       &stubCatalog{apps: []model.App{{ID: "github", Name: "GitHub", Enabled: true, Protected: true}}},
 				AppAuthorizer: gate,
@@ -86,7 +89,7 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 				if err != nil {
 					t.Fatalf("an untouched scope must still create the subscription, got %v", err)
 				}
-				if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(subs) != 1 {
+				if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(explicitOnly(subs)) != 1 {
 					t.Fatalf("expected exactly one persisted subscription, got %v (%v)", subs, listErr)
 				}
 				return
@@ -99,11 +102,25 @@ func TestToolCallSubscribeScopeEndAtPersistenceBoundary(t *testing.T) {
 					t.Fatalf("a scope that ended while authorization was deciding must refuse the subscription, got %v", err)
 				}
 			}
-			if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(subs) != 0 {
+			if subs, listErr := svc.SubscriptionsForSubscriber(ctx, sess.ID); listErr != nil || len(explicitOnly(subs)) != 0 {
 				t.Fatalf("a refused subscription must persist nothing, got %v (%v)", subs, listErr)
 			}
 		})
 	}
+}
+
+// explicitOnly drops the implicit Inbox rules registration completes for a
+// session's own default addresses, so a test observes only the records the caller
+// asked for itself.
+func explicitOnly(subs []model.Subscription) []model.Subscription {
+	kept := make([]model.Subscription, 0, len(subs))
+	for _, sub := range subs {
+		if sub.App == "inbox" && model.IsDefaultAddress(sub.Channel) {
+			continue
+		}
+		kept = append(kept, sub)
+	}
+	return kept
 }
 
 // schemalessCatalog declares Apps but provides no event schema validation, so a
