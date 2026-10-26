@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // lifecycleRuntimeDirectory is the runtime boundary double these lifecycle tests

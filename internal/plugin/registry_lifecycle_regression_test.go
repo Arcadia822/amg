@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // fixturePluginSource is a real stdio JSON-RPC 2.0 provider whose execution

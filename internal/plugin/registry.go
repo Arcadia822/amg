@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Options configuration for Plugin Registry.

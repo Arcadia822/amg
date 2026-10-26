@@ -6,7 +6,7 @@ package storage
 import (
 	"errors"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // ErrEngineLocked reports that an engine directory is already owned by a live

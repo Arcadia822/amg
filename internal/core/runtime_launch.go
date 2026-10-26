@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Trigger lifecycle. A trigger is 'launching' while its creation request has been

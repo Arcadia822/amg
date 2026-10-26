@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // The App access operations Core asks an authorizer for. Core holds no App-specific

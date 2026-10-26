@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

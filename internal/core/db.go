@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // schemaTables is the current table shape. Every statement is IF NOT EXISTS, so

@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
 )
 

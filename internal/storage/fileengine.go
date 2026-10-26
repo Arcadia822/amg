@@ -17,7 +17,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // The on-disk layout is Core-internal: <dir>/LOCK holds the lifetime lock, and
