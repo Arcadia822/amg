@@ -729,3 +729,119 @@ func TestReentrantPublishQueuesBehindAlreadyQueuedEvents(t *testing.T) {
 		t.Fatal("Close must not block on a queued reentrant publication")
 	}
 }
+
+// cancelAfterPublishCatalog publishes one nested event from inside a behavior with a
+// context it cancels as the behavior returns: the ordinary
+// `publishCtx, cancel := context.WithCancel(ctx); defer cancel()` pattern.
+type cancelAfterPublishCatalog struct {
+	stubCatalog
+	mu         sync.Mutex
+	order      []string
+	scope      model.AppContext
+	once       sync.Once
+	nestedID   string
+	publishErr error
+}
+
+func (c *cancelAfterPublishCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
+	behavior := ""
+	if len(be.BehaviorIDs) > 0 {
+		behavior = be.BehaviorIDs[0]
+	}
+	c.mu.Lock()
+	c.order = append(c.order, be.Event.ID+":"+behavior)
+	c.mu.Unlock()
+
+	first := false
+	c.once.Do(func() { first = true })
+	if !first {
+		return nil
+	}
+	publishCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	admitted, err := c.scope.Publish(publishCtx, model.Event{
+		ID:    "evt_nested",
+		AppID: "inbox",
+		Type:  "inbox.nested",
+		Data:  json.RawMessage(`{"kind":"nested"}`),
+	})
+	c.publishErr = err
+	if err == nil {
+		c.nestedID = admitted.ID
+	}
+	return nil
+}
+
+func (c *cancelAfterPublishCatalog) snapshotOrder() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.order...)
+}
+
+// TestQueuedDispatchSurvivesCallerContextCancellation is the regression for a queued
+// turn inheriting the caller's cancellation: the admitting context is canceled as
+// soon as the behavior returns, and the turn waiting in the dispatch queue must still
+// run and record every selected behavior instead of failing its writes silently.
+func TestQueuedDispatchSurvivesCallerContextCancellation(t *testing.T) {
+	ctx := context.Background()
+	cat := &cancelAfterPublishCatalog{}
+	svc := newTestService(t, Options{Catalog: cat})
+	sess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_cancel", Title: "Cancel"})
+	if err != nil {
+		t.Fatalf("failed to register the session: %v", err)
+	}
+	subscribeInSession(t, svc, sess.ID, model.Subscription{App: "inbox", Behaviors: []string{"a", "b"}})
+	scope, err := svc.AppContext("inbox")
+	if err != nil {
+		t.Fatalf("failed to bind the app scope: %v", err)
+	}
+	cat.scope = scope
+
+	if _, err := svc.Ingest(ctx, model.Event{ID: "evt_outer", AppID: "inbox", Type: "inbox.outer", Data: json.RawMessage(`{"kind":"outer"}`)}); err != nil {
+		t.Fatalf("the outer admission must succeed: %v", err)
+	}
+	if cat.publishErr != nil {
+		t.Fatalf("a behavior must be able to publish: %v", cat.publishErr)
+	}
+	if cat.nestedID == "" {
+		t.Fatal("the nested publication must be admitted")
+	}
+
+	// The behavior has returned and canceled its publish context. The queued turn
+	// must still record both selected behaviors.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		results, err := svc.BehaviorResults(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("failed to read behavior results: %v", err)
+		}
+		statuses := map[string]string{}
+		for _, result := range results {
+			if result.EventID == cat.nestedID {
+				statuses[result.BehaviorID] = result.Status
+			}
+		}
+		if len(statuses) == 2 {
+			if statuses["a"] != BehaviorSucceeded || statuses["b"] != BehaviorSucceeded {
+				t.Fatalf("the queued nested behaviors must complete, got %v", statuses)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a canceled publish context must not drop the queued dispatch, got %+v", results)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	want := []string{"evt_outer:a", "evt_outer:b", "evt_nested:a", "evt_nested:b"}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if got := cat.snapshotOrder(); reflect.DeepEqual(got, want) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the queued dispatch must keep event order, got %v want %v", cat.snapshotOrder(), want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
