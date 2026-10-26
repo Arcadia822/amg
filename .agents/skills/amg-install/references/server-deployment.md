@@ -47,19 +47,22 @@ Stop first. The data directory is one authority: `amg.db` with `-wal` and `-shm`
 Systemd branch: data on the host under `/var/lib/amg`, config at `/etc/amg/amg.json`.
 
 ```sh
-STAMP=$(date +%Y%m%d%H%M%S); umask 077
+STAMP=$(date -u +%Y%m%dT%H%M%SZ); umask 077
 systemctl stop amg
 tar -czf "$HOME/amg-backup-$STAMP.tar.gz" -C /var/lib/amg .
 cp /etc/amg/amg.json "$HOME/amg-config-$STAMP.json"
 chmod 600 "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"
 test -s "$HOME/amg-backup-$STAMP.tar.gz"
-stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600
+stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600 (GNU stat)
 systemctl start amg
 ```
 
-Docker branch: the data is the `amg-data` volume, not a host path, and the config is the `./config` bind mount. Stream the volume out through the product image's own `tar` so the container never writes to a host mount and the archive lands under the host user's umask. Run it from `$PKG` after the image exists.
+Docker branch: the data is the `amg-data` volume, not a host path, and the config is the `./config` bind mount. Stream the volume out through the product image's own `tar` so the container never writes to a host mount and the archive lands under the host user's umask. Run this block after `docker compose up -d` has built the image; it sets its own `PKG` and `STAMP`, so it works in a fresh shell.
 
 ```sh
+# Adjust PKG to where you unpacked the delivery tarball.
+PKG=/opt/amg/amg-server-linux-amd64
+STAMP=$(date -u +%Y%m%dT%H%M%SZ); umask 077
 cd "$PKG"
 docker compose stop amg
 docker run --rm --entrypoint tar -v amg-data:/data amg:latest -czf - -C /data . \
@@ -67,9 +70,11 @@ docker run --rm --entrypoint tar -v amg-data:/data amg:latest -czf - -C /data . 
 cp config/amg.json "$HOME/amg-config-$STAMP.json"
 chmod 600 "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"
 test -s "$HOME/amg-backup-$STAMP.tar.gz"
-stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600
+stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600 (GNU stat)
 docker compose start amg
 ```
+
+Each block sets its own `STAMP` and can be pasted into a fresh shell; a second run gets a new stamp instead of silently overwriting the first archive. Both blocks run on the target Linux host, where `stat -c` is GNU coreutils. On a macOS review machine the same check is `stat -f '%Lp %N' <file>`, and `systemctl`/`docker compose` only run for real on the server.
 
 ## Restore
 
