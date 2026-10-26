@@ -54,12 +54,20 @@ type FileEngine struct {
 	mu      sync.Mutex
 	dir     string
 	docsDir string
-	// syncLimit is the owner's data directory: the highest directory whose
-	// entries may need flushing when the engine creates a namespace level.
-	// Directory durability work never walks above it.
-	syncLimit string
-	lock      *os.File
-	closed    bool
+	// syncCeiling is the top of the directory flush chain: the lowest level at
+	// or above the owner's data directory that already existed when the engine
+	// opened. Every chain flush runs up to and including it, so every level the
+	// engine ever creates — the data directory's own created ancestors among
+	// them — and the existing entry that holds the topmost new one get flushed
+	// before success is reported.
+	syncCeiling string
+	// chainDirty records a namespace directory that was created while its
+	// flush chain was left unconfirmed. No commit may report success until the
+	// chain has been flushed again; the flush is idempotent, so a healed retry
+	// completes what the failed attempt left unfinished.
+	chainDirty bool
+	lock       *os.File
+	closed     bool
 	// stopped records the first commit whose on-disk result could not be
 	// confirmed. Commits are then refused until the engine is closed and
 	// reopened, so an unclear result is never treated as "not committed" and
@@ -92,13 +100,26 @@ func openFileEngine(dir, limit string, h commitHooks) (*FileEngine, error) {
 	if err := requireUnder(limit, dir); err != nil {
 		return nil, err
 	}
+	// The boundary must hold for the physical paths as well: a link inside the
+	// owner's directory that resolves outside it is refused here, before
+	// anything exists — the lexical check above cannot see through links.
+	if err := requireUnderReal(limit, dir); err != nil {
+		return nil, err
+	}
+	// The chain's top is decided before anything is created: levels this open
+	// may create, up to and including the owner's data directory and its own
+	// created ancestors, must all be covered by the flushes below.
+	ceiling, err := durableCeiling(limit)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create app state directory %q: %w", dir, err)
 	}
 	if err := requireRealDir(dir); err != nil {
 		return nil, err
 	}
-	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName), syncLimit: limit, hooks: h}
+	e := &FileEngine{dir: dir, docsDir: filepath.Join(dir, docsDirName), syncCeiling: ceiling, hooks: h}
 	if err := e.acquireLock(); err != nil {
 		return nil, err
 	}
@@ -129,13 +150,36 @@ func (e *FileEngine) acquireLock() error {
 }
 
 // openDocs ensures the directory that holds App namespaces exists, durably:
-// the docs root and every level holding it, up to the owner's data directory,
-// are flushed before any document can depend on them.
+// the docs root and every level holding it, up to the chain's ceiling, are
+// flushed before any document can depend on them. The plain directory check
+// runs before any flush, so a link planted as the docs root is refused without
+// syncing through it.
 func (e *FileEngine) openDocs() error {
-	if err := mkdirDurable(e.docsDir, e.syncLimit, e.syncDirFn()); err != nil {
+	if err := os.MkdirAll(e.docsDir, 0o700); err != nil {
 		return fmt.Errorf("create app state docs directory: %w", err)
 	}
-	return requireRealDir(e.docsDir)
+	if err := requireRealDir(e.docsDir); err != nil {
+		return err
+	}
+	if err := e.flushChain(e.docsDir); err != nil {
+		return fmt.Errorf("sync app state docs directory: %w", err)
+	}
+	return nil
+}
+
+// flushChain syncs start and every directory holding it up to and including
+// the chain's ceiling. It is idempotent, so a retried commit can complete a
+// chain that a failed attempt left unfinished.
+func (e *FileEngine) flushChain(start string) error {
+	syncFn := e.syncDirFn()
+	for d := filepath.Clean(start); ; d = filepath.Dir(d) {
+		if err := syncFn(d); err != nil {
+			return err
+		}
+		if d == e.syncCeiling {
+			return nil
+		}
+	}
 }
 
 // syncDirFn resolves the directory flush to use: the test hook when one is
@@ -207,7 +251,7 @@ func (e *FileEngine) read(ctx context.Context, app, doc string) (model.DocRevisi
 	case os.IsNotExist(err):
 		return model.RevisionAbsent, nil, nil
 	case err != nil:
-		return 0, nil, fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
+		return 0, nil, fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, pathFree(err))
 	case info.Mode()&os.ModeSymlink != 0 || !info.IsDir():
 		return 0, nil, fmt.Errorf("%w: app directory %q is not a plain directory", model.ErrDocCorrupt, app)
 	}
@@ -240,6 +284,15 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 	if err != nil {
 		return 0, err
 	}
+	if e.chainDirty {
+		// An earlier creation left the directory chain unconfirmed. The flush
+		// is idempotent: complete it now, or this commit must not report
+		// durability for state a crash could still lose.
+		if err := e.flushChain(appDir); err != nil {
+			return 0, fmt.Errorf("%w: complete directory sync for %q: %v", model.ErrDocUnavailable, app, pathFree(err))
+		}
+		e.chainDirty = false
+	}
 	docFile := diskComponent(doc) + docSuffix
 	current, _, err := readSnapshot(filepath.Join(appDir, docFile), doc)
 	if err != nil {
@@ -266,21 +319,26 @@ func (e *FileEngine) commit(ctx context.Context, app, doc string, expected model
 // ensureAppDir returns the App's namespace directory, creating it on the first
 // commit so that a read never creates state. A link or a file where the directory
 // belongs is refused rather than followed. A created directory and every level
-// holding it, up to the owner's data directory, are flushed before a document
-// can live inside — or a crash could keep the document while losing the tree
-// that holds it.
+// holding it, up to the chain's ceiling, are flushed before a document can live
+// inside; a flush that fails records the unfinished chain, so a later commit
+// cannot report success before completing it.
 func (e *FileEngine) ensureAppDir(app string) (string, error) {
 	dir := filepath.Join(e.docsDir, diskComponent(app))
 	info, err := os.Lstat(dir)
 	if os.IsNotExist(err) {
-		if err := mkdirDurable(dir, e.syncLimit, e.syncDirFn()); err != nil {
-			return "", fmt.Errorf("%w: create app directory %q: %v", model.ErrDocUnavailable, app, err)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			e.chainDirty = true
+			return "", fmt.Errorf("%w: create app directory %q: %v", model.ErrDocUnavailable, app, pathFree(err))
+		}
+		if err := e.flushChain(dir); err != nil {
+			e.chainDirty = true
+			return "", fmt.Errorf("%w: sync app directory %q: %v", model.ErrDocUnavailable, app, pathFree(err))
 		}
 		if info, err = os.Lstat(dir); err != nil {
-			return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
+			return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, pathFree(err))
 		}
 	} else if err != nil {
-		return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, err)
+		return "", fmt.Errorf("%w: app directory %q: %v", model.ErrDocUnavailable, app, pathFree(err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return "", fmt.Errorf("%w: app directory %q is not a plain directory", model.ErrDocCorrupt, app)
@@ -300,7 +358,7 @@ func readSnapshot(path, doc string) (model.DocRevision, json.RawMessage, error) 
 	case errors.Is(err, syscall.ELOOP):
 		return 0, nil, fmt.Errorf("%w: document %q resolves through a symlink", model.ErrDocCorrupt, doc)
 	default:
-		return 0, nil, fmt.Errorf("%w: open document %q: %v", model.ErrDocUnavailable, doc, err)
+		return 0, nil, fmt.Errorf("%w: open document %q: %v", model.ErrDocUnavailable, doc, pathFree(err))
 	}
 	defer f.Close()
 	return readEnvelope(f, doc)
@@ -309,7 +367,7 @@ func readSnapshot(path, doc string) (model.DocRevision, json.RawMessage, error) 
 func readEnvelope(f *os.File, doc string) (model.DocRevision, json.RawMessage, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: stat document %q: %v", model.ErrDocUnavailable, doc, err)
+		return 0, nil, fmt.Errorf("%w: stat document %q: %v", model.ErrDocUnavailable, doc, pathFree(err))
 	}
 	if !info.Mode().IsRegular() {
 		return 0, nil, fmt.Errorf("%w: document %q is not a regular file", model.ErrDocCorrupt, doc)
@@ -320,7 +378,7 @@ func readEnvelope(f *os.File, doc string) (model.DocRevision, json.RawMessage, e
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: read document %q: %v", model.ErrDocUnavailable, doc, err)
+		return 0, nil, fmt.Errorf("%w: read document %q: %v", model.ErrDocUnavailable, doc, pathFree(err))
 	}
 	if int64(len(data)) > limit {
 		return 0, nil, fmt.Errorf("%w: document %q exceeds the size limit", model.ErrDocCorrupt, doc)
@@ -446,7 +504,7 @@ func diskComponent(s string) string {
 // requireUnder refuses a target that is not strictly inside limit, so a
 // durable directory sync can never walk toward the filesystem root: the only
 // directories ever flushed are the target's own levels up to the owner's
-// boundary.
+// boundary. The check is lexical; requireUnderReal covers the physical paths.
 func requireUnder(limit, target string) error {
 	rel, err := filepath.Rel(filepath.Clean(limit), filepath.Clean(target))
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -455,26 +513,64 @@ func requireUnder(limit, target string) error {
 	return nil
 }
 
-// mkdirDurable creates dir and flushes it plus every ancestor up to and
-// including limit, so each directory level created on the way — including
-// dir's own entry in an already existing parent — is durable before the caller
-// reports success. Every level is flushed whether or not this call created it,
-// because MkdirAll does not report which components it created.
-func mkdirDurable(dir, limit string, syncFn func(string) error) error {
-	limit = filepath.Clean(limit)
-	if err := requireUnder(limit, dir); err != nil {
-		return err
+// requireUnderReal refuses a target whose resolved physical path is not
+// strictly inside the boundary's resolved physical path. Symlinks are
+// resolved so a link planted inside the owner's directory cannot open a
+// window onto somewhere else. It only reads: a refusal creates nothing.
+func requireUnderReal(limit, target string) error {
+	limitReal, err := resolveReal(limit)
+	if err != nil {
+		return fmt.Errorf("resolve durable boundary %q: %w", limit, err)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	targetReal, err := resolveReal(target)
+	if err != nil {
+		return fmt.Errorf("resolve directory %q: %w", target, err)
 	}
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-		if err := syncFn(d); err != nil {
-			return err
+	return requireUnder(limitReal, targetReal)
+}
+
+// resolveReal returns the physical path of path: every component that exists
+// is resolved through symlinks, and trailing components that do not exist yet
+// are appended verbatim — they cannot be links, and creating them is exactly
+// what the caller is about to do. The walk stops at the filesystem root.
+func resolveReal(path string) (string, error) {
+	remain := filepath.Clean(path)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(remain)
+		if err == nil {
+			return filepath.Join(append([]string{resolved}, tail...)...), nil
 		}
-		if d == limit {
-			return nil
+		if !os.IsNotExist(err) {
+			return "", err
 		}
+		parent := filepath.Dir(remain)
+		if parent == remain {
+			return filepath.Join(append([]string{remain}, tail...)...), nil
+		}
+		tail = append([]string{filepath.Base(remain)}, tail...)
+		remain = parent
+	}
+}
+
+// durableCeiling returns the flush chain's top: the lowest directory at or
+// above limit that already exists. Levels between it and limit may be created
+// by this engine, and the ceiling's own entry must be flushed to make the
+// topmost new level durable. The walk is read-only and stops at the root,
+// which always exists — never a whole-disk sync, just the one holding level.
+func durableCeiling(limit string) (string, error) {
+	for d := filepath.Clean(limit); ; {
+		switch _, err := os.Lstat(d); {
+		case err == nil:
+			return d, nil
+		case !os.IsNotExist(err):
+			return "", fmt.Errorf("stat durable boundary %q: %w", d, err)
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return d, nil
+		}
+		d = parent
 	}
 }
 
@@ -489,6 +585,23 @@ func requireRealDir(path string) error {
 		return fmt.Errorf("%w: %q is not a plain directory", model.ErrDocCorrupt, path)
 	}
 	return nil
+}
+
+// pathFree renders err without any filesystem path: an *os.PathError or
+// *os.LinkError carries the physical path — and with it the encoded on-disk
+// components — so only the operation and the underlying cause survive.
+// Error classification is preserved: the cause stays reachable through
+// errors.Is, while the path never reaches a caller.
+func pathFree(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Errorf("%s: %w", pathErr.Op, pathErr.Err)
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return fmt.Errorf("%s: %w", linkErr.Op, linkErr.Err)
+	}
+	return err
 }
 
 // CommitFile atomically replaces dir/name with data using the document engine's
@@ -521,7 +634,7 @@ func commitFile(dir, name string, data []byte, perm os.FileMode, h commitHooks) 
 	if werr != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return false, fmt.Errorf("write temp: %w", werr)
+		return false, fmt.Errorf("write temp: %w", pathFree(werr))
 	}
 	syncFile := h.syncFile
 	if syncFile == nil {
@@ -530,25 +643,25 @@ func commitFile(dir, name string, data []byte, perm os.FileMode, h commitHooks) 
 	if err := syncFile(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return false, fmt.Errorf("sync temp: %w", err)
+		return false, fmt.Errorf("sync temp: %w", pathFree(err))
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return false, fmt.Errorf("close temp: %w", err)
+		return false, fmt.Errorf("close temp: %w", pathFree(err))
 	}
 	renameFn := h.rename
 	if renameFn == nil {
 		renameFn = os.Rename
 	}
 	if err := renameFn(tmpPath, filepath.Join(dir, name)); err != nil {
-		return false, fmt.Errorf("%w: %v", errRenameUnclear, err)
+		return false, fmt.Errorf("%w: %v", errRenameUnclear, pathFree(err))
 	}
 	syncDirFn := h.syncDir
 	if syncDirFn == nil {
 		syncDirFn = syncDir
 	}
 	if err := syncDirFn(dir); err != nil {
-		return true, fmt.Errorf("parent directory sync: %w", err)
+		return true, fmt.Errorf("parent directory sync: %w", pathFree(err))
 	}
 	return true, nil
 }
@@ -567,7 +680,7 @@ func createTemp(dir string, perm os.FileMode) (string, *os.File, error) {
 			return path, f, nil
 		}
 		if !errors.Is(err, syscall.EEXIST) {
-			return "", nil, fmt.Errorf("create temp file: %w", err)
+			return "", nil, fmt.Errorf("create temp file: %w", pathFree(err))
 		}
 	}
 	return "", nil, errors.New("create temp file: name collision")

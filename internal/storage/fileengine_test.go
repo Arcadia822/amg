@@ -679,10 +679,10 @@ func TestDistinctCaseNamesIsolated(t *testing.T) {
 // document on disk and still round-trip through a reopen.
 func TestLongMixedCaseNamesSurviveReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "appstate")
-	app := strings.Repeat("aB3", 42) + "x"
-	doc := model.DocName(strings.Repeat("cD4", 42) + "y")
-	if len(app) != 127 || len(doc) != 127 {
-		t.Fatalf("fixture lengths = (%d, %d), want 127", len(app), len(doc))
+	app := strings.Repeat("aB", 64)
+	doc := model.DocName(strings.Repeat("cD", 64))
+	if len(app) != 128 || len(doc) != 128 {
+		t.Fatalf("fixture lengths = (%d, %d), want the grammar's 128-byte limit", len(app), len(doc))
 	}
 	eng, err := OpenFileEngine(dir, filepath.Dir(dir))
 	if err != nil {
@@ -715,11 +715,12 @@ func syncRecorder(into *[]string) func(string) error {
 }
 
 // TestOpenFlushesCreatedParentChain proves that opening a fresh engine
-// durably creates the whole namespace root chain: the docs directory, the
-// engine directory holding it, and the owner's data directory holding that.
+// durably creates the whole namespace chain: the docs directory, the engine
+// directory holding it, the not-yet-existing owner's data directory, its
+// not-yet-existing parent, and the existing root that holds them all.
 func TestOpenFlushesCreatedParentChain(t *testing.T) {
 	root := t.TempDir()
-	limit := filepath.Join(root, "data")
+	limit := filepath.Join(root, "mk1", "mk2")
 	dir := filepath.Join(limit, "appstate")
 	var synced []string
 	eng, err := openFileEngine(dir, limit, commitHooks{syncDir: syncRecorder(&synced)})
@@ -727,7 +728,7 @@ func TestOpenFlushesCreatedParentChain(t *testing.T) {
 		t.Fatalf("open engine: %v", err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
-	for _, p := range []string{filepath.Join(dir, docsDirName), dir, limit} {
+	for _, p := range []string{filepath.Join(dir, docsDirName), dir, limit, filepath.Join(root, "mk1"), root} {
 		if !slices.Contains(synced, p) {
 			t.Fatalf("open never flushed %q; flushed %v", p, synced)
 		}
@@ -751,7 +752,7 @@ func TestFirstCommitFlushesCreatedParentChain(t *testing.T) {
 	store := openTestStore(t, eng, "case")
 	mustCommit(t, store, "doc", model.RevisionAbsent, `{"v":1}`)
 
-	for _, p := range []string{appDirAt(eng, "case"), eng.docsDir, eng.dir, limit} {
+	for _, p := range []string{appDirAt(eng, "case"), eng.docsDir, eng.dir, limit, root} {
 		if !slices.Contains(synced, p) {
 			t.Fatalf("first commit never flushed %q; flushed %v", p, synced)
 		}
@@ -763,13 +764,17 @@ func TestFirstCommitFlushesCreatedParentChain(t *testing.T) {
 
 // TestNamespaceCreationFlushFailureNotSuccessNoPoison injects a failing flush
 // at namespace creation: the commit must not report success, the document must
-// stay absent, and the engine must keep serving once the fault is gone.
+// stay absent, a retry under the same fault must fail again, and the healed
+// retry must complete the interrupted flush chain before it may succeed.
 func TestNamespaceCreationFlushFailureNotSuccessNoPoison(t *testing.T) {
 	eng := openTestEngine(t)
 	store := openTestStore(t, eng, "case")
 
+	// Fail one level in: the namespace directory exists afterwards, but the
+	// chain that makes it — and everything holding it — durable was not
+	// confirmed.
 	eng.hooks.syncDir = func(p string) error {
-		if p == appDirAt(eng, "case") {
+		if p == eng.docsDir {
 			return syscall.EIO
 		}
 		return syncDir(p)
@@ -781,10 +786,27 @@ func TestNamespaceCreationFlushFailureNotSuccessNoPoison(t *testing.T) {
 	if rev, _ := mustRead(t, store, "doc"); rev != model.RevisionAbsent {
 		t.Fatalf("failed creation reported revision %d", rev)
 	}
+	// With the fault still present, a retry must fail again — never a
+	// premature success over an unconfirmed chain.
+	if _, err := store.Commit(context.Background(), "doc", model.RevisionAbsent, json.RawMessage(`{"v":1}`)); !errors.Is(err, model.ErrDocUnavailable) {
+		t.Fatalf("retry under the same fault = %v, want unavailable", err)
+	}
+	if rev, _ := mustRead(t, store, "doc"); rev != model.RevisionAbsent {
+		t.Fatalf("refused retry reported revision %d", rev)
+	}
 
-	eng.hooks.syncDir = nil
+	// Healed: the retry must complete every level the failed attempt left
+	// unflushed — the namespace directory, docs, the engine directory and the
+	// owner's data directory — before it reports the new revision.
+	var synced []string
+	eng.hooks.syncDir = syncRecorder(&synced)
 	if got := mustCommit(t, store, "doc", model.RevisionAbsent, `{"v":1}`); got != 1 {
 		t.Fatalf("commit after the healed flush = %d, want 1", got)
+	}
+	for _, p := range []string{appDirAt(eng, "case"), eng.docsDir, eng.dir, filepath.Dir(eng.dir)} {
+		if !slices.Contains(synced, p) {
+			t.Fatalf("healed retry never completed the flush of %q; flushed %v", p, synced)
+		}
 	}
 }
 
@@ -826,5 +848,85 @@ func TestEngineRefusesDurableBoundaryOutsideOwner(t *testing.T) {
 	}
 	if err := eng.Close(); err != nil {
 		t.Fatalf("close engine: %v", err)
+	}
+}
+
+// TestOpenRefusesLinkResolvingOutsideBoundary pins the physical boundary: an
+// engine directory whose path resolves through a link to somewhere outside the
+// owner's data directory is refused before anything is created anywhere —
+// neither at the physical target nor along the link.
+func TestOpenRefusesLinkResolvingOutsideBoundary(t *testing.T) {
+	host := t.TempDir()
+	external := t.TempDir()
+	limit := filepath.Join(host, "data")
+	if err := os.MkdirAll(limit, 0o700); err != nil {
+		t.Fatalf("create owner data dir: %v", err)
+	}
+	if err := os.Symlink(external, filepath.Join(limit, "link")); err != nil {
+		t.Fatalf("plant boundary link: %v", err)
+	}
+
+	if _, err := OpenFileEngine(filepath.Join(limit, "link", "appstate"), limit); err == nil {
+		t.Fatal("engine opened through a link that resolves outside the boundary")
+	}
+	if _, err := os.Stat(filepath.Join(external, "appstate")); !os.IsNotExist(err) {
+		t.Fatalf("the refused open created state outside the boundary: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(limit, "link", "appstate")); !os.IsNotExist(err) {
+		t.Fatalf("the refused open created state through the link: %v", err)
+	}
+	// The owner's own directory still opens normally.
+	eng, err := OpenFileEngine(filepath.Join(limit, "appstate"), limit)
+	if err != nil {
+		t.Fatalf("open inside the real boundary = %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("close engine: %v", err)
+	}
+}
+
+// TestErrorsSpeakOnlyLogicalNames pins the caller-facing error surface: when
+// the App directory itself faults, Read and Commit keep their error kind and
+// name the cause, but the message carries only logical names — never the
+// physical path or the encoded components this package writes.
+func TestErrorsSpeakOnlyLogicalNames(t *testing.T) {
+	eng := openTestEngineAt(t, filepath.Join(t.TempDir(), "appstate"))
+	store := openTestStore(t, eng, "inbox")
+	mustCommit(t, store, "doc", model.RevisionAbsent, `{"v":1}`)
+
+	appDir := appDirAt(eng, "inbox")
+	if err := os.Chmod(appDir, 0o000); err != nil {
+		t.Fatalf("seal app directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(appDir, 0o700) })
+
+	check := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, model.ErrDocUnavailable) {
+			t.Fatalf("%s error = %v, want the unavailable classification", what, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "permission denied") {
+			t.Fatalf("%s error dropped its cause: %s", what, msg)
+		}
+		if !strings.Contains(msg, `"doc"`) {
+			t.Fatalf("%s error does not name the document logically: %s", what, msg)
+		}
+		for _, leaked := range []string{eng.dir, appDir, diskComponent("inbox"), diskComponent("doc")} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("%s error leaked %q: %s", what, leaked, msg)
+			}
+		}
+	}
+
+	if _, _, err := store.Read(context.Background(), "doc"); err == nil {
+		t.Fatal("read succeeded inside a sealed App directory")
+	} else {
+		check("read", err)
+	}
+	if _, err := store.Commit(context.Background(), "doc", 1, json.RawMessage(`{"v":2}`)); err == nil {
+		t.Fatal("commit succeeded inside a sealed App directory")
+	} else {
+		check("commit", err)
 	}
 }
