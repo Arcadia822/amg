@@ -33,7 +33,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  management key [--data-dir PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		return nil
 	}
 	if args[0] == "serve" {
@@ -41,30 +41,6 @@ func run(args []string) error {
 	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])
-	}
-	if args[0] == "management" {
-		// The documented form is `amg management key [--data-dir PATH]`: the
-		// subcommand is consumed first, because flag parsing stops at the first
-		// positional argument and would otherwise hand back all three arguments.
-		rest := args[1:]
-		if len(rest) == 0 || rest[0] != "key" {
-			return errors.New("management command: expected 'amg management key [--data-dir PATH]'")
-		}
-		f := flag.NewFlagSet("management key", flag.ContinueOnError)
-		f.SetOutput(os.Stderr)
-		dataDir := f.String("data-dir", ".amg/data", "Persistent gateway state directory")
-		if err := f.Parse(rest[1:]); err != nil {
-			return err
-		}
-		if f.NArg() != 0 {
-			return fmt.Errorf("unexpected management key arguments: %v", f.Args())
-		}
-		key, err := api.EnsureManagementKey(*dataDir)
-		if err != nil {
-			return err
-		}
-		fmt.Println(key)
-		return nil
 	}
 	url := os.Getenv("AMG_URL")
 	if url == "" {
@@ -438,11 +414,22 @@ func serve(args []string) error {
 	retention := f.Duration("retention", 30*24*time.Hour, "Finite event retention duration")
 	config := f.String("config", "", "JSON App/agent/subscription configuration file")
 	web := f.String("web-dir", "web", "Shared UI assets directory")
+	mode := f.String("mode", "", "Deployment mode (local or hub); defaults to AMG_MODE or 'local'")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
 		return errors.New("unexpected serve arguments")
+	}
+	deployMode := strings.TrimSpace(*mode)
+	if deployMode == "" {
+		deployMode = strings.TrimSpace(os.Getenv("AMG_MODE"))
+	}
+	if deployMode == "" {
+		deployMode = "local"
+	}
+	if deployMode != "local" && deployMode != "hub" {
+		return fmt.Errorf("invalid mode %q: must be 'local' or 'hub'", deployMode)
 	}
 	if *retention <= 0 {
 		return errors.New("retention must be positive")
@@ -457,6 +444,10 @@ func serve(args []string) error {
 	host, port, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
 		return err
+	}
+	isLoopbackAddr := isLoopback(*listen) && isLoopback(listener.Addr().String())
+	if !isLoopbackAddr {
+		fmt.Fprintf(os.Stderr, "WARNING: AMG listening on non-loopback address (%s) without authentication. Ensure this gateway is exposed only on a trusted private network.\n", listener.Addr().String())
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
@@ -487,11 +478,7 @@ func serve(args []string) error {
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err
 	}
-	mgmtKey, err := api.EnsureManagementKey(*data)
-	if err != nil {
-		return fmt.Errorf("failed to ensure management key: %w", err)
-	}
-	server, err := api.New(service, registry, mgmtKey)
+	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr))
 	if err != nil {
 		return err
 	}
@@ -516,4 +503,19 @@ func serve(args []string) error {
 		}
 		return err
 	}
+}
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.TrimSpace(host)
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

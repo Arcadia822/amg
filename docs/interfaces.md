@@ -3,7 +3,7 @@ title: 接口语义
 ---
 # 接口语义
 
-本页记录已确认的行为。**订阅只有一个公开契约**：Agent 用 `amg_subscribe` 创建统一 `Subscription`，`mode` 为 `in-session`（默认）或 `new-session`；两种模式共用发现、取消和只读展示。HTTP 基础路径为 `/api/v1`，另有 `POST /webhook`、`GET /health`、SSE `GET /api/v1/stream` 与静态页面 `/`；MCP 支持 stdio 和 Streamable HTTP `/mcp`，与 CLI 共用工具实现。`GET /api/v1/tool-schemas` 合并通用工具及 App 工具，是扩展注册工具的唯一来源；订阅的 `filters` 按 App 提供字段与枚举，网关运行期校验仍为权威。**调用方用 `X-AMG-Session-ID` 标明会话**，该标识与 MCP 传输会话分离；受保护 App 的凭据通过 `Authorization: Bearer <token>` 或 CLI `--token-file` 提供。CLI 包括 `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <name> --session <id> --token-file <path> --json <object>`、`amg mcp --url --session --token-file`、`amg session register/end`、`amg agent set`、`amg subscription put/delete`、`amg plugin install/enable/disable/uninstall`。Core 不持有 Harness 启动器；new-session 通过显式注册的 Runtime 执行。实现及本轮验证状态见 [README](../README.md)。
+本页记录已确认的行为。**订阅只有一个公开契约**：Agent 用 `amg_subscribe` 创建统一 `Subscription`，`mode` 为 `in-session`（默认）或 `new-session`；两种模式共用发现、取消和只读展示。HTTP 基础路径为 `/api/v1`，另有 `POST /webhook`、`GET /health`、探测接口 `GET /api/v1/hello`、SSE `GET /api/v1/stream` 与静态页面 `/`；MCP 支持 stdio 和 Streamable HTTP `/mcp`，与 CLI 共用工具实现。`GET /api/v1/tool-schemas` 合并通用工具及 App 工具，是扩展注册工具的唯一来源；订阅的 `filters` 按 App 提供字段与枚举，网关运行期校验仍为权威。**调用方用 `X-AMG-Session-ID` 标明会话**，该标识与 MCP 传输会话分离；受保护 App 的凭据通过 `Authorization: Bearer <token>` 或 CLI `--token-file` 提供。CLI 包括 `amg serve --data-dir --listen --retention --config --web-dir [--mode local|hub]`、`amg tool <name> --session <id> --token-file <path> --json <object>`、`amg mcp --url --session --token-file`、`amg session register/end`、`amg agent set`、`amg subscription put/delete`、`amg plugin install/enable/disable/uninstall`。Core 不持有 Harness 启动器；new-session 通过显式注册的 Runtime 执行。实现及本轮验证状态见 [README](../README.md)。
 
 ## 会话与接入
 
@@ -136,7 +136,7 @@ Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者�
 
 创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token}`；名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session` 与 `data.inbox_id` 的 eq 条件：`in-session` 来自 Inbox 的 `delivery` 声明，由 Core 在所有订阅入口统一校验，App 授权代码不再单独判模式，token 权限原样保留；`data.inbox_id` eq 由 App 验证 token 后写入规范化 channel，调用方不能伪造内部授权范围。发送沿用 `amg_send`（`target` 直接指定 `inbox.<id>` 或裸资源 ID）或独立程序 `POST /api/v1/events`（使用 `amg.message.v1` 严格新协议），重试用实例范围内的原有 `dedup_key` 或内部操作 ID。
 
-HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。管理者凭私有目录内 0600 的 `management.key`，通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；Session、同源或收件 token 不能替代管理凭据。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
+HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。人在管理面通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；管理面无全局管理密钥门禁，依赖受信任网络边界（默认 loopback，非 loopback 监听时启动日志与 `hello` 输出无鉴权提示）。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
 
 `amg_app {app_id: "inbox", scope: "retained"}` 及 HTTP `scope=retained` 查询只覆盖本次授权资源，按事件索引升序分页。游标绑定 App、channel 和位置，越权或跨资源游标被拒绝；超过保留范围明确返回历史缺口。查询不产生历史红点或实时输入，新 Session 重订阅也不回放旧通知。Core 使用通用 App 权限与历史能力，不维护 Inbox 专有历史表。
 
@@ -166,7 +166,7 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 
 插件与平台规则发现已落地：App、事件识别、Schema 目录、模板、概要、下游行为及 Harness 适配共用能力注册。JSON Schema 2020-12 编译结果同时用于目录与严格 eq/in 校验。新增行为显式启用，结果写入 behavior_results 并可只读查询；失败不撤销红点、不删除事件、不标已看。stdio JSON-RPC 版本、调用与生命周期边界见 [Plugin SDK](development/plugin-sdk.md)。外部插件继承宿主权限，当前无操作系统沙箱。
 
-管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭另需独立管理鉴权，不以本机来源代替。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
+管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭在受信任网络边界下直接执行，无独立管理鉴权门禁。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
 
 字段与接口的权威定义就是实现本身：Go 类型（`internal/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
 

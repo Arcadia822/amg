@@ -247,10 +247,45 @@ type AppAuthorizer interface {
 // model.AppToolCatalog 允许 App 导出自定义工具定义并统一调用分派
 type AppToolCatalog interface {
     AppTools() []AppToolDefinition
-    CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+    CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
 }
 
-// model.AppResourceManager 提供受保护资源的管理接口（需 Management 凭据）
+// AppToolDefinition.App 是该工具的归属 App（JSON 不暴露）；AppToolCall 由目录
+// 解析 Name/App，由 Core 绑定 Scope，二者都不来自工具参数。
+type AppToolCall struct {
+    Name  string
+    App   string
+    Scope ToolCallScope
+}
+
+// 长期 App scope：只发布本 App 事件并读写本 App 命名 document，没有 caller。
+type AppContext interface {
+    AppID() string
+    Publish(context.Context, Event) (Event, error)
+    Store() DocumentStore
+}
+
+// 短期工具调用 scope：额外绑定真实 caller，可代调用方创建订阅；Release 后失效。
+type ToolCallScope interface {
+    AppContext
+    Caller() CallerRef
+    Subscribe(context.Context, SubscriptionRequest) (Subscription, error)
+    Release()
+}
+
+type CallerRef struct {
+    SessionID   string
+    OwnerID     string
+    OperationID string
+}
+
+// Core 实现的范围提供者；Host 只向它索取 scope，不由插件参数构造权限。
+type AppScopeProvider interface {
+    AppContext(appID string) (AppContext, error)
+    ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
+}
+
+// model.AppResourceManager 提供受保护资源的管理接口（在受信任的网络边界内直接执行，无管理凭据要求）
 type AppResourceManager interface {
     ManageResource(ctx context.Context, app, resourceID, action string) (any, error)
 }
@@ -279,6 +314,9 @@ type RuntimeDirectory interface {
 - 授权范围：`App.Protected` 要求有效授权；`App.RetainedHistory` 表达保留历史能力，不能代替读权限。请求与范围字段以 [model.AppAccessRequest / AppAccessScope](../../internal/model/model.go) 为准；受限范围没有 channel 时不授予读取权限。
 - 状态取值：`RuntimeStatusCreated = "created"`、`RuntimeStatusRejected = "rejected"`、`RuntimeStatusUnknown = "unknown"`。
 - 交付错误：`model.RuntimeDeliveryError{Dispatched: bool, Err: error}` 明确区分发送前离线（`Dispatched=false`）与发送后不确定（`Dispatched=true`）。
+- **M5 已实现**：`AppContext`（Publish + Store，无 caller）与 `ToolCallScope`（真实 caller + 代建订阅，Release 后失效）由 Core 按目录解析的 App 与登记 Session 绑定；App 工具经 `AppToolCall` 统一分派，订阅写入 `created_by_app`。发布与所有入站路径共用 Normalize、编译根 Schema 校验、发布授权和 Core Ingest；普通 document store 不返回 secret。
+- **M7 未暴露**：调度、取消、生命周期钩子、会话事实查询与凭据（Credential）尚无 ctx 方法。FAC-31/32/34 的后端落地前不提供空 stub，也不在 M5 接口里占位。
+
 ---
 
 ## 8. 下游行为：真实副作用与触发点

@@ -2368,32 +2368,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	return path, nil
 }
 
-// managementKey returns the gateway management key for this run's data
-// directory. The harness owns that directory, so reading it is legitimate; the
-// key itself never becomes evidence.
-func (e *env) managementKey() (string, error) {
-	if raw, err := os.ReadFile(filepath.Join(e.dataDir, "management.key")); err == nil {
-		if key := strings.TrimSpace(string(raw)); key != "" {
-			return key, nil
-		}
-	}
-	out, err := e.cli("management", "key", "--data-dir", e.dataDir)
-	if err != nil {
-		return "", err
-	}
-	var wrapper map[string]any
-	if json.Unmarshal(out, &wrapper) == nil {
-		for _, key := range []string{"key", "management_key", "token"} {
-			if value, ok := wrapper[key].(string); ok && value != "" {
-				return value, nil
-			}
-		}
-	}
-	if text := strings.TrimSpace(string(out)); text != "" {
-		return text, nil
-	}
-	return "", errors.New("amg management key printed nothing")
-}
 
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
@@ -3029,14 +3003,10 @@ func (r *runner) checkInbox(e *env) {
 		r.pass(receiversCheck, "multiple receivers subscribe with the same token and both receive, while a session without the token is refused", receiversEvidence)
 	}
 
-	// ---- the human management path reveals the token ------------------------
+	// ---- the trusted-network management path reveals the token --------------
 	const managementCheck = "inbox.management_credential_reveal"
 	managementPath := "/api/v1/apps/inbox/resources/" + ctx.primary.Inbox.ID + "/credential"
-	key, keyErr := e.managementKey()
-	revealStatus, revealRaw, revealErr := 0, []byte(nil), error(nil)
-	if keyErr == nil {
-		revealStatus, revealRaw, revealErr = e.getJSON(managementPath, map[string]string{"Authorization": "Bearer " + key})
-	}
+	revealStatus, revealRaw, revealErr := e.getJSON(managementPath, nil)
 	var reveal struct {
 		InboxID string `json:"inbox_id"`
 		ID      string `json:"id"`
@@ -3050,34 +3020,21 @@ func (r *runner) checkInbox(e *env) {
 	if resolvedInboxID == "" {
 		resolvedInboxID = reveal.ID
 	}
-	unkeyedStatus, _, unkeyedErr := e.getJSON(managementPath, nil)
-	receiverKeyStatus, _, receiverKeyErr := e.getJSON(managementPath, map[string]string{"Authorization": "Bearer " + ctx.primary.Token})
 	managementEvidence := map[string]any{
 		"status":          revealStatus,
-		"error":           errText(keyErr) + errText(revealErr) + errText(revealDecodeErr),
+		"error":           errText(revealErr) + errText(revealDecodeErr),
 		"inbox_id":        resolvedInboxID,
 		"token":           tokenFingerprint(reveal.Token),
 		"matches_created": reveal.Token == ctx.primary.Token,
-		"unkeyed_status":  unkeyedStatus,
-		"receiver_status": receiverKeyStatus,
-		"probe_errors":    errText(unkeyedErr) + errText(receiverKeyErr),
 		"expected_token":  tokenFingerprint(ctx.primary.Token),
 	}
 	switch {
-	case keyErr != nil:
-		r.fail(managementCheck, "the management key is unavailable: "+keyErr.Error(), managementEvidence)
 	case revealErr != nil || revealDecodeErr != nil:
 		r.fail(managementCheck, "the credential route failed: "+errText(revealErr)+errText(revealDecodeErr), managementEvidence)
-	case managementEvidence["probe_errors"].(string) != "":
-		r.fail(managementCheck, "a credential-route probe failed at the transport: "+managementEvidence["probe_errors"].(string), managementEvidence)
 	case revealStatus != http.StatusOK || (resolvedInboxID != "" && resolvedInboxID != ctx.primary.Inbox.ID) || reveal.Token != ctx.primary.Token:
-		r.fail(managementCheck, fmt.Sprintf("the management reveal answered HTTP %d for the wrong Inbox or a different token", revealStatus), managementEvidence)
-	case unkeyedStatus != http.StatusUnauthorized:
-		r.fail(managementCheck, fmt.Sprintf("the credential route without the management key must be 401, got %d", unkeyedStatus), managementEvidence)
-	case receiverKeyStatus == http.StatusOK:
-		r.fail(managementCheck, "a receiver token was accepted where the management key is required", managementEvidence)
+		r.fail(managementCheck, fmt.Sprintf("the credential reveal answered HTTP %d for the wrong Inbox or a different token", revealStatus), managementEvidence)
 	default:
-		r.pass(managementCheck, "only the human management key reveals the receiver token, which matched the created one, and a receiver token does not substitute for it", managementEvidence)
+		r.pass(managementCheck, "the credential route on the trusted network reveals the receiver token, which matched the created one, with no global management key required", managementEvidence)
 	}
 
 	// ---- dedup is scoped to the Inbox --------------------------------------

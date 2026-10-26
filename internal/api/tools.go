@@ -70,15 +70,15 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 只支持严格 eq/in 且全条件 AND；enable-notify 省略时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 只支持严格 eq/in 且全条件 AND；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
 			"app":               str("应用稳定标识"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
-			"enable-notify":     map[string]any{"type": "boolean", "description": "是否通知，省略时取 App 声明的默认通知，显式 false 保持关闭"},
+			"enable-notify":     map[string]any{"type": []string{"boolean", "null"}, "description": "是否通知，省略或 null 时取 App 声明的默认通知，显式 false 保持关闭"},
 			"new-session-setup": newSessionSetup,
 			"channel":           str("Agent消息频道，可用NATS层级通配；仅 in-session"),
 			"behaviors":         stringsArray("订阅命中时执行的行为标识；仅 in-session"),
-		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions()},
+		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
 		{"amg_send", "发送消息，通过 target 指定接收目标（inbox.<id>、channel:<name> 或会话ID）。", map[string]any{
@@ -95,30 +95,65 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 
 // subscribeConditions states the mode-dependent requirements: a new-session
 // subscription needs its setup (with an instruction) and has no channel or
-// behaviors, while an in-session one never carries a setup.
-func subscribeConditions() []map[string]any {
-	return []map[string]any{
-		{
-			"if": map[string]any{
-				"required":   []string{"mode"},
-				"properties": map[string]any{"mode": map[string]any{"enum": []string{model.SubscriptionModeNewSession}}},
+// behaviors, while an in-session one never carries a setup. An explicit mode
+// decides for itself; an omitted mode is the App's declared default at the call,
+// so those requirements are derived from the same catalog the branches come from
+// instead of a second, hand-kept list of defaults.
+func subscribeConditions(catalog model.Catalog) []map[string]any {
+	newSession := func() map[string]any {
+		return map[string]any{
+			"required": []string{"new-session-setup"},
+			"not":      map[string]any{"required": []string{"channel"}},
+			"properties": map[string]any{
+				"new-session-setup": map[string]any{"required": []string{"instruction"}},
+				// new-session rejects any behaviors key, empty included, so the
+				// published schema forbids the property instead of the value: a
+				// schema-valid request can never carry behaviors at all.
+				"behaviors": false,
 			},
-			"then": map[string]any{
-				"required": []string{"new-session-setup"},
-				"not":      map[string]any{"required": []string{"channel"}},
-				"properties": map[string]any{
-					"new-session-setup": map[string]any{"required": []string{"instruction"}},
-					// new-session rejects any behaviors key, empty included, so the
-					// published schema forbids the property instead of the value: a
-					// schema-valid request can never carry behaviors at all.
-					"behaviors": false,
-				},
-			},
-			"else": map[string]any{
-				"not": map[string]any{"required": []string{"new-session-setup"}},
-			},
-		},
+		}
 	}
+	noSetup := func() map[string]any {
+		return map[string]any{"not": map[string]any{"required": []string{"new-session-setup"}}}
+	}
+	explicitMode := func(mode string) map[string]any {
+		return map[string]any{
+			"required":   []string{"mode"},
+			"properties": map[string]any{"mode": map[string]any{"enum": []string{mode}}},
+		}
+	}
+
+	conditions := []map[string]any{
+		{"if": explicitMode(model.SubscriptionModeNewSession), "then": newSession()},
+		{"if": explicitMode(model.SubscriptionModeInSession), "then": noSetup()},
+	}
+	if catalog == nil {
+		// Without a catalog the call folds an omitted mode into in-session, so the
+		// published schema refuses the setup the call would refuse too.
+		omittedAnyMode := map[string]any{"not": map[string]any{"required": []string{"mode"}}}
+		return append(conditions, map[string]any{"if": omittedAnyMode, "then": noSetup()})
+	}
+	apps := append([]model.App(nil), catalog.Apps()...)
+	sort.Slice(apps, func(i, j int) bool { return apps[i].ID < apps[j].ID })
+	for _, app := range apps {
+		if app.ID == "" || !app.Enabled {
+			continue
+		}
+		// An omitted mode is the App's declared default once the call resolves it,
+		// so the schema holds exactly the requirement Call will enforce: a
+		// new-session default demands its setup, every other default refuses it.
+		then := noSetup()
+		if app.Delivery.DefaultMode == model.SubscriptionModeNewSession {
+			then = newSession()
+		}
+		omittedMode := map[string]any{
+			"required":   []string{"app"},
+			"properties": map[string]any{"app": map[string]any{"enum": []string{app.ID}}},
+			"not":        map[string]any{"required": []string{"mode"}},
+		}
+		conditions = append(conditions, map[string]any{"if": omittedMode, "then": then})
+	}
+	return conditions
 }
 
 // subscribeBranches builds one discriminator branch per catalog app: the branch
@@ -273,9 +308,8 @@ func Definitions(catalog model.Catalog) []map[string]any {
 
 func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawMessage) (any, error) {
 	// One call authorizes as exactly one session. The caller names it explicitly, or
-	// the transport already derived it from the request; a credential that arrives
-	// with the request (the receiver token, or the verified management key) is kept
-	// as presented and never replaced by the session identity.
+	// the transport already derived it from the request; a receiver token that arrives
+	// with the request is kept as presented and never replaced by the session identity.
 	accessCtx := model.AccessContextFrom(ctx)
 	if sessionID == "" {
 		sessionID = accessCtx.SessionID
