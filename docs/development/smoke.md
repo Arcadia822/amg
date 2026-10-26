@@ -245,3 +245,18 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 回归 `TestSameOwnerNotificationReadCoversOwnerRelation`：同 owner 读到前任的那一条通知；跨 owner 为空；取消自己地址后 Detail `401`、`retained` 排除、`Clear` 后 `seen` 仍为 0；并发通知读与无关注册在超时内各自成功。复验者 overlay 同一用例在同源码上由超时 FAIL 变为 PASS；`go test -race ./internal/core ./internal/api` 通过。
 
 真实 HTTP 复现（提交 `5b29d58` 后干净构建，二进制 `vcs.revision=5b29d587149a`、`vcs.modified=false`，独立网关 `127.0.0.1:18931` + 临时数据目录）：同一 owner 的 A/B，A 默认地址通知开启并向 `session.A` 投递后，带 B 的 `X-AMG-Session-ID` 读 `GET /api/v1/subscribers/A/notifications` 返回该一条（1ms 级），并发无关 `POST /api/v1/sessions` 亦在同一时刻成功，两者合计 0.059s——旧实现下二者互相阻塞。跨 owner 读通知为空、`amg_open` 401；取消 A 自己地址的全部规则后 `amg_open` 401、`retained` 排除该事件、通知列表清空。证据 `/tmp/amg-fac22-p1-http/http-receipts.json`（10/10 检查通过）。网关进程为本次一次性拉起，已停止。
+
+## 本轮 FAC-23 切面聚焦真实执行（2026-10-26）
+
+在提交 `5a3ec65` 的独立工作树干净构建（`go version -m bin/amg` 报 `vcs.revision=5a3ec65e46284023e88fb9732430917d06d34a9a`、`vcs.modified=false`）后，按切面聚焦执行，不重跑需要 Runtime/OMP 的既有基线。证据目录 `.amg/logs/fac-23-final/`（gitignored，下表目录均相对该目录）：
+
+| 运行 | 命令要点 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| FAC-23 相关组 | `--scenario message,inbox,webhook.ingest,catalog.schema,historical.archive` | **47 pass / 1 fail / 0 skip** | `focused/smoke-results.json`、`focused/gateway.log` |
+| 相邻回归组 | `--scenario message,webhook.ingest,session,notification,clear,dedup,detail,filter,stream,mcp,plugin.external` | **37 pass / 0 fail / 0 skip**（`ok=true`） | `extended/smoke-results.json`、`extended/gateway.log` |
+| 归档可发现性（单组） | `--scenario historical.archive` | **5 pass / 0 fail / 0 skip**：`historical.archive_retained_reads`、`historical.archive_original_envelope`、`historical.archive_cli_retained`、`historical.archive_badge_and_restart` 全 pass | `archive/smoke-results.json`、`archive/gateway.log` |
+| 统一订阅 | `--scenario subscription.unified` | **4 pass / 4 fail**：`subscription.defaults_in_session_silent`、`subscription.invalid_setup_rejected`、`subscription.ended_caller_cannot_manage` pass；其余 4 项仅因本环境未注册 Runtime（new-session 启动前置缺失）而 unconfirmed，记为 fail 并带原因 | `unified/smoke-results.json`、`unified/gateway.log` |
+
+`go build ./...` 通过；`go test ./internal/core ./internal/api ./internal/plugin` 全绿，其中 `TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream）、`TestHistoricalMigrationResumesAfterCrash`（迁移中途崩溃续跑：复用同 `Nats-Msg-Id` 的已发布消息、行复用该序列、流不重复计数）与 `TestRetiredDirectRuleMovesToInboxDefaultAddress`（in-session `channel=direct` 规则迁到 `app=inbox`/`channel=session.<owner>`，保留 mode/filters/notify 并追加 revision，原 revision 保留，二次启动不再追加）均由本分支回归固定。
+
+唯一失败项 `inbox.history_cursor_pages_with_key` 不是 FAC-23 引入：同一断言在 FAC-22 头 `4edd92d` 上以相同文本复现（`--scenario inbox` 15 pass / 1 fail），原因是该断言仍要求「无 token 的 retained 读必须 401」，而 FAC-22 的 owner 关系与默认地址读取已让已登记会话免 token 读取自己地址范围内的历史；本轮不改写该 FAC-22 安全断言，留待 FAC-22 归属方按其语义修正。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
