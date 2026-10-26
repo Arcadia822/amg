@@ -142,10 +142,10 @@ func normalizeAskQuestion(q model.AskQuestion) (model.AskQuestion, error) {
 		seen[q.Options[i].ID] = true
 	}
 	if q.Deadline != nil {
+		// Whether the instant is still ahead is checked only when a new question
+		// is created: a replay of an existing operation must recover its original
+		// state even though that question's deadline has since passed.
 		at := q.Deadline.UTC()
-		if !at.After(time.Now().UTC()) {
-			return q, fmt.Errorf("%w: deadline must be in the future", ErrInvalid)
-		}
 		q.Deadline = &at
 	}
 	return q, nil
@@ -265,6 +265,13 @@ func (s *Service) Ask(ctx context.Context, sessionID string, q model.AskQuestion
 	} else if pending != "" {
 		s.mu.Unlock()
 		return model.AskState{}, fmt.Errorf("%w: question %s is still waiting for an answer", ErrAskPending, pending)
+	}
+
+	// Only a new question must still have a future deadline. An operation replay
+	// never reaches this point: it returns the stored state above.
+	if question.Deadline != nil && !question.Deadline.After(time.Now().UTC()) {
+		s.mu.Unlock()
+		return model.AskState{}, fmt.Errorf("%w: deadline must be in the future", ErrInvalid)
 	}
 
 	optionsJSON := "[]"
@@ -402,17 +409,15 @@ func (s *Service) recordAskSend(ctx context.Context, row askRow, receipt model.A
 			s.mu.Unlock()
 			return model.AskState{}, ErrClosed
 		}
-		err := s.setAskStatusLocked(cleanup, row.id, model.AskStatusUnknown, time.Now().UTC())
+		// The send outcome only advances a question that is still waiting: a
+		// concurrent answer, expiry or session end already settled this row, and
+		// its terminal state is what the caller must read back.
+		_, err := s.setAskStatusLocked(cleanup, row.id, model.AskStatusUnknown, time.Now().UTC())
 		s.mu.Unlock()
 		if err != nil {
 			return model.AskState{}, err
 		}
-		state, err := s.askState(cleanup, row.id)
-		if err != nil {
-			return model.AskState{}, err
-		}
-		state.Status = model.AskStatusUnknown
-		return state, nil
+		return s.askState(cleanup, row.id)
 	}
 	sentAt := receipt.SentAt.UTC()
 	if sentAt.IsZero() {
@@ -424,7 +429,7 @@ func (s *Service) recordAskSend(ctx context.Context, row askRow, receipt model.A
 		s.mu.Unlock()
 		return model.AskState{}, ErrClosed
 	}
-	err := s.setAskSentLocked(cleanup, row.id, strings.TrimSpace(receipt.MessageID), sentAt)
+	_, err := s.setAskSentLocked(cleanup, row.id, strings.TrimSpace(receipt.MessageID), sentAt)
 	s.mu.Unlock()
 	if err != nil {
 		return model.AskState{}, err
@@ -661,25 +666,43 @@ func (s *Service) setAskScheduleLocked(ctx context.Context, askID, scheduleID st
 	return nil
 }
 
-func (s *Service) setAskSentLocked(ctx context.Context, askID, messageID string, sentAt time.Time) error {
+// A send result only moves a question that is still unresolved. An answer, a
+// deadline or the asking session's end may have settled the row while the
+// channel was deciding; writing over that would hide a resolved question and
+// leave its forced subscription already gone.
+func (s *Service) setAskSentLocked(ctx context.Context, askID, messageID string, sentAt time.Time) (bool, error) {
 	messageArg := any(nil)
 	if messageID != "" {
 		messageArg = messageID
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 		UPDATE ask_requests SET status = ?, message_id = ?, sent_at = ?, updated_at = ?
-		WHERE id = ?
-	`, model.AskStatusSent, messageArg, sentAt, sentAt, askID); err != nil {
-		return fmt.Errorf("failed to record the question send: %w", err)
+		WHERE id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusSent, messageArg, sentAt, sentAt, askID,
+		model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown)
+	if err != nil {
+		return false, fmt.Errorf("failed to record the question send: %w", err)
 	}
-	return nil
+	moved, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to confirm the question send: %w", err)
+	}
+	return moved > 0, nil
 }
 
-func (s *Service) setAskStatusLocked(ctx context.Context, askID, status string, at time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE ask_requests SET status = ?, updated_at = ? WHERE id = ?`, status, at, askID); err != nil {
-		return fmt.Errorf("failed to record the question state: %w", err)
+func (s *Service) setAskStatusLocked(ctx context.Context, askID, status string, at time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, updated_at = ?
+		WHERE id = ? AND status IN (?, ?, ?)
+	`, status, at, askID, model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown)
+	if err != nil {
+		return false, fmt.Errorf("failed to record the question state: %w", err)
 	}
-	return nil
+	moved, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to confirm the question state: %w", err)
+	}
+	return moved > 0, nil
 }
 
 func (s *Service) deleteAskLocked(ctx context.Context, askID string) error {
