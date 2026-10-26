@@ -2817,7 +2817,25 @@ func (r *runner) checkInbox(e *env) {
 			break
 		}
 	}
-	noKeyStatus, noKeyBody, noKeyErr := e.toolAuthorized(ctx.reader, "amg_app", map[string]any{"app_id": "inbox", "scope": "retained"}, "")
+	// A retained read is authorized per request. The direct route without any
+	// caller credential holds no scope at all and must be refused...
+	noKeyStatus, noKeyBody, noKeyErr := e.getJSON("/api/v1/subscribers/"+ctx.reader+"/apps/inbox/events?scope=retained", nil)
+	// ...while a registered session reads without a token only the implicit
+	// addresses its own rules cover and its owner relation. That scope never
+	// includes a named Inbox's events, which stay behind that Inbox's token.
+	readerNoKeyStatus, readerNoKeyBody, readerNoKeyErr := e.toolAuthorized(ctx.reader, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
+	readerNoKeyPage := wireEventPage{}
+	readerNoKeyDecodeErr := error(nil)
+	if readerNoKeyErr == nil {
+		readerNoKeyDecodeErr = json.Unmarshal(readerNoKeyBody, &readerNoKeyPage)
+	}
+	readerNoKeyLeak := []string{}
+	for _, row := range readerNoKeyPage.Events {
+		if containsString(retainedIDs, row.ID) {
+			readerNoKeyLeak = append(readerNoKeyLeak, row.ID)
+		}
+	}
 	// A retained read is authorized per request. Another Inbox's credential reads
 	// its own resource's history, so its generic query cannot disclose this
 	// resource's events, and continuing this walk's own cursor under it must be an
@@ -2868,6 +2886,10 @@ func (r *runner) checkInbox(e *env) {
 		"reader_seen":           readerSeen,
 		"no_key_status":         noKeyStatus,
 		"no_key_error":          errorText(noKeyBody),
+		"reader_no_key_status":  readerNoKeyStatus,
+		"reader_no_key_rows":    len(readerNoKeyPage.Events),
+		"reader_no_key_leak":    readerNoKeyLeak,
+		"reader_no_key_error":   errorText(readerNoKeyBody),
 		"foreign_status":        foreignStatus,
 		"foreign_error":         errorText(foreignBody),
 		"foreign_rows":          len(foreignPage.Events),
@@ -2877,8 +2899,9 @@ func (r *runner) checkInbox(e *env) {
 		"walk_issued_cursor":    primaryCursor != "",
 		"cli_ids":               cliIDs,
 		"token_file":            filepath.Base(tokenPath),
-		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(foreignErr) +
-			errText(foreignDecodeErr) + errText(foreignCursorErr) + errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
+		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(readerNoKeyErr) +
+			errText(readerNoKeyDecodeErr) + errText(foreignErr) + errText(foreignDecodeErr) + errText(foreignCursorErr) +
+			errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
 		"token": tokenFingerprint(ctx.primary.Token),
 	}
 	switch {
@@ -2889,7 +2912,14 @@ func (r *runner) checkInbox(e *env) {
 	case readerSeen:
 		r.fail(historyCheck, "an unsubscribed reader was reported as having seen the message", historyEvidence)
 	case noKeyStatus != http.StatusUnauthorized:
-		r.fail(historyCheck, fmt.Sprintf("a retained read without a token must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+		r.fail(historyCheck, fmt.Sprintf("a retained read without any caller credential must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+	case readerNoKeyErr != nil || readerNoKeyDecodeErr != nil:
+		r.fail(historyCheck, "the registered no-token retained read failed: "+errText(readerNoKeyErr)+errText(readerNoKeyDecodeErr), historyEvidence)
+	case readerNoKeyStatus != http.StatusOK:
+		r.fail(historyCheck, fmt.Sprintf("a registered session's no-token retained read must serve only its default-address scope (200), got %d %s",
+			readerNoKeyStatus, errorText(readerNoKeyBody)), historyEvidence)
+	case len(readerNoKeyLeak) > 0:
+		r.fail(historyCheck, fmt.Sprintf("a registered session read this named Inbox's retained events without its token: %v", readerNoKeyLeak), historyEvidence)
 	case foreignStatus != http.StatusOK:
 		r.fail(historyCheck, fmt.Sprintf("another Inbox's credential must read its own resource's retained view (200), got %d %s",
 			foreignStatus, errorText(foreignBody)), historyEvidence)
@@ -2903,7 +2933,7 @@ func (r *runner) checkInbox(e *env) {
 	case !reflect.DeepEqual(cliIDs, firstPage):
 		r.fail(historyCheck, fmt.Sprintf("the CLI token-file read returned %v, the tool route's first page was %v", cliIDs, firstPage), historyEvidence)
 	default:
-		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, and the CLI token-file path agreed",
+		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read saw none of this Inbox's events",
 			len(retainedIDs), pages), historyEvidence)
 	}
 

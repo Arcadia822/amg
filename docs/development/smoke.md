@@ -243,3 +243,7 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 回归 `TestSameOwnerNotificationReadCoversOwnerRelation`：同 owner 读到前任的那一条通知；跨 owner 为空；取消自己地址后 Detail `401`、`retained` 排除、`Clear` 后 `seen` 仍为 0；并发通知读与无关注册在超时内各自成功。复验者 overlay 同一用例在同源码上由超时 FAIL 变为 PASS；`go test -race ./internal/core ./internal/api` 通过。
 
 真实 HTTP 复现（提交 `5b29d58` 后干净构建，二进制 `vcs.revision=5b29d587149a`、`vcs.modified=false`，独立网关 `127.0.0.1:18931` + 临时数据目录）：同一 owner 的 A/B，A 默认地址通知开启并向 `session.A` 投递后，带 B 的 `X-AMG-Session-ID` 读 `GET /api/v1/subscribers/A/notifications` 返回该一条（1ms 级），并发无关 `POST /api/v1/sessions` 亦在同一时刻成功，两者合计 0.059s——旧实现下二者互相阻塞。跨 owner 读通知为空、`amg_open` 401；取消 A 自己地址的全部规则后 `amg_open` 401、`retained` 排除该事件、通知列表清空。证据 `/tmp/amg-fac22-p1-http/http-receipts.json`（10/10 检查通过）。网关进程为本次一次性拉起，已停止。
+
+### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
+
+该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。
