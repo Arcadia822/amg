@@ -63,7 +63,11 @@ func main() {
 		case "initialize":
 			result = map[string]any{"protocol_version": 1, "plugin_id": "fixture"}
 		case "apps":
-			result = []any{}
+			if declared := os.Getenv("FIXTURE_APPS_JSON"); declared != "" {
+				result = json.RawMessage(declared)
+			} else {
+				result = []any{}
+			}
 		case "runtimes":
 			if declared := os.Getenv("FIXTURE_RUNTIME_ID"); declared != "" {
 				result = []any{map[string]any{"id": declared, "name": declared}}
@@ -85,6 +89,17 @@ func main() {
 // runtimeID is declared only by the handshake, never by the manifest.
 func writeFixturePlugin(t *testing.T, pluginID, appID, runtimeID, gateFile, pidFile string) string {
 	t.Helper()
+	return writeFixturePluginEnv(t, pluginID, appID, runtimeID, gateFile, pidFile, nil)
+}
+
+// writeFixturePluginWithApps declares its Apps only in the initialize handshake.
+func writeFixturePluginWithApps(t *testing.T, pluginID, appID, appsJSON, pidFile string) string {
+	t.Helper()
+	return writeFixturePluginEnv(t, pluginID, appID, "", "", pidFile, map[string]string{"FIXTURE_APPS_JSON": appsJSON})
+}
+
+func writeFixturePluginEnv(t *testing.T, pluginID, appID, runtimeID, gateFile, pidFile string, extraEnv map[string]string) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixture\n\ngo 1.27.0\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -96,6 +111,9 @@ func writeFixturePlugin(t *testing.T, pluginID, appID, runtimeID, gateFile, pidF
 		"FIXTURE_GATE_FILE":  gateFile,
 		"FIXTURE_PID_FILE":   pidFile,
 		"FIXTURE_RUNTIME_ID": runtimeID,
+	}
+	for k, v := range extraEnv {
+		env[k] = v
 	}
 	manifest := map[string]any{
 		"id":               pluginID,
@@ -502,6 +520,18 @@ func TestRestoreRejectsHandshakeOnlyRuntimeClaim(t *testing.T) {
 	if !ok {
 		t.Fatal("expected the claimant's app entry to be retained for historical reads")
 	}
+	listed := false
+	for _, app := range reg.Apps() {
+		if app.ID == "aaa_claimant_app" {
+			listed = true
+			if app.Enabled {
+				t.Error("the demoted claimant's App must not stay enabled in the directory")
+			}
+		}
+	}
+	if !listed {
+		t.Error("expected the demoted claimant's App to stay readable through Apps()")
+	}
 	if compiled.App.Enabled {
 		t.Error("a refused claimant must not stay published as live")
 	}
@@ -641,4 +671,36 @@ func TestEnableDoesNotResurrectUninstalledPlugin(t *testing.T) {
 	if compiled.App.Enabled {
 		t.Error("a racing enable must not re-enable the App entries of an uninstalled plugin")
 	}
+}
+
+// TestRestoreStopsChildWhenHandshakeDeclarationsAreRejected pins two facts of a
+// failed restore: the plugin stays listed with its error and disabled, and the
+// child that already started is released instead of being orphaned.
+func TestRestoreStopsChildWhenHandshakeDeclarationsAreRejected(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "restore-reject.pid")
+	// A handshake schema without $schema is rejected by the catalog compiler.
+	const invalidApps = `[{"id":"bad_decl_app","name":"bad_decl_app","delivery":{"modes":["in-session"],"default_mode":"in-session"},"schema":{"type":"object"}}]`
+	path := writeFixturePluginWithApps(t, "bad_decl", "bad_decl_app", invalidApps, pidFile)
+	writeRegistryState(t, dataDir, StateFile{InstalledPaths: []string{path}})
+
+	reg, err := New(ctx, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	defer reg.Close()
+
+	pid := waitForFixturePID(t, pidFile)
+	info, ok := pluginInfoByID(reg, "bad_decl")
+	if !ok {
+		t.Fatal("a plugin rejected at restore must stay installed and listed")
+	}
+	if info.Enabled {
+		t.Error("a plugin whose declarations were rejected must be disabled")
+	}
+	if strings.TrimSpace(info.Error) == "" {
+		t.Error("expected the rejection to be reported on the plugin")
+	}
+	waitForProcessExit(t, pid)
 }
