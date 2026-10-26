@@ -36,6 +36,16 @@ Runtime 负责创建、托管和结束会话，并提供会话的展示与交互
 
 Runtime 提供方是独立可选插件，互不依赖，Core 不依赖任一具体 Runtime。2026-10-15 批准的通用协议在 2026-10-16 当轮以 Herdr 作为临时适配执行目标，覆盖本机 OMP 与 `host-c1` / `box-c1`，并通过当轮验收；该结论不延续到新增提供方。新增 Tern Runtime Provider（`examples/plugins/tern_runtime`）正按同一通用协议实施，使用独立 Runtime ID（`tern-local` / `tern-host-c1` / `tern-box-c1`）以映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，因此不复用旧 ID，旧快照与历史保持原样。设备侧卸载仅使对应目标不可用，不等于卸载或删除插件。当轮环境基线位于 `.amg/logs/verify-amg/journey-preflight/runtime-environment-current.json`；Herdr 当轮实现与真实交互结果已于 2026-10-16 记录：本机 D、`host-c1` V6 与 `box-c1` V8 原生旅程通过自主首轮、返回入口交互、去重与取消，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/final-runtime-matrix.json`，不沿用旧 runner 的通过结论。Tern 的真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。
 
+## 部署模式与远端接入
+
+`amg serve --mode local|hub`（或 `AMG_MODE`）只声明部署语义，不引入鉴权：`local` 为默认，`hub` 表示一台常开 Hub。两种模式共用同一管理面与工具面；`hub` 只体现在 `GET /api/v1/hello` 的 `mode` 与运维告警上，本阶段不代表反向执行能力。
+
+- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `trusted_network`。`amg connect` 在登记会话前先核验 `name = "amg"` 与协议一致，否则以 stage `connection` 失败；`trusted_network` 在非 loopback 监听时为无鉴权告警，客户端必须原样报告。
+- 监听地址只由 `amg serve --listen` 决定，CLI 是唯一写入入口。管理 API 不提供配置导入/恢复入口，也不能改变监听地址，因此不存在经 API 远程开启对外监听的路径；需要对外监听必须在本机重启进程。
+- 非 loopback 监听时 `serve` 在 stderr 与 `hello` 同时给出无鉴权告警。`--mode hub` 却绑定 loopback、或绑定 `0.0.0.0` / `::` 通配地址时另有明确告警：远端客户端必须使用该主机的具体可达地址，而不是 loopback 或通配地址。
+- 远端客户端以同一 `AMG_URL`（或 `--url`）指向 Hub，CLI、stdio MCP、OMP/Pi 扩展与 `amg setup` / `amg doctor` 共用该地址；省略 scheme 时按 `http://` 补全，URL 不接受 userinfo 凭据（凭据只走 `AMG_TOKEN_FILE`）。
+- 本阶段验收只覆盖已有远端会话的消息收发与未读红点：`amg_send` 写入事件，接收方 `amg_apps` 的红点增加，`amg_open` 才标已读；Hub 不在远端机器上执行命令，也没有反向执行通道。只读查询不改变目标会话的已读状态。
+
 ## 红点与通知
 
 AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生成模板概要本身不触发模型，只有订阅开启通知或 `new-session` 订阅匹配事件才唤醒已有会话或启动新 Session，且主动送入上下文的都只是概要与标识，完整原始事件按需通过 `amg_open` 读取。

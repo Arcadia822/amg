@@ -30,15 +30,26 @@ type ConnectOptions struct {
 
 // ConnectReport captures the structured result of amg connect.
 type ConnectReport struct {
-	SessionID    string   `json:"session_id"`
-	Binding      string   `json:"binding"`
-	Transport    string   `json:"transport"`
-	Tools        []string `json:"tools"`
-	QueryProbe   string   `json:"query_probe"`
-	WeakHint     string   `json:"weak_hint"`
-	Notification string   `json:"notification"`
-	Missing      []string `json:"missing"`
-	NextSteps    []string `json:"next_steps"`
+	SessionID string `json:"session_id"`
+	// GatewayURL is the normalized base URL every call and the generated MCP
+	// configuration used, so a host:port value copied from the serve log is
+	// resolved once and reported back explicitly.
+	GatewayURL string `json:"gateway_url"`
+	// Gateway is the identity the gateway reported on GET /api/v1/hello.
+	// It proves the address answered as AMG on a compatible protocol before
+	// anything was registered or written.
+	Gateway      GatewayIdentity `json:"gateway"`
+	Binding      string          `json:"binding"`
+	Transport    string          `json:"transport"`
+	Tools        []string        `json:"tools"`
+	QueryProbe   string          `json:"query_probe"`
+	WeakHint     string          `json:"weak_hint"`
+	Notification string          `json:"notification"`
+	Missing      []string        `json:"missing"`
+	NextSteps    []string        `json:"next_steps"`
+	// Warnings carry the gateway's own deployment facts (hub mode, an
+	// unauthenticated non-loopback listener) that a client must not ignore.
+	Warnings []string `json:"warnings"`
 }
 
 type mcpServerConfig struct {
@@ -122,6 +133,7 @@ func connect(ctx context.Context, options ConnectOptions) (*ConnectReport, error
 		Tools:        []string{},
 		Missing:      []string{},
 		NextSteps:    []string{},
+		Warnings:     []string{},
 		Transport:    "stdio MCP (pull-based query)",
 		WeakHint:     "none (stdio MCP has no host turn context hook; query via amg_apps)",
 		Notification: "subscription: available via amg_subscribe; host listener: none (stdio transport has no reverse push); end-to-end: unverified",
@@ -151,6 +163,20 @@ func connect(ctx context.Context, options ConnectOptions) (*ConnectReport, error
 		report.NextSteps = append(report.NextSteps, "specify output path with --output")
 		return report, errors.New("--output is required")
 	}
+
+	// Resolve the gateway address once. AMG_URL is shared by the CLI, the MCP
+	// bridge, the Harness extensions and setup, and an operator commonly copies
+	// the host:port form straight from the serve log, so the scheme is defaulted
+	// here instead of failing later with a URL parse error.
+	baseURL, urlErr := normalizeGatewayURL(options.URL)
+	if urlErr != nil {
+		report.Binding = "failed (stage: validation)"
+		report.Missing = append(report.Missing, fmt.Sprintf("valid gateway URL (got %q)", options.URL))
+		report.NextSteps = append(report.NextSteps, "pass --url http://host:port or set AMG_URL to the address printed by 'amg serve --listen'")
+		return report, urlErr
+	}
+	options.URL = baseURL
+	report.GatewayURL = baseURL
 
 	var token string
 	if options.TokenFile != "" {
@@ -191,6 +217,19 @@ func connect(ctx context.Context, options ConnectOptions) (*ConnectReport, error
 		}
 		return b, resp.StatusCode, nil
 	}
+
+	// Prove the address before touching any state. A TCP port that accepts a
+	// connection is not an AMG gateway, and a gateway on another protocol must
+	// not receive a session registration or an MCP configuration from this build.
+	identity, helloErr := probeGatewayHello(ctx, client, options.URL)
+	if helloErr != nil {
+		report.Binding = "failed (stage: connection)"
+		report.Missing = append(report.Missing, fmt.Sprintf("AMG gateway answering /api/v1/hello at %s", options.URL))
+		report.NextSteps = append(report.NextSteps, "verify --url/AMG_URL reaches an AMG gateway and 'amg serve' is running there")
+		return report, helloErr
+	}
+	report.Gateway = identity
+	report.Warnings = gatewayWarnings(options.URL, identity)
 
 	subscribersBytes, _, err := callGateway("GET", "/api/v1/subscribers", nil)
 	if err != nil {
