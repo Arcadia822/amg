@@ -460,10 +460,23 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, fmt.Errorf("invalid amg_subscribe arguments: %w", err)
 		}
+		// An omitted mode carries no preference, and validateSubscribeArguments
+		// below folds it into in-session, so the App's declared default is applied
+		// first, the same rule the configuration path applies.
+		if strings.TrimSpace(p.Mode) == "" && t.Catalog != nil {
+			for _, app := range t.Catalog.Apps() {
+				if app.ID == strings.TrimSpace(p.App) {
+					p.Mode = app.Delivery.DefaultMode
+					break
+				}
+			}
+		}
 		if err := validateSubscribeArguments(fields, &p); err != nil {
 			return nil, err
 		}
-		if _, ok := fields["enable-notify"]; ok {
+		// enable-notify: null carries no preference, unlike an explicit false, so
+		// only a non-null value may set the explicit marker.
+		if raw, ok := fields["enable-notify"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			p.ExplicitNotify = &p.EnableNotify
 		}
 		// A tool call always writes on behalf of the calling session, and always

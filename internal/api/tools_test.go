@@ -809,6 +809,56 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
+// TestCallSubscribeAdoptsAppDeliveryDefaults verifies an omitted mode and an
+// explicit-null enable-notify fall through to the App's declared delivery
+// defaults instead of being pre-folded into in-session and false.
+func TestCallSubscribeAdoptsAppDeliveryDefaults(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogFixture()
+	catalog.apps = append(catalog.apps, model.App{
+		ID: "alerts", Name: "Alerts", Enabled: true, EventTypes: []string{"alert.created"},
+		Delivery: model.AppDelivery{
+			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+			DefaultMode:   model.SubscriptionModeNewSession,
+			DefaultNotify: true,
+		},
+		Fields: []model.Field{
+			{Path: "type", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"alert.created"`)}},
+		},
+	})
+	tools, _, session := newToolEnvWith(t, catalog)
+
+	// An omitted mode inherits the new-session default, so it carries the same
+	// requirements as an explicit mode=new-session.
+	created, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","new-session-setup":{"instruction":"watch it"}}`))
+	if err != nil {
+		t.Fatalf("expected an omitted mode to inherit the App default, got %v", err)
+	}
+	if record := created.(model.Subscription); record.Mode != model.SubscriptionModeNewSession || record.NewSessionSetup.Instruction != "watch it" {
+		t.Fatalf("expected a new-session record from the App default, got %+v", record)
+	}
+	if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts"}`)); err == nil || !strings.Contains(err.Error(), "requires new-session-setup") {
+		t.Fatalf("expected the new-session default to demand its setup, got %v", err)
+	}
+
+	// An explicit null carries no preference: the App's declared default
+	// notification applies, while an explicit false stays off.
+	notified, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","mode":"in-session","enable-notify":null}`))
+	if err != nil {
+		t.Fatalf("expected enable-notify null to be accepted, got %v", err)
+	}
+	if record := notified.(model.Subscription); !record.EnableNotify {
+		t.Fatalf("expected null enable-notify to take the App default true, got %+v", record)
+	}
+	silent, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(`{"app":"alerts","mode":"in-session","enable-notify":false}`))
+	if err != nil {
+		t.Fatalf("expected enable-notify false to be accepted, got %v", err)
+	}
+	if record := silent.(model.Subscription); record.EnableNotify {
+		t.Fatalf("expected an explicit false to stay off, got %+v", record)
+	}
+}
+
 // TestAMGOpenFieldProjectionPreservesExactNumbers verifies the fields projection of
 // amg_open keeps opaque business identifiers in their exact lexical form: decoding
 // to float64 would round anything past 2^53, so a top-level and a nested numeric
