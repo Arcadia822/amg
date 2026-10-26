@@ -205,7 +205,10 @@ def verify_owned(pid, data_dir):
 
 def stop_owned(pid, data_dir, timeout):
     verify_owned(pid, data_dir)
-    os.kill(pid, signal.SIGTERM)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except PermissionError as error:
+        raise RuntimeError(f"cannot signal PID {pid}: {error}") from error
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not process_alive(pid):
@@ -453,7 +456,7 @@ def cmd_hello(args):
     if mode == "hub" and loopback:
         warnings.append(
             "gateway reports hub mode on a loopback URL; remote hosts cannot reach this listener")
-    if not loopback and body.get("trusted_network", "").startswith("WARNING"):
+    if not loopback and str(body.get("trusted_network") or "").startswith("WARNING"):
         warnings.append(
             "gateway is listening on a non-loopback interface without authentication; keep it on a trusted private network")
     emit({
@@ -602,7 +605,7 @@ def cmd_backup(args):
         manifest = build_manifest(data_dir, config, files, total)
         digest = create_archive(archive, data_dir, config, manifest)
         verify_archive(archive)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         return fail(str(error))
     plan.update({
         "dry_run": False,
@@ -647,7 +650,7 @@ def cmd_restore(args):
             guard_owner(target, args.allow_foreign)
         require_stopped(target, args.pid, args.stop_timeout, apply_changes=True)
         result = apply_restore(archive, target, args.config_out, manifest)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         return fail(str(error))
     plan.update({"dry_run": False, "rolled_back_from": result["rolled_back_from"]})
     emit(plan)
