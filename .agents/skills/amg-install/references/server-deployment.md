@@ -47,13 +47,15 @@ Stop first. The data directory is one authority: `amg.db` with `-wal` and `-shm`
 Systemd branch: data on the host under `/var/lib/amg`, config at `/etc/amg/amg.json`.
 
 ```sh
-STAMP=$(date -u +%Y%m%dT%H%M%SZ); umask 077
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)-$$; umask 077
+OUT="$HOME/amg-backup-$STAMP.tar.gz"; CFG="$HOME/amg-config-$STAMP.json"
+test ! -e "$OUT" && test ! -e "$CFG" || { echo "refusing to overwrite $OUT / $CFG" >&2; exit 1; }
 systemctl stop amg
-tar -czf "$HOME/amg-backup-$STAMP.tar.gz" -C /var/lib/amg .
-cp /etc/amg/amg.json "$HOME/amg-config-$STAMP.json"
-chmod 600 "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"
-test -s "$HOME/amg-backup-$STAMP.tar.gz"
-stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600 (GNU stat)
+tar -czf "$OUT" -C /var/lib/amg .
+cp /etc/amg/amg.json "$CFG"
+chmod 600 "$OUT" "$CFG"
+test -s "$OUT"
+stat -c '%a %n' "$OUT" "$CFG"  # both 600 (GNU stat)
 systemctl start amg
 ```
 
@@ -62,23 +64,25 @@ Docker branch: the data is the `amg-data` volume, not a host path, and the confi
 ```sh
 # Adjust PKG to where you unpacked the delivery tarball.
 PKG=/opt/amg/amg-server-linux-amd64
-STAMP=$(date -u +%Y%m%dT%H%M%SZ); umask 077
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)-$$; umask 077
+OUT="$HOME/amg-backup-$STAMP.tar.gz"; CFG="$HOME/amg-config-$STAMP.json"
+test ! -e "$OUT" && test ! -e "$CFG" || { echo "refusing to overwrite $OUT / $CFG" >&2; exit 1; }
 cd "$PKG"
 docker compose stop amg
 docker run --rm --entrypoint tar -v amg-data:/data amg:latest -czf - -C /data . \
-  | (umask 077; cat > "$HOME/amg-backup-$STAMP.tar.gz")
-cp config/amg.json "$HOME/amg-config-$STAMP.json"
-chmod 600 "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"
-test -s "$HOME/amg-backup-$STAMP.tar.gz"
-stat -c '%a %n' "$HOME/amg-backup-$STAMP.tar.gz" "$HOME/amg-config-$STAMP.json"  # both 600 (GNU stat)
+  | (umask 077; cat > "$OUT")
+cp config/amg.json "$CFG"
+chmod 600 "$OUT" "$CFG"
+test -s "$OUT"
+stat -c '%a %n' "$OUT" "$CFG"  # both 600 (GNU stat)
 docker compose start amg
 ```
 
-Each block sets its own `STAMP` and can be pasted into a fresh shell; a second run gets a new stamp instead of silently overwriting the first archive. Both blocks run on the target Linux host, where `stat -c` is GNU coreutils. On a macOS review machine the same check is `stat -f '%Lp %N' <file>`, and `systemctl`/`docker compose` only run for real on the server.
+Each block sets its own `STAMP` (UTC second plus the shell's PID) and can be pasted into a fresh shell. The name is unique across runs inside the same second, and the `test ! -e` guard refuses an existing archive instead of silently overwriting it. Both blocks run on the target Linux host, where `stat -c` is GNU coreutils. On a macOS review machine the same check is `stat -f '%Lp %N' <file>`, and `systemctl`/`docker compose` only run for real on the server.
 
 ## Restore
 
-Stop the service, extract `amg-backup-$STAMP.tar.gz` into `/var/lib/amg` (or stream it back into the `amg-data` volume with the same image), copy `amg-config-$STAMP.json` back to `/etc/amg/amg.json` or `./config/amg.json`, then start and verify `/health` and `hello`. A SQLite-only restore loses every event body, and a sealed vault without `vault.key` cannot be repaired by re-keying.
+Stop the service, extract the `amg-backup-*.tar.gz` you just wrote into `/var/lib/amg` (or stream it back into the `amg-data` volume with the same image), copy the matching `amg-config-*.json` back to `/etc/amg/amg.json` or `./config/amg.json`, then start and verify `/health` and `hello`. A SQLite-only restore loses every event body, and a sealed vault without `vault.key` cannot be repaired by re-keying.
 
 ## Boundaries
 
