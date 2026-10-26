@@ -209,7 +209,7 @@ def seed(run, state):
         })])
     event = tool(run, state, fixture['sender'], 'amg_send', {
         'format': 'amg.message.v1',
-        'target': fixture['receiver'],
+        'target': 'session.' + fixture['receiver'],
         'content': fixture['content'],
     }, operation_id=fixture['operation_id'])
     fixture['event_id'] = event['id']
@@ -480,11 +480,13 @@ def journey_preflight(run):
 
 def inspect(run, state, expected_seen):
     fixture = json.loads((run / 'fixture.json').read_text())
-    detail = http(run, state, 'GET', f"/api/v1/subscribers/{fixture['receiver']}/events/{fixture['event_id']}")
+    # The seeded message now lives at the receiver's default Inbox address, so the
+    # detail read presents the receiver session identity Core uses to authorize it.
+    detail = http(run, state, 'GET', f"/api/v1/subscribers/{fixture['receiver']}/events/{fixture['event_id']}", session=fixture['receiver'])
     badges = tool(run, state, fixture['receiver'], 'amg_apps', {})
     notifications = tool(run, state, fixture['receiver'], 'amg_notifications', {})
     sender_badges = tool(run, state, fixture['sender'], 'amg_apps', {})
-    unread = next((entry['unread_count'] for entry in badges if entry['app']['id'] == 'agent_message'), 0)
+    unread = next((entry['unread_count'] for entry in badges if entry['app']['id'] == 'inbox'), 0)
     sender_unread = sum(entry['unread_count'] for entry in sender_badges)
     if detail['state']['seen'] is not expected_seen or unread != (0 if expected_seen else 1):
         raise RuntimeError(f'Unexpected receiver state: seen={detail["state"]["seen"]}, unread={unread}')
@@ -516,9 +518,9 @@ def main():
     parser.add_argument('--route')
     parser.add_argument('--json', default='null')
     parser.add_argument('--session')
-    parser.add_argument('--app', default='agent_message', help='stable App id for the subscription actions')
+    parser.add_argument('--app', default='inbox', help='stable App id for the subscription actions')
     parser.add_argument('--filters', default='[]', help='JSON array of strict eq/in filters')
-    parser.add_argument('--channel', help='in-session channel pattern')
+    parser.add_argument('--channel', help='in-session scope address (Inbox address: session.<id>, agent.<owner> or inbox.<id>)')
     parser.add_argument('--enable-notify', choices=['yes', 'no'], default='no')
     parser.add_argument('--id', help='durable subscription id for subscribe-new-session/unsubscribe')
     parser.add_argument('--owner', help='stable agent identity that owns a durable new-session row')

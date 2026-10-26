@@ -12,7 +12,7 @@
 
 ```
 amg-gateway ── plugin.Registry (Catalog)
-                 ├── 内置：agent_message / webhook
+                 ├── 内置：inbox / unrecognized（/webhook 入站暂存；退役 agent_message/webhook 只读归档）
                  ├── 官方：github / linear
                  └── 外部：stdio JSON-RPC 2.0 子进程
                         ├── sentry_app      （提供 App）
