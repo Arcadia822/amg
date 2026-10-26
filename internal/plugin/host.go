@@ -957,24 +957,33 @@ func (h *ExternalPluginHost) Ask(ctx context.Context, app, caller string, req mo
 // error response is the plugin's own statement and is definitive unless it says
 // it dispatched; a transport failure stays unknown exactly while the frame may
 // have reached the plugin.
+//
+// The SDK wraps an App's *model.AskError as kind=ask with a detail object; the
+// flat form is accepted too so a plugin that answers the raw method directly is
+// read the same way. Anything else is an unknown outcome, never a resend.
 func askRPCError(err error, dispatched bool) error {
 	var rpcErr *JSONRPCError
-	if errors.As(err, &rpcErr) {
-		askErr := &model.AskError{Code: "channel_error", Message: rpcErr.Message}
-		if data, ok := rpcErr.Data.(map[string]any); ok {
-			if code, ok := data["code"].(string); ok && strings.TrimSpace(code) != "" {
-				askErr.Code = strings.TrimSpace(code)
-			}
-			if message, ok := data["message"].(string); ok && strings.TrimSpace(message) != "" {
-				askErr.Message = strings.TrimSpace(message)
-			}
-			if flag, ok := data["dispatched"].(bool); ok {
-				askErr.Dispatched = flag
-			}
-		}
+	if !errors.As(err, &rpcErr) {
+		return &model.AskError{Code: "transport", Message: err.Error(), Dispatched: dispatched}
+	}
+	askErr := &model.AskError{Code: "channel_error", Message: rpcErr.Message}
+	data, ok := rpcErr.Data.(map[string]any)
+	if !ok {
 		return askErr
 	}
-	return &model.AskError{Code: "transport", Message: err.Error(), Dispatched: dispatched}
+	if detail, ok := data["detail"].(map[string]any); ok {
+		data = detail
+	}
+	if code, ok := data["code"].(string); ok && strings.TrimSpace(code) != "" {
+		askErr.Code = strings.TrimSpace(code)
+	}
+	if message, ok := data["message"].(string); ok && strings.TrimSpace(message) != "" {
+		askErr.Message = strings.TrimSpace(message)
+	}
+	if flag, ok := data["dispatched"].(bool); ok {
+		askErr.Dispatched = flag
+	}
+	return askErr
 }
 
 // Dispatch executes a downstream behavior within its execution boundary.
