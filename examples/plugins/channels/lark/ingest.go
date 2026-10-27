@@ -260,10 +260,11 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 	if correlation != "" {
 		pending, option, ok, err := b.matchCardAnswer(ctx, app, correlation, chatID, messageID, optionID)
 		if err != nil {
-			// Same contract as a thread reply: an unreadable record means the
-			// click's meaning is unknown, so the callback fails and the platform
-			// delivers it again rather than a correlation-less event taking the
-			// dedup key of the answer.
+			// An unreadable record means the click's meaning is unknown, so the
+			// callback fails: nothing is stored under the click's dedup key, no
+			// toast claims success, and the click can be repeated. Publishing a
+			// correlation-less event here would burn that key and lose the answer
+			// this App is still able to validate.
 			return built{}, err
 		}
 		if ok {
