@@ -835,6 +835,88 @@ func TestDeliveryTerminalSubscriptionKeepsItsWindowLifetime(t *testing.T) {
 	}
 }
 
+// TestDeliveryWindowCreationCreditsOneDeliveryThenCloses pins the delivery counter
+// ownership of the window path: one window decision is one creation request, so the
+// sweep registers exactly one delivery credit for it. A credit settled without
+// being taken is a negative WaitGroup counter (the delivery goroutine panics), and a
+// credit taken without being settled keeps Close waiting forever - so the real
+// sweep must dispatch once and Close must still return.
+func TestDeliveryWindowCreationCreditsOneDeliveryThenCloses(t *testing.T) {
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	registerTestAgent(t, svc, "agent_window_credit")
+	sub := subscribeNewSession(t, svc, "agent_window_credit", model.Subscription{
+		App: "github", DeliveryPolicy: deliveryPolicy(1),
+		NewSessionSetup: &model.NewSessionSetup{
+			Runtime: testRuntimeID, Harness: "omp", Workspace: "/tmp/window-credit", Instruction: "credit the window",
+		},
+	})
+	alignDeliveryWindow(time.Second)
+	ingestDeliveryEvents(t, svc, 2)
+
+	waitDeliveryOutcome(t, svc, sub.OwnerID, sub.ID, model.DeliveryBatchDispatched)
+	// The decision commits before the creation is sent, so the request is awaited
+	// rather than read once.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := len(runtimes.creationRequests())
+		if got > 1 {
+			t.Fatalf("one window means one creation request, got %d", got)
+		}
+		if got == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the dispatched window must send its one creation request")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- svc.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close must succeed after a window delivery, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close must not wait on a window delivery credit that was never settled")
+	}
+}
+
+// TestDeliveryWindowCreationSurvivesConcurrentClose races the same window decision
+// with shutdown: whichever wins, the counter stays balanced - no negative counter
+// panic, no second creation for the one window, and Close returns.
+func TestDeliveryWindowCreationSurvivesConcurrentClose(t *testing.T) {
+	runtimes := newRuntimeStub()
+	svc := newTestService(t, Options{Runtimes: runtimes})
+	registerTestAgent(t, svc, "agent_window_close")
+	subscribeNewSession(t, svc, "agent_window_close", model.Subscription{
+		App: "github", DeliveryPolicy: deliveryPolicy(1),
+		NewSessionSetup: &model.NewSessionSetup{
+			Runtime: testRuntimeID, Harness: "omp", Workspace: "/tmp/window-close",
+		},
+	})
+	alignDeliveryWindow(time.Second)
+	ingestDeliveryEvents(t, svc, 1)
+
+	// The window is due one interval after the align; shutdown starts right as the
+	// sweep can decide it.
+	time.Sleep(1100 * time.Millisecond)
+	closed := make(chan error, 1)
+	go func() { closed <- svc.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close must succeed while a window decision races it, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close must not wait on a window delivery credit that was never settled")
+	}
+	if got := len(runtimes.creationRequests()); got > 1 {
+		t.Fatalf("one window may create at most once, got %d", got)
+	}
+}
+
 // alignDeliveryWindow waits until just after an epoch-aligned window boundary so a
 // test's events land in one fresh window instead of racing the previous one.
 func alignDeliveryWindow(window time.Duration) {

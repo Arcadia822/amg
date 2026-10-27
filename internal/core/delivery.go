@@ -723,7 +723,9 @@ func (s *Service) dispatchBatchLaunchTx(
 	if charge != nil {
 		task.charge = *charge
 	}
-	return func() { s.deliverRuntimeRequests([]runtimeTask{task}) }, nil
+	// The wake delivers this window's single creation request, so it takes that
+	// delivery's credit itself: the window path has no admission to pre-register it.
+	return func() { s.deliverWindowCreation(task) }, nil
 }
 
 // recordDeliveryTriggerTx records why a window started nothing on the same

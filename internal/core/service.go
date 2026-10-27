@@ -195,9 +195,11 @@ func (s *Service) advanceCheckpointOnly(ctx context.Context, seq uint64) error {
 // outcome, and nothing is retried: an unavailable Runtime is a recorded failure,
 // never a reason to start a session locally.
 //
-// The caller registered one delivery credit per task while it still held the
-// pipeline lock, so every path here returns exactly the credits it was given and
-// Close never waits on work that was not started.
+// Every caller owes one delivery credit per task: the dispatch turn registers them
+// at admission (dispatchRuntimeCount) while it still holds the pipeline lock, and a
+// window registers its own at the commit of its decision (deliverWindowCreation).
+// Every path here therefore returns exactly the credits it was given, and Close
+// never waits on work that was not started.
 //
 // A transport outcome the runtime never answered is deliberately not a failure. The
 // request may have been accepted before the answer was lost, so the trigger stays
@@ -260,6 +262,18 @@ func (s *Service) deliverRuntimeRequests(tasks []runtimeTask) {
 			s.recordLaunchOutcome(t.trigger.ID, result)
 		}(task)
 	}
+}
+
+// deliverWindowCreation delivers the one creation request a window decided, and
+// takes the delivery credit at the moment that decision commits to sending it. The
+// window path has no admission to pre-register it, so the Add belongs to whatever
+// runs this delivery; taking it anywhere else would settle a credit nobody took,
+// which a WaitGroup reports as a negative counter. The caller runs the wake only
+// after the batch transaction committed, so a rolled-back decision never registers
+// a delivery and never strands a credit.
+func (s *Service) deliverWindowCreation(task runtimeTask) {
+	s.deliveryWG.Add(1)
+	s.deliverRuntimeRequests([]runtimeTask{task})
 }
 
 // runBehaviors executes every selected behavior independently, one dispatch call
