@@ -269,6 +269,8 @@ func TestConfigurationRefusesInvalidDeliveryPolicy(t *testing.T) {
 		{"fractional window", `{"window-seconds":1.5}`, "delivery-policy.window-seconds must be an integer"},
 		{"rounded fraction", `{"window-seconds":1.0000000000000001}`, "delivery-policy.window-seconds must be an integer"},
 		{"underflow exponent", `{"window-seconds":1e-9999}`, "delivery-policy.window-seconds must be an integer"},
+		{"minimum exponent", `{"window-seconds":1.0e-9223372036854775807}`, "delivery-policy.window-seconds must be an integer"},
+		{"maximum exponent", `{"window-seconds":1e9223372036854775807}`, "delivery-policy.window-seconds is outside the supported integer range"},
 	} {
 		config := `{"subscriptions":[{"id":"sub_config_delivery","owner_id":"sess_config_delivery","app":"github","mode":"in-session","delivery-policy":` + tc.policy + `}]}`
 		path := filepath.Join(t.TempDir(), "amg.json")

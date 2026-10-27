@@ -143,12 +143,19 @@ func exactIntegralValue(literal string) (int, error) {
 	if digits == "" {
 		return 0, nil
 	}
-	scale := exponent - int64(len(fracPart))
+	scale, ok := subtractExponent(exponent, int64(len(fracPart)))
+	if !ok {
+		// Only a negative scale can underflow, and a non-zero mantissa can never
+		// reach an integer through a scale that far below zero.
+		return 0, errors.New("must be an integer")
+	}
 	if scale < 0 {
-		required := -scale
-		if required > int64(len(digits)) {
+		// Compare before negating: scale can be math.MinInt64, whose negation
+		// overflows, and slicing by the wrapped value would panic.
+		if scale < -int64(len(digits)) {
 			return 0, errors.New("must be an integer")
 		}
+		required := -scale
 		tail := digits[int64(len(digits))-required:]
 		if strings.Trim(tail, "0") != "" {
 			return 0, errors.New("must be an integer")
@@ -210,6 +217,15 @@ func parseJSONExponent(text string) (int64, bool) {
 		value = -value
 	}
 	return value, true
+}
+
+// subtractExponent reports false when subtracting the fraction length would
+// underflow int64, so a caller never computes a wrapped scale.
+func subtractExponent(exponent, fractionLength int64) (int64, bool) {
+	if exponent < math.MinInt64+fractionLength {
+		return 0, false
+	}
+	return exponent - fractionLength, true
 }
 
 // UnmarshalJSON decodes the three fields a quiet period may state and refuses

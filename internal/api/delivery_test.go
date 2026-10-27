@@ -173,6 +173,16 @@ func TestDeliveryPolicyHTTPStrictness(t *testing.T) {
 			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
 			"delivery-policy.window-seconds must be an integer",
 		},
+		{
+			"minimum exponent",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1.0e-9223372036854775807}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"maximum exponent",
+			`{"owner_id":"sess_delivery_http","app":"github","delivery-policy":{"window-seconds":1e9223372036854775807}}`,
+			"delivery-policy.window-seconds is outside the supported integer range",
+		},
 	} {
 		status, body := post(tc.body)
 		if status != http.StatusBadRequest {
@@ -307,6 +317,16 @@ func TestDeliveryPolicyToolStrictness(t *testing.T) {
 			"underflow exponent",
 			`{"app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
 			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"minimum exponent",
+			`{"app":"github","delivery-policy":{"window-seconds":1.0e-9223372036854775807}}`,
+			"delivery-policy.window-seconds must be an integer",
+		},
+		{
+			"maximum exponent",
+			`{"app":"github","delivery-policy":{"window-seconds":1e9223372036854775807}}`,
+			"delivery-policy.window-seconds is outside the supported integer range",
 		},
 	} {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
@@ -449,6 +469,8 @@ func TestDeliveryPolicySchemaMatchesRuntime(t *testing.T) {
 		`{"app":"github","delivery-policy":{"window-seconds":1.5}}`,
 		`{"app":"github","delivery-policy":{"window-seconds":1.0000000000000001}}`,
 		`{"app":"github","delivery-policy":{"window-seconds":1e-9999}}`,
+		`{"app":"github","delivery-policy":{"window-seconds":1.0e-9223372036854775807}}`,
+		`{"app":"github","delivery-policy":{"window-seconds":1e9223372036854775807}}`,
 	} {
 		schema.rejects(t, request)
 		if _, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(request)); err == nil {
