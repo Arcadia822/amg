@@ -131,6 +131,7 @@ func (c *appContext) MatchReceiverRules(ctx context.Context, target model.Receiv
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
+		  AND s.status = ?
 		  AND rv.owner_id = ?
 		  AND `+appClause+`
 		  AND rv.enabled = 1
@@ -139,7 +140,7 @@ func (c *appContext) MatchReceiverRules(ctx context.Context, target model.Receiv
 		      SELECT MAX(r2.revision) FROM subscription_revisions r2
 		      WHERE r2.subscription_id = rv.subscription_id AND r2.effective_at <= ?
 		  )
-	`, mode, owner, c.appID, now, now)
+	`, mode, model.SubscriptionStatusActive, owner, c.appID, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query receiver rules: %w", err)
 	}

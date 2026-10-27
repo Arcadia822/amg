@@ -237,6 +237,16 @@ func TestCtxCleanupRefIsBoundToAppStepAndResource(t *testing.T) {
 	if err := scope.Cleanup(ctx, sub.CleanupRef); err != nil {
 		t.Fatalf("cleanup must be idempotent, got %v", err)
 	}
+	// A terminal rule no longer admits anything: the same fact that ends delivery in
+	// Core's own matching pass must end it for the App's admission query, or the App
+	// would dispatch an effect Core then silently drops.
+	completedDraft := model.Event{AppID: "task", Type: "task.completed", OccurredAt: time.Now().UTC(), Data: json.RawMessage(`{"task_id":"tsk_1"}`)}
+	if facts, err := scope.MatchReceiverRules(ctx, model.ReceiverTarget{Kind: "session", ID: "sess_caller"}, completedDraft); err != nil {
+		t.Fatalf("MatchReceiverRules failed: %v", err)
+	} else if len(facts) != 0 {
+		t.Fatalf("a cancelled rule must not match, got %+v", facts)
+	}
+
 
 	// A ref minted for another App is refused before anything is touched.
 	foreign := mintCleanupRef("other", cleanupKindSubscription, "task.rcpt.tsk_1", "sess_caller", sub.ID)
