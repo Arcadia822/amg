@@ -80,6 +80,10 @@ type Registry struct {
 	// reservedTools are the built-in tool names external Apps may not claim.
 	reservedTools map[string]bool
 
+	pollCtx    context.Context
+	pollCancel context.CancelFunc
+	pollWg     sync.WaitGroup
+
 	// runtimeOwner is the single ownership authority once a Hub runtime
 	// directory is wired. Without one the registry keeps its local-only
 	// collision check for the host-side export view.
@@ -845,11 +849,12 @@ func containsString(values []string, want string) bool {
 	}
 	return false
 }
+
 // AppTools returns discoverable tools provided by registered apps. Each definition
 // names the App that owns it, so dispatch can check that a call was bound to the
 // same App instead of trusting a tool argument.
 func (r *Registry) AppTools() []model.AppToolDefinition {
-	defs := []model.AppToolDefinition{
+	definitions := []model.AppToolDefinition{
 		{
 			Name:        "amg_inbox_create",
 			Description: "Create a new named Inbox instance and receive its subscriber token directly.",
@@ -876,9 +881,9 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 	}
 	sort.Strings(ids)
 	for _, appID := range ids {
-		defs = append(defs, r.externalTools[appID]...)
+		definitions = append(definitions, r.externalTools[appID]...)
 	}
-	return append(defs, timerapp.ToolDefinitions()...)
+	return append(definitions, timerapp.ToolDefinitions()...)
 }
 
 // BackgroundApps returns the in-process Apps that own durable scheduled work. The
@@ -1271,7 +1276,6 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		// "installed but unable to start" must never read as success.
 		return fmt.Errorf("plugin %s installed, but its process did not start: %w", host.manifest.ID, startErr)
 	}
-	r.activateHost(host)
 	return nil
 }
 

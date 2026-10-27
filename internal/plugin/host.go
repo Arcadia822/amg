@@ -158,6 +158,12 @@ func NewExternalPluginHost(manifestPath string) (*ExternalPluginHost, error) {
 		m.Runtimes[i].PluginID = m.ID
 		m.Runtimes[i].Enabled = true
 	}
+	// Vault declarations are checked here, at load time: an environment name that
+	// shadows the parent, a duplicate name, or a plaintext copy of a credential must
+	// fail the install instead of surfacing later as a runtime mystery.
+	if err := validateVaultDeclarations(&m); err != nil {
+		return nil, err
+	}
 
 	return &ExternalPluginHost{
 		manifestPath: absPath,

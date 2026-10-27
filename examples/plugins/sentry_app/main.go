@@ -12,66 +12,307 @@
 package main
 
 import (
-	"context"
+	"bufio"
+	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/arcadia/amg/pkg/model"
-	"github.com/arcadia/amg/pkg/plugin"
 )
 
-var sentrySchema = json.RawMessage(`{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SentryEvent",
-  "type": "object",
-  "properties": {
-    "type": {"type": "string", "enum": ["issue.created", "issue.resolved", "issue.annotated"]},
-    "data": {
-      "type": "object",
-      "properties": {
-        "action": {"type": "string", "enum": ["created", "resolved", "annotated"]},
-        "issue": {
-          "type": "object",
-          "properties": {
-            "id": {"type": "string"},
-            "title": {"type": ["string", "null"]},
-            "level": {"type": ["string", "null"], "enum": ["fatal", "error", "warning", "info", null]},
-            "project": {"type": "object", "properties": {"slug": {"type": "string"}}}
-          }
-        },
-        "note": {"type": ["string", "null"]}
-      }
-    }
-  }
-}`)
+//go:embed plugin.json
+var manifestJSON []byte
 
-func main() {
-	handlers := &plugin.Handlers{
-		Apps: []plugin.App{{
-			ID:     "sentry",
-			Name:   "Sentry",
-			Icon:   "sentry.png",
-			Schema: sentrySchema,
-			Delivery: model.AppDelivery{
-				Modes:         []string{model.SubscriptionModeInSession},
-				DefaultMode:   model.SubscriptionModeInSession,
-				DefaultNotify: true,
-			},
-			Tools:      []plugin.Tool{annotateTool(), followTool()},
-			Normalize:  normalizeSentryHandler,
-			OnActivate: drainOutbox,
-		}},
-		Recognize: recognizeSentry,
+// Sentry issue actions and substatuses, from the official integration platform
+// documentation (docs.sentry.io: issue webhooks expose action created /
+// resolved / assigned / archived / unresolved, and substatus new / ongoing /
+// escalating / regressed / archived_*). A regression is an unresolved action
+// whose substatus is "regressed".
+const (
+	actionCreated    = "created"
+	actionResolved   = "resolved"
+	actionUnresolved = "unresolved"
+
+	substatusRegressed = "regressed"
+
+	typeCreated   = "issue.created"
+	typeRegressed = "issue.regressed"
+	typeResolved  = "issue.resolved"
+)
+
+const (
+	maxTitleRunes = 40
+	maxBodyRunes  = 120
+)
+
+type manifest struct {
+	ID              string          `json:"id"`
+	ProtocolVersion int             `json:"protocol_version"`
+	Apps            json.RawMessage `json:"apps"`
+}
+
+type jsonrpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      int64           `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type jsonrpcResponse struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int64  `json:"id"`
+	Result  any    `json:"result,omitempty"`
+	Error   any    `json:"error,omitempty"`
+}
+
+// issueWebhook is the documented Sentry issue webhook payload. Only the fields
+// the plugin translates are typed here; the raw body is kept verbatim in the
+// event data so nothing is pruned.
+type issueWebhook struct {
+	Action string `json:"action"`
+	Data   struct {
+		Issue issueDetail `json:"issue"`
+	} `json:"data"`
+}
+
+type issueDetail struct {
+	ID        string `json:"id"`
+	ShortID   string `json:"shortId"`
+	Title     string `json:"title"`
+	Culprit   string `json:"culprit"`
+	Level     string `json:"level"`
+	Status    string `json:"status"`
+	Substatus string `json:"substatus"`
+	LastSeen  string `json:"lastSeen"`
+	Project   struct {
+		Slug string `json:"slug"`
+	} `json:"project"`
+	Metadata struct {
+		Title string `json:"title"`
+		Value string `json:"value"`
+	} `json:"metadata"`
+}
+
+// eventEnvelope mirrors model.Event on the wire. Data stays raw so a large id
+// or a long decimal in the Sentry payload is stored exactly as received.
+type eventEnvelope struct {
+	ID         string          `json:"id,omitempty"`
+	AppID      string          `json:"app_id"`
+	Type       string          `json:"type"`
+	Channel    string          `json:"channel,omitempty"`
+	DedupKey   string          `json:"dedup_key,omitempty"`
+	MergeKey   string          `json:"merge_key,omitempty"`
+	OccurredAt time.Time       `json:"occurred_at"`
+	ReceivedAt time.Time       `json:"received_at"`
+	Summary    eventSummary    `json:"summary"`
+	Data       json.RawMessage `json:"data"`
+	Source     eventSource     `json:"source"`
+}
+
+type eventSummary struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type eventSource struct {
+	Platform string            `json:"platform"`
+	Verified bool              `json:"verified"`
+	Headers  map[string]string `json:"headers,omitempty"`
+}
+
+// eventTypeFor maps a documented Sentry action and substatus onto an AMG event
+// type. Only the three states the app declares are translated; any other
+// documented action falls back to the generic webhook app instead of inventing
+// an event type the schema does not declare.
+func eventTypeFor(action, substatus string) (string, bool) {
+	switch action {
+	case actionCreated:
+		return typeCreated, true
+	case actionResolved:
+		return typeResolved, true
+	case actionUnresolved:
+		if substatus == substatusRegressed {
+			return typeRegressed, true
+		}
 	}
-	if err := plugin.Serve(handlers); err != nil {
-		fmt.Fprintf(os.Stderr, "sentry_app: %v\n", err)
-		os.Exit(1)
+	return "", false
+}
+
+func headerValue(headers map[string]string, name string) (string, bool) {
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value, true
+		}
 	}
+	return "", false
+}
+
+// safeHeaders drops credential material before it can be persisted in the event
+// source. The gateway already strips these, so this only protects a direct
+// plugin call; it never stands in for signature verification.
+func safeHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	safe := make(map[string]string, len(headers))
+	for key, value := range headers {
+		lower := strings.ToLower(key)
+		credential := false
+		for _, marker := range []string{"signature", "secret", "token", "authorization", "cookie", "credential", "api-key", "apikey", "bearer"} {
+			if strings.Contains(lower, marker) {
+				credential = true
+				break
+			}
+		}
+		if !credential {
+			safe[key] = value
+		}
+	}
+	return safe
+}
+
+// decodeIssue parses the raw body as a documented issue webhook. It requires the
+// issue id because every merge and dedup key is anchored on it.
+func decodeIssue(raw json.RawMessage) (issueWebhook, error) {
+	var webhook issueWebhook
+	if err := json.Unmarshal(raw, &webhook); err != nil {
+		return webhook, fmt.Errorf("decode Sentry issue webhook: %w", err)
+	}
+	if webhook.Data.Issue.ID == "" {
+		return webhook, fmt.Errorf("Sentry issue webhook carries no issue id")
+	}
+	return webhook, nil
+}
+
+// recognizeEvent returns the AMG event for a Sentry issue webhook, or false when
+// the request is not one of the translated issue states.
+func recognizeEvent(headers map[string]string, body json.RawMessage) (map[string]any, bool) {
+	if resource, ok := headerValue(headers, "Sentry-Hook-Resource"); ok && resource != "issue" {
+		return nil, false
+	}
+
+	webhook, err := decodeIssue(body)
+	if err != nil {
+		return nil, false
+	}
+	// Without a resource header (a relay may drop it) the documented issue
+	// payload shape and a translated action are what identify the request.
+	typ, ok := eventTypeFor(webhook.Action, webhook.Data.Issue.Substatus)
+	if !ok {
+		return nil, false
+	}
+
+	now := time.Now().UTC()
+	event := map[string]any{
+		"app_id":      "sentry",
+		"type":        typ,
+		"occurred_at": now,
+		"received_at": now,
+		"data":        body,
+		"source": map[string]any{
+			"platform": "sentry",
+			"verified": false,
+			"headers":  safeHeaders(headers),
+		},
+	}
+	return event, true
+}
+
+// normalizeEvent derives the summary and the merge/dedup identity. The merge key
+// is the source's own grouping identity (the Sentry issue id): Sentry groups
+// events into issues by fingerprint, and the documented issue payload exposes no
+// raw fingerprint, so the issue id is the stable identity every state change of
+// one issue shares. The dedup key is the delivery identity and never the issue
+// state: a replay of the same delivery repeats its identity and resolves to the
+// same event, while a genuine new transition (a later regression, or a
+// resolution after a manual reopen) is its own delivery and therefore its own
+// event. A request that carries no delivery identity is not deduplicated at all,
+// because every state-derived key conflates a replay with a real transition:
+// resolved, reopened and resolved again share action, substatus and lastSeen, so
+// such a key would silently drop the second resolution. The plugin prefers a
+// wrong-direction failure - storing a retried delivery twice - over losing a real
+// state change.
+func normalizeEvent(event eventEnvelope) (eventEnvelope, error) {
+	webhook, err := decodeIssue(event.Data)
+	if err != nil {
+		return event, err
+	}
+	typ, ok := eventTypeFor(webhook.Action, webhook.Data.Issue.Substatus)
+	if !ok {
+		return event, fmt.Errorf("unsupported Sentry issue action %q (substatus %q)", webhook.Action, webhook.Data.Issue.Substatus)
+	}
+	event.Type = typ
+
+	issue := webhook.Data.Issue
+	event.MergeKey = "sentry:issue:" + issue.ID
+
+	if delivery := deliveryIdentity(event.Source.Headers); delivery != "" {
+		event.DedupKey = strings.Join([]string{"sentry", "issue", issue.ID, "delivery", delivery}, ":")
+	} else {
+		event.DedupKey = ""
+	}
+
+	event.Summary = eventSummary{
+		Title: truncateRunes(summaryTitle(typ, issue), maxTitleRunes),
+		Body:  truncateRunes(summaryBody(issue), maxBodyRunes),
+	}
+	return event, nil
+}
+
+// deliveryIdentity returns the identity of the webhook delivery this request
+// belongs to, read from the headers the inbound layer recorded. Sentry marks one
+// delivery with a stable delivery/request id: a replay of that delivery repeats
+// it, and a new state transition is a new delivery with its own id. The
+// documented generic webhook headers carry it as Request-ID; a dedicated
+// delivery header (Sentry-Delivery) is used first when an integration or relay
+// forwards one.
+func deliveryIdentity(headers map[string]string) string {
+	for _, name := range []string{"Sentry-Delivery", "Request-ID"} {
+		if value, ok := headerValue(headers, name); ok {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func summaryTitle(eventType string, issue issueDetail) string {
+	label := issue.ShortID
+	if label == "" {
+		label = "issue " + issue.ID
+	}
+	parts := []string{"[Sentry]"}
+	switch eventType {
+	case typeRegressed:
+		parts = append(parts, "regressed")
+	case typeResolved:
+		parts = append(parts, "resolved")
+	}
+	if issue.Level != "" {
+		parts = append(parts, issue.Level)
+	}
+	parts = append(parts, label)
+	return strings.Join(parts, " ")
+}
+
+func summaryBody(issue issueDetail) string {
+	text := firstNonEmpty(issue.Title, issue.Metadata.Title, issue.Metadata.Value, issue.Culprit, issue.ID)
+	if issue.Project.Slug != "" {
+		text += " in " + issue.Project.Slug
+	}
+	return text
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -81,222 +322,89 @@ func truncateRunes(s string, maxRunes int) string {
 	return string([]rune(s)[:maxRunes])
 }
 
-// recognizeSentry identifies a Sentry issue webhook and builds the initial
-// event. A payload is never guessed into another App's identity.
-func recognizeSentry(_ context.Context, headers map[string]string, body json.RawMessage) (bool, model.Event) {
-	isSentry := false
-	for k, v := range headers {
-		if strings.EqualFold(k, "sentry-hook-resource") && v == "issue" {
-			isSentry = true
-			break
+func main() {
+	var m manifest
+	if err := json.Unmarshal(manifestJSON, &m); err != nil {
+		fmt.Fprintln(os.Stderr, "sentry plugin: invalid embedded plugin.json:", err)
+		os.Exit(1)
+	}
+	if m.ID == "" || len(m.Apps) == 0 {
+		fmt.Fprintln(os.Stderr, "sentry plugin: embedded plugin.json declares no id or apps")
+		os.Exit(1)
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 8<<20)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
 		}
-	}
-	if !isSentry {
-		var bodyMap map[string]any
-		if json.Unmarshal(body, &bodyMap) == nil {
-			_, isSentry = bodyMap["issue"]
+
+		var req jsonrpcRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			continue
 		}
-	}
-	if !isSentry {
-		return false, model.Event{}
-	}
-	now := time.Now().UTC()
-	return true, model.Event{
-		AppID:      "sentry",
-		Type:       "issue.created",
-		OccurredAt: now,
-		ReceivedAt: now,
-		Data:       body,
-		Source:     model.Source{Platform: "sentry", Verified: false, Headers: headers},
-	}
-}
 
-type sentryIssue struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Level   string `json:"level"`
-	Project struct {
-		Slug string `json:"slug"`
-	} `json:"project"`
-}
+		resp := jsonrpcResponse{JSONRPC: "2.0", ID: req.ID}
 
-type sentryData struct {
-	Action string      `json:"action"`
-	Issue  sentryIssue `json:"issue"`
-	Note   string      `json:"note"`
-}
+		switch req.Method {
+		case "initialize":
+			resp.Result = map[string]any{
+				"protocol_version": m.ProtocolVersion,
+				"plugin_id":        m.ID,
+			}
 
-// normalizeSentryHandler derives the summary, merge key and dedup key from the
-// issue body. Normalization receives no capability scope: it can only refine
-// the event, never publish or subscribe.
-func normalizeSentryHandler(_ context.Context, event model.Event) (model.Event, error) {
-	var data sentryData
-	if len(event.Data) > 0 {
-		if err := json.Unmarshal(event.Data, &data); err != nil {
-			return event, fmt.Errorf("invalid sentry data: %w", err)
-		}
-	}
-	if data.Action == "" {
-		data.Action = strings.TrimPrefix(event.Type, "issue.")
-	}
-	title := fmt.Sprintf("[Sentry] %s in %s", data.Issue.Level, data.Issue.Project.Slug)
-	event.Summary = model.Summary{
-		Title: truncateRunes(title, 40),
-		Body:  truncateRunes(data.Issue.Title, 120),
-	}
-	event.MergeKey = fmt.Sprintf("sentry:issue:%s", data.Issue.ID)
-	event.DedupKey = fmt.Sprintf("sentry:%s:%s", data.Issue.ID, data.Action)
-	return event, nil
-}
+		case "apps":
+			var apps []json.RawMessage
+			if err := json.Unmarshal(m.Apps, &apps); err != nil {
+				resp.Error = map[string]any{"code": -32603, "message": "embedded plugin.json apps are invalid: " + err.Error()}
+				break
+			}
+			resp.Result = apps
 
-// annotateTool queues a note on one issue in the App's own outbox. The queued
-// event is published by the background worker, so the tool needs no publish
-// authority and the write survives a disconnect.
-func annotateTool() plugin.Tool {
-	return plugin.Tool{
-		Name:        "sentry_annotate",
-		Description: "Queue a note on one Sentry issue; the background worker publishes it as an issue.annotated event.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"issue_id": map[string]any{"type": "string", "description": "Sentry issue id"},
-				"note":     map[string]any{"type": "string", "description": "Annotation text"},
-			},
-			"required": []string{"issue_id", "note"},
-		},
-		Handler: func(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
-			var args struct {
-				IssueID string `json:"issue_id"`
-				Note    string `json:"note"`
+		case "recognize":
+			var p struct {
+				Headers map[string]string `json:"headers"`
+				Body    json.RawMessage   `json:"body"`
 			}
-			if err := json.Unmarshal(input, &args); err != nil {
-				return nil, fmt.Errorf("invalid arguments: %w", err)
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				resp.Error = map[string]any{"code": -32602, "message": "recognize params: " + err.Error()}
+				break
 			}
-			if strings.TrimSpace(args.IssueID) == "" || strings.TrimSpace(args.Note) == "" {
-				return nil, fmt.Errorf("issue_id and note are required")
+			if event, ok := recognizeEvent(p.Headers, p.Body); ok {
+				resp.Result = map[string]any{"recognized": true, "event": event}
+			} else {
+				resp.Result = map[string]any{"recognized": false}
 			}
-			event := model.Event{
-				AppID:      "sentry",
-				Type:       "issue.annotated",
-				OccurredAt: time.Now().UTC(),
-				Data: mustJSON(map[string]any{
-					"action": "annotated",
-					"issue":  map[string]any{"id": args.IssueID},
-					"note":   args.Note,
-				}),
+
+		case "normalize":
+			var p struct {
+				AppID string        `json:"app_id"`
+				Event eventEnvelope `json:"event"`
 			}
-			rev, err := enqueue(ctx, scope.Store(), model.DocName("outbox.json"), event)
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				resp.Error = map[string]any{"code": -32602, "message": "normalize params: " + err.Error()}
+				break
+			}
+			event, err := normalizeEvent(p.Event)
 			if err != nil {
-				return nil, err
+				resp.Error = map[string]any{"code": -32603, "message": "normalize: " + err.Error()}
+				break
 			}
-			return map[string]any{"revision": rev}, nil
-		},
-	}
-}
+			resp.Result = map[string]any{"event": event}
 
-// followTool creates the caller's in-session subscription for annotations. The
-// subscription is owned by the real caller Core bound to the scope; the request
-// cannot restate the owner.
-func followTool() plugin.Tool {
-	return plugin.Tool{
-		Name:        "sentry_follow",
-		Description: "Follow issue.annotated events of this Sentry App from the current session.",
-		InputSchema: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{},
-		},
-		Handler: func(ctx context.Context, scope model.ToolCallScope, _ json.RawMessage) (any, error) {
-			sub, err := scope.Subscribe(ctx, model.SubscriptionRequest{
-				App:     "sentry",
-				Mode:    model.SubscriptionModeInSession,
-				Filters: []model.Condition{{Path: "type", Op: "eq", Value: json.RawMessage(`"issue.annotated"`)}},
-			})
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"subscription": sub}, nil
-		},
-	}
-}
+		case "shutdown":
+			resp.Result = map[string]any{"ok": true}
+			out, _ := json.Marshal(resp)
+			fmt.Println(string(out))
+			os.Exit(0)
 
-// enqueue appends one event to the App's outbox under CAS. A concurrent
-// appender retries once with the fresh revision; a second conflict is the
-// caller's to retry.
-func enqueue(ctx context.Context, store model.DocumentStore, doc model.DocName, event model.Event) (model.DocRevision, error) {
-	for range 2 {
-		rev, raw, err := store.Read(ctx, doc)
-		if err != nil {
-			return model.RevisionAbsent, err
+		default:
+			resp.Error = map[string]any{"code": -32601, "message": "method not found"}
 		}
-		var queued []model.Event
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &queued); err != nil {
-				return model.RevisionAbsent, fmt.Errorf("decode outbox: %w", err)
-			}
-		}
-		queued = append(queued, event)
-		payload, err := json.Marshal(queued)
-		if err != nil {
-			return model.RevisionAbsent, fmt.Errorf("encode outbox: %w", err)
-		}
-		newRev, err := store.Commit(ctx, doc, rev, payload)
-		if err == nil {
-			return newRev, nil
-		}
-		if !isConflict(err) {
-			return model.RevisionAbsent, err
-		}
-	}
-	return model.RevisionAbsent, errors.New("outbox append lost two revision races")
-}
 
-func isConflict(err error) bool {
-	var conflict *model.DocConflictError
-	return errors.As(err, &conflict)
-}
-
-func mustJSON(v any) json.RawMessage {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return raw
-}
-
-// drainOutbox publishes the events queued while the App had no publish
-// authority. It is the background App scope's job: Store plus Publish, never
-// Subscribe.
-func drainOutbox(ctx context.Context, app model.AppContext) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			flushOutbox(ctx, app)
-		}
-	}
-}
-
-func flushOutbox(ctx context.Context, app model.AppContext) {
-	store := app.Store()
-	doc := model.DocName("outbox.json")
-	rev, raw, err := store.Read(ctx, doc)
-	if err != nil || rev == model.RevisionAbsent || len(raw) == 0 {
-		return
-	}
-	var queued []model.Event
-	if err := json.Unmarshal(raw, &queued); err != nil || len(queued) == 0 {
-		return
-	}
-	for _, event := range queued {
-		if _, err := app.Publish(ctx, event); err != nil {
-			return
-		}
-	}
-	if _, err := store.Commit(ctx, doc, rev, []byte("[]")); err != nil {
-		// A concurrent tool append won the revision; the next tick re-reads.
-		return
+		out, _ := json.Marshal(resp)
+		fmt.Println(string(out))
 	}
 }
