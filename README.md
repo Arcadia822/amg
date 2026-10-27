@@ -90,6 +90,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
+| [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
 ## 已确认的核心决定
 

@@ -308,22 +308,25 @@ func TestWebhookOnlyVerifiedEventsLaunchSessions(t *testing.T) {
 		t.Fatalf("create subscription: %v", err)
 	}
 
-	// The generic webhook App declares no signature, so this payload is admitted
-	// unverified: it may be stored, but it can never launch a session.
-	generic, err := env.svc.CreateSubscription(ctx, model.Subscription{
-		Mode: model.SubscriptionModeNewSession, App: "webhook", OwnerID: agentID, Enabled: true,
+	// A payload no declared rule signs is unclaimed, so the cutover stages it under
+	// the Unrecognized App: it may be stored, but the staging App declares in-session
+	// delivery only, so an unverified inbound request can never launch a session.
+	if _, err := env.svc.CreateSubscription(ctx, model.Subscription{
+		Mode: model.SubscriptionModeNewSession, App: plugin.UnrecognizedAppID, OwnerID: agentID, Enabled: true,
 		NewSessionSetup: &model.NewSessionSetup{Runtime: "sig-runtime", Harness: "omp", Workspace: "/tmp/sig-ws", Instruction: "handle it"},
-	})
-	if err != nil {
-		t.Fatalf("create generic subscription: %v", err)
+	}); err == nil {
+		t.Fatal("the staging App must not accept a new-session subscription")
 	}
 	status, raw := env.post(t, []byte(`{"hello":"unverified"}`), map[string]string{"X-Custom-Source": "probe"})
 	if status != http.StatusOK {
-		t.Fatalf("generic webhook rejected with HTTP %d: %s", status, raw)
+		t.Fatalf("unverified inbound request rejected with HTTP %d: %s", status, raw)
 	}
 	var genericEvent model.Event
 	if err := json.Unmarshal(raw, &genericEvent); err != nil {
-		t.Fatalf("decode generic event: %v", err)
+		t.Fatalf("decode staged event: %v", err)
+	}
+	if genericEvent.AppID != plugin.UnrecognizedAppID {
+		t.Fatalf("an unclaimed body must be staged, got app %q", genericEvent.AppID)
 	}
 	if genericEvent.Source.Verified {
 		t.Fatal("a payload no declared rule signed must stay unverified")
@@ -346,7 +349,7 @@ func TestWebhookOnlyVerifiedEventsLaunchSessions(t *testing.T) {
 	if trgs[0].SubscriptionID != sub.ID || trgs[0].EventID != signed.ID {
 		t.Fatalf("the trigger must name the verified subscription and event, got %+v", trgs[0])
 	}
-	if generic.ID == sub.ID {
-		t.Fatal("test bug: the two subscriptions must differ")
+	if genericEvent.ID == signed.ID {
+		t.Fatal("test bug: the staged and the signed delivery must differ")
 	}
 }

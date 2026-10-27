@@ -32,9 +32,15 @@ var (
 	ErrSessionNotFound = errors.New("session not found")
 	ErrAgentNotFound   = errors.New("agent not found")
 	ErrClosed          = errors.New("core service closed")
-	ErrUnauthorized    = model.ErrUnauthorized
-	ErrForbidden       = model.ErrForbidden
-	ErrHistoryGap      = model.ErrHistoryGap
+	// ErrAdmissionRejected marks an event the gateway refused before storing it:
+	// a failed App validation (type, field or payload content) or a refused
+	// publication. A transport that stages rejected inbound requests classifies
+	// on this sentinel instead of parsing error text, so the /webhook admission
+	// path and the later signature gate share one admission-result vocabulary.
+	ErrAdmissionRejected = errors.New("admission rejected")
+	ErrUnauthorized      = model.ErrUnauthorized
+	ErrForbidden         = model.ErrForbidden
+	ErrHistoryGap        = model.ErrHistoryGap
 	// ErrScheduleLimit reports an owner's active schedule quota as reached.
 	ErrScheduleLimit = errors.New("schedule limit reached")
 	// ErrScheduleConflict reports one operation id resubmitted with a different
@@ -388,11 +394,38 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	engineOwned = true
 	vaultOwned = true
 
+	// The deadline callback is bound before the scheduler loop starts: a due fire
+	// of any subscription deadline is handed to this service's own lifecycle
+	// handler, under the Core-owned schedule owner, never an App's handler slot.
+	if err := svc.SetScheduleHandler(withCoreScope(svcCtx, subscriptionDeadlineScheduleOwner), svc.handleSubscriptionDeadline); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to bind the subscription deadline handler: %w", err)
+	}
+
+	// Expiry is reconciled from persisted deadlines before any recovered event is
+	// indexed: an event that arrived inside a window which has since closed must
+	// never be delivered retroactively as a new selection.
+	if err := svc.expireDueSubscriptions(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to reconcile subscription deadlines: %w", err)
+	}
+	svc.reconcileTerminalDeadlineSchedules()
+
 	// Completing a previously published-but-unindexed admission must not re-run
 	// historical side effects (no new Session, no downstream behavior execution).
 	if err := svc.recoverUnindexedJetStream(ctx); err != nil {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to recover unindexed jetstream messages: %w", err)
+	}
+	// The FAC-23 cutover moves the stored facts of the removed message Apps
+	// (agent_message, webhook) into the read-only historical archive exactly
+	// once per database, after the checkpoint has caught up and before any
+	// request is served. It republishes each event so the stored row and the
+	// stream message stay consistent, keeps event states and triggers as they
+	// are, and never drops subscription configuration silently.
+	if err := svc.migrateRetiredApps(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to archive retired App facts: %w", err)
 	}
 
 	// A trigger left mid-dispatch by a restart is resolved against the original

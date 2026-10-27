@@ -734,6 +734,31 @@ func deleteSubscriptionRowsTx(ctx context.Context, tx *sql.Tx, subscriptionID st
 	return nil
 }
 
+// endAskOfSubscriptionLocked ends the question whose wait is the terminated
+// subscription. A question's forced in-session subscription is that wait made
+// visible and cancellable, so terminating it means nothing is left waiting for the
+// answer and its deadline no longer fires. Only rows pointing at exactly this
+// subscription move, so no other owner's rules are touched. The termination itself
+// is already committed by the caller, so a failure here is not rolled back: the
+// question keeps its deadline, and both the deadline callback and the read-time
+// reconciliation of deadline_at still settle it.
+func (s *Service) endAskOfSubscriptionLocked(ctx context.Context, subscriptionID string, now time.Time) {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, resolved_at = ?, updated_at = ?
+		WHERE subscription_id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusEnded, now, now, subscriptionID,
+		model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown); err != nil {
+		return
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ?
+		WHERE enabled = 1 AND owner_id = ? AND id IN (
+			SELECT schedule_id FROM ask_requests
+			WHERE subscription_id = ? AND schedule_id IS NOT NULL
+		)
+	`, now, now, askScheduleOwner, subscriptionID)
+}
+
 func (s *Service) askByIDLocked(ctx context.Context, askID string) (askRow, error) {
 	row, err := scanAskRowResult(s.db.QueryRowContext(ctx, `SELECT `+askColumns+` FROM ask_requests WHERE id = ?`, askID))
 	if errors.Is(err, sql.ErrNoRows) {

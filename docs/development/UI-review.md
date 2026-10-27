@@ -300,7 +300,7 @@ AMG 界面采用温暖、克制的工程生产力风格（Warm Utility Canvas）
 ```
 
 - **分组列表**：
-  1. **内置应用**：`Agent 消息`（直达与频道，无需配置）、`通用 Webhook`（公网入口 `POST /webhook`，未验证来源）。
+  1. **内置应用**：`Inbox`（默认地址与命名收件箱）、`未识别请求`（`POST /webhook` 入站暂存，只读排障；FAC-23 后不再有 `Agent 消息` 与 `通用 Webhook` 活体应用），以及存在归档事件时出现的 `历史归档`（已退役 App 的只读历史）。
   2. **插件目录**：展示可安装的生态插件（如 Sentry, GitLab, Jira, Buildkite）。
   3. **三方应用**：已安装并启用的插件（如 GitHub, Linear, Vercel, 企业微信, Twitter, WhatsApp, Stripe）。
   4. **Runtime 目录**：只读展示插件声明的已注册执行目标（名称、ID、在线状态与最后成功心跳），它是「Agent 设定」Runtime 选项的来源；该列表读取后台探测维护的缓存快照，不在每次页面查询时发起 `runtime.status` 调用，也不进入每秒 SSE 重取路径。
@@ -527,7 +527,7 @@ Agent 设定是 AMG 创建 `new-session` 订阅时的默认执行参数来源（
 6. **来源字段空态语义**：`App.Schema` 为权威来源；若某应用未声明可过滤字段，界面显示“该应用未声明可过滤字段，无可用于 eq/in 的过滤条件”，**不得**以 `data.*` 假装可匹配。
 7. **插件路径与安装**：`POST /api/v1/plugins`（body `{ path }`）与 `amg plugin install <PATH>` 等价，`path` 为插件清单路径（绝对路径或相对配置文件目录）；也可写入 `examples/amg.json` 的 `plugins` 数组随 `amg serve --config` 装载。界面占位不写具体不存在的示例路径。
 8. **SSE 重绘与快照稳定性**：`/api/v1/stream` 每秒推送失效通知；前端比对数据快照，**仅当真实数据或视图状态变化时才重建 DOM**，否则每秒整页重绘会让点击目标脱离 DOM（表现为点不动的订阅者）。快照构建时对 `subscribers/apps/plugins/deskApps/notifications/eventList` 及 rules 的两个数组**按 id 规范化排序**；后端插件 `Apps()` 来自 map 遍历、元素顺序不稳定，协调方将改为稳定排序，前端同时做顺序无关化以防误判重绘。
-9. **图标资产路径解析与内置优先级（真实网络根因）**：插件元数据常给出裸文件名（如 `github.png`），若直接当作 URL 请求会命中站点根路径 `/github.png` → 404。前端按仓库实际资产定位：`icons/<stem>.png`、`avatars/<stem>.png`（`muse` 为 `avatars/muse.jpg`）；已是绝对 URL 或站内绝对路径（`/…`）则原样使用；**未知插件图标 URI 按插件实际契约原样引用，不拼 root 猜测**。**内置应用的优先级固定**：`webhook` 无位图资产，优先使用已存在的前端内联 SVG 图标（即使 API metadata 给出 `webhook.png` 也不请求该文件）；`agent_message` 使用实际 `avatars/omp.png`；其余内置应用按 `icons/<app>.png`。图片加载失败仅隐藏自身并显示同级兜底文本。
+9. **图标资产路径解析与内置优先级（真实网络根因）**：插件元数据常给出裸文件名（如 `github.png`），若直接当作 URL 请求会命中站点根路径 `/github.png` → 404。前端按仓库实际资产定位：`icons/<stem>.png`、`avatars/<stem>.png`（`muse` 为 `avatars/muse.jpg`）；已是绝对 URL 或站内绝对路径（`/…`）则原样使用；**未知插件图标 URI 按插件实际契约原样引用，不拼 root 猜测**。**内置应用的优先级固定**：`unrecognized` 与 `historical` 无位图资产，优先使用已存在的前端内联 SVG 图标（`plug` / `apps`）；其余内置应用按 `icons/<app>.png`。图片加载失败仅隐藏自身并显示同级兜底文本。
 10. `web/icons/` 与 `web/avatars/`：生产静态资产。应用名称、字段、事件类型与枚举全部来自真实 `/api/v1/apps` 与 `/api/v1/plugins` 元数据，绝不伪造应用能力。
 11. **会话身份头部为强制项**：所有 Agent 工具调用 **REQUIRED** `X-AMG-Session-ID`；MCP 客户端配置必须显式给出：
     ```json
@@ -546,12 +546,12 @@ Agent 设定是 AMG 创建 `new-session` 订阅时的默认执行参数来源（
 15. **维护说明文案**：来源页维护说明改为事实陈述「订阅由 Agent 工具创建，持久配置通过配置文件（`examples/amg.json`）或 CLI（`amg subscription put`）维护，界面只读展示」；已删除无依据的安全营销文案（如“杜绝未经授权的人工表单篡改”）。
 
 ### 10.3 实现状态
-第 12、13 项已按确认接口在 `web/app.js` 落地（字段类型 nullable 展示、事件详情 `behavior_results` 只读区块）；第 9 项内置图标优先级（`webhook` 内联 SVG 优先于 API metadata）与第 14、15 项同步落地。
+第 12、13 项已按确认接口在 `web/app.js` 落地（字段类型 nullable 展示、事件详情 `behavior_results` 只读区块）；第 9 项内置图标优先级（`unrecognized`/`historical` 内联 SVG 优先于 API metadata）与第 14、15 项同步落地；FAC-23 后内置应用分组改为 Inbox/未识别请求/历史归档。
 
 ### 10.4 真实服务走查证据（历史记录：协调方在 2026-10-13 基线 backend 实测）
 - **人类只读观察成立**：浏览器打开事件详情后，`seen=false`、`notification_cleared=false` 均保持不变（旧四字段走查时 `badge_cleared=false` 亦保持不变；2026-10-15 架构演进后运行期移除独立 `badge_cleared` 模型状态，红点由未看派生，旧数据迁移按 `seen = seen OR badge_cleared` 合并）；与 `internal/api/server.go` 中人类端点调用 `Core.Detail(..., false)` 一致。
 - **行为失败可见**：`harness_notify` 失败的 `behavior_results` 在原事件详情内正确显示（`status=failed` + `error`）。
-- **内置 webhook 图标**：不再请求不存在的位图，改用内联 SVG（`appIconSrc` 对 `webhook` 固定优先内联 SVG，metadata 给出 `webhook.png` 也被忽略）。
+- **内置应用图标**：已退役的 webhook/agent_message 位图不再被请求；`unrecognized` 与 `historical` 使用内联 SVG，metadata 中不存在的位图一律被忽略。
 - **通知中心点击流程**：需先点状态栏「N 条通知」拉出通知中心再点卡片进入详情；未拉出时卡片位于关闭态覆盖层内（`pointer-events:none`），属预期交互，非产品缺陷。
 - **Mac 打包**：`make mac` 打包成功且无警告。
 

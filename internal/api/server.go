@@ -258,9 +258,18 @@ func (s *Server) routes() error {
 		s.mux.HandleFunc("POST /api/v1/hosts/{host_id}/results", s.hostResults)
 	}
 	s.mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
-		// The raw body is read once and verified before anything parses, sanitizes or
-		// stores it: the signature covers these exact bytes, and a parsed or redacted
-		// copy would no longer be the bytes the sender signed.
+		// POST /webhook is the gateway's own inbound endpoint. It carries no
+		// account, token or session credential gate: publication is public by
+		// design, and the FAC-23 cutover removed the old account-auth remnants
+		// together with the agent_message/webhook fallback Apps. The raw body is
+		// read once and verified before anything parses, sanitizes or stores it:
+		// the signature covers these exact bytes, and a parsed or redacted copy
+		// would no longer be the bytes the sender signed. Only non-credential
+		// headers are kept and the raw body is preserved. A request an installed
+		// plugin claims is ingested under that App; anything unclaimed, or
+		// claimed but refused by the claimed App's schema, is staged under the
+		// Unrecognized App for debugging - stored with its failure reason and
+		// never delivered as a wake-up.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
 			reply(w, nil, err)
@@ -271,20 +280,28 @@ func (s *Server) routes() error {
 			reply(w, nil, err)
 			return
 		}
-		if !json.Valid(body) {
-			reply(w, nil, errors.New("webhook body must be JSON"))
-			return
-		}
 		headers := sanitizeWebhookHeaders(r.Header, s.declaredSignatureHeaders())
-		event, err := s.Plugins.Recognize(r.Context(), headers, body)
-		if err != nil {
-			reply(w, nil, err)
-			return
+		claimed, failure := s.Plugins.RecognizeInbound(r.Context(), headers, body)
+		if claimed != nil {
+			// Only the App whose declared rule verified this exact request is a
+			// verified source: a valid signature for one App proves nothing about
+			// another.
+			claimed.Source.Verified = verifiedApps[claimed.AppID]
+			admitted, err := s.Core.Ingest(r.Context(), *claimed)
+			if err == nil {
+				reply(w, publishAdmission(s.Plugins, r.Context(), admitted), nil)
+				return
+			}
+			if !errors.Is(err, core.ErrAdmissionRejected) {
+				reply(w, nil, err)
+				return
+			}
+			// The claim was recognized but the gateway refused the event: stage
+			// it with the refusal so the malformed delivery stays inspectable.
+			failure = plugin.UnrecognizedFailure{Reason: plugin.UnrecognizedReasonSchemaInvalid, Detail: err.Error()}
 		}
-		// Only the App whose declared rule verified this exact request is a verified
-		// source: a valid signature for one App proves nothing about another.
-		event.Source.Verified = verifiedApps[event.AppID]
-		admitted, err := s.Core.Ingest(r.Context(), event)
+		staged := plugin.StageUnrecognizedEvent(headers, body, r.Header.Get("Content-Type"), failure, time.Now().UTC())
+		admitted, err := s.Core.Ingest(r.Context(), staged)
 		if err != nil {
 			reply(w, nil, err)
 			return

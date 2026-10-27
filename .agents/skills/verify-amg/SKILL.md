@@ -44,7 +44,7 @@ make build
 
 Choose a new run name instead of reusing `skill-proof`. The helper starts `bin/amg serve --listen 127.0.0.1:0 --data-dir <owned-temp>/data --web-dir <repo>/web`. The gateway no longer owns a Harness process, so `serve` accepts no `--extension` flag: session creation is routed to a registered Runtime provider, and the provider (not the gateway) deploys the OMP extension to its target. Paths and the exact process command are recorded in `.amg/logs/verify-amg/skill-proof/instance.json`. Read `url` there. Readiness requires the `AMG listening http://127.0.0.1:PORT` log line and `GET /health` returning `{"ok":true}`.
 
-The helper registers `Verify sender` and `Verify receiver` through the production CLI with `launch_settings`, then sends one direct message with `amg_send` (using `format` "amg.message.v1", `target`, `content`). It asserts receiver unread count 1, sender unread count 0, exact message content, and `seen=false`. It creates no subscription and starts no model.
+The helper registers `Verify sender` and `Verify receiver` through the production CLI with `launch_settings`, then sends one direct message with `amg_send` (`format` "amg.message.v1", `target` "session.verify-receiver", `content`). After the FAC-23 cutover the message lives at the receiver's Inbox default address (`app=inbox`, `channel=session.verify-receiver`), so the helper reads the detail with the receiver's session identity and counts the receiver's `inbox` unread badge. It asserts receiver unread count 1, sender unread count 0, exact message content, and `seen=false`. It creates no subscription and starts no model.
 
 Use an owned browser tab at the recorded URL. Each run has a distinct process group, data directory and OS-assigned port. Never attach to the user's default `.amg/data` instance. Evidence directories must be unique for concurrent runs.
 
@@ -76,7 +76,7 @@ For the focused event-reading proof, open the manifest URL and perform these rea
 
 1. `[data-view="sess"]` opens 订阅.
 2. `[data-sess="verify-receiver"]` selects Verify receiver.
-3. `[data-open-app="agent_message"]` opens Agent 消息.
+3. `[data-open-app="inbox"]` opens Inbox (the seeded message is at the receiver's default address).
 4. Read `fixture.json` and click `[data-open-event="EVENT_ID"]` with its actual `event_id`.
 5. Capture the detail view, then run `check --expect-seen no`. Human viewing must leave one unread event.
 6. Run `open`. This invokes the real CLI `amg_open` and asserts `seen=true`, receiver unread count 0, sender unread count 0, and removal of that event's notification.
@@ -96,13 +96,22 @@ For the unified subscription protocol, drive both modes with real entry points a
 
 ```sh
 H=.agents/skills/verify-amg/scripts/verify.py
-$H subscribe --run skill-proof --session verify-receiver --app agent_message --channel 'verify.>' --enable-notify no
+$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify no
 $H subscriptions --run skill-proof --session verify-receiver --owner <owner_id from subscription.json>
 $H subscribe-new-session --run skill-proof --id verify-durable --owner <agent id> --runtime tern-local --harness omp --app github --filters '[{"path":"type","op":"eq","value":"issues.opened"}]' --workspace <dir> --instruction '<text>' --disabled
 $H unsubscribe --run skill-proof --session verify-receiver --id <returned id>
 ```
 
 Require an in-session record whose `owner_id` equals the calling session, `mode=in-session` and the default `enable-notify=false`; a durable row whose `mode=new-session` keeps its owner, `enabled=false` and the `new-session-setup` snapshot (including `runtime`); and that cancellation only succeeds for the owner or the creating session. A new-session row with a working `omp` setup needs a real launch to be verified, which the full smoke covers with `trigger.runtime_real_session_launch`, `subscription.tool_new_session_survives_creator_end`, `subscription.setup_snapshot_immutable`, `subscription.new_session_notify_false_silent` and `subscription.new_session_notify_true_notified`.
+
+For the inbound staging path and the removed Apps' history (FAC-23):
+
+```sh
+$H http --run skill-proof --method POST --route /webhook --json '{"verification":"generic webhook"}'
+$H cli --run skill-proof -- tool amg_app --session verify-receiver --json '{"app_id":"unrecognized","limit":10}'
+```
+
+Require the POST response `app_id=unrecognized`, `source.verified=false`, `data.reason=no_plugin_claimed` and the original payload preserved in `data.payload`; the second call lists the staged event for a session that explicitly subscribed to `unrecognized` (staging never launches a session and refuses `new-session`). Repeated identical bodies without a provider delivery identity are independent records; the same `X-GitHub-Delivery` (or the other documented delivery headers) dedupes. A pre-cutover database must show its agent_message/webhook events only through the read-only `historical` archive (`amg_app` with `app_id=historical`, `amg_open` by the original event id, `scope=retained` paging, and the `historical` unread badge), never through a live App. The full smoke names these as `unrecognized.staging_no_claim`, `unrecognized.staging_non_json`, `message.direct_cross_session`, `message.removed_targets_refused` and `catalog.declared_apps_and_schemas`.
 
 Other feature recipes are [event reading](features/event-reading.md), [subscriptions and notifications](features/subscriptions.md), [messages](features/messages.md), [sources and plugins](features/sources.md), and [Harness and transports](features/harness-transports.md). The last map names native Mac paths and their separate verification boundary.
 
@@ -140,7 +149,7 @@ The executable helper is [scripts/verify.py](scripts/verify.py). Invoke it with 
 .agents/skills/verify-amg/scripts/verify.py cli --run skill-proof -- tool amg_catalog --session verify-receiver --json '{"app_id":"github"}'
 .agents/skills/verify-amg/scripts/verify.py http --run skill-proof --route /api/v1/subscribers
 .agents/skills/verify-amg/scripts/verify.py http --run skill-proof --method POST --route /webhook --json '{"verification":"generic webhook"}'
-.agents/skills/verify-amg/scripts/verify.py subscribe --run skill-proof --session verify-receiver --app agent_message --channel 'verify.>' --enable-notify no
+$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify no
 .agents/skills/verify-amg/scripts/verify.py subscribe-new-session --run skill-proof --id verify-durable --owner <agent id> --runtime tern-local --harness omp --app github --filters '[{"path":"type","op":"eq","value":"issues.opened"}]' --workspace <dir> --instruction '<text>' --disabled
 .agents/skills/verify-amg/scripts/verify.py subscriptions --run skill-proof --session verify-receiver --owner <agent id>
 .agents/skills/verify-amg/scripts/verify.py unsubscribe --run skill-proof --session verify-receiver --id <returned id>

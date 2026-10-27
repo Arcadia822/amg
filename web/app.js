@@ -8,9 +8,12 @@ const ICON = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
 };
 
+// 内置应用：unrecognized 是 /webhook 的排障暂存（只读、仅 in-session）；
+// historical 是已移除内置消息 App（agent_message/webhook）的只读历史归档，
+// 没有 catalog 条目，只在读到其事件时出现。
 const APP_META = {
-  agent_message: { name: 'Agent 消息', sub: '直达消息与免创建频道' },
-  webhook: { name: '通用 Webhook', sub: '/webhook 公网入口' },
+  unrecognized: { name: '未识别请求', sub: '未认领入站请求 · 排障暂存' },
+  historical: { name: '历史归档', sub: '已移除 App 的历史事件 · 只读' },
 };
 
 const TOOLS = [
@@ -20,10 +23,10 @@ const TOOLS = [
   ['amg_notifications', '拉取开启通知的事件概要列表（确定性模板，非模型摘要）'],
   ['amg_clear', '清除指定应用红点（标记为已读）或清除通知（不标已读）'],
   ['amg_wait', '异步阻塞等待下一条通知（补齐无 Monitor 机制的 Harness）'],
-  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
-  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
+  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知；once 首个匹配后终止，deadline 到期终止'],
+  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状），含 status/expired_at 生命周期事实'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id>、channel:<name> 或注册会话 ID；发送身份与 reply_to 由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id> 或具名 Inbox 资源 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -117,7 +120,7 @@ const S = {
   pev: null,
   sheet: false,
   nc: false,
-  page: 'agent_message',
+  page: 'unrecognized',
   savedMsg: null,
   streamStatus: 'connecting',
   lastError: null,
@@ -945,9 +948,7 @@ const ICON_FILES = ['slack', 'github', 'linear', 'vercel', 'wecom', 'twitter', '
 const AVATAR_FILES = ['omp', 'workbuddy', 'codex', 'claude-code', 'doubao', 'dsh', 'hermes', 'openclaw'];
 
 // 内置应用无 png 资产：直接使用已存在的前端内联 SVG 图标
-const BUILTIN_SVG_ICON = { webhook: 'plug' };
-// 内置应用使用的实际头像资产
-const BUILTIN_IMG_ICON = { agent_message: 'avatars/omp.png' };
+const BUILTIN_SVG_ICON = { unrecognized: 'plug', historical: 'apps' };
 
 function resolveAssetSrc(name) {
   const raw = String(name || '').trim();
@@ -968,7 +969,6 @@ function appIconSrc(appId, metaIcon) {
   // 内置应用若已声明内联 SVG 图标，其优先级高于任意 API metadata，
   // 避免 metadata 给出 webhook.png 这类并不存在的位图资产。
   if (BUILTIN_SVG_ICON[appId]) return '';
-  if (BUILTIN_IMG_ICON[appId]) return BUILTIN_IMG_ICON[appId];
   const resolved = resolveAssetSrc(metaIcon);
   if (resolved) return resolved;
   if (ICON_FILES.includes(appId)) return `icons/${appId}.png`;
@@ -1310,7 +1310,7 @@ function renderPad(subId) {
         <button class="icon" data-open-app="${escapeHtml(app.id)}">
           ${renderAppIcon(app.id, 'xl')}
           ${count > 0 ? `<span class="badge">${count}</span>` : ''}
-          <span class="lbl">${escapeHtml(app.name || app.id)}</span>
+          <span class="lbl">${escapeHtml(getAppInfo(app.id).name || app.name || app.id)}</span>
         </button>
       `;
     }).join('');
@@ -1418,6 +1418,22 @@ function renderPad(subId) {
       const ownerText = r.owner_id
         ? `归属: ${escapeHtml(r.owner_id)}${r.created_by_session_id ? ` · 创建会话: ${escapeHtml(r.created_by_session_id)}` : ''}`
         : '';
+      // 生命周期由服务端权威给出：once 在首个匹配事件后终止，deadline 到期终止；
+      // status 与 expired_at 只读呈现，页面对已终止订阅不再显示为监听中。
+      const status = r.status || '';
+      const onceTag = r.once ? '<span class="tag">单次</span>' : '';
+      const statusTag = status === 'consumed'
+        ? '<span class="tag ok">已触发一次</span>'
+        : status === 'expired'
+          ? '<span class="tag dot">已到期</span>'
+          : status === 'cancelled'
+            ? '<span class="tag">已取消</span>'
+            : '';
+      const lifecycleText = [
+        r.deadline ? `截止: ${escapeHtml(r.deadline)}` : '',
+        r.expired_at ? `到期: ${escapeHtml(r.expired_at)}` : '',
+        r.terminated_at ? `终止: ${escapeHtml(r.terminated_at)}${r.terminal_event_id ? ` · 事件 ${escapeHtml(r.terminal_event_id)}` : ''}` : '',
+      ].filter(Boolean).join(' · ');
 
       return `
         <div class="srule">
@@ -1428,8 +1444,11 @@ function renderPad(subId) {
               ${r.channel ? `<span class="tag">频道 ${escapeHtml(r.channel)}</span>` : ''}
               ${chips || (!r.channel ? '<span class="tag">全量匹配</span>' : '')}
               ${r['enable-notify'] ? '<span class="tag ok">通知</span>' : '<span class="tag dot">静默红点</span>'}
+              ${onceTag}
+              ${statusTag}
               ${isPersistent ? (r.enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag">已停用</span>') : ''}
             </div>
+            ${lifecycleText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${lifecycleText}</div>` : ''}
             ${ownerText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${ownerText}</div>` : ''}
             ${setupText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${setupText}</div>` : ''}
           </div>
@@ -1465,16 +1484,20 @@ function renderPad(subId) {
 }
 
 function renderSourcesList() {
+  // 内置分组：入站暂存与历史归档没有第三方插件来源；inbox 存在时一并呈现
+  // （资源列表也在其中），历史归档行只在归档里确实有本会话可见事件时出现。
   const builtIn = [
-    { id: 'agent_message', name: 'Agent 消息', sub: '直达消息与免创建频道' },
-    { id: 'webhook', name: '通用 Webhook', sub: '/webhook 公网入口' },
+    { id: 'unrecognized', name: '未识别请求', sub: '未认领入站请求 · 排障暂存（只读）' },
   ];
   if (S.apps.some(a => a.id === 'inbox')) {
     builtIn.push({ id: 'inbox', name: 'Inbox', sub: `命名收件箱 · ${inboxResources().length} 个资源` });
   }
+  if (S.deskApps.some(item => (item.app || item).id === 'historical')) {
+    builtIn.push({ id: 'historical', name: '历史归档', sub: '已移除 App 的历史事件 · 只读' });
+  }
 
-  // inbox 由上面的内置分组呈现（资源列表也在其中），不再作为三方应用重复一行。
-  const appRows = S.apps.filter(a => a.id !== 'agent_message' && a.id !== 'webhook' && a.id !== 'inbox');
+  // inbox 与归档由上面的内置分组呈现，不再作为三方应用重复一行。
+  const appRows = S.apps.filter(a => a.id !== 'inbox' && a.id !== 'unrecognized');
 
   return `
     <section class="col">
@@ -1855,7 +1878,7 @@ GET /api/v1/runtimes</pre>
 amg session register --json '{"id":"REPLACE_WITH_HARNESS_UUID","kind":"session","title":"本地开发会话"}'</pre>
               </div>
             </div>
-            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关：</p>
+            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关；<code>once</code> 在首个匹配事件落地后终止（只停止未来动作，已启动会话不受影响），<code>deadline</code>（RFC3339，须在未来）到期即终止，事件只在到达时间早于截止时匹配：</p>
             <pre class="snip">amg tool amg_subscribe --session 4f2a --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"Arcadia822/amg"}],"enable-notify":true}'
 amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
           </div>
