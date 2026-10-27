@@ -67,6 +67,17 @@ func parseCleanupRef(ref model.CleanupRef) (cleanupRefPayload, error) {
 	return payload, nil
 }
 
+// cleanupRefMatchesSubscription reports whether a ref still names exactly the
+// subscription it was minted for: the App that created it, the caller it was
+// created for, the stable preparation step, and the resource itself. Every one of
+// the four bindings has to hold, so a tampered ref authorizes nothing.
+func cleanupRefMatchesSubscription(payload cleanupRefPayload, sub model.Subscription) bool {
+	return sub.CreatedByApp == payload.App &&
+		sub.OwnerID == payload.Owner &&
+		payload.Step == sub.ID &&
+		payload.Resource == sub.ID
+}
+
 // SessionFacts returns the persisted lifecycle facts of the requested sessions.
 // An id with no registered session is simply absent: absence is not an ended
 // fact, and the caller reconciles only what Core actually recorded.
@@ -267,29 +278,55 @@ func (c *appContext) Cleanup(ctx context.Context, ref model.CleanupRef) error {
 	}
 	switch payload.Kind {
 	case cleanupKindSubscription:
+		// Authorization, the terminal judgment and the cancellation are one
+		// critical section, so a second cleanup of the same ref can never observe
+		// the resource between "still active" and "cancelled". The terminal writers
+		// that run in the dispatch transaction (once consumption, deadline expiry)
+		// do not take this lock, so the cancellation can still lose that race.
 		c.svc.mu.Lock()
+		defer c.svc.mu.Unlock()
+		if c.svc.closed {
+			return ErrClosed
+		}
 		sub, subErr := c.svc.subscriptionLocked(ctx, payload.Resource)
-		c.svc.mu.Unlock()
 		if subErr != nil {
 			if errors.Is(subErr, ErrNotFound) {
+				// FAC-47 keeps every terminal record, so an absent row was never a
+				// resource of this App: the ref names nothing to cancel.
 				return nil
 			}
 			return subErr
 		}
-		// All four bindings are checked one by one: the App that created it, the
-		// caller it was created for, the stable preparation step the ref was
-		// minted under, and the resource itself.
-		if sub.CreatedByApp != payload.App || sub.OwnerID != payload.Owner || payload.Step != sub.ID || payload.Resource != sub.ID {
+		if !cleanupRefMatchesSubscription(payload, sub) {
 			return fmt.Errorf("%w: the cleanup ref no longer names a resource this App created for that step and caller", ErrForbidden)
 		}
 		// A record that already reached a terminal state is the end state cleanup
 		// converges on: the second call succeeds without rewriting anything, and a
-		// cancellation recorded by another path (once, deadline, explicit cancel)
-		// is never turned into an error here.
+		// terminal fact recorded by another path (once, deadline, explicit cancel) is
+		// never turned into an error here.
 		if sub.Status != model.SubscriptionStatusActive {
 			return nil
 		}
-		return c.svc.CancelSubscription(ctx, payload.Resource)
+		if err := c.svc.terminateSubscriptionLocked(ctx, payload.Resource); err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			// Another terminal path finished the record after the read above. Re-read
+			// and converge only when the same authorized resource is now terminal;
+			// the state changed by someone else, not this ref's target, stays an error.
+			again, readErr := c.svc.subscriptionLocked(ctx, payload.Resource)
+			if readErr != nil {
+				return readErr
+			}
+			if !cleanupRefMatchesSubscription(payload, again) {
+				return fmt.Errorf("%w: the cleanup ref no longer names a resource this App created for that step and caller", ErrForbidden)
+			}
+			if again.Status != model.SubscriptionStatusActive {
+				return nil
+			}
+			return err
+		}
+		return nil
 	case cleanupKindSchedule:
 		// The registration row is the durable record the ref must match: owner,
 		// operation step and resource are compared before anything is cancelled,

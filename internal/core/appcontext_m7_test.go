@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -246,7 +247,6 @@ func TestCtxCleanupRefIsBoundToAppStepAndResource(t *testing.T) {
 	} else if len(facts) != 0 {
 		t.Fatalf("a cancelled rule must not match, got %+v", facts)
 	}
-
 
 	// A ref minted for another App is refused before anything is touched.
 	foreign := mintCleanupRef("other", cleanupKindSubscription, "task.rcpt.tsk_1", "sess_caller", sub.ID)
@@ -508,5 +508,90 @@ func TestCtxToolScopeScheduleKindIsScopeEnforced(t *testing.T) {
 	callerCtx := model.WithAccessContext(context.Background(), model.AccessContext{SessionID: "sess_caller"})
 	if _, err := bg.Schedule(callerCtx, model.ScheduleRequest{Kind: model.ScheduleKindInterval, Every: 2 * time.Second, OperationID: "task.every.bg2"}); err != nil {
 		t.Fatalf("a background scope must ignore a stray caller and keep recurring registration, got %v", err)
+	}
+}
+
+// TestCtxCleanupIsIdempotentUnderConcurrencyAndTerminalRace proves the cleanup
+// ref converges on one terminal resource: concurrent callers of the same ref all
+// succeed, and a record another terminal path already ended (once consumption or
+// a deadline expiry in the dispatch transaction) is not turned into a not-found
+// error after its four bindings and terminal state were re-verified.
+func TestCtxCleanupIsIdempotentUnderConcurrencyAndTerminalRace(t *testing.T) {
+	svc := newTestService(t, Options{Catalog: taskCatalog()})
+	ctx := context.Background()
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_caller", Title: "Caller"}); err != nil {
+		t.Fatalf("failed to register the caller: %v", err)
+	}
+	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_caller"})
+	scope, err := svc.ToolCall(callCtx, "task")
+	if err != nil {
+		t.Fatalf("failed to bind a tool call scope: %v", err)
+	}
+	defer scope.Release()
+
+	notify := true
+	sub, err := scope.Subscribe(ctx, model.SubscriptionRequest{
+		ID:           "task.rcpt.race",
+		Mode:         model.SubscriptionModeInSession,
+		App:          "task",
+		Filters:      []model.Condition{typeCondition("task.completed")},
+		EnableNotify: &notify,
+	})
+	if err != nil {
+		t.Fatalf("failed to create the receipt subscription: %v", err)
+	}
+
+	// Eight callers of one ref: exactly one cancellation is recorded, and no
+	// caller may observe the resource between "active" and "cancelled".
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- scope.Cleanup(ctx, sub.CleanupRef)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent cleanup of one ref must converge, got %v", err)
+		}
+	}
+	if status := subscriptionStatus(t, svc, "sess_caller", sub.ID); status != model.SubscriptionStatusCancelled {
+		t.Fatalf("cleanup must terminate the subscription, got status %q", status)
+	}
+
+	// A once record its own delivery consumed is terminal through another path.
+	once, err := scope.Subscribe(ctx, model.SubscriptionRequest{
+		ID:      "task.rcpt.once",
+		Mode:    model.SubscriptionModeInSession,
+		App:     "task",
+		Filters: []model.Condition{typeCondition("task.completed")},
+		Once:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to create the once subscription: %v", err)
+	}
+	if _, err := svc.Ingest(ctx, model.Event{
+		AppID:      "task",
+		Type:       "task.completed",
+		DedupKey:   "eff_cleanup_once_1",
+		Summary:    model.Summary{Title: "done"},
+		Data:       json.RawMessage(`{"task_id":"tsk_1"}`),
+		OccurredAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("failed to publish the consuming event: %v", err)
+	}
+	waitForSubscriptionStatus(t, svc, "sess_caller", once.ID, model.SubscriptionStatusConsumed, 3*time.Second)
+	if err := scope.Cleanup(ctx, once.CleanupRef); err != nil {
+		t.Fatalf("cleanup must converge on a record another terminal path ended, got %v", err)
+	}
+	if status := subscriptionStatus(t, svc, "sess_caller", once.ID); status != model.SubscriptionStatusConsumed {
+		t.Fatalf("cleanup must not rewrite a terminal fact, got status %q", status)
+	}
+	if err := scope.Cleanup(ctx, once.CleanupRef); err != nil {
+		t.Fatalf("repeated cleanup of a consumed record must converge, got %v", err)
 	}
 }
