@@ -13,7 +13,7 @@ title: 产品 Roadmap
 | M6 一句话安装（单机） | `amg doctor`、安装 Skill、Harness 注册表、Claude 原生插件、`amg setup/unsetup`、真实消息往返、行为 Skill 与工具分层 | 已交付：FAC-24（`f3972bb`）、FAC-25（`58a75e4`）、FAC-26（`a34b07b`）、FAC-27（`39762be`）、FAC-28（`b3438de`）、FAC-29（`bf24703`）、FAC-30（`2685202`） |
 | M7 Task 与恢复语义 | 调度器、生命周期事实、Task 状态与回执恢复、Codex 启动适配、基础启动限额、凭据保险箱、平台验签 | 已交付：FAC-31（`0a48dbd`）、FAC-32（`abf2517`）、FAC-33（`9199bc9`）、FAC-34（`9b72494`）、FAC-35（`2596b9b`）、FAC-54（`59824fc`）、FAC-55（`ed3693f`）；Task 由真实 Tern + OMP 旅程 13/13、Cleanup 定向 race 检查与独立 review 验收 |
 | M8 Hub 多机接入 | 已有远端会话接入 Hub、Linux/systemd/Docker 打包与目录契约、运维 Skill、服务器部署判定 | 已交付：FAC-36（`b5681e1`）、FAC-37（`17dc93e`）、FAC-38（`9e96bac`）、FAC-39（`75e87dc`） |
-| M9 渠道与监听 | 汇总投递与免打扰、渠道 App 长连接与 Ask、告警 App 与过滤扩展 | 进行中：FAC-41（`55f545b`）、FAC-42（`9beccf2`）、FAC-44（`9125c04`）已交付；FAC-43 飞书渠道仍在收尾 |
+| M9 渠道与监听 | 汇总投递与免打扰、渠道 App 长连接与 Ask、告警 App 与过滤扩展 | 进行中：FAC-41（`55f545b`）、FAC-42（`9beccf2`）、FAC-44（`9125c04`）已交付；FAC-43 飞书渠道仍在收尾（Draft PR #40 未合入，`make check-channels` 已通过，未缓存 race 与独立 review 进行中） |
 | M10 按需扩展 | `amg host`、订阅 `once`/`deadline`、Timer App、Vercel 部署信号、客户端离线发件箱 | 已交付：FAC-46（`3a95753`）、FAC-47（`fd14d8f`）、FAC-48（`a276c91`）、FAC-50（`4af7309`）、FAC-51（`f084097`）；Chat（FAC-52）与 A2A（FAC-49）暂缓 |
 
 边界说明：
@@ -33,7 +33,7 @@ M0 已完成，项目发起者于 2026-10-13 确认沿用已更新结论并授�
 | 交互定义 | 已授权并通过评审，生产界面已实现 | 统一订阅 Pad、只读订阅规则列表与 Agent 级订阅者的 Agent 设定（`runtime` / `harness` / `workspace` / `args`）、来源与接入引导三页原型（`prototype/app.html`）与生产实现（`web/`），以及渐进式披露与状态语义 | 作为实施设计与验收依据，视觉细节可在实现阶段优化 |
 | 需求验证 | M0 已完成，用户确认进入开发 | 沿用已更新的真实痛点、工作流程与产品范围结论 | 2026-10-13 用户明确授权开发 M1～M4；不重新设置访谈前置 |
 | 接入验证 | 上一轮（2026-10-13）已通过 | GitHub/Linear Webhook、会话状态、规则启动真实 OMP、Agent 消息与插件扩展 | 上一轮 `make smoke` 56 pass / 0 fail / 0 skip；具体证据见 [smoke](development/smoke.md)。统一订阅、Inbox 与通用 Runtime 架构实施方案已批准，端到端接入验证已于 2026-10-16 完成并通过（89 pass / 0 fail / 0 skip） |
-| 首版试用 | 当前产物可运行 | Mac App、独立 CLI、stdio/Streamable HTTP MCP、管理 API 与三页真实界面 | Mac 常驻、唤回与退出回收已实测；OAuth 与集中问答未实现，Harness 支持以逐项证据为准 |
+| 首版试用 | 当前产物可运行 | Mac App、独立 CLI、stdio/Streamable HTTP MCP、管理 API 与三页真实界面 | Mac 常驻、唤回与退出回收已实测；OAuth 未实现；集中问答已由 `amg_ask`（FAC-42）与渠道 App 的 Ask 能力交付，Mac 回答界面仍未实现；Harness 支持以逐项证据为准 |
 | 扩展评估 | 条件性后续 | 多 Sandbox Session 集中问答（Mac App 回答入口与 IM 双向问答）、IM、个人助手、定时任务内置应用及可选规则插件的接入与收益评估 | 首版使用证据支持扩展，问答路由与目标系统接口完成设计与验证 |
 
 ## 需求验证
@@ -182,6 +182,6 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 | 通知长度上限 | 已实现：标题 40、正文 120 个 Unicode 字符（`plugin.MaxTitleRunes` / `MaxBodyRunes`） | 由插件模板统一截断，具体数值可按实机效果调整 |
 | 管理视图 | 三页已获授权并实现；Session 状态只读 | 订阅由 Agent 工具创建、持久配置经 JSON 文件与 CLI 维护；触发记录与行为结果已可通过只读接口查询，界面呈现方式与显示偏好保存待定 |
 | 平台 OAuth | **未实现**（仓库内无相关代码），Webhook 来源标记未验证 | GitHub、Linear 的注册与回调限制；接入前不得声明已支持 |
-| 集中问答 | 未实现，不作为首版门槛 | 题目标识、发起 Session 关联与选项 Schema，答复路由回原 Session 及 Session 不可达时的可见反馈，Mac App 回答入口与 IM 双向交互能力验证 |
+| 集中问答 | 已实现一部分：`amg_ask` 与渠道 App 的 Ask 能力已交付（FAC-42 `9beccf2`），答案经 `correlation_id` 回传；Mac App 回答入口、IM 双向交互与多沙箱统一作答界面未实现，不作为首版门槛 | 题目标识、发起 Session 关联与选项 Schema 已落地；剩余项以回答入口与多渠道往返验证为准 |
 
 相关：[产品定义](Product.md)、[接口语义](interfaces.md)、[数据模型](data-model.md)。
