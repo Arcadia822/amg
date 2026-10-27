@@ -3,14 +3,37 @@ title: 产品 Roadmap
 ---
 # 产品 Roadmap
 
-M0 已完成，项目发起者于 2026-10-13 确认沿用已更新结论并授权启动 M1～M4 开发。AMG 的核心是订阅在外部事件到达时按创建时快照启动全新 Session，以及事件渐进式披露。静默事件只累积红点，通知与新 Session 初始输入仅携带模板概要与标识，完整详情按需读取。专业平台事件与订阅规则表达作为补充价值。管理界面保留订阅、来源、接入引导三页和统一 Pad，生产三页界面已由用户评审通过并实现。2026-10-14 用户授权统一订阅协议；2026-10-15 用户批准 Inbox 资源隔离与通用 Runtime 架构实施方案，该方案已于 2026-10-16 完成集成并通过当轮（Herdr 临时适配）验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip），实际进展见 [实施契约](development/implementation-contract.md:76)。通用 Runtime 架构的当前边界为两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 不绑定任一具体 Runtime；Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。下列阶段按实际完成度标注，未验证项不视为已支持，也不构成发布日期承诺。
+## M5 至 M10 的规划与交付状态（2026-10-27）
+
+规划正本为 [App 体系、缺口、架构改动与里程碑](research/2026-10-25-app-roadmap.md)，实施契约见 [App ctx 与 Plugin SDK](development/app-context-contract.md)、[Task 契约](development/task-contract.md) 与 [App 存储契约](development/app-storage-contract.md)。下表把规划的出口条件与当前实现状态并列，M0 至 M4 的历史记录继续保留在原处，不改写为已交付范围。
+
+| 阶段 | 规划范围 | 当前状态（截至 `9199bc9`） |
+| --- | --- | --- |
+| M5 消息与订阅契约切换 | hello 与可信网络边界、交付模式声明、App ctx 发布与代订阅、双向 Plugin SDK、关联字段与 Inbox 默认地址、`agent_message`/`webhook` 拆分、Core App 存储抽象 | 已交付：FAC-18（`92db854`）、FAC-19（`443a069`）、FAC-20（`9fde702`）、FAC-21（`1943ec3`）、FAC-22（`5c1f4e1`）、FAC-23（`c5de8b8`）、FAC-56（`77916e1`） |
+| M6 一句话安装（单机） | `amg doctor`、安装 Skill、Harness 注册表、Claude 原生插件、`amg setup/unsetup`、真实消息往返、行为 Skill 与工具分层 | 已交付：FAC-24（`f3972bb`）、FAC-25（`58a75e4`）、FAC-26（`a34b07b`）、FAC-27（`39762be`）、FAC-28（`b3438de`）、FAC-29（`bf24703`）、FAC-30（`2685202`） |
+| M7 Task 与恢复语义 | 调度器、生命周期事实、Task 状态与回执恢复、Codex 启动适配、基础启动限额、凭据保险箱、平台验签 | 已交付：FAC-31（`0a48dbd`）、FAC-32（`abf2517`）、FAC-33（`9199bc9`）、FAC-34（`9b72494`）、FAC-35（`2596b9b`）、FAC-54（`59824fc`）、FAC-55（`ed3693f`）；Task 由真实 Tern + OMP 旅程 13/13、Cleanup 定向 race 检查与独立 review 验收 |
+| M8 Hub 多机接入 | 已有远端会话接入 Hub、Linux/systemd/Docker 打包与目录契约、运维 Skill、服务器部署判定 | 已交付：FAC-36（`b5681e1`）、FAC-37（`17dc93e`）、FAC-38（`9e96bac`）、FAC-39（`75e87dc`） |
+| M9 渠道与监听 | 汇总投递与免打扰、渠道 App 长连接与 Ask、告警 App 与过滤扩展 | 进行中：FAC-41（`55f545b`）、FAC-42（`9beccf2`）、FAC-44（`9125c04`）已交付；FAC-43 飞书渠道仍在收尾（Draft PR #40 未合入，`make check-channels` 已通过，未缓存 race 与独立 review 进行中） |
+| M10 按需扩展 | `amg host`、订阅 `once`/`deadline`、Timer App、Vercel 部署信号、客户端离线发件箱 | 已交付：FAC-46（`3a95753`）、FAC-47（`fd14d8f`）、FAC-48（`a276c91`）、FAC-50（`4af7309`）、FAC-51（`f084097`）；Chat（FAC-52）与 A2A（FAC-49）暂缓 |
+
+边界说明：
+
+- 合入不等于平台可用。Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据、签名 secret 与租户链路均未验证；代码合入、假平台覆盖或 SDK 级验收不写成官方平台通过。
+- FAC-33 的真实 Codex Runtime 端到端结论仍以 FAC-55 的验收记录为准，真实 Tern + OMP 旅程不代替它。
+- 入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，也不新增 Origin 字段或接入层门禁（`d8209dc`）。
+- FAC-45、FAC-49（A2A 对话）与 FAC-52（Chat App）按用户 2026-10-26 决定暂缓，保留 Backlog，不作为本轮 milestone 的完成阻塞；不影响 FAC-22 Inbox 直达消息、具名 Inbox 多订阅者与 FAC-33 Task 派活回执。
+- 模型层统一为 `pkg/model`，插件 SDK 与插件宿主分别为 `pkg/plugin` 与 `internal/plugin`。
+
+## M0 至 M4 的实现与历史验收
+
+M0 已完成，项目发起者于 2026-10-13 确认沿用已更新结论并授权启动 M1～M4 开发。AMG 的核心是订阅在外部事件到达时按创建时快照启动全新 Session，以及事件渐进式披露。静默事件只累积红点，通知与新 Session 初始输入仅携带模板概要与标识，完整详情按需读取。专业平台事件与订阅规则表达作为补充价值。管理界面保留订阅、来源、接入引导三页和统一 Pad，生产三页界面已由用户评审通过并实现。2026-10-14 用户授权统一订阅协议；2026-10-15 用户批准 Inbox 资源隔离与通用 Runtime 架构实施方案，该方案已于 2026-10-16 完成集成并通过当轮（Herdr 临时适配）验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip），实际进展见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。通用 Runtime 架构的当前边界为两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 不绑定任一具体 Runtime；Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。下列阶段按实际完成度标注，未验证项不视为已支持，也不构成发布日期承诺。
 
 | 阶段 | 状态 | 产出 | 进入下一阶段的依据 |
 | --- | --- | --- | --- |
 | 交互定义 | 已授权并通过评审，生产界面已实现 | 统一订阅 Pad、只读订阅规则列表与 Agent 级订阅者的 Agent 设定（`runtime` / `harness` / `workspace` / `args`）、来源与接入引导三页原型（`prototype/app.html`）与生产实现（`web/`），以及渐进式披露与状态语义 | 作为实施设计与验收依据，视觉细节可在实现阶段优化 |
 | 需求验证 | M0 已完成，用户确认进入开发 | 沿用已更新的真实痛点、工作流程与产品范围结论 | 2026-10-13 用户明确授权开发 M1～M4；不重新设置访谈前置 |
 | 接入验证 | 上一轮（2026-10-13）已通过 | GitHub/Linear Webhook、会话状态、规则启动真实 OMP、Agent 消息与插件扩展 | 上一轮 `make smoke` 56 pass / 0 fail / 0 skip；具体证据见 [smoke](development/smoke.md)。统一订阅、Inbox 与通用 Runtime 架构实施方案已批准，端到端接入验证已于 2026-10-16 完成并通过（89 pass / 0 fail / 0 skip） |
-| 首版试用 | 当前产物可运行 | Mac App、独立 CLI、stdio/Streamable HTTP MCP、管理 API 与三页真实界面 | Mac 常驻、唤回与退出回收已实测；OAuth 与集中问答未实现，Harness 支持以逐项证据为准 |
+| 首版试用 | 当前产物可运行 | Mac App、独立 CLI、stdio/Streamable HTTP MCP、管理 API 与三页真实界面 | Mac 常驻、唤回与退出回收已实测；OAuth 未实现；集中问答已由 `amg_ask`（FAC-42）与渠道 App 的 Ask 能力交付，Mac 回答界面仍未实现；Harness 支持以逐项证据为准 |
 | 扩展评估 | 条件性后续 | 多 Sandbox Session 集中问答（Mac App 回答入口与 IM 双向问答）、IM、个人助手、定时任务内置应用及可选规则插件的接入与收益评估 | 首版使用证据支持扩展，问答路由与目标系统接口完成设计与验证 |
 
 ## 需求验证
@@ -126,7 +149,7 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 
 ## 已批准实施：内置 Inbox 资源与通用权限隔离（2026-10-16 已完成并通过验收）
 
-状态：2026-10-15 经用户明确批准启动推进，2026-10-16 完成集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40）。产品场景见[命名 Inbox 与 Agent 发现](Product.md#命名-inbox-与-agent-发现2026-10-15-已批准实施集成中)，实施契约见[实施契约](development/implementation-contract.md:76)。
+状态：2026-10-15 经用户明确批准启动推进，2026-10-16 完成集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40）。产品场景见[命名 Inbox 与 Agent 发现](Product.md#命名-inbox-与-agent-发现2026-10-15-已批准实施集成中)，实施契约见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。
 
 验收需覆盖：
 
@@ -159,6 +182,6 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 | 通知长度上限 | 已实现：标题 40、正文 120 个 Unicode 字符（`plugin.MaxTitleRunes` / `MaxBodyRunes`） | 由插件模板统一截断，具体数值可按实机效果调整 |
 | 管理视图 | 三页已获授权并实现；Session 状态只读 | 订阅由 Agent 工具创建、持久配置经 JSON 文件与 CLI 维护；触发记录与行为结果已可通过只读接口查询，界面呈现方式与显示偏好保存待定 |
 | 平台 OAuth | **未实现**（仓库内无相关代码），Webhook 来源标记未验证 | GitHub、Linear 的注册与回调限制；接入前不得声明已支持 |
-| 集中问答 | 未实现，不作为首版门槛 | 题目标识、发起 Session 关联与选项 Schema，答复路由回原 Session 及 Session 不可达时的可见反馈，Mac App 回答入口与 IM 双向交互能力验证 |
+| 集中问答 | 已实现一部分：`amg_ask` 与渠道 App 的 Ask 能力已交付（FAC-42 `9beccf2`），答案经 `correlation_id` 回传；Mac App 回答入口、IM 双向交互与多沙箱统一作答界面未实现，不作为首版门槛 | 题目标识、发起 Session 关联与选项 Schema 已落地；剩余项以回答入口与多渠道往返验证为准 |
 
 相关：[产品定义](Product.md)、[接口语义](interfaces.md)、[数据模型](data-model.md)。
