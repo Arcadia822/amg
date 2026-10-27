@@ -51,6 +51,7 @@ const schemaTables = `
 		behaviors_json TEXT,
 		enabled INTEGER NOT NULL DEFAULT 1,
 		created_at TIMESTAMP NOT NULL,
+		generation TEXT NOT NULL DEFAULT '',
 		enabled_at TIMESTAMP NOT NULL,
 		revision INTEGER NOT NULL DEFAULT 1,
 		setup_json TEXT,
@@ -62,7 +63,8 @@ const schemaTables = `
 		terminated_at TIMESTAMP,
 		terminal_event_id TEXT,
 		deadline_schedule_id TEXT,
-		budget_json TEXT
+		budget_json TEXT,
+		delivery_json TEXT
 	);
 
 	CREATE TABLE IF NOT EXISTS subscription_revisions (
@@ -80,6 +82,7 @@ const schemaTables = `
 		deadline TEXT,
 		setup_json TEXT,
 		budget_json TEXT,
+		delivery_json TEXT,
 		effective_at TIMESTAMP NOT NULL,
 		PRIMARY KEY (subscription_id, revision)
 	);
@@ -119,6 +122,24 @@ const schemaTables = `
 		merge_key TEXT
 	);
 
+	CREATE TABLE IF NOT EXISTS delivery_batches (
+		id TEXT PRIMARY KEY,
+		subscription_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		mode TEXT NOT NULL,
+		window_key TEXT NOT NULL,
+		state TEXT NOT NULL,
+		event_ids_json TEXT NOT NULL,
+		policy_json TEXT NOT NULL,
+		window_starts_at TIMESTAMP NOT NULL,
+		window_ends_at TIMESTAMP NOT NULL,
+		trigger_id TEXT,
+		notification_id TEXT,
+		blocked_reason TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS triggers (
 		id TEXT PRIMARY KEY,
 		event_id TEXT NOT NULL,
@@ -131,6 +152,7 @@ const schemaTables = `
 		notify INTEGER NOT NULL DEFAULT 0,
 		session_id TEXT,
 		error TEXT,
+		batch_id TEXT,
 		created_at TIMESTAMP NOT NULL
 	);
 
@@ -217,6 +239,10 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_app_schedules_due ON app_schedules(enabled, next_fire_at);
 	CREATE INDEX IF NOT EXISTS idx_app_schedules_owner ON app_schedules(owner_id, enabled);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_app_schedules_operation ON app_schedules(owner_id, operation_id) WHERE operation_id != '';
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_batches_window ON delivery_batches(subscription_id, revision, window_key);
+	CREATE INDEX IF NOT EXISTS idx_delivery_batches_due ON delivery_batches(state, window_ends_at);
+	CREATE INDEX IF NOT EXISTS idx_delivery_batches_subscription ON delivery_batches(subscription_id, state);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_batch ON triggers(batch_id) WHERE batch_id IS NOT NULL AND batch_id != '';
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_requests_operation ON ask_requests(caller_session_id, operation_id) WHERE operation_id != '';
 	CREATE INDEX IF NOT EXISTS idx_ask_requests_correlation ON ask_requests(app_id, correlation_id);
 	CREATE INDEX IF NOT EXISTS idx_ask_requests_caller ON ask_requests(caller_session_id, status);
@@ -261,10 +287,22 @@ func initSchema(db *sql.DB) error {
 		{"subscription_revisions", "deadline", "TEXT"},
 		{"subscription_revisions", "budget_json", "TEXT"},
 		{"launch_budget_counters", "expires_at", "TIMESTAMP"},
+		{"subscriptions", "delivery_json", "TEXT"},
+		{"subscription_revisions", "delivery_json", "TEXT"},
+		{"triggers", "batch_id", "TEXT"},
+		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"app_schedules", "canceled_at", "TIMESTAMP"},
+		{"subscriptions", "generation", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
 		}
+	}
+	// Every subscription lifetime owns one server-generated window generation.
+	// Backfill rows written before the column existed; the value is never taken
+	// from a request field, so a client cannot replay it onto a re-created id.
+	if _, err := db.Exec(`UPDATE subscriptions SET generation = lower(hex(randomblob(12))) WHERE generation = ''`); err != nil {
+		return fmt.Errorf("failed to backfill subscription generations: %w", err)
 	}
 	if err := migrateEventStatesBadgeCleared(context.Background(), db); err != nil {
 		return err

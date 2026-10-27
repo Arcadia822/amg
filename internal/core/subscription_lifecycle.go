@@ -362,7 +362,12 @@ func (s *Service) terminateSubscriptionLocked(ctx context.Context, id string) er
 		return fmt.Errorf("%w: subscription %s is already %s", ErrNotFound, id, sub.Status)
 	}
 	now := time.Now().UTC()
-	result, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin cancel subscription tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `
 		UPDATE subscriptions SET status = ?, terminated_at = ?
 		WHERE id = ? AND status = ?
 	`, model.SubscriptionStatusCancelled, storedTimestamp(now), id, model.SubscriptionStatusActive)
@@ -375,6 +380,15 @@ func (s *Service) terminateSubscriptionLocked(ctx context.Context, id string) er
 	}
 	if affected == 0 {
 		return fmt.Errorf("%w: subscription %s is no longer active", ErrNotFound, id)
+	}
+	// Cancelling stops the open delivery windows in the same transaction that
+	// records the terminal fact: a window can never dispatch after the plan it
+	// belongs to is gone, and what already dispatched stays exactly as it was.
+	if err := blockSubscriptionDeliveryTx(ctx, tx, id, deliveryCancelledReason, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit cancel subscription tx: %w", err)
 	}
 	s.releaseSubscriptionDeadlineLocked(ctx, id)
 	s.endAskOfSubscriptionLocked(ctx, id, now)

@@ -838,10 +838,14 @@ func TestQueuedDispatchSurvivesCallerContextCancellation(t *testing.T) {
 				statuses[result.BehaviorID] = result.Status
 			}
 		}
-		if len(statuses) == 2 {
-			if statuses["a"] != BehaviorSucceeded || statuses["b"] != BehaviorSucceeded {
-				t.Fatalf("the queued nested behaviors must complete, got %v", statuses)
-			}
+		// A row is written as accepted the moment the dispatch is queued and finished
+		// after the behavior actually ran, so the wait is for the terminal result
+		// rather than for the row's first appearance: the queued turn is what must
+		// still complete after the caller's context is gone.
+		if statuses["a"] == BehaviorFailed || statuses["b"] == BehaviorFailed {
+			t.Fatalf("the queued nested behaviors must complete, got %v", statuses)
+		}
+		if statuses["a"] == BehaviorSucceeded && statuses["b"] == BehaviorSucceeded {
 			break
 		}
 		if time.Now().After(deadline) {
