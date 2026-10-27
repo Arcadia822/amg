@@ -646,6 +646,23 @@ func serve(args []string) error {
 	if err = bindBackgroundApps(ctx, service, registry); err != nil {
 		return err
 	}
+	// The Task App is the one in-process App whose dispatch outcome depends on the
+	// lifecycle facts Core publishes: only an explicit ended session orphans a
+	// task, and the fact channel delivers that without waiting for the next sweep.
+	// Its records live in its own aggregate document, so the reconciler is what
+	// finishes deadlines and effects a restart left behind.
+	if task := registry.TaskApp(); task != nil {
+		facts, detach := service.SubscribeSessionFacts(task.AppID())
+		go func() {
+			defer detach()
+			for update := range facts {
+				task.HandleSessionFact(ctx, update)
+			}
+		}()
+		go task.Run(ctx, func(err error) {
+			fmt.Fprintf(os.Stderr, "task reconciliation: %v\n", err)
+		})
+	}
 	// A host becoming ready again is the only moment a lost outcome may be
 	// settled: Core queries the original request ids of the runtimes that came
 	// back and never re-issues a creation.

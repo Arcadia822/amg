@@ -768,12 +768,17 @@ type Subscription struct {
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
-	Once            bool             `json:"once"`
-	Deadline        string           `json:"deadline,omitempty"`
-	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled         bool             `json:"enabled"`
-	Behaviors       []string         `json:"behaviors,omitempty"`
-	CreatedAt       time.Time        `json:"created_at"`
+	// CleanupRef is minted only when an App tool call created the subscription
+	// on its caller's behalf, and it stays bound to that App, caller, step and
+	// this id. It is a transient handle for background cleanup, never a stored
+	// row field and never authority over another owner's subscriptions.
+	CleanupRef   CleanupRef    `json:"-"`
+	Once         bool          `json:"once"`
+	Deadline     string        `json:"deadline,omitempty"`
+	LaunchBudget *LaunchBudget `json:"launch-budget,omitempty"`
+	Enabled      bool          `json:"enabled"`
+	Behaviors    []string      `json:"behaviors,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
 	// Status and the terminal facts are server-owned lifecycle state. Status is
 	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
 	// an expired record, TerminatedAt when the terminal transition was recorded,

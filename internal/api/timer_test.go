@@ -47,11 +47,16 @@ func newTimerEnv(t *testing.T) *timerEnv {
 	}
 	t.Cleanup(func() { svc.Close() })
 
-	apps := registry.BackgroundApps()
-	if len(apps) != 1 {
-		t.Fatalf("expected exactly one background app, got %d", len(apps))
+	var timerApp model.BackgroundApp
+	for _, app := range registry.BackgroundApps() {
+		if app.AppID() == timerapp.AppID {
+			timerApp = app
+		}
 	}
-	env := &timerEnv{tools: &Tools{Core: svc, Catalog: registry}, svc: svc, registry: registry, app: apps[0]}
+	if timerApp == nil {
+		t.Fatalf("the registry must compile the timer app")
+	}
+	env := &timerEnv{tools: &Tools{Core: svc, Catalog: registry}, svc: svc, registry: registry, app: timerApp}
 	handler, err := env.app.Attach(ctx, svc)
 	if err != nil {
 		t.Fatalf("failed to attach the timer app: %v", err)

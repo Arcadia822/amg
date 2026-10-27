@@ -96,6 +96,28 @@ func (a *remoteApp) Store() model.DocumentStore {
 	return remoteStore{conn: a.conn, scope: a}
 }
 
+// The M7 query surface is the in-process App contract: it answers from Core's
+// own tables and, for cleanup, spends a preparation credential Core minted. The
+// stdio transport carries no method for any of them, so a plugin scope refuses
+// each one explicitly instead of answering an empty fact that would read as
+// "nothing happened". Scheduling is not in this group: `ctx.schedule` and
+// `ctx.schedule.cancel` are real transport methods, so the two above relay them.
+func (a *remoteApp) SessionFacts(context.Context, []string) ([]model.SessionFact, error) {
+	return nil, fmt.Errorf("a stdio plugin scope has no session fact authority: %w", model.ErrForbidden)
+}
+
+func (a *remoteApp) MatchReceiverRules(context.Context, model.ReceiverTarget, model.Event) ([]model.ReceiverRuleFact, error) {
+	return nil, fmt.Errorf("a stdio plugin scope has no receiver rule authority: %w", model.ErrForbidden)
+}
+
+func (a *remoteApp) Deliveries(context.Context, string, model.ReceiverTarget) (model.DeliveryFacts, error) {
+	return model.DeliveryFacts{}, fmt.Errorf("a stdio plugin scope has no delivery fact authority: %w", model.ErrForbidden)
+}
+
+func (a *remoteApp) Cleanup(context.Context, model.CleanupRef) error {
+	return fmt.Errorf("a stdio plugin scope has no cleanup authority: %w", model.ErrForbidden)
+}
+
 // remoteToolCall is the SDK-side implementation of model.ToolCallScope for
 // one app.tool.call. It adds the real caller the gateway resolved and the
 // subscription authority of that caller. Release is idempotent; every method

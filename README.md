@@ -42,6 +42,17 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 事实由 Core 唯一写入并持久（`subscribers.status` 与 `ended_at`），重启后仍可读。`SessionFact` / `SessionFacts` 提供单次与批量读，供后续 Task/ctx 接入对账；App 经 `SubscribeSessionFacts(appID)` 的有界 channel（容量 64）只收通知，Core 从不执行 App 代码，停读或丢弃不阻断登记与结束，App 以事实读取恢复。详见 [实施契约](docs/development/implementation-contract.md#会话生命周期事实与-app-观察者fac-322026-10-26)。
 
 
+### 2026-10-26 Task App 跨 Agent 派活与回执（FAC-33）
+
+- 新增内置 Task App（`internal/taskapp`）与两个工具 `amg_task_create` / `amg_task_update`。任务、待发 effect 与操作记录放在唯一聚合 document `tasks` 中，一次 CAS `Commit` 原子提交；重启只从该 document 枚举活跃任务、准备步骤、pending/unknown effect 与操作记录，不建第二索引。
+- 状态机：`preparing`（内部进度 `receipt_subbed → deadline_registered → dispatched`，不产生对外事件）→ `assigned` → `accepted` → `progress` 事件 → 显式 `completed` / `failed`；`cancelled` / `expired` / `orphaned` 与四种终态按先提交者胜出，后到操作返回 `task_conflict` 与当前终态，同一真实操作身份的重试先归还原结果。`data.assignee` 是接收方在订阅过滤里固定的类型化地址（`session:<id>` / `agent:<id>`）。
+- 准入与绑定：`MatchReceiverRules` 只查本 App 与具名目标的启用规则，0 条返回 `target_not_subscribed`、多条返回 `ambiguous_receiver`；接受时以 Core 的真实交付事实绑定（new-session 取该次派活触发器登记的会话，in-session 取目标会话的接收事实），模型参数不提供 caller、owner、operation 或执行会话。
+- 发布恢复：effect 与状态同一次提交，先提交再发布；发布响应丢失时以同 `dedup_key` 的 admission 事实核对为 `confirmed`，超出可核对期保留 `unknown` 可见缺口，不盲再发。
+- M7 ctx 窄接口由 Core 实现：`MatchReceiverRules`、`Deliveries`、`SessionFacts`、共享 `SchedulerContext`（FAC-31 真实调度器，deadline 以 `task.dl.<task_id>` 稳定步骤身份登记）与 `Cleanup`（App+步骤+owner+资源四项绑定的不透明凭据，只取消本 App 为该步骤创建的那一个资源）。公共类型正本在 `pkg/model`；Task 只依赖 `pkg/model`，不 import Core，也不定义第二套 RPC。
+- 与验签的关系：App 经 `AppContext.Publish` 发布的事件一律 `source.verified=false`（FAC-20 的不可自升保持不变）；`source.verified` 只记录入站边界是否验签，**不是 new-session 拉起的前置条件**，派活是否拉起会话由订阅规则匹配决定。因此 `task.assigned` 事件照常触发接收方 `agent:` 规则，从不在 Task 侧伪造 verified、也不给 App 增加 Origin/受信通道。
+- 与 FAC-47 的关系：取消订阅是终态 `cancelled` 行（不再投递），不是删行；`Cleanup` 对已终态记录按收敛返回成功，调度取消留下 tombstone。Task 自己的终态同样是状态字段而非删任务。
+- **验收状态**：`internal/taskapp` 覆盖状态机、幂等与冲突、准备中断续做与重启恢复、截止到期（含准备期到期不发布 assigned）、明确 ended 才 orphan、发布恢复与 unknown 缺口、CAS 冲突、硬上限拒绝与允许的压缩；`internal/core/appcontext_m7_test.go` 覆盖 M7 查询与清理边界（四项绑定、tool scope 仅 at/in、owner 作用域重放）；`internal/api/task_journey_test.go` 在真实 Core（真实准入、索引、订阅匹配、触发、调度与文档存储）与真实工具边界上驱动 Claude 会话发起 → Codex 规则触发 → 执行会话 accepted/progress/completed → 发起方及其同 owner 新会话经 Task retained 读回同一条原事件链。**未覆盖**：FAC-55 的真实 Codex 进程拉起与权威会话登记完成后仍需一次实机旅程。
+
 ### 2026-10-26 App 存储后端（FAC-56）
 
 - Core 内新增按 App 隔离的文档存储后端：`pkg/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→目录链逐级 sync；同步范围在任何创建之前确定并持久记录于 `appstate/CEILING`，覆盖本轮新建的目录及创建时已存在的各级祖先，失败的初始化由重试补齐整条链后才可报成功，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭…

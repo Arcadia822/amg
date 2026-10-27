@@ -152,6 +152,23 @@ func (f *fakeScope) CancelSchedule(_ context.Context, id string) error {
 	return nil
 }
 
+// The M7 query surface is not part of the Timer domain: the fake answers the
+// minimum a scope must expose and refuses nothing, so a Timer code path that
+// starts depending on it fails loudly here instead of silently succeeding.
+func (f *fakeScope) SessionFacts(context.Context, []string) ([]model.SessionFact, error) {
+	return nil, nil
+}
+
+func (f *fakeScope) MatchReceiverRules(context.Context, model.ReceiverTarget, model.Event) ([]model.ReceiverRuleFact, error) {
+	return nil, nil
+}
+
+func (f *fakeScope) Deliveries(context.Context, string, model.ReceiverTarget) (model.DeliveryFacts, error) {
+	return model.DeliveryFacts{}, nil
+}
+
+func (f *fakeScope) Cleanup(context.Context, model.CleanupRef) error { return nil }
+
 // claim advances the schedule the way Core does and returns the occurrence it
 // just took over.
 func (f *fakeScope) claim(id string, now time.Time) (model.ScheduleFire, bool) {
