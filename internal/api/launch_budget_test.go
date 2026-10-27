@@ -106,8 +106,8 @@ func ingestGatewayEvent(t *testing.T, svc *core.Service) model.Event {
 	event, err := svc.Ingest(context.Background(), model.Event{
 		AppID: "github",
 		Type:  "push",
-		// Only a verified inbound event may launch a new session, so the gateway
-		// event these tests dispatch has to carry the verification result.
+		// A signed inbound delivery; `verified` records that provenance and is not
+		// what decides the launch - the subscription rule is.
 		Source:  model.Source{Platform: "github", Verified: true},
 		Summary: model.Summary{Title: "Push", Body: "gateway launch budget"},
 		Data:    json.RawMessage(`{"action":"opened"}`),
