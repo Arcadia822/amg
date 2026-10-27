@@ -1185,6 +1185,12 @@ func TestScheduleCronRestrictedDaysKeepRealGap(t *testing.T) {
 // is unaffected.
 func TestScheduleInternalOwnersRefuseAppScope(t *testing.T) {
 	svc := newTestService(t, fastScheduleOptions(t))
+	// Core registers its own delivery sweep at startup, so the assertion below is
+	// about the refused registrations not adding rows, not about an empty table.
+	var baseline int
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM app_schedules`).Scan(&baseline); err != nil {
+		t.Fatalf("failed to count the startup schedules: %v", err)
+	}
 	for _, owner := range []string{"amg.ask", "amg.core.delivery", "amg.subscription-deadline"} {
 		appCtx := appOwner(owner)
 		if _, err := svc.Schedule(appCtx, ScheduleSpec{Kind: ScheduleKindAt, In: time.Hour}, "op-internal"); !errors.Is(err, ErrForbidden) {
@@ -1201,8 +1207,8 @@ func TestScheduleInternalOwnersRefuseAppScope(t *testing.T) {
 	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM app_schedules`).Scan(&rows); err != nil {
 		t.Fatalf("failed to count the schedules: %v", err)
 	}
-	if rows != 0 {
-		t.Fatalf("refused registrations must leave no row behind, got %d", rows)
+	if rows != baseline {
+		t.Fatalf("refused registrations must leave no row behind, got %d want %d", rows, baseline)
 	}
 
 	coreCtx := withCoreScope(context.Background(), "amg.ask")

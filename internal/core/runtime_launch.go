@@ -302,7 +302,7 @@ func (s *Service) applyLaunchTransition(triggerID string, outcome launchTransiti
 // triggerColumns is the one projection of a trigger every read path uses, so the
 // runtime identity and the creation request id are never dropped by a reader that
 // happened to select a narrower column list.
-const triggerColumns = `id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, session_id, error, created_at, runtime, runtime_request_id, runtime_session_ref, runtime_entry_json`
+const triggerColumns = `id, event_id, rule_id, agent_id, settings_json, summary_json, instruction, status, session_id, error, created_at, runtime, runtime_request_id, runtime_session_ref, runtime_entry_json, batch_id`
 
 // scanTrigger reads one trigger row as the public record. The runtime identity is
 // part of that record: which target was asked, by which request id, and what receipt
@@ -311,11 +311,11 @@ func scanTrigger(rows *sql.Rows) (model.Trigger, error) {
 	var t model.Trigger
 	var setJSON, sumJSON string
 	var sessID, errStr, runtimeID, requestID, sessionRef sql.NullString
-	var entryJSON sql.NullString
+	var entryJSON, batchID sql.NullString
 	if err := rows.Scan(
 		&t.ID, &t.EventID, &t.SubscriptionID, &t.AgentID, &setJSON, &sumJSON, &t.Instruction,
 		&t.Status, &sessID, &errStr, &t.CreatedAt,
-		&runtimeID, &requestID, &sessionRef, &entryJSON,
+		&runtimeID, &requestID, &sessionRef, &entryJSON, &batchID,
 	); err != nil {
 		return model.Trigger{}, err
 	}
@@ -327,6 +327,7 @@ func scanTrigger(rows *sql.Rows) (model.Trigger, error) {
 	if errStr.Valid {
 		t.Error = errStr.String
 	}
+	t.BatchID = batchID.String
 	t.Runtime = runtimeID.String
 	t.RuntimeRequestID = requestID.String
 	t.RuntimeSessionRef = sessionRef.String
