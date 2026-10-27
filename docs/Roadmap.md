@@ -7,13 +7,13 @@ title: 产品 Roadmap
 
 规划正本为 [App 体系、缺口、架构改动与里程碑](research/2026-10-25-app-roadmap.md)，实施契约见 [App ctx 与 Plugin SDK](development/app-context-contract.md)、[Task 契约](development/task-contract.md) 与 [App 存储契约](development/app-storage-contract.md)。下表把规划的出口条件与当前实现状态并列，M0 至 M4 的历史记录继续保留在原处，不改写为已交付范围。
 
-| 阶段 | 规划范围 | 当前状态（截至 `9199bc9`） |
+| 阶段 | 规划范围 | 当前状态（截至 `6f4c015`） |
 | --- | --- | --- |
 | M5 消息与订阅契约切换 | hello 与可信网络边界、交付模式声明、App ctx 发布与代订阅、双向 Plugin SDK、关联字段与 Inbox 默认地址、`agent_message`/`webhook` 拆分、Core App 存储抽象 | 已交付：FAC-18（`92db854`）、FAC-19（`443a069`）、FAC-20（`9fde702`）、FAC-21（`1943ec3`）、FAC-22（`5c1f4e1`）、FAC-23（`c5de8b8`）、FAC-56（`77916e1`） |
 | M6 一句话安装（单机） | `amg doctor`、安装 Skill、Harness 注册表、Claude 原生插件、`amg setup/unsetup`、真实消息往返、行为 Skill 与工具分层 | 已交付：FAC-24（`f3972bb`）、FAC-25（`58a75e4`）、FAC-26（`a34b07b`）、FAC-27（`39762be`）、FAC-28（`b3438de`）、FAC-29（`bf24703`）、FAC-30（`2685202`） |
 | M7 Task 与恢复语义 | 调度器、生命周期事实、Task 状态与回执恢复、Codex 启动适配、基础启动限额、凭据保险箱、平台验签 | 已交付：FAC-31（`0a48dbd`）、FAC-32（`abf2517`）、FAC-33（`9199bc9`）、FAC-34（`9b72494`）、FAC-35（`2596b9b`）、FAC-54（`59824fc`）、FAC-55（`ed3693f`）；Task 由真实 Tern + OMP 旅程 13/13、Cleanup 定向 race 检查与独立 review 验收 |
 | M8 Hub 多机接入 | 已有远端会话接入 Hub、Linux/systemd/Docker 打包与目录契约、运维 Skill、服务器部署判定 | 已交付：FAC-36（`b5681e1`）、FAC-37（`17dc93e`）、FAC-38（`9e96bac`）、FAC-39（`75e87dc`） |
-| M9 渠道与监听 | 汇总投递与免打扰、渠道 App 长连接与 Ask、告警 App 与过滤扩展 | 进行中：FAC-41（`55f545b`）、FAC-42（`9beccf2`）、FAC-44（`9125c04`）已交付；FAC-43 飞书渠道仍在收尾（Draft PR #40 未合入，`make check-channels` 已通过，未缓存 race 与独立 review 进行中） |
+| M9 渠道与监听 | 汇总投递与免打扰、渠道 App 长连接与 Ask、告警 App 与过滤扩展 | 已交付：FAC-41（`55f545b`）、FAC-42（`9beccf2`）、FAC-43 飞书渠道（`6f4c015`，Linear 已 Done）、FAC-44（`9125c04`）；FAC-43 的验收出口是假飞书平台，真实租户未验证 |
 | M10 按需扩展 | `amg host`、订阅 `once`/`deadline`、Timer App、Vercel 部署信号、客户端离线发件箱 | 已交付：FAC-46（`3a95753`）、FAC-47（`fd14d8f`）、FAC-48（`a276c91`）、FAC-50（`4af7309`）、FAC-51（`f084097`）；Chat（FAC-52）与 A2A（FAC-49）暂缓 |
 
 边界说明：
@@ -23,6 +23,8 @@ title: 产品 Roadmap
 - 入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，也不新增 Origin 字段或接入层门禁（`d8209dc`）。
 - FAC-45、FAC-49（A2A 对话）与 FAC-52（Chat App）按用户 2026-10-26 决定暂缓，保留 Backlog，不作为本轮 milestone 的完成阻塞；不影响 FAC-22 Inbox 直达消息、具名 Inbox 多订阅者与 FAC-33 Task 派活回执。
 - 模型层统一为 `pkg/model`，插件 SDK 与插件宿主分别为 `pkg/plugin` 与 `internal/plugin`。
+
+本轮 M5 至 M10 的规划范围已全部交付。FAC-43 的验收在假飞书平台上跑真实网关组合（真实插件进程、官方 SDK、Core 与 `amg_ask` 边界），Runtime 创建计数与 `started` 登记来自假平台用例与测试器登记的 Session，不是真实模型会话；真实飞书租户（L2）、断线期间事件与预编译打包形态仍未验证。
 
 ## M0 至 M4 的实现与历史验收
 

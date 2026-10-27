@@ -7,7 +7,7 @@ title: AMG App 体系、缺口、架构改动与里程碑（整合版）
 
 实施设计以 [App ctx 与 Plugin SDK 契约](../development/app-context-contract.md)、[Task 契约](../development/task-contract.md) 与 [App 存储契约](../development/app-storage-contract.md) 为评审入口。Task 推荐行为已确认；ctx D1/D2 按实现方案推进；D3/D4 与已确认的 T5/T7 为同一能力，随 M7 后端与 SDK 实施。
 
-**交付状态（2026-10-27，主线 `9199bc9`）**：M5、M6、M7、M8 与 M10 的规划范围已交付并入主线（M5：FAC-18 `92db854`、FAC-19 `443a069`、FAC-20 `9fde702`、FAC-21 `1943ec3`、FAC-22 `5c1f4e1`、FAC-23 `c5de8b8`、FAC-56 `77916e1`；M6：FAC-24～FAC-30；M7：FAC-31 `0a48dbd`、FAC-32 `abf2517`、FAC-33 `9199bc9`、FAC-34 `9b72494`、FAC-35 `2596b9b`、FAC-54 `59824fc`、FAC-55 `ed3693f`；M8：FAC-36～FAC-39；M10：FAC-46 `3a95753`、FAC-47 `fd14d8f`、FAC-48 `a276c91`、FAC-50 `4af7309`、FAC-51 `f084097`）。M9 只剩 FAC-43 飞书渠道在收尾。
+**交付状态（2026-10-27，主线 `6f4c015`）**：M5 至 M10 的规划范围已全部交付并入主线（M5：FAC-18 `92db854`、FAC-19 `443a069`、FAC-20 `9fde702`、FAC-21 `1943ec3`、FAC-22 `5c1f4e1`、FAC-23 `c5de8b8`、FAC-56 `77916e1`；M6：FAC-24～FAC-30；M7：FAC-31 `0a48dbd`、FAC-32 `abf2517`、FAC-33 `9199bc9`、FAC-34 `9b72494`、FAC-35 `2596b9b`、FAC-54 `59824fc`、FAC-55 `ed3693f`；M8：FAC-36～FAC-39；M9：FAC-41 `55f545b`、FAC-42 `9beccf2`、FAC-43 `6f4c015`、FAC-44 `9125c04`；M10：FAC-46 `3a95753`、FAC-47 `fd14d8f`、FAC-48 `a276c91`、FAC-50 `4af7309`、FAC-51 `f084097`）。M9 的 FAC-43 飞书渠道以假飞书平台完成验收并合入主线，真实租户未验证。
 
 FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`pkg/model` 与 `internal/storage` 的存储抽象先落地，再接 ctx、SDK 与 Task；文本中「阻塞」保留为当时的实施顺序记录。入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，本轮也不新增 Origin 字段或接入层门禁（`d8209dc`）。Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据、签名 secret 与租户链路均未验证，合入与假平台或 SDK 级验收不等同平台通过；FAC-33 的真实 Codex Runtime 端到端以 FAC-55 验收记录为准。FAC-45、FAC-49 与 FAC-52 按用户 2026-10-26 决定暂缓。模型层统一为 `pkg/model`，下文出现的历史路径以该结构为准。下文 §1 至 §7 保留规划原文、依据与决策记录，当前状态以本段为准。
 
