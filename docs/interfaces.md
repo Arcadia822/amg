@@ -198,7 +198,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 `POST /webhook` 是 server 自带的入站 endpoint，没有账户/会话凭据门禁（发布本就公开，读取才是受控动作）。已安装插件按自身协议识别请求：识别成功即归该插件的 App；无插件认领、或已认领但被该 App 的规范化拒绝（type/字段/内容不合法）时，请求进入内置 **Unrecognized** App 暂存排障，失败原因与原始字节一并保存，源恒为 `verified=false`：
 
-- **信封**：`data = {format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`；`reason` 为 `no_plugin_claimed` / `schema_invalid`（预留 `signature_invalid` 给后续入站签名校验复用同一 admission 结果）。`payload` 无损：合法 JSON 原样内嵌（大整数保精度），UTF-8 文本存为 JSON 字符串，其余字节存 base64。
+- **信封**：`data = {format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`；`reason` 为 `no_plugin_claimed` / `schema_invalid`。`payload` 无损：合法 JSON 原样内嵌（大整数保精度），UTF-8 文本存为 JSON 字符串，其余字节存 base64。
 - **不唤醒、可只读排障**：Unrecognized 只声明 `in-session` 交付且默认不通知，因此暂存请求永远不会启动新会话；显式订阅它的会话可在 `amg_app` / `amg_open` 中看到原因、头部白名单与原始载荷。凭据类请求头（Authorization、Cookie、签名、API key 等）从不落库，普通业务字段不因名称类似密钥而被删。
 - **去重只按真实投递身份**：同一次 provider 重试（`X-GitHub-Delivery` / `X-Linear-Delivery` / `X-Delivery-Id` / `X-Hook-Delivery`）按该身份去重；没有投递身份的同内容请求是彼此独立的记录，不做内容哈希去重。
 - **历史归档**：一次性迁移把退役 App（`agent_message`、`webhook`）仍可见的事件与通知重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、summary、source 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息、在同一事务内切换索引行与流检查点，使详情读取（SQLite 身份 + 流正文）始终一致；`event_states` 与 triggers 不动，未取到的原消息保持原样。归档没有 catalog 条目，只授予读权限：可发现为未看徽标、可按原事件 ID `amg_open`、可 `scope=retained` 分页，但不可发布、订阅或规范化。旧订阅不静默丢弃：`in-session` 且 channel 为 `direct` 的 agent_message 规则迁到 Inbox 的 `session.<owner>` 默认地址，其余（new-session 快照、具名/通配频道）保留原行与快照并追加停用 revision，启动时输出迁移计数供排查。
@@ -208,7 +208,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 通用 Webhook 入口按请求头和正文交给已安装插件识别，不要求事先连接账户。识别成功的事件归入对应应用，不再出现在 Webhook 应用里；识别失败的保留为原始请求。同一事件经账户连接和 Webhook 两条路径到达时，由插件声明的去重键合并为一条。
 
-入站边界按 App 声明的签名规则，用**原始请求体与原始请求头**先验签、再脱敏入库；`source.verified` 如实记录结果。签名 secret 取自 App 凭据保险箱（`amg vault put APP webhook_secret`，见 FAC-34），摘要比较为 constant-time。失败分类可读且不回显正文或 secret：`missing signature`、`missing secret`、`bad signature`、`unsupported scheme`。请求携带 App 身份头（GitHub `X-GitHub-Event`、Linear `Linear-Event`）却没有有效签名时整条拒绝；不匹配任何已声明签名的请求仍按原规则识别并以未验证入库。**验签只决定 `source.verified` 这一事实记录；是否拉起新会话由订阅规则决定**（若日后需要接入层策略另立，不在此处隐式承担）。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
+入站边界不验签：`POST /webhook` 读取一次原始正文后直接按请求头与正文识别、脱敏入库，`source.verified` 恒为 `false`（记录事实，而非待补齐的校验结果）。签名、token、secret 一类凭据请求头在识别前被剥掉，既不进插件也不落库；App 不能自行把来源标为已验证——插件在识别结果里自报 `verified=true` 也会被网关覆盖。**`source.verified` 只是事实字段，是否拉起新会话由订阅规则决定**（若日后需要接入层策略另立，不在此处隐式承担）。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
 OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 

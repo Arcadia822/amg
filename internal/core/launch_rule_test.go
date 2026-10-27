@@ -10,9 +10,10 @@ import (
 
 // TestNewSessionLaunchFollowsSubscriptionRules pins the launch rule: whether an
 // event launches a new session is decided by the subscription rules alone.
-// `source.verified` records whether an inbound boundary authenticated the source;
-// it is not a launch precondition. A non-matching event launches nothing, and a
-// matching one launches once whether or not its source was verified.
+// `source.verified` records whether some boundary authenticated the source, and no
+// inbound boundary does; it is never a launch precondition. A non-matching event
+// launches nothing, and a matching one launches once whether or not its source was
+// verified.
 func TestNewSessionLaunchFollowsSubscriptionRules(t *testing.T) {
 	svc := newTestService(t, Options{
 		Catalog:  &stubCatalog{apps: []model.App{{ID: "github", Name: "GitHub", Enabled: true}}},

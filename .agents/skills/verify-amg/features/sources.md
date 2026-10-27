@@ -33,6 +33,6 @@ Preconditions:
 
 ## Gotchas
 
-Platform OAuth is not implemented. Webhook identity does not prove signature verification. Do not install example plugins into a user's live instance. The forwarding smoke uses a local receiving endpoint at the real HTTP plugin boundary; it must show the actual forwarded request and visible failure state. CLI validation is not proof that the source UI renders the catalog correctly.
+Platform OAuth is not implemented. The gateway performs no inbound signature verification, so every `/webhook` admission is recorded with `source.verified=false` and a signature header proves nothing. Do not install example plugins into a user's live instance. The forwarding smoke uses a local receiving endpoint at the real HTTP plugin boundary; it must show the actual forwarded request and visible failure state. CLI validation is not proof that the source UI renders the catalog correctly.
 
 Uninstall retains source metadata and event history, so a source navigation item can remain after its installed-plugin row is removed. Verify removal against the plugin directory/API, not the absence of that source item. Event details show per-behavior outcomes; reading them as a person must retain the event's unread state.

@@ -7,9 +7,9 @@ title: AMG App 体系、缺口、架构改动与里程碑（整合版）
 
 实施设计以 [App ctx 与 Plugin SDK 契约](../development/app-context-contract.md)、[Task 契约](../development/task-contract.md) 与 [App 存储契约](../development/app-storage-contract.md) 为评审入口。Task 推荐行为已确认；ctx D1/D2 按实现方案推进；D3/D4 与已确认的 T5/T7 为同一能力，随 M7 后端与 SDK 实施。
 
-**交付状态（2026-10-27，主线 `6f4c015`）**：M5 至 M10 的规划范围已全部交付并入主线（M5：FAC-18 `92db854`、FAC-19 `443a069`、FAC-20 `9fde702`、FAC-21 `1943ec3`、FAC-22 `5c1f4e1`、FAC-23 `c5de8b8`、FAC-56 `77916e1`；M6：FAC-24～FAC-30；M7：FAC-31 `0a48dbd`、FAC-32 `abf2517`、FAC-33 `9199bc9`、FAC-34 `9b72494`、FAC-35 `2596b9b`、FAC-54 `59824fc`、FAC-55 `ed3693f`；M8：FAC-36～FAC-39；M9：FAC-41 `55f545b`、FAC-42 `9beccf2`、FAC-43 `6f4c015`、FAC-44 `9125c04`；M10：FAC-46 `3a95753`、FAC-47 `fd14d8f`、FAC-48 `a276c91`、FAC-50 `4af7309`、FAC-51 `f084097`）。M9 的 FAC-43 飞书渠道以假飞书平台完成验收并合入主线，真实租户未验证。
+**交付状态（2026-10-27，主线 `6f4c015`）**：M5 至 M10 的规划范围已全部交付并入主线（M5：FAC-18 `92db854`、FAC-19 `443a069`、FAC-20 `9fde702`、FAC-21 `1943ec3`、FAC-22 `5c1f4e1`、FAC-23 `c5de8b8`、FAC-56 `77916e1`；M6：FAC-24～FAC-30；M7：FAC-31 `0a48dbd`、FAC-32 `abf2517`、FAC-33 `9199bc9`、FAC-34 `9b72494`、FAC-35 `2596b9b`、FAC-54 `59824fc`、FAC-55 `ed3693f`；M8：FAC-36～FAC-39；M9：FAC-41 `55f545b`、FAC-42 `9beccf2`、FAC-43 `6f4c015`、FAC-44 `9125c04`；M10：FAC-46 `3a95753`、FAC-47 `fd14d8f`、FAC-48 `a276c91`、FAC-50 `4af7309`、FAC-51 `f084097`）。M9 的 FAC-43 飞书渠道以假飞书平台完成验收并合入主线，真实租户未验证。**2026-10-27 补记**：FAC-35 的入站签名门禁已按用户要求整体下撤（声明、编译校验、`/webhook` 验签与拒绝映射、`webhook_secret` 凭据、`signature_invalid` 原因一并删除）。平台验签属延后事项，不是已实施事实；下文相关段落保留为本轮之前的设计与交付记录。
 
-FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`pkg/model` 与 `internal/storage` 的存储抽象先落地，再接 ctx、SDK 与 Task；文本中「阻塞」保留为当时的实施顺序记录。入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，本轮也不新增 Origin 字段或接入层门禁（`d8209dc`）。Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据、签名 secret 与租户链路均未验证，合入与假平台或 SDK 级验收不等同平台通过；FAC-33 的真实 Codex Runtime 端到端以 FAC-55 验收记录为准。FAC-45、FAC-49 与 FAC-52 按用户 2026-10-26 决定暂缓。模型层统一为 `pkg/model`，下文出现的历史路径以该结构为准。下文 §1 至 §7 保留规划原文、依据与决策记录，当前状态以本段为准。
+FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`pkg/model` 与 `internal/storage` 的存储抽象先落地，再接 ctx、SDK 与 Task；文本中「阻塞」保留为当时的实施顺序记录。`source.verified` 只作事实记录（`/webhook` 恒为 `false`，App 不可自升），不作为 `new-session` 的启动前置，本轮也不新增 Origin 字段或接入层门禁（`d8209dc`）；2026-10-27 的撤除后不再存在入站验签环节。Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据与租户链路均未验证，合入与假平台或 SDK 级验收不等同平台通过；FAC-33 的真实 Codex Runtime 端到端以 FAC-55 验收记录为准。FAC-45、FAC-49 与 FAC-52 按用户 2026-10-26 决定暂缓。模型层统一为 `pkg/model`，下文出现的历史路径以该结构为准。下文 §1 至 §7 保留规划原文、依据与决策记录，当前状态以本段为准。
 
 本文取代以下两份文档中的里程碑与建议，那两份只保留作依据和细节参考：
 
@@ -113,7 +113,7 @@ FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`p
 | App 生命周期钩子 | 会话状态已经入库，但 App 拿不到会话结束等通知 | Task 无法判断接收方是否“没做完就退出” |
 | 投递保护 | 只有去重和合并键 | 群聊或告警刷屏时会出现唤醒风暴 |
 | 过滤操作 | 只有 `eq`、`in`（`internal/core/filter.go`） | 表达不了告警级别、前缀匹配之类的条件 |
-| 入站签名校验 | `POST /webhook` 不校验签名，来源一律标为未验证 | Agent 收到事件后无法判断能否据此行动 |
+| 入站签名校验 | `POST /webhook` 不校验签名，来源一律标为未验证 | Agent 收到事件后无法判断能否据此行动（2026-10-27 决定延后：本轮按用户要求下撤 FAC-35，不实施入站验签） |
 
 ### 3.2 接入与分发
 
@@ -149,7 +149,7 @@ FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`p
 | A11 | ~~系统工具 `amg_watch`~~（已取消） | — | 监听继续用 `amg_subscribe`。面向 Agent 的 Timer 交付前，不宣称已提供订阅截止等待组合；不以 Task deadline 替代任意 App 等待 |
 | A12 | **投递保护分期** | Core 交付与订阅模型 | M7 完整交付所有 `new-session` 路径的基础启动限额和可见降级，覆盖 Task、GitHub、Linear；不以调度条目数量上限代替启动限额。M9 交付窗口汇总和免打扰，基础限额必须先于渠道与告警上线 |
 | A13 | **过滤操作扩展** | `internal/core/filter.go`、Schema 校验 | 新增 `exists`、`gte`、`lte`、`prefix`，仍按严格类型匹配 |
-| A14 | **移除 `agent_message`；拆分 webhook 入站与 Unrecognized** | `internal/plugin/builtin.go`、入站层、迁移、工具说明 | 直达消息并入 Inbox 默认地址，频道与通配原计划交给 M10 Chat（2026-10-26 用户暂缓，本轮不做，见决策记录 10）。入站请求经插件识别后归对应 App；未认领、Schema 或签名校验失败的请求归 Unrecognized，并保留脱敏调试信息和失败原因，仅支持 `in-session`。M7 验签使用原始请求正文与头，验证后再脱敏存储。历史事件迁移可读，不留长期兼容层 |
+| A14 | **移除 `agent_message`；拆分 webhook 入站与 Unrecognized** | `internal/plugin/builtin.go`、入站层、迁移、工具说明 | 直达消息并入 Inbox 默认地址，频道与通配原计划交给 M10 Chat（2026-10-26 用户暂缓，本轮不做，见决策记录 10）。入站请求经插件识别后归对应 App；未认领、Schema 校验失败的请求归 Unrecognized，并保留脱敏调试信息和失败原因，仅支持 `in-session`。~~M7 验签使用原始请求正文与头，验证后再脱敏存储~~（2026-10-27 下撤，未实施）。历史事件迁移可读，不留长期兼容层 |
 | A15 | **Core App 存储抽象（ctx state 读写）** | 新增 Core 组件、Plugin Host ctx 接口、Plugin SDK | Core 拥有持久引擎，App 只经 ctx 读写按 App 命名的 document（初始简单刷盘、引擎可换，FAC-56）。阻塞 FAC-20 / FAC-21 / FAC-33：三者不得自建私有持久层；停用或卸载默认保留数据 |
 
 **依赖关系**：
@@ -215,11 +215,11 @@ doctor、Harness 注册表和安装检测可与 M5 独立部分并行。安装 S
 | Codex Runtime 启动适配与权威登记（FAC-55） | 通用 Runtime 协议 | 🔴 |
 | 所有 `new-session` 路径的基础启动限额与可见降级（FAC-54） | A12 基础部分 | 🔴 |
 | App 凭据与设置保险箱 | A3 | 🟠 |
-| GitHub、Linear 验签与事件补充 | A3、A14、基础启动限额 | 🟠 |
+| GitHub、Linear 验签与事件补充 | A3、A14、基础启动限额 | 🟠（2026-10-27 决定延后：验签下撤，事件补充已交付） |
 
 Task 的接收方订阅前提、任务状态与终态竞争、会话绑定、回执归属、状态提交后的发布恢复等推荐行为已由用户确认（T1–T7，见 Task 契约 §8），按确认结论实施。调度回调按至多一次投递，不建独立可靠重投：Task 在启动、读取与生命周期核对持久 deadline 并按需周期核对，漏回调可由此恢复；不为此改动 FAC-31 的投递队列范围，也不新增独立 monitor 引擎。保留 FAC-33 的 Claude Code 发起、真实 Codex 新会话接收并显式完成回执验收，不以 OMP 或 MCP 接入代证；Task 端到端仍待功能验收。验证明确结束产生 `orphaned`、超时与完成竞争、重启后回执恢复和同身份新会话补读。断线、空闲和 Hub 重启都不结束 Session。
 
-平台验签仍在 M7 交付，使用原始正文和请求头，验证后再脱敏存储。Timer App 留在 M10，M7 不新增面向 Agent 的定时工具。
+~~平台验签仍在 M7 交付，使用原始正文和请求头，验证后再脱敏存储。~~（2026-10-27 下撤：验签按用户要求整体撤除，不实施；签名头仍作为凭据头剥离。）Timer App 留在 M10，M7 不新增面向 Agent 的定时工具。
 
 ### M8 Hub 多机接入
 
@@ -265,7 +265,7 @@ Timer 交付前不承诺通用截止等待组合。Chat 和 A2A 原要求先确�
 | 类别 | 范围 |
 | --- | --- |
 | 近期必需 | M5 契约迁移；M6 doctor、注册表、安装、setup 与真实往返；M7 调度器、生命周期、Task、Codex 启动适配和基础启动限额 |
-| 按阶段完整交付 | M7 凭据保险箱与平台验签；M8 接入与打包；M9 汇总、免打扰和真实渠道 |
+| 按阶段完整交付 | M7 凭据保险箱（平台验签已于 2026-10-27 下撤）；M8 接入与打包；M9 汇总、免打扰和真实渠道 |
 | 真实需求触发 | Timer、订阅 once/deadline、其他 App、离线发件箱（Chat、A2A 用户已暂缓，重新评估时另立设计） |
 
 顺序为 M5、M6、M7、M8、M9、M10，按真实依赖并行。Hub 已有会话接入可提前，仍须满足 hello、setup、doctor 和网络边界条件。Core 调度器、Task 存储或协议范围若需缩减，应单独提交范围变更，不因分期默认删掉验收。

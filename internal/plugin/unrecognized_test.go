@@ -107,14 +107,14 @@ func TestNormalizeUnrecognizedEventValidatesEnvelope(t *testing.T) {
 			t.Errorf("%s: expected rejection", tc.name)
 		}
 	}
-	normalized, err := NormalizeUnrecognizedEvent(base(`{"format":"amg.unrecognized.v1","reason":"signature_invalid","payload_encoding":"text","payload":"x"}`))
+	normalized, err := NormalizeUnrecognizedEvent(base(`{"format":"amg.unrecognized.v1","reason":"schema_invalid","payload_encoding":"text","payload":"x"}`))
 	if err != nil {
-		t.Fatalf("signature_invalid is a known reason: %v", err)
+		t.Fatalf("schema_invalid is a known reason: %v", err)
 	}
 	if normalized.Source.Verified {
 		t.Fatal("normalization must never upgrade an inbound request to a verified source")
 	}
-	if !strings.Contains(normalized.Summary.Title, UnrecognizedReasonSignatureInvalid) {
+	if !strings.Contains(normalized.Summary.Title, UnrecognizedReasonSchemaInvalid) {
 		t.Fatalf("expected the reason in the summary, got %q", normalized.Summary.Title)
 	}
 }

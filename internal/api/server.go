@@ -169,8 +169,6 @@ func reply(w http.ResponseWriter, value any, err error) {
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
-		case errors.Is(err, ErrWebhookSignature):
-			status = http.StatusUnauthorized
 		case errors.Is(err, model.ErrVaultConflict):
 			status = http.StatusConflict
 		case errors.Is(err, model.ErrVaultUnknown):
@@ -188,18 +186,13 @@ func reply(w http.ResponseWriter, value any, err error) {
 }
 
 // sanitizeWebhookHeaders drops every credential-bearing header before plugin
-// recognition and event persistence. The fixed markers are the fallback; a declared
-// signature header is dropped by declaration, so an App may name any header it needs
-// without depending on that list. The declaration decides which header carries the
-// signature, so stripping it can never be a keyword guess.
-func sanitizeWebhookHeaders(header http.Header, declaredSignatures []string) map[string]string {
-	declared := make(map[string]bool, len(declaredSignatures))
-	for _, name := range declaredSignatures {
-		declared[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
-	}
+// recognition and event persistence. The keyword markers are the whole rule: a
+// signature, token, secret or API key header is never something a plugin or a
+// stored event may observe.
+func sanitizeWebhookHeaders(header http.Header) map[string]string {
 	headers := make(map[string]string, len(header))
 	for k := range header {
-		if credentialHeader(k) || declared[http.CanonicalHeaderKey(k)] {
+		if credentialHeader(k) {
 			continue
 		}
 		headers[k] = header.Get(k)
@@ -262,31 +255,26 @@ func (s *Server) routes() error {
 		// account, token or session credential gate: publication is public by
 		// design, and the FAC-23 cutover removed the old account-auth remnants
 		// together with the agent_message/webhook fallback Apps. The raw body is
-		// read once and verified before anything parses, sanitizes or stores it:
-		// the signature covers these exact bytes, and a parsed or redacted copy
-		// would no longer be the bytes the sender signed. Only non-credential
-		// headers are kept and the raw body is preserved. A request an installed
-		// plugin claims is ingested under that App; anything unclaimed, or
-		// claimed but refused by the claimed App's schema, is staged under the
-		// Unrecognized App for debugging - stored with its failure reason and
-		// never delivered as a wake-up.
+		// read once and handed to recognition as these exact bytes: a parsed or
+		// rewritten copy would no longer be what the sender delivered. Only
+		// non-credential headers are kept and the raw body is preserved. A request
+		// an installed plugin claims is ingested under that App; anything
+		// unclaimed, or claimed but refused by the claimed App's schema, is staged
+		// under the Unrecognized App for debugging - stored with its failure
+		// reason and never delivered as a wake-up.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
 			reply(w, nil, err)
 			return
 		}
-		verifiedApps, err := s.verifyWebhookSignature(r.Context(), r.Header, body)
-		if err != nil {
-			reply(w, nil, err)
-			return
-		}
-		headers := sanitizeWebhookHeaders(r.Header, s.declaredSignatureHeaders())
+		headers := sanitizeWebhookHeaders(r.Header)
 		claimed, failure := s.Plugins.RecognizeInbound(r.Context(), headers, body)
 		if claimed != nil {
-			// Only the App whose declared rule verified this exact request is a
-			// verified source: a valid signature for one App proves nothing about
-			// another.
-			claimed.Source.Verified = verifiedApps[claimed.AppID]
+			// The gateway, never the plugin, decides what this request proved. No
+			// inbound verification exists, so a recognized delivery is recorded as
+			// an unverified source even if the recognizing plugin asserted
+			// otherwise: an App never marks its own source verified.
+			claimed.Source.Verified = false
 			admitted, err := s.Core.Ingest(r.Context(), *claimed)
 			if err == nil {
 				reply(w, publishAdmission(s.Plugins, r.Context(), admitted), nil)

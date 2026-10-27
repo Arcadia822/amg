@@ -5,10 +5,10 @@
 // at build time: the manifest is the single source of truth for the app.
 //
 // It only translates Sentry issue webhooks into AMG events; it never polls the
-// Sentry API, verifies signatures, or stores a Sentry credential. Signature
-// verification is the inbound layer's job (FAC-35), and the gateway strips
-// signature headers before a plugin ever sees them, so every event this plugin
-// produces carries source.verified=false.
+// Sentry API, verifies signatures, or stores a Sentry credential. The gateway
+// performs no inbound signature verification and strips signature headers before
+// a plugin ever sees them, so every event this plugin produces carries
+// source.verified=false.
 package main
 
 import (
@@ -150,8 +150,8 @@ func headerValue(headers map[string]string, name string) (string, bool) {
 }
 
 // safeHeaders drops credential material before it can be persisted in the event
-// source. The gateway already strips these, so this only protects a direct
-// plugin call; it never stands in for signature verification.
+// source. The gateway already strips these, so this only protects a direct plugin
+// call.
 func safeHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil

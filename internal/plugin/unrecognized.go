@@ -31,8 +31,7 @@ const (
 
 // The stable failure vocabulary recorded with every staged request. The reason
 // is part of the stored payload so a reader can tell why the request never
-// reached its claimed App; the later inbound signature gate (FAC-35) records a
-// rejected admission with the same representation instead of a second one.
+// reached its claimed App.
 const (
 	// UnrecognizedReasonNoPluginClaimed: no installed plugin recognized the
 	// payload as its own.
@@ -40,17 +39,10 @@ const (
 	// UnrecognizedReasonSchemaInvalid: a plugin claimed the payload but its
 	// normalized event failed validation (type, field or content).
 	UnrecognizedReasonSchemaInvalid = "schema_invalid"
-	// UnrecognizedReasonSignatureInvalid is reserved for the inbound signature
-	// verification gate: an admission refused before recognition records this
-	// reason, so the staging representation is already the admission result
-	// interface that gate reuses.
-	UnrecognizedReasonSignatureInvalid = "signature_invalid"
 )
 
 // UnrecognizedFailure is why one inbound request was staged instead of being
-// ingested under a claiming App. It is the shared admission-result shape, so a
-// later admission gate (inbound signature verification) records its refusal
-// through the same interface.
+// ingested under a claiming App.
 type UnrecognizedFailure = model.InboundFailure
 
 // unrecognizedSchema is the catalog record of the stored staging envelope. It
@@ -72,7 +64,7 @@ var unrecognizedSchema = json.RawMessage(`{
         "format": { "type": "string", "enum": ["amg.unrecognized.v1"] },
         "reason": {
           "type": "string",
-          "enum": ["no_plugin_claimed", "schema_invalid", "signature_invalid"],
+          "enum": ["no_plugin_claimed", "schema_invalid"],
           "description": "Why the request was staged instead of claimed"
         },
         "detail": { "type": "string", "description": "Human-readable failure detail" },
@@ -208,7 +200,7 @@ func NormalizeUnrecognizedEvent(ev model.Event) (model.Event, error) {
 		return ev, fmt.Errorf("unrecognized data must follow %s protocol: data.format=%q", UnrecognizedEnvelopeFormat, UnrecognizedEnvelopeFormat)
 	}
 	switch env.Reason {
-	case UnrecognizedReasonNoPluginClaimed, UnrecognizedReasonSchemaInvalid, UnrecognizedReasonSignatureInvalid:
+	case UnrecognizedReasonNoPluginClaimed, UnrecognizedReasonSchemaInvalid:
 	default:
 		return ev, fmt.Errorf("unrecognized data.reason %q is not a known failure reason", env.Reason)
 	}
