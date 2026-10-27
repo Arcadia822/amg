@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/arcadia/amg/internal/core"
+	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestLoopbackDetection verifies loopback addresses are recognized accurately.
@@ -273,6 +278,47 @@ func TestConfigurationRefusesNullLaunchBudget(t *testing.T) {
 	} {
 		var cfg configuration
 		if err := json.Unmarshal([]byte(tc.raw), &cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("the configuration entry must refuse %s with %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}
+
+// TestConfigurationRefusesInvalidDeliveryPolicy holds the configuration entry to the
+// same gate as the HTTP and tool entries: the shared Core validator refuses a signed
+// clock, the host-local zone and a fractional window before any subscription is
+// written.
+func TestConfigurationRefusesInvalidDeliveryPolicy(t *testing.T) {
+	ctx := context.Background()
+	svc, err := core.New(ctx, core.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("failed to create the core service: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	registry, err := plugin.New(ctx, plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("failed to create the plugin registry: %v", err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_config_delivery", Title: "Config"}); err != nil {
+		t.Fatalf("failed to register the session: %v", err)
+	}
+
+	for _, tc := range []struct{ name, policy, want string }{
+		{"signed clock", `{"dnd":{"start":"+1:00","end":"08:00","tz":"UTC"}}`, "delivery-policy.dnd.start"},
+		{"host local zone", `{"dnd":{"start":"22:00","end":"08:00","tz":"Local"}}`, "explicit IANA zone"},
+		{"fractional window", `{"window-seconds":1.5}`, "delivery-policy.window-seconds must be an integer"},
+		{"rounded fraction", `{"window-seconds":1.0000000000000001}`, "delivery-policy.window-seconds must be an integer"},
+		{"underflow exponent", `{"window-seconds":1e-9999}`, "delivery-policy.window-seconds must be an integer"},
+		{"minimum exponent", `{"window-seconds":1.0e-9223372036854775807}`, "delivery-policy.window-seconds must be an integer"},
+		{"maximum exponent", `{"window-seconds":1e9223372036854775807}`, "delivery-policy.window-seconds is outside the supported integer range"},
+	} {
+		config := `{"subscriptions":[{"id":"sub_config_delivery","owner_id":"sess_config_delivery","app":"github","mode":"in-session","delivery-policy":` + tc.policy + `}]}`
+		path := filepath.Join(t.TempDir(), "amg.json")
+		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+			t.Fatalf("failed to write the configuration: %v", err)
+		}
+		err := loadConfig(ctx, path, svc, registry)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("the configuration entry must refuse %s with %q, got %v", tc.name, tc.want, err)
 		}
 	}

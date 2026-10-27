@@ -71,6 +71,8 @@ var canonicalTools = []string{
 	"amg_wait",
 	"amg_catalog",
 	"amg_inbox_create",
+	"amg_task_create",
+	"amg_task_update",
 	"amg_clear",
 	"amg_notifications",
 	"amg_open",

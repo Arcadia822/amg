@@ -190,7 +190,7 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 	sub.CreatedByApp = t.appID
 	sub.Enabled = true
 	sub.CreatedAt = time.Time{}
-	return t.svc.createSubscription(ctx, sub, func() (func(), error) {
+	created, err := t.svc.createSubscription(ctx, sub, func() (func(), error) {
 		// The guard is only taken at the acceptance boundary, never while an
 		// external authorizer runs, so a slow App decision can never block Release.
 		t.mu.Lock()
@@ -204,6 +204,15 @@ func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionReq
 		}
 		return t.mu.Unlock, nil
 	})
+	if err != nil {
+		return model.Subscription{}, err
+	}
+	// The subscription's own id is the stable preparation step the caller chose
+	// (for Task, task.rcpt.<task_id>): the ref binds this App, that step, the
+	// resolved owner and the created row, so background cleanup can cancel this
+	// exact resource and nothing wider.
+	created.CleanupRef = mintCleanupRef(t.appID, cleanupKindSubscription, created.ID, created.OwnerID, created.ID)
+	return created, nil
 }
 
 // Store returns the bound document store behind a liveness guard, so a store
@@ -251,7 +260,15 @@ func (c *appContext) schedule(ctx context.Context, req model.ScheduleRequest) (m
 	if err != nil {
 		return model.ScheduleReceipt{}, err
 	}
-	return model.ScheduleReceipt{ID: receipt.ID, NextFireAt: receipt.NextFireAt}, nil
+	// The registration's own id is the resource, and the App's operation id is the
+	// stable preparation step it was created under: the ref binds App, step, owner
+	// and resource, so background cleanup can cancel this exact schedule and never
+	// a longer-lived one the App registered for another step.
+	return model.ScheduleReceipt{
+		ID:         receipt.ID,
+		CleanupRef: mintCleanupRef(c.appID, cleanupKindSchedule, req.OperationID, c.appID, receipt.ID),
+		NextFireAt: receipt.NextFireAt,
+	}, nil
 }
 
 // CancelSchedule retires one of the bound App's own schedules. An unknown or

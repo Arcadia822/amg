@@ -207,6 +207,51 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
    - **原生界面交付（2026-10-17）**：原生 AMG 应用当前构建已启动（服务 `AMGUserInterface1792203282152`，PID 71389，默认 `.amg/data`，网关 `http://127.0.0.1:56483`）；经 AX 菜单 `amg.menu.item.open` 真实唤出，截图 `native-window-448065-presented.png` 及元数据确认真实渲染呈现。今日再次执行 `make check`（Go build/vet/test 所有包及 `amg-mac` 构建，27.07s）完整通过。
    - **当前实时传输状态（独立于历史通过记录）**：host 模型代理已由新持久主连接 `AMGTernHostMaster1792131945449` 恢复并实际 HTTP health 200 通过；Box LAN/TS 直连受限，via-host 建立 BoxMaster 后发生 `Timeout, server 100.68.219.107 not responding` exit 255，当前两条转发**未恢复**（证据 `current-interface-and-transport-status.json`）。旧 R5 残留的远端 sshd-session 68378 监听 60756 已由启动时间精确对齐后定向清理，未触碰系统 sshd。不可写全部当前实例依赖可用或当前三机复验通过。
 
+## FAC-41 投递汇总与免打扰网关回执（2026-10-26）
+
+本轮用真实网关二进制验证 FAC-41，不把包级测试当平台验收。运行 HEAD 为 `f004782fd4df6ffaf1b86bbfd684510c05383b6d`（本回执提交前）。该 HEAD 已合并最新 main 与 FAC-31 `56bbe0f`；复验修复了停用终结窗口、服务端窗口世代、全部订阅唤醒判定、严格时刻/时区、整值数字按字面量判定与指数边界溢出，并在同一源码上取得 core/api/cmd 测试（含 `-race`）通过以及下方真实网关回执。
+
+- 命令：`make build && go run ./scripts/deliverysmoke --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/delivery-smoke`
+- 网关：每个阶段都是真实 `bin/amg serve --data-dir <临时目录> --listen 127.0.0.1:0 --config <临时配置>`；配置只安装一个可观测 Runtime 插件。插件进程是同一程序的 `--provider` 模式，按插件 stdio JSON-RPC 应答 `initialize` / `apps` / `runtimes` / `runtime.status` / `runtime.create_session` / `runtime.request_status` / `shutdown`，并把每个创建请求追加到 `runtime-creations.jsonl`。
+- 事件与操作：全部事件经 `POST /api/v1/events` 真实入站；订阅、`amg_wait`、`amg_open`、通知/触发/订阅列表、取消与结束都走公开 HTTP 工具与管理路由，不直接改数据库。
+- 结果：**20 pass / 0 fail**，退出码 0，66.58 秒（输出与上一轮逐字一致，本轮只更新 HEAD 与耗时）。证据目录 `.amg/logs/delivery-smoke/`（`final-output-f004782.log`、`gateway-phase{1,2,3}.log`、`runtime-creations.jsonl`、`delivery-smoke.json`，均为 gitignored 本机证据）。
+
+完整输出：
+
+```text
+{"detail":"no notification and no wake at admission","event":"pass","name":"delivery.window_no_wake_at_admission"}
+{"detail":"one wake with all 3 event ids; missing []","event":"pass","name":"delivery.window_single_wake_all_ids"}
+{"detail":"aggregate title \"[GitHub] Push to  in 等 3 条事件\" names the window count","event":"pass","name":"delivery.window_aggregate_title"}
+{"detail":"exactly one stored aggregate notification","event":"pass","name":"delivery.window_single_stored_notification"}
+{"detail":"delivery summary state=dispatched count=3 reason=\"\"","event":"pass","name":"delivery.window_summary_visible"}
+{"detail":"each collected event opens on its own and opening one leaves its siblings unseen","event":"pass","name":"delivery.window_each_event_openable"}
+{"detail":"no Runtime create before the window came due","event":"pass","name":"delivery.new_session_no_create_before_due"}
+{"detail":"one create with every event id (missing []) and the frozen instruction","event":"pass","name":"delivery.new_session_one_create_all_ids"}
+{"detail":"delivery summary state=dispatched count=2","event":"pass","name":"delivery.new_session_window_summary"}
+{"detail":"one trigger identifies the window and its last event","event":"pass","name":"delivery.new_session_one_trigger"}
+{"detail":"second window blocked with \"launch budget exhausted: 1 new-session launches per 1h0m0s already dispatched in this window; no session was started for this event, and a window reset admits new events only, so this event is never launched later\" and the Runtime still saw 1 create(s)","event":"pass","name":"delivery.new_session_budget_charged_once"}
+{"detail":"blocked state=blocked reason=\"免打扰时段内到期：不唤醒、不启动新会话，也不在时段结束后自动补发（事件保留为红点）\" count=2","event":"pass","name":"delivery.dnd_blocked_visible_reason"}
+{"detail":"amg_wait stayed silent through the quiet window","event":"pass","name":"delivery.dnd_does_not_wake"}
+{"detail":"several sweeps after the window ended delivered nothing","event":"pass","name":"delivery.dnd_no_backfill_after_window"}
+{"detail":"blocked reason visible=true trigger failed=true creates before=1 after=1","event":"pass","name":"delivery.dnd_new_session_no_create_visible_trigger"}
+{"detail":"a cancelled window dispatched 0 notification(s)","event":"pass","name":"delivery.cancel_mid_window_no_dispatch"}
+{"detail":"an ended session's window dispatched 0 notification(s)","event":"pass","name":"delivery.session_end_mid_window_no_dispatch"}
+{"detail":"restart delivered once with every id (missing \"\"), count=2","event":"pass","name":"delivery.restart_due_recovered_once"}
+{"detail":"a second restart left 1 notification(s)","event":"pass","name":"delivery.restart_no_second_delivery"}
+{"detail":"one Runtime create for the whole run","event":"pass","name":"delivery.runtime_creations_exactly_one"}
+
+fac-41 delivery proof: 20 pass / 0 fail
+```
+
+覆盖说明：
+
+- 汇总：窗口内 3 个事件，等待方恰好收到一条通知且正文包含全部 event id；通知列表只有一条；`delivery.state=dispatched`、`event_count=3`；逐个 `amg_open` 后各自 `seen=true`，打开一条不标记其余。
+- new-session：到期前 0 次 Runtime create；到期后恰好 1 次，instruction 含两个 event id 与冻结 instruction；`launch-budget limit=1` 的下一窗口以 `launch budget exhausted` 落 blocked，Runtime 仍只有 1 次 create。
+- 免打扰：窗口到期落 blocked，原因含「免打扰」，`amg_wait` 1.5 秒不返回；其后多个 sweep 仍无通知；同策略 new-session 窗口记 failed 触发、同一原因且 0 次 create。
+- 重启：窗口在网关停止期间到期，第二次启动只投递一次并包含全部原 event id；第三次启动不再投递。
+- 取消/结束：窗口到期前取消订阅或结束会话，之后均无通知。
+
+本回执只覆盖 FAC-41 的上述真实网关场景；受影响包的单元测试与 `-race` 检查是补充，不写作平台验收。其他历史章节的通过数属于各自轮次。
 ## 本轮聚焦验证：Inbox 默认地址与自动回复地址（2026-10-26）
 
 本轮新增 Inbox 默认地址：每个已登记会话拥有 `session.<id>`，每个稳定 owner 身份拥有 `agent.<owner>`；两者都不需要 token（只要求调用方已登记），`amg_send` 向默认地址发送时由 Core 自动填写 `reply_to = session.<sender>`，已读与通知按会话独立记录，离开的接收方历史可由同一 owner 的后续会话按授权补取（`scope=retained`）。

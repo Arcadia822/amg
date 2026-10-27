@@ -5,9 +5,9 @@ title: 整体架构
 
 ## 已确认的逻辑架构
 
-[整体架构图](diagrams/System.mmd)与[界面原型](prototype/app.html)展示组件职责与交互关系（2026-10-13 授权统一订阅 Pad 与三字段 Agent 设定，仅 Agent 级订阅者显示；2026-10-14 授权统一订阅协议；2026-10-15 批准 Inbox 与通用 Runtime 架构实施方案）。原型仍使用演示数据；生产三页界面与真实链路已实现并通过评审，各模块已于 2026-10-16 完成该方案的集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40），实际进展见 [实施契约](development/implementation-contract.md:76)。
+[整体架构图](diagrams/System.mmd)与[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)展示组件职责与交互关系（2026-10-13 授权统一订阅 Pad 与三字段 Agent 设定，仅 Agent 级订阅者显示；2026-10-14 授权统一订阅协议；2026-10-15 批准 Inbox 与通用 Runtime 架构实施方案）。原型仍使用演示数据；生产三页界面与真实链路已实现并通过评审，各模块已于 2026-10-16 完成该方案的集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40），实际进展见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。
 
-AMG 是 Harness 中立的消息中间件，核心围绕**持久订阅与跨 Session 接续**、**未预知外部事件响应**与**事件渐进式披露（含 Event 概要与静默 Event）**设计；同时按运行中的会话维护 `in-session` 订阅与交付状态（包括为无原生 Monitor 的 Harness 补齐会话内监听能力）。网关自身绝不直接启动或运行 Harness，所有新 Session 创建统一交由注册的 Runtime 插件承载；AMG 只在匹配启用中的 `new-session` 订阅时向其绑定的 Runtime 交付创建请求，不恢复已结束的旧 Session，也不做通用任务调度器。Agent 查询来源系统或执行业务操作时，直接调用对应系统的 MCP 或工具。首版不包含记事本与定时任务。
+AMG 是 Harness 中立的消息中间件，核心围绕**持久订阅与跨 Session 接续**、**未预知外部事件响应**与**事件渐进式披露（含 Event 概要与静默 Event）**设计；同时按运行中的会话维护 `in-session` 订阅与交付状态（包括为无原生 Monitor 的 Harness 补齐会话内监听能力）。网关自身绝不直接启动或运行 Harness，所有新 Session 创建统一交由注册的 Runtime 插件承载；AMG 只在匹配启用中的 `new-session` 订阅时向其绑定的 Runtime 交付创建请求，不恢复已结束的旧 Session。Core 只提供持久调度器作为底座，不承担业务任务编排：首版范围不含记事本与定时任务，该范围已随 M10 变更——Task 派活回执（FAC-33）与 Timer App（FAC-51）已交付，调度底座由 FAC-31 提供，见 [M5 至 M10 交付状态](Roadmap.md#m5-至-m10-的规划与交付状态2026-10-27)。Agent 查询来源系统或执行业务操作时，直接调用对应系统的 MCP 或工具。
 
 外部平台与 Agent 发布的事件进入 AMG 后，由五部分职责协作完成处理、渐进披露、新会话触发与会话内交付：
 
@@ -71,6 +71,6 @@ NATS JetStream 已选定并落地为内嵌 Broker：Limits 保留策略、年龄
 
 `new-session` 订阅与单次 Session 的生命周期彼此独立：任何 Session 结束只会使该 Session 自己所创建的 `in-session` 订阅失效，不会取消或停用 `new-session` 订阅。`new-session` 订阅的停用与取消由创建它的 Agent 会话（或同一稳定身份的后续会话）经工具，或人经配置文件/CLI 执行，且仅影响未来到达事件的触发，不终止已启动的会话。默认每个新匹配事件对同一条启用中的 `new-session` 订阅触发创建一次新 Session，同一事件重复投递不重复触发同一订阅。当 Runtime 不可用、订阅快照无效或创建会话失败时，AMG 保留原始事件并记录触发失败状态，绝不伪报成功；系统不引入自动重试框架或复杂并发控制。
 
-MCP、CLI 或适配器断连不等于会话结束。当前持久状态为 active 与 ended；Harness 显式 end 或 Runtime 报告退出置 ended，旧 ID 再登记被拒，历史按保存期保留。集中问答尚未实现，其未来回答回传不能以启动新 Session 冒充原会话接续。系统不承诺 Agent 恰好执行一次。
+MCP、CLI 或适配器断连不等于会话结束。当前持久状态为 active 与 ended；Harness 显式 end 或 Runtime 报告退出置 ended，旧 ID 再登记被拒，历史按保存期保留。集中问答由系统工具 `amg_ask` 与渠道 App 的 Ask 能力实现（FAC-42），答案经 `correlation_id` 回传；回答仍不能以启动新 Session 冒充原会话接续，Mac 回答入口尚未实现。系统不承诺 Agent 恰好执行一次。
 
 相关：[接口语义](interfaces.md)、[数据模型](data-model.md)、[Roadmap](Roadmap.md)。

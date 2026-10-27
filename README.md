@@ -5,7 +5,7 @@ title: Project AMG 总览
 
 ## 给你的 Agent / For your agent
 
-把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
+把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
 
 > **一句话（中文）**：按仓库内 `.agents/skills/amg-install/SKILL.md` 在这台机器上安装 AMG：检测 OS/架构与 Go 版本，构建 amg 并以默认本机模式启动网关，检测并接入我当前使用的 Harness，用 amg doctor 验证，完成后报告 Harness、配置位置与 doctor 原始输出。
 
@@ -13,11 +13,11 @@ title: Project AMG 总览
 
 本仓库当前为私有。上面的相对链接对具有仓库访问权限的人有效；绝对地址 `https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md` 同样只对有权访问该私有仓库的人生效。项目没有对外公开站点，请勿把本地 checkout 路径当作公网 URL 转发。服务器与远端 Hub 的部署执行（安装服务、开启监听、创建云资源）不在该 Skill 范围内：Skill 交付的是部署判定、只读预检与可审查的部署命令交接，实际部署由你明确选择后自行执行。
 
-Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；集中问答仍为待实现目标。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
+Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；渠道提问工具 `amg_ask` 已实现（FAC-42，由渠道 App 提供 Ask 能力，Mac 回答界面仍未实现），Chat App 与 A2A 对话按用户 2026-10-26 决定暂缓。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
 
 ## 当前状态
 
-M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式），其实现与验收证据见下方“实现与验收状态”与 [smoke](docs/development/smoke.md)。主导航为**订阅、来源、接入引导**三页，订阅者统一通过 Pad 查看事件与详情；**Agent 设定**仅含 `runtime`、`harness`、`workspace`、`args`，只在 Agent 级订阅者显示；Runtime 目录是来源页中的一节，也是 Agent 设定 Runtime 选项的来源，不构成第四个主导航。Pad 内订阅保持只读列表，订阅由 Agent 工具创建，持久配置经 JSON 配置文件与 CLI 维护。用户已批准的生产界面由 `web/` 实现并连接真实网关；[界面原型](docs/prototype/app.html)仍为演示数据。八个 Harness 分别记录实际可用能力和缺失前提，未验证项不宣称支持。新会话执行由独立可选的 Runtime 提供方插件承载（现有 Herdr 与 Tern 两个实现），网关 Core 不依赖任一具体 Runtime。
+M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式），其实现与验收证据见下方“实现与验收状态”与 [smoke](docs/development/smoke.md)。主导航为**订阅、来源、接入引导**三页，订阅者统一通过 Pad 查看事件与详情；**Agent 设定**仅含 `runtime`、`harness`、`workspace`、`args`，只在 Agent 级订阅者显示；Runtime 目录是来源页中的一节，也是 Agent 设定 Runtime 选项的来源，不构成第四个主导航。Pad 内订阅保持只读列表，订阅由 Agent 工具创建，持久配置经 JSON 配置文件与 CLI 维护。用户已批准的生产界面由 `web/` 实现并连接真实网关；[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)仍为演示数据。八个 Harness 分别记录实际可用能力和缺失前提，未验证项不宣称支持。新会话执行由独立可选的 Runtime 提供方插件承载（现有 Herdr 与 Tern 两个实现），网关 Core 不依赖任一具体 Runtime。
 
 订阅页左侧统一列出订阅者，覆盖豆包工作、WorkBuddy、dsh、Hermes、OpenClaw 与 OMP 的办公、开发与 OPC 演示：同事补充周报、客户报价反馈、社媒提及、付款到账、会话间交接，以及无运行会话时由 `new-session` 订阅按创建时快照触发新 Session。默认展示 WorkBuddy 的客户跟进桌面，应用为企业微信、Twitter、WhatsApp、Stripe 和 Agent 消息；这些品牌、连接、消息和会话启动均为示例，专用接入能力仍需验证。
 
@@ -42,6 +42,17 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 事实由 Core 唯一写入并持久（`subscribers.status` 与 `ended_at`），重启后仍可读。`SessionFact` / `SessionFacts` 提供单次与批量读，供后续 Task/ctx 接入对账；App 经 `SubscribeSessionFacts(appID)` 的有界 channel（容量 64）只收通知，Core 从不执行 App 代码，停读或丢弃不阻断登记与结束，App 以事实读取恢复。详见 [实施契约](docs/development/implementation-contract.md#会话生命周期事实与-app-观察者fac-322026-10-26)。
 
 
+### 2026-10-26 Task App 跨 Agent 派活与回执（FAC-33）
+
+- 新增内置 Task App（`internal/taskapp`）与两个工具 `amg_task_create` / `amg_task_update`。任务、待发 effect 与操作记录放在唯一聚合 document `tasks` 中，一次 CAS `Commit` 原子提交；重启只从该 document 枚举活跃任务、准备步骤、pending/unknown effect 与操作记录，不建第二索引。
+- 状态机：`preparing`（内部进度 `receipt_subbed → deadline_registered → dispatched`，不产生对外事件）→ `assigned` → `accepted` → `progress` 事件 → 显式 `completed` / `failed`；`cancelled` / `expired` / `orphaned` 与四种终态按先提交者胜出，后到操作返回 `task_conflict` 与当前终态，同一真实操作身份的重试先归还原结果。`data.assignee` 是接收方在订阅过滤里固定的类型化地址（`session:<id>` / `agent:<id>`）。
+- 准入与绑定：`MatchReceiverRules` 只查本 App 与具名目标的启用规则，0 条返回 `target_not_subscribed`、多条返回 `ambiguous_receiver`；接受时以 Core 的真实交付事实绑定（new-session 取该次派活触发器登记的会话，in-session 取目标会话的接收事实），模型参数不提供 caller、owner、operation 或执行会话。
+- 发布恢复：effect 与状态同一次提交，先提交再发布；发布响应丢失时以同 `dedup_key` 的 admission 事实核对为 `confirmed`，超出可核对期保留 `unknown` 可见缺口，不盲再发。
+- M7 ctx 窄接口由 Core 实现：`MatchReceiverRules`、`Deliveries`、`SessionFacts`、共享 `SchedulerContext`（FAC-31 真实调度器，deadline 以 `task.dl.<task_id>` 稳定步骤身份登记）与 `Cleanup`（App+步骤+owner+资源四项绑定的不透明凭据，只取消本 App 为该步骤创建的那一个资源）。公共类型正本在 `pkg/model`；Task 只依赖 `pkg/model`，不 import Core，也不定义第二套 RPC。
+- 与验签的关系：App 经 `AppContext.Publish` 发布的事件一律 `source.verified=false`（FAC-20 的不可自升保持不变）；`source.verified` 只记录入站边界是否验签，**不是 new-session 拉起的前置条件**，派活是否拉起会话由订阅规则匹配决定。因此 `task.assigned` 事件照常触发接收方 `agent:` 规则，从不在 Task 侧伪造 verified、也不给 App 增加 Origin/受信通道。
+- 与 FAC-47 的关系：取消订阅是终态 `cancelled` 行（不再投递），不是删行；`Cleanup` 对已终态记录按收敛返回成功，调度取消留下 tombstone。Task 自己的终态同样是状态字段而非删任务。
+- **验收状态**：`internal/taskapp` 覆盖状态机、幂等与冲突、准备中断续做与重启恢复、截止到期（含准备期到期不发布 assigned）、明确 ended 才 orphan、发布恢复与 unknown 缺口、CAS 冲突、硬上限拒绝与允许的压缩；`internal/core/appcontext_m7_test.go` 覆盖 M7 查询与清理边界（四项绑定、tool scope 仅 at/in、owner 作用域重放）；`internal/api/task_journey_test.go` 在真实 Core（真实准入、索引、订阅匹配、触发、调度与文档存储）与真实工具边界上驱动 Claude 会话发起 → Codex 规则触发 → 执行会话 accepted/progress/completed → 发起方及其同 owner 新会话经 Task retained 读回同一条原事件链。**未覆盖**：FAC-55 的真实 Codex 进程拉起与权威会话登记完成后仍需一次实机旅程。
+
 ### 2026-10-26 App 存储后端（FAC-56）
 
 - Core 内新增按 App 隔离的文档存储后端：`pkg/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→目录链逐级 sync；同步范围在任何创建之前确定并持久记录于 `appstate/CEILING`，覆盖本轮新建的目录及创建时已存在的各级祖先，失败的初始化由重试补齐整条链后才可报成功，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭…
@@ -53,6 +64,17 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - Core 先持久化问题状态与提问会话的强制 `in-session` 通知订阅，再登记到期调度，最后才让渠道发送。答案只认「声明该能力的同一 App + 该 App 声明的答案事件类型 + 本问题的 `correlation_id`」，事件照常走发布授权。
 - 状态机为 `sending` / `sent` / `unknown` / `answered` / `expired` / `ended`：只有真实平台 `message_id` 才记 `sent`；`Dispatched=false` 的确定性拒绝会清理本次提问创建的行、订阅与调度并返回错误；超时、写入后失联、渠道进程退出与缺 `message_id` 的回执一律记 `unknown` 且绝不重发。提问会话结束后答案仍作为渠道事件保存，不新建会话、不新触发。详见 [数据模型](docs/data-model.md) 与 [接口语义](docs/interfaces.md)。
 - 验收：真实子进程渠道 App 的行为测试（`go test ./internal/plugin -run TestAsk`）与真实网关黑盒场景（`--scenario ask`），回执见 [smoke](docs/development/smoke.md)。渠道验收使用 `pkg/plugin` SDK 的 App.Ask 处理器（FAC-21 `a1a09aa` 已合入本分支）；未注册处理器的插件仍由宿主按“确定未发出”拒绝。
+
+### 2026-10-27 里程碑收口（M5–M10）与规划入口
+
+- 规划正本：[M5 至 M10 规划](docs/research/2026-10-25-app-roadmap.md)；实施契约：[App ctx 与 Plugin SDK](docs/development/app-context-contract.md)、[Task](docs/development/task-contract.md)、[App 存储](docs/development/app-storage-contract.md)。规划与契约记录目标行为与边界，当前能力以实现和已执行验收为准。
+- 已交付并合入主线（截至 `9199bc9`）：M5 含 FAC-18（`92db854`）、FAC-19（`443a069`）、FAC-20（`9fde702`）、FAC-21（`1943ec3`）、FAC-56（`77916e1`）、FAC-22（`5c1f4e1`）、FAC-23（`c5de8b8`）；M6 含 FAC-24（`f3972bb`）、FAC-25（`58a75e4`）、FAC-26（`a34b07b`）、FAC-27（`39762be`）、FAC-28（`b3438de`）、FAC-29（`bf24703`）、FAC-30（`2685202`）；M7 含 FAC-31（`0a48dbd`）、FAC-32（`abf2517`）、FAC-33（`9199bc9`）、FAC-34（`9b72494`）、FAC-35（`2596b9b`）、FAC-54（`59824fc`）、FAC-55（`ed3693f`）；M8 含 FAC-36（`b5681e1`）、FAC-37（`17dc93e`）、FAC-38（`9e96bac`）、FAC-39（`75e87dc`）；M10 含 FAC-46（`3a95753`）、FAC-47（`fd14d8f`）、FAC-48（`a276c91`）、FAC-50（`4af7309`）、FAC-51（`f084097`）。
+- M9 仍在收尾：FAC-41 汇总与免打扰（`55f545b`）、FAC-42 渠道提问（`9beccf2`）、FAC-44 Sentry 告警（`9125c04`）已交付；仅 FAC-43 飞书渠道进行中——按官方 SDK（`oapi-sdk-go`）隔离接入并以假飞书平台完成验收，代码在 Draft PR #40 尚未合入，`make check-channels` 已通过，未缓存 race 与独立 review 仍在进行。
+- Task（FAC-33）已交付：真实 Tern + OMP 旅程 13/13、Cleanup 定向 race 检查与独立 review 通过，Linear 已 Done。真实 Codex Runtime 侧的端到端结论仍以 FAC-55 的验收记录为准，不用本次旅程代替。
+- 平台验收限制照实记录：Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据、签名 secret 与租户链路均未验证。代码合入、假平台或 SDK 级验收不写成官方平台 passed。
+- 入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，也不新增 Origin 字段或接入层门禁（`d8209dc`，决议见 `.amg/decisions.tsv` 2026-10-27 两行）。
+- 暂缓：FAC-45、FAC-49（A2A 对话）、FAC-52（Chat App）按用户 2026-10-26 决定本轮不实现，保留 Backlog，不作为本轮 milestone 的完成阻塞；不影响 FAC-22 Inbox 直达消息、具名 Inbox 多订阅者与 FAC-33 Task 派活回执。
+- 模型层统一为 `pkg/model`（`internal/model` 已不存在），插件 SDK 与插件宿主统一为 `pkg/plugin` 与 `internal/plugin`。
 
 
 ## 实现与验收状态（2026-10-16）
@@ -76,7 +98,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 当前网关 Core 保持无具体 Runtime 依赖，Herdr 与 Tern 为平级独立可选插件，全量分项已由真实可验证证据支撑。详见 [smoke](docs/development/smoke.md) 和 [Harness 事实清单](docs/development/harness-capabilities.md)。
 
-**支持边界**：2026-10-13 的 OMP、pi 与 Codex 托管及工具记录与 2026-10-16 的 Herdr 实测仅为对应时期的历史事实，旧网关 runner 不再作为支持路径。当前按 Runtime 声明的 Harness 和实际环境判断可用性；Herdr 与 Tern 均为独立可选插件，Core 保持无具体 Runtime 依赖；其余 Harness 的已核实前提见能力记录。平台 OAuth、集中问答、持久 `idle` 状态、记事本、定时任务与通用工作流仍不在交付中，Webhook 来源继续标为未验证。
+**支持边界**：2026-10-13 的 OMP、pi 与 Codex 托管及工具记录与 2026-10-16 的 Herdr 实测仅为对应时期的历史事实，旧网关 runner 不再作为支持路径。当前按 Runtime 声明的 Harness 和实际环境判断可用性；Herdr 与 Tern 均为独立可选插件，Core 保持无具体 Runtime 依赖；其余 Harness 的已核实前提见能力记录。平台 OAuth、持久 `idle` 状态、记事本与通用工作流仍不在交付中；Timer App 与订阅 `once`/`deadline` 已合入主线（FAC-51 `f084097`、FAC-47 `fd14d8f`，Task 由 FAC-33 `9199bc9` 交付）；渠道提问 `amg_ask` 与渠道 App 的 Ask 能力已交付（FAC-42 `9beccf2`），Mac 回答界面仍未实现；Vercel、Sentry 与飞书的真实平台链路仍未验证；Webhook 来源继续标为未验证。
 
 ## 全局文档导航
 
@@ -87,9 +109,13 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [整体架构](docs/Architecture.md) | 组件职责、部署边界与已落地选型 |
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
-| [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
+| [运维 Skill](https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
+| [后续迭代规划](docs/research/2026-10-25-app-roadmap.md) | M5 至 M10 的规划范围、依赖与验收目标；当前里程碑状态见「2026-10-27 里程碑收口」 |
+| [App ctx 与 Plugin SDK 契约](docs/development/app-context-contract.md) | App scope、能力分期与双向 Plugin SDK 实施设计；FAC-20 `9fde702`、FAC-21 `1943ec3` 已合入 |
+| [Task 契约](docs/development/task-contract.md) | 派活、状态、回执恢复与 Codex 新会话验收；推荐行为 T1–T7 已确认，FAC-33 `9199bc9` 已交付 |
+| [App 存储契约](docs/development/app-storage-contract.md) | Core 存储抽象、ctx state 读写与原子快照后端；FAC-56 `77916e1` 已合入 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
-| [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
+| [界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 | [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
 ## 已确认的核心决定
@@ -101,7 +127,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 事件采用渐进式披露：保存事件与生成概要本身不调用也不触发模型；只有订阅开启通知或 `new-session` 订阅匹配事件时才唤醒或启动 Agent，且通知与新 Session 初始输入都只携带模板生成的事件概要与事件标识（新 Session 另带处理指令），完整原始事件由 Agent 按需调用 `amg_open` 读取并标为已看。
 - Agent 运行与业务操作归 Harness、Agent 和 Runtime 负责。AMG 对每个新匹配事件向订阅快照的 Runtime 创建一次请求，不恢复 ended Session，也不自动重发未知创建。取消只控制未来事件；明确失败与结果未知均保留原事件和可见记录。
 - 管理界面固定为**订阅、来源、接入引导**三页。所有订阅者共用同一套 Pad 查看应用桌面、事件详情与订阅，订阅以只读列表展示；仅 Agent 级订阅者的 Pad 另设“Agent 设定”（`runtime`、`harness`、`workspace`、`args`），Session 级订阅者不显示该入口。订阅由 Agent 用 `amg_subscribe` 创建，持久配置由 JSON 配置文件（`examples/amg.json`：`agents[]` / `subscriptions[]` / `plugins[]`，`amg serve --config`）与 CLI（`amg agent set`、`amg subscription put/delete`）维护，界面不新增编辑面板、触发记录面板或模拟按钮 UI；订阅、红点和通知保持只读，人查看 Pad 或事件详情不改变 Agent 的已看状态。
-- Webhook、Agent 消息与 Inbox 是内置应用。Inbox 的名称、稳定地址、token 与关闭状态由 App 维护，Core 使用通用 App 资源、权限和历史能力；GitHub、Linear 等插件继续声明解析规则、订阅字段和概要模板，首版不做定时任务。
+- Webhook、Agent 消息与 Inbox 是内置应用。Inbox 的名称、稳定地址、token 与关闭状态由 App 维护，Core 使用通用 App 资源、权限和历史能力；GitHub、Linear 等插件继续声明解析规则、订阅字段和概要模板。定时能力在首版范围外，该范围已随 M10 变更：Timer App（FAC-51）与 Task 派活回执（FAC-33）已交付，见 [M5 至 M10 交付状态](docs/Roadmap.md#m5-至-m10-的规划与交付状态2026-10-27)。
 - 来源页展示内置应用、插件目录和已安装插件；插件安装与账户连接属于接入配置，不能借此修改运行会话的订阅或事件状态。首版不做记事本，也不建设插件市场。多沙盒会话集中向人提问（Ask User Question）由系统工具 `amg_ask` 与渠道 App 的提问能力实现：答案以渠道 App 自己的事件回传，提问会话结束后只保存事件不新建会话；Mac 回答界面仍未实现，也未新增独立 Ask App 或 `amg_send` 之外的工具入参。
 - MVP 里程碑为 M0 需求访谈、M1 核心 CLI/MCP 链路、M2 管理界面与 Mac App、M3 主流 Agent 适配、M4 整体插件体系设计与扩展验证；专业平台事件目录、订阅字段与规则模板用于帮助 Agent 更快编写可靠 monitor，提速与稳定性收益需实测。详见 [Roadmap](docs/Roadmap.md)。
 

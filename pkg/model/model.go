@@ -768,20 +768,27 @@ type Subscription struct {
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
-	Once            bool             `json:"once"`
-	Deadline        string           `json:"deadline,omitempty"`
-	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled         bool             `json:"enabled"`
-	Behaviors       []string         `json:"behaviors,omitempty"`
-	CreatedAt       time.Time        `json:"created_at"`
+	// CleanupRef is minted only when an App tool call created the subscription
+	// on its caller's behalf, and it stays bound to that App, caller, step and
+	// this id. It is a transient handle for background cleanup, never a stored
+	// row field and never authority over another owner's subscriptions.
+	CleanupRef   CleanupRef    `json:"-"`
+	Once         bool          `json:"once"`
+	Deadline     string        `json:"deadline,omitempty"`
+	LaunchBudget *LaunchBudget `json:"launch-budget,omitempty"`
+	Enabled      bool          `json:"enabled"`
+	Behaviors    []string      `json:"behaviors,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
 	// Status and the terminal facts are server-owned lifecycle state. Status is
 	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
 	// an expired record, TerminatedAt when the terminal transition was recorded,
 	// and TerminalEventID the event a consumed record selected.
-	Status          string `json:"status"`
-	ExpiredAt       string `json:"expired_at,omitempty"`
-	TerminatedAt    string `json:"terminated_at,omitempty"`
-	TerminalEventID string `json:"terminal_event_id,omitempty"`
+	Status          string                `json:"status"`
+	ExpiredAt       string                `json:"expired_at,omitempty"`
+	TerminatedAt    string                `json:"terminated_at,omitempty"`
+	TerminalEventID string                `json:"terminal_event_id,omitempty"`
+	DeliveryPolicy  *DeliveryPolicy       `json:"delivery-policy,omitempty"`
+	Delivery        *DeliveryBatchSummary `json:"delivery,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -806,16 +813,17 @@ type SubscriptionRequest struct {
 	Enabled         *bool            `json:"enabled"`
 	Behaviors       []string         `json:"behaviors"`
 	CreatedAt       time.Time        `json:"created_at"`
+	DeliveryPolicy  *DeliveryPolicy  `json:"delivery-policy,omitempty"`
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
-// tool surface: an explicit null once, deadline or launch-budget is a stated
-// invalid value, not an omitted one - a decoded default cannot tell the two
-// apart - an empty deadline never silently becomes an omitted one, and unknown
-// fields stay refused exactly as the decoding entries always refused them. The
-// standard decoder matches field names case-insensitively, so every spelling of
-// a stated key is checked here; otherwise a case variant could slip a null past
-// the boundary.
+// tool surface: an explicit null once, deadline, launch-budget or delivery-policy
+// is a stated invalid value, not an omitted one - a decoded default cannot tell
+// the two apart - an empty deadline never silently becomes an omitted one, and
+// unknown fields stay refused exactly as the decoding entries always refused
+// them. The standard decoder matches field names case-insensitively, so every
+// spelling of a stated key is checked here; otherwise a case variant could slip a
+// null past the boundary.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -839,6 +847,10 @@ func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 			// A case variant may never widen a stated budget into the default.
 			if string(raw) == "null" {
 				return errors.New("launch-budget must be a JSON object, got null")
+			}
+		case strings.EqualFold(key, "delivery-policy"):
+			if string(raw) == "null" {
+				return errors.New("delivery-policy must be a JSON object, got null")
 			}
 		}
 	}
@@ -879,6 +891,7 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Once:               r.Once,
 		Deadline:           r.Deadline,
 		ExplicitNotify:     r.EnableNotify,
+		DeliveryPolicy:     r.DeliveryPolicy,
 		NewSessionSetup:    r.NewSessionSetup,
 		LaunchBudget:       r.LaunchBudget,
 		Enabled:            enabled,
@@ -926,8 +939,11 @@ type Trigger struct {
 	Instruction       string          `json:"instruction"`
 	Status            string          `json:"status"`
 	SessionID         string          `json:"session_id,omitempty"`
-	Error             string          `json:"error,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
+	// BatchID names the aggregation window this trigger stands for; it is empty
+	// for a trigger an event started on its own.
+	BatchID   string    `json:"batch_id,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type AppBadge struct {

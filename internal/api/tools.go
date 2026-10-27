@@ -70,7 +70,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作；delivery-policy 只影响唤醒，不改变事件原文与已读状态。", map[string]any{
 			"app":               str("应用稳定标识"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
@@ -84,6 +84,25 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 				"properties": map[string]any{
 					"limit":  map[string]any{"type": "integer", "minimum": 1, "description": "固定翻滚窗口内最多启动的新会话次数，至少 1"},
 					"window": map[string]any{"type": "string", "description": "固定翻滚窗口时长（Go duration，如 30m、1h），必须为正"},
+				},
+				"additionalProperties": false,
+			},
+			"delivery-policy": map[string]any{
+				"type":        "object",
+				"description": "投递保护，缺省关闭（完全保持现有行为）；随订阅修订冻结，只影响之后收到的事件",
+				"properties": map[string]any{
+					"window-seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400, "description": "汇总窗口秒数：窗口内的多次命中合并为一次唤醒并携带全部事件 ID；0 表示不汇总"},
+					"dnd": map[string]any{
+						"type":        "object",
+						"description": "每日免打扰时段：时段内不唤醒、不启动新会话，也不在时段结束后自动补发；按窗口到期时刻判定，并按 tz 的墙钟计算",
+						"properties": map[string]any{
+							"start": str("时段开始，HH:MM，时区内墙钟，含边界"),
+							"end":   str("时段结束，HH:MM，时区内墙钟，不含边界；不晚于 start 表示跨午夜"),
+							"tz":    str("IANA 时区，例如 Asia/Shanghai"),
+						},
+						"required":             []string{"start", "end", "tz"},
+						"additionalProperties": false,
+					},
 				},
 				"additionalProperties": false,
 			},
@@ -694,6 +713,7 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		p.OwnerID = ""
 		p.Enabled = true
 		p.CreatedAt = time.Time{}
+		p.Delivery = nil
 		return t.Core.CreateSubscription(ctx, p)
 	case "amg_subscriptions":
 		return t.Core.SubscriptionsForSubscriber(ctx, sessionID)
@@ -884,11 +904,20 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	}
 	_, hasSetup := fields["new-session-setup"]
 	_, hasBudget := fields["launch-budget"]
+	_, hasDelivery := fields["delivery-policy"]
 	if hasSetup && p.NewSessionSetup == nil {
 		return errors.New("new-session-setup must be a JSON object")
 	}
 	if hasBudget && p.LaunchBudget == nil {
 		return errors.New("launch-budget must be a JSON object")
+	}
+	if hasDelivery && p.DeliveryPolicy == nil {
+		return errors.New("delivery-policy must be a JSON object")
+	}
+	// Delivery state is read-only output of a listing; accepting it on a write
+	// would let a caller believe it configured something it never can.
+	if _, ok := fields["delivery"]; ok {
+		return errors.New("delivery is read-only listing state and cannot be set on a subscription")
 	}
 	if hasSetup {
 		var setupFields map[string]json.RawMessage
