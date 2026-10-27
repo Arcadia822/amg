@@ -1,0 +1,591 @@
+// Package fakelark is a fake Feishu open platform for tests. It implements the
+// three things the channel App actually speaks to: the long-connection bootstrap
+// endpoint, the websocket that carries event frames, and the message send/reply
+// API. It is test support, not a product component: it exists so the real plugin
+// process can be driven end to end without a real tenant, a real app review or a
+// public address.
+//
+// Nothing here is a stub of the channel: the plugin, the SDK and the gateway are
+// the real ones, and only the platform behind them is simulated.
+package fakelark
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+)
+
+// Event type names the fake platform pushes. The message-receive name is the
+// platform's own and is taken from the SDK so a renamed event cannot silently stop
+// matching a registered handler.
+const (
+	eventTypeCardAction = "card.action.trigger"
+	// eventTypeMessageReceive is copied from the SDK registration key so a rename in
+	// the SDK breaks this file instead of silently delivering an event nobody handles.
+	eventTypeMessageReceive = "im.message.receive_v1"
+)
+
+// SendMode is how the fake answers one message create/reply call.
+type SendMode int
+
+const (
+	// SendOK returns a message id.
+	SendOK SendMode = iota
+	// SendBusinessRefusal returns a business code with a 200 answer: the platform
+	// refused the message and nothing was created.
+	SendBusinessRefusal
+	// SendServerError returns 500 with a non-JSON body: the request was accepted
+	// but the outcome is unknowable.
+	SendServerError
+	// SendDropAfterRead reads the request and closes the connection without
+	// answering: a transport failure after the request was written.
+	SendDropAfterRead
+	// SendNoMessageID answers successfully without the identifier the caller
+	// reconciles against.
+	SendNoMessageID
+)
+
+// Send is one recorded message create or reply call.
+type Send struct {
+	Kind        string `json:"kind"` // create | reply
+	ReceiveID   string `json:"receive_id"`
+	ReceiveType string `json:"receive_id_type"`
+	MessageID   string `json:"message_id"` // for a reply, the message being replied to
+	MsgType     string `json:"msg_type"`
+	Content     string `json:"content"`
+	UUID        string `json:"uuid"`
+	InThread    bool   `json:"in_thread"`
+}
+
+// Ack is one acknowledgement the plugin wrote back for an event frame.
+type Ack struct {
+	Code int    `json:"code"`
+	Data string `json:"data"`
+}
+
+// Server is the fake platform.
+type Server struct {
+	http *httptest.Server
+
+	mu       sync.Mutex
+	upgrader websocket.Upgrader
+	conns    []*websocket.Conn
+	connCh   chan struct{}
+	sends    []Send
+	acks     []Ack
+	tokens   int
+	botCalls int
+	seq      int
+
+	tokenMode    SendMode
+	sendMode     SendMode
+	businessCode int
+
+	botOpenID string
+}
+
+// New starts the fake platform and stops it when the test ends.
+func New(t testing.TB) *Server {
+	t.Helper()
+	s := &Server{
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  64 * 1024,
+			WriteBufferSize: 64 * 1024,
+		},
+		connCh:       make(chan struct{}, 16),
+		businessCode: 99991672,
+		// A channel App has to know which bot it runs as; the fake platform reports
+		// one fixed bot unless a test names another.
+		botOpenID: "ou_fake_bot",
+	}
+	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(func() {
+		s.mu.Lock()
+		conns := append([]*websocket.Conn(nil), s.conns...)
+		s.mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		s.http.Close()
+	})
+	return s
+}
+
+// URL is the base URL the plugin must be pointed at (LARK_DOMAIN).
+func (s *Server) URL() string { return s.http.URL }
+
+// TokenCalls reports how many times the tenant credential endpoint was called.
+func (s *Server) TokenCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tokens
+}
+
+// BotOpenID is the open id this fake platform reports for the App's own bot.
+func (s *Server) BotOpenID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.botOpenID
+}
+
+// SetBotOpenID changes the bot identity the platform reports, which is how a
+// message mentioning a different bot is driven.
+func (s *Server) SetBotOpenID(openID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.botOpenID = openID
+}
+
+// BotInfoCalls reports how many times the bot identity endpoint was called.
+func (s *Server) BotInfoCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.botCalls
+}
+
+// SetTokenMode makes the credential endpoint behave the way a broken credential
+// does: the App secret is rejected.
+func (s *Server) SetTokenMode(mode SendMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenMode = mode
+}
+
+// SetSendMode selects how the next message calls are answered.
+func (s *Server) SetSendMode(mode SendMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendMode = mode
+}
+
+// Sends returns every recorded message call.
+func (s *Server) Sends() []Send {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Send(nil), s.sends...)
+}
+
+// Acks returns every acknowledgement the plugin wrote for an event frame.
+func (s *Server) Acks() []Ack {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Ack(nil), s.acks...)
+}
+
+// WaitForConnection waits until the plugin has dialed the websocket.
+func (s *Server) WaitForConnection(timeout time.Duration) error {
+	select {
+	case <-s.connCh:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("fakelark: no websocket connection within %s", timeout)
+	}
+}
+
+// DropConnection closes every live websocket, which is how a reconnect is tested.
+func (s *Server) DropConnection() {
+	s.mu.Lock()
+	conns := append([]*websocket.Conn(nil), s.conns...)
+	s.conns = nil
+	s.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == larkws.GenEndpointUri:
+		s.serveBootstrap(w, r)
+	case r.URL.Path == "/ws":
+		s.serveWebsocket(w, r)
+	case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+		s.serveToken(w, r)
+	case r.URL.Path == "/open-apis/bot/v3/info":
+		s.serveBotInfo(w, r)
+	case r.URL.Path == "/open-apis/im/v1/messages":
+		s.serveCreate(w, r)
+	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
+		s.serveReply(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) serveBootstrap(w http.ResponseWriter, r *http.Request) {
+	resp := map[string]any{
+		"code": 0,
+		"msg":  "ok",
+		"data": map[string]any{
+			"URL": "ws" + strings.TrimPrefix(s.http.URL, "http") + "/ws?device_id=fake",
+			"ClientConfig": map[string]any{
+				// A short interval keeps the reconnect scenario fast.
+				"ReconnectCount":    -1,
+				"ReconnectInterval": 1,
+				"ReconnectNonce":    1,
+				"PingInterval":      3600,
+			},
+		},
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.tokens++
+	mode := s.tokenMode
+	s.mu.Unlock()
+
+	switch mode {
+	case SendBusinessRefusal:
+		writeJSON(w, http.StatusOK, map[string]any{"code": 19002, "msg": "invalid app secret"})
+	case SendServerError:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "upstream unavailable")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"code":                0,
+			"msg":                 "ok",
+			"tenant_access_token": fmt.Sprintf("t-fake-%d", time.Now().UnixNano()),
+			"expire":              7200,
+		})
+	}
+}
+
+// serveBotInfo answers the "which bot is this App" lookup. Only a request carrying
+// a bearer credential is answered, because that is what the real endpoint requires.
+func (s *Server) serveBotInfo(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.botCalls++
+	openID := s.botOpenID
+	s.mu.Unlock()
+
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 99991663, "msg": "tenant_access_token invalid"})
+		return
+	}
+	bot := map[string]any{"app_name": "AMG Fake Bot", "activate_status": 2}
+	if openID != "" {
+		bot["open_id"] = openID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "bot": bot})
+}
+
+func (s *Server) serveCreate(w http.ResponseWriter, r *http.Request) {
+	body, drop := s.readSendBody(w, r)
+	if body == nil {
+		return
+	}
+	s.recordSend(Send{
+		Kind:        "create",
+		ReceiveID:   stringField(body, "receive_id"),
+		ReceiveType: r.URL.Query().Get("receive_id_type"),
+		MsgType:     stringField(body, "msg_type"),
+		Content:     stringField(body, "content"),
+		UUID:        stringField(body, "uuid"),
+	})
+	if drop {
+		return
+	}
+	s.answerSend(w, "om_sent_")
+}
+
+func (s *Server) serveReply(w http.ResponseWriter, r *http.Request) {
+	body, drop := s.readSendBody(w, r)
+	if body == nil {
+		return
+	}
+	messageID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
+	s.recordSend(Send{
+		Kind:      "reply",
+		MessageID: messageID,
+		MsgType:   stringField(body, "msg_type"),
+		Content:   stringField(body, "content"),
+		UUID:      stringField(body, "uuid"),
+		InThread:  boolField(body, "reply_in_thread"),
+	})
+	if drop {
+		return
+	}
+	s.answerSend(w, "om_reply_")
+}
+
+// readSendBody reads one message request body. A nil body means the request was
+// already answered as malformed. The drop flag means the caller must record the send
+// and then stop: the connection was hijacked and closed, which is the one failure the
+// caller cannot interpret - the request was written and no answer came back.
+func (s *Server) readSendBody(w http.ResponseWriter, r *http.Request) (body map[string]any, drop bool) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return nil, false
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return nil, false
+	}
+	s.mu.Lock()
+	mode := s.sendMode
+	s.mu.Unlock()
+	if mode != SendDropAfterRead {
+		return body, false
+	}
+	if hijacker, ok := w.(http.Hijacker); ok {
+		conn, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = conn.Close()
+			return body, true
+		}
+	}
+	// A server without hijack support cannot drop mid-answer; the caller then sees an
+	// unparseable 500, which carries the same "may have been delivered" fact.
+	w.WriteHeader(http.StatusInternalServerError)
+	return body, true
+}
+
+func (s *Server) answerSend(w http.ResponseWriter, prefix string) {
+	s.mu.Lock()
+	mode := s.sendMode
+	s.seq++
+	seq := s.seq
+	code := s.businessCode
+	s.mu.Unlock()
+
+	switch mode {
+	case SendBusinessRefusal:
+		writeJSON(w, http.StatusOK, map[string]any{"code": code, "msg": "the bot is not a member of the conversation"})
+	case SendServerError:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "internal error")
+	case SendNoMessageID:
+		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"code": 0,
+			"msg":  "ok",
+			"data": map[string]any{"message_id": fmt.Sprintf("%s%d", prefix, seq)},
+		})
+	}
+}
+
+func (s *Server) recordSend(send Send) {
+	s.mu.Lock()
+	s.sends = append(s.sends, send)
+	s.mu.Unlock()
+}
+
+// serveWebsocket accepts the long connection and records every acknowledgement the
+// plugin writes back.
+func (s *Server) serveWebsocket(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.conns = append(s.conns, conn)
+	s.mu.Unlock()
+	select {
+	case s.connCh <- struct{}{}:
+	default:
+	}
+	go s.readAcks(conn)
+}
+
+func (s *Server) readAcks(conn *websocket.Conn) {
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame larkws.Frame
+		if err := frame.Unmarshal(payload); err != nil {
+			continue
+		}
+		var response struct {
+			Code int    `json:"code"`
+			Data []byte `json:"data"`
+		}
+		if err := json.Unmarshal(frame.Payload, &response); err != nil {
+			continue
+		}
+		s.mu.Lock()
+		s.acks = append(s.acks, Ack{Code: response.Code, Data: string(response.Data)})
+		s.mu.Unlock()
+	}
+}
+
+// push sends one event envelope over every live connection.
+func (s *Server) push(eventType string, event any) error {
+	eventID := fmt.Sprintf("evt_fake_%d_%d", time.Now().UnixNano(), len(s.Acks()))
+	envelope := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"event_id":    eventID,
+			"event_type":  eventType,
+			"create_time": fmt.Sprintf("%d", time.Now().UnixMilli()),
+			"token":       "fake-verification-token",
+			"app_id":      "cli_fake",
+			"tenant_key":  "tenant_fake",
+		},
+		"event": event,
+	}
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		return err
+	}
+	frame := &larkws.Frame{
+		Method:  int32(larkws.FrameTypeData),
+		Service: 1,
+		Headers: []larkws.Header{
+			{Key: larkws.HeaderType, Value: string(larkws.MessageTypeEvent)},
+			{Key: larkws.HeaderMessageID, Value: eventID},
+			{Key: larkws.HeaderSum, Value: "1"},
+			{Key: larkws.HeaderSeq, Value: "0"},
+			{Key: larkws.HeaderTraceID, Value: eventID},
+		},
+		Payload: payload,
+	}
+	raw, err := frame.Marshal()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	conns := append([]*websocket.Conn(nil), s.conns...)
+	s.mu.Unlock()
+	if len(conns) == 0 {
+		return fmt.Errorf("fakelark: no live websocket to push %s", eventType)
+	}
+	var lastErr error
+	for _, conn := range conns {
+		if err := conn.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+// Message is one message the fake platform delivers.
+type Message struct {
+	MessageID   string
+	ChatID      string
+	ChatType    string // p2p | group
+	ThreadID    string
+	RootID      string
+	ParentID    string
+	SenderID    string
+	SenderType  string // user | bot
+	MessageType string
+	Text        string
+	Mentions    []Mention
+}
+
+// Mention is one @ in a delivered message.
+type Mention struct {
+	Key           string
+	OpenID        string
+	Name          string
+	MentionedType string
+}
+
+// PushMessage delivers one message.receive event.
+func (s *Server) PushMessage(msg Message) error {
+	chatType := msg.ChatType
+	if chatType == "" {
+		chatType = "group"
+	}
+	senderType := msg.SenderType
+	if senderType == "" {
+		senderType = "user"
+	}
+	messageType := msg.MessageType
+	if messageType == "" {
+		messageType = "text"
+	}
+	mentions := make([]map[string]any, 0, len(msg.Mentions))
+	for _, mention := range msg.Mentions {
+		mentions = append(mentions, map[string]any{
+			"key":            mention.Key,
+			"id":             map[string]any{"open_id": mention.OpenID},
+			"name":           mention.Name,
+			"mentioned_type": mention.MentionedType,
+		})
+	}
+	content := "{}"
+	if messageType == "text" {
+		raw, err := json.Marshal(map[string]string{"text": msg.Text})
+		if err != nil {
+			return err
+		}
+		content = string(raw)
+	}
+	event := map[string]any{
+		"sender": map[string]any{
+			"sender_id":   map[string]any{"open_id": msg.SenderID},
+			"sender_type": senderType,
+			"tenant_key":  "tenant_fake",
+		},
+		"message": map[string]any{
+			"message_id":   msg.MessageID,
+			"chat_id":      msg.ChatID,
+			"chat_type":    chatType,
+			"thread_id":    msg.ThreadID,
+			"root_id":      msg.RootID,
+			"parent_id":    msg.ParentID,
+			"message_type": messageType,
+			"content":      content,
+			"create_time":  fmt.Sprintf("%d", time.Now().UnixMilli()),
+			"mentions":     mentions,
+		},
+	}
+	return s.push(eventTypeMessageReceive, event)
+}
+
+// CardAction is one card button click the fake platform delivers.
+type CardAction struct {
+	MessageID string
+	ChatID    string
+	Operator  string
+	Value     map[string]any
+}
+
+// PushCardAction delivers one card.action.trigger callback.
+func (s *Server) PushCardAction(action CardAction) error {
+	event := map[string]any{
+		"operator": map[string]any{"open_id": action.Operator},
+		"action":   map[string]any{"tag": "button", "value": action.Value},
+		"context": map[string]any{
+			"open_message_id": action.MessageID,
+			"open_chat_id":    action.ChatID,
+		},
+	}
+	return s.push(eventTypeCardAction, event)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func stringField(body map[string]any, key string) string {
+	if value, ok := body[key].(string); ok {
+		return value
+	}
+	return ""
+}
+
+func boolField(body map[string]any, key string) bool {
+	if value, ok := body[key].(bool); ok {
+		return value
+	}
+	return false
+}

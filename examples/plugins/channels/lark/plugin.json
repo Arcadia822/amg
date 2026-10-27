@@ -1,0 +1,163 @@
+{
+  "id": "lark",
+  "name": "Feishu Channel",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "go",
+  "args": ["run", "."],
+  "behaviors": [],
+  "apps": [
+    {
+      "id": "lark",
+      "name": "Feishu",
+      "delivery": {
+        "modes": ["in-session", "new-session"],
+        "default_mode": "in-session",
+        "default_notify": false,
+        "by_event_type": {
+          "question.answered": ["in-session"],
+          "card.action": ["in-session"]
+        }
+      },
+      "ask": {
+        "answer_type": "question.answered"
+      },
+      "credentials": [
+        {
+          "name": "app_secret",
+          "env": "LARK_APP_SECRET",
+          "required": true,
+          "help": "飞书企业自建应用的 App Secret，来自开放平台「凭证与基础信息」"
+        }
+      ],
+      "settings": [
+        {
+          "name": "app_id",
+          "env": "LARK_APP_ID",
+          "help": "cli_ 开头的应用 App ID"
+        },
+        {
+          "name": "domain",
+          "env": "LARK_DOMAIN",
+          "default": "https://open.feishu.cn",
+          "help": "开放平台域名；假平台验收时指向本地假服务"
+        },
+        {
+          "name": "bot_open_id",
+          "env": "LARK_BOT_OPEN_ID",
+          "help": "本应用机器人的 open_id（ou_ 开头）。留空时插件用 tenant_access_token 调 bot/v3/info 解析；解析不出来时群里的 @ 不算作对本机器人说话，单聊不受影响"
+        }
+      ],
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "FeishuChannelEvent",
+        "description": "飞书长连接事件归一化后的信封。一条平台消息只产生一个事件，类型按 question.answered > message.mention > thread.reply > message.received 的固定优先级判定；thread_id 是归一化后的线程根。",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "message.mention",
+              "message.received",
+              "thread.reply",
+              "card.action",
+              "question.answered"
+            ],
+            "description": "本条平台消息归一化后的唯一事件类型"
+          },
+          "correlation_id": {
+            "type": "string",
+            "description": "仅出现在通过校验的 question.answered 上：Core 铸造的问题关联标识"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "chat_id": {
+                "type": "string",
+                "description": "平台会话 ID（oc_ 开头）。回复与提问都用它定位会话"
+              },
+              "chat_type": {
+                "type": "string",
+                "enum": ["p2p", "group"],
+                "description": "单聊还是群聊；单聊视为对本机器人说话。卡片点击回调只带会话 ID、不带会话类型，也不带未识别的平台取值，所以该字段可能缺席"
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "归一化后的线程根：平台线程 ID，否则回复根，否则消息自身"
+              },
+              "sender": {
+                "type": "string",
+                "description": "发送者平台 open_id"
+              },
+              "sender_type": {
+                "type": "string",
+                "enum": ["user", "bot"],
+                "description": "发送者是人还是应用"
+              },
+              "mentions_bot": {
+                "type": "boolean",
+                "description": "这条消息是否 @ 了本应用的机器人；单聊视为 true"
+              },
+              "message_id": {
+                "type": "string",
+                "description": "平台消息 ID；也是本条消息事件的 dedup_key"
+              },
+              "root_id": {
+                "type": "string",
+                "description": "平台回复根消息 ID，仅回复场景存在"
+              },
+              "parent_id": {
+                "type": "string",
+                "description": "平台父消息 ID，仅回复场景存在"
+              },
+              "message_type": {
+                "type": "string",
+                "description": "平台消息类型（text、post、image 等）"
+              },
+              "text": {
+                "type": "string",
+                "description": "可读正文；文本消息取 text 字段，其他类型为空"
+              },
+              "mentions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string", "description": "被 @ 者的 open_id" },
+                    "name": { "type": "string", "description": "被 @ 者姓名" },
+                    "type": { "type": "string", "enum": ["user", "bot"], "description": "被 @ 者身份" }
+                  }
+                },
+                "description": "本条消息 @ 到的用户与机器人"
+              },
+              "operator": {
+                "type": "string",
+                "description": "card.action 的点击者 open_id"
+              },
+              "action": {
+                "type": "string",
+                "description": "card.action 的按钮 value 原样回显（只含问题关联与选项标识）"
+              },
+              "answer": {
+                "type": "object",
+                "description": "question.answered 的答案记录",
+                "properties": {
+                  "option_id": { "type": "string", "description": "被选中的选项标识；无选项问题时为空" },
+                  "text": { "type": "string", "description": "答案文本：选项标签或线程回复原文" },
+                  "responder": { "type": "string", "description": "作答人 open_id；群内任何人可答，这里留证" },
+                  "via": {
+                    "type": "string",
+                    "enum": ["card", "thread_reply"],
+                    "description": "答案来源：点击卡片按钮，或在线程里回复"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "title_template": "[飞书] {{type}} · {{data.chat_id}}",
+      "body_template": "{{data.text}}"
+    }
+  ]
+}
