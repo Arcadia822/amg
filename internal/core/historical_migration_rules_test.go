@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestRetiredDirectRuleMovesToInboxDefaultAddress pins the FAC-23 subscription

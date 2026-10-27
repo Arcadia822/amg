@@ -12,6 +12,7 @@ import (
 // fact: Core returns it and the SDK maps the wire error back to it, so an App
 // compares against one public error.
 var ErrToolCallEnded = errors.New("tool call scope ended")
+
 // AppContext is the long-lived, identity-bound surface Core exposes to one App.
 // The App publishes only its own events and reads only its own named documents.
 // It carries no caller, so it can never create a subscription on someone's

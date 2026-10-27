@@ -439,3 +439,6 @@ Ask: func(ctx context.Context, app model.AppContext, caller string, req model.As
 - 四个示例都已迁移到 `pkg/plugin`：sentry 提供工具（state CAS + caller 订阅）与 background outbox 发布，slack 通过 `Dispatch` 执行真实 HTTP，tern/herdr 的传输收口到同一 SDK 并保留 provider/journal 与创建串行语义。
 - 外部 App 工具在激活时发现并由 Registry 维护唯一所有权：工具名冲突时后来的声明被拒绝并记入插件错误，绝不覆盖内置或其他 App 的工具。
 - `examples/plugins/vercel_app/`：Vercel 部署信号 App（`deployment.created` / `ready` / `error` / `canceled` / `promoted`，按项目与环境合并当前状态；`promoted` 官方语义为开始承载 production 流量，归入 production 状态）。`plugin.json` 是 App 声明的唯一来源（`apps` RPC 直接透传 manifest 声明）；normalizer 确定性生成概要，去重键取官方 delivery id；每个环境记住当前占用的 deployment，被替代或已判定更旧的 deployment 的后续事件只进历史并在概要保留 `(stale)` 标记，不覆盖更新的当前状态。payload 数字与未知键无损；plugin 协议按行分隔、网关还会再次序列化，因此不承诺 JSON 空白逐字节保留（真正字节透传属 FAC-21 协议范围）。签名校验属于网关入站边界（FAC-35，尚未开始），plugin 始终不把 source 标记为 verified。安装与验证说明见该目录 README。
+
+- 四个示例都已迁移到 `pkg/plugin`：sentry 提供工具（state CAS + caller 订阅）与 background outbox 发布，slack 通过 `Dispatch` 执行真实 HTTP，tern/herdr 的传输收口到同一 SDK 并保留 provider/journal 与创建串行语义。
+- 外部 App 工具在激活时发现并由 Registry 维护唯一所有权：工具名冲突时后来的声明被拒绝并记入插件错误，绝不覆盖内置或其他 App 的工具。

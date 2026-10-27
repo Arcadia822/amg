@@ -299,7 +299,7 @@ func TestHubConnectDualProcessExistingSession(t *testing.T) {
 		t.Fatalf("amg_send response is not JSON: %v\n%s", err, sendOut)
 	}
 	if sent["id"] == "" || sent["channel"] != model.SessionAddress(peerSession) {
-		t.Fatalf("amg_send must address the receiver's default address, got %v", sent)
+		t.Fatalf("amg_send must return the peer's addressed event, got %v", sent)
 	}
 
 	readBadges := func(session string) []appBadges {

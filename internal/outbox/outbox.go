@@ -25,8 +25,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/storage"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/google/uuid"
 )
 

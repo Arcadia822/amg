@@ -2,11 +2,13 @@ package plugin
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/pkg/model"
+	sdk "github.com/arcadia/amg/pkg/plugin"
 )
 
 const SupportedProtocolVersion = 1
@@ -65,6 +68,7 @@ type ExternalPluginHost struct {
 	cachedApps   []model.App
 	runtimes     []model.RuntimeSpec
 	probes       map[string]runtimeProbe
+
 	// vault is Core's credential store, used only to resolve this plugin's declared
 	// values into the child environment at spawn time. vaultStale marks a process that
 	// a vault change stopped: the next call re-spawns it with the current values.
@@ -72,9 +76,8 @@ type ExternalPluginHost struct {
 	vaultStale bool
 	// injectedRefs is the set of declared refs this process generation actually
 	// resolved from the vault at spawn time. The stop decision reads this, never
-	// the current catalog: a dynamic apps handshake may replace the app list, but
-	// it cannot change what a running child already holds. Cleared with the
-	// generation it describes.
+	// the current catalog: a dynamic apps handshake may replace the app list while
+	// the running child still holds the old values.
 	injectedRefs []model.VaultRef
 
 	// cur is the live transport of the current process generation. It is
@@ -154,12 +157,6 @@ func NewExternalPluginHost(manifestPath string) (*ExternalPluginHost, error) {
 		}
 		m.Runtimes[i].PluginID = m.ID
 		m.Runtimes[i].Enabled = true
-	}
-	// Vault declarations are checked here, at load time: an environment name that
-	// shadows the parent, a duplicate name, or a plaintext copy of a credential must
-	// fail the install instead of surfacing later as a runtime mystery.
-	if err := validateVaultDeclarations(&m); err != nil {
-		return nil, err
 	}
 
 	return &ExternalPluginHost{
@@ -295,17 +292,13 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 	}
 	h.state = hostRunning
 	// This process was built from the values in effect right now, so a vault change
-	// that stopped its predecessor is fully applied.
+	// from here on is what makes it stale.
 	h.vaultStale = false
 	h.mu.Unlock()
 	return nil
 }
 
 // spawn builds and starts the child process. Caller holds h.mu.
-//
-// The environment is built once, here, from the manifest and the vault: a declared
-// credential exists as a variable in exactly this child, never as an RPC parameter, a
-// tool result, an event field or a gateway log line.
 func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
 	cmdPath := h.manifest.Command
 	if !filepath.IsAbs(cmdPath) && h.baseDir != "" {
@@ -315,6 +308,9 @@ func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteClos
 		}
 	}
 
+	// The environment is built once, here, from the manifest and the vault: a declared
+	// credential exists as a variable in exactly this child, never as an RPC parameter,
+	// a tool result, an event field or a gateway log line.
 	env, err := h.spawnEnv(ctx)
 	if err != nil {
 		h.lastErr = err.Error()
@@ -639,9 +635,31 @@ func (h *ExternalPluginHost) CreateRuntimeSession(ctx context.Context, req model
 			Err:        fmt.Errorf("runtime %q create session error: %w", req.Runtime, err),
 		}
 	}
-	result, verr := model.ValidateRuntimeCreateResult(req.Runtime, result)
-	if verr != nil {
-		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
+
+	switch result.Status {
+	case model.RuntimeStatusCreated:
+		if strings.TrimSpace(result.SessionRef) == "" {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", req.Runtime),
+			}
+		}
+		if err := validateRuntimeEntry(result.Entry); err != nil {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", req.Runtime, err),
+			}
+		}
+	case model.RuntimeStatusRejected:
+		if strings.TrimSpace(result.Error) == "" {
+			result.Error = fmt.Sprintf("runtime %q rejected the creation request", req.Runtime)
+		}
+	case model.RuntimeStatusUnknown:
+	default:
+		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+			Dispatched: true,
+			Err:        fmt.Errorf("runtime %q returned unknown creation status %q", req.Runtime, result.Status),
+		}
 	}
 	return result, nil
 }
@@ -682,11 +700,68 @@ func (h *ExternalPluginHost) RuntimeRequestStatus(ctx context.Context, spec mode
 			Err:        fmt.Errorf("runtime %q request status error: %w", spec.ID, err),
 		}
 	}
-	result, verr := model.ValidateRuntimeCreateResult(spec.ID, result)
-	if verr != nil {
-		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
+
+	switch result.Status {
+	case model.RuntimeStatusCreated:
+		if strings.TrimSpace(result.SessionRef) == "" {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", spec.ID),
+			}
+		}
+		if err := validateRuntimeEntry(result.Entry); err != nil {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", spec.ID, err),
+			}
+		}
+	case model.RuntimeStatusRejected:
+		if strings.TrimSpace(result.Error) == "" {
+			result.Error = fmt.Sprintf("runtime %q rejected the request", spec.ID)
+		}
+	case model.RuntimeStatusUnknown:
+	default:
+		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+			Dispatched: true,
+			Err:        fmt.Errorf("runtime %q returned unknown request status %q", spec.ID, result.Status),
+		}
 	}
 	return result, nil
+}
+
+func validateRuntimeEntry(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("runtime entry is required")
+	}
+	var entry model.RuntimeEntry
+	if err := json.Unmarshal(trimmed, &entry); err != nil {
+		return fmt.Errorf("unmarshal runtime entry: %w", err)
+	}
+	switch entry.Kind {
+	case "url":
+		u := strings.TrimSpace(entry.URL)
+		if u == "" {
+			return fmt.Errorf("url entry requires non-empty url")
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+			return fmt.Errorf("url entry requires valid absolute URL, got %q", u)
+		}
+		return nil
+	case "command":
+		if len(entry.Command) == 0 {
+			return fmt.Errorf("command entry requires non-empty command argv")
+		}
+		for i, arg := range entry.Command {
+			if strings.TrimSpace(arg) == "" {
+				return fmt.Errorf("command entry argv[%d] is empty", i)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid runtime entry kind %q, must be \"url\" or \"command\"", entry.Kind)
+	}
 }
 
 // Recognize calls plugin recognize RPC if running.
@@ -724,6 +799,84 @@ func (h *ExternalPluginHost) Normalize(ctx context.Context, appID string, event 
 		return event, err
 	}
 	return resp.Event, nil
+}
+
+// Ask hands one question to this plugin's channel App. One round trip is the
+// channel's send: a result is its receipt and carries the platform message id,
+// while an error is its structured refusal. A transport failure reports whether
+// the frame may have reached the plugin at all, so Core can tell a send that
+// certainly did not happen from an outcome nobody knows and must never resend.
+func (h *ExternalPluginHost) Ask(ctx context.Context, app, caller string, req model.AskRequest) (model.AskReceipt, error) {
+	h.mu.Lock()
+	enabled, hasCmd := h.enabled, h.manifest.Command != ""
+	h.mu.Unlock()
+	if !enabled || !hasCmd {
+		return model.AskReceipt{}, &model.AskError{Code: "channel_unavailable", Message: fmt.Sprintf("plugin %s is not running", h.manifest.ID)}
+	}
+
+	var resp struct {
+		Receipt model.AskReceipt `json:"receipt"`
+	}
+	dispatched, err := h.callDispatched(ctx, "ask", map[string]any{
+		"app_id":  app,
+		"caller":  caller,
+		"request": req,
+	}, &resp)
+	if err != nil {
+		return model.AskReceipt{}, askRPCError(err, dispatched)
+	}
+	if strings.TrimSpace(resp.Receipt.MessageID) == "" {
+		// A success without a platform message id would claim a send nobody can
+		// reconcile, so it is an unknown outcome rather than a receipt.
+		return model.AskReceipt{}, &model.AskError{
+			Code:       "invalid_receipt",
+			Message:    fmt.Sprintf("plugin %s returned no message id for the question", h.manifest.ID),
+			Dispatched: true,
+		}
+	}
+	return resp.Receipt, nil
+}
+
+// askRPCError maps one failed exchange to the structured shape Core acts on. An
+// error response is the plugin's own statement and is definitive unless it says
+// it dispatched; a transport failure stays unknown exactly while the frame may
+// have reached the plugin.
+//
+// The SDK wraps an App's *model.AskError as kind=ask and the transport already
+// reconstructs that shape, so it passes through; a raw wire error is read in
+// the flat form too so a plugin that answers the raw method directly is read
+// the same way. Anything else is a transport failure whose dispatch state says
+// whether the frame may have reached the plugin.
+func askRPCError(err error, dispatched bool) error {
+	var askErr *model.AskError
+	if errors.As(err, &askErr) {
+		if strings.TrimSpace(askErr.Code) == "" {
+			askErr.Code = "channel_error"
+		}
+		return askErr
+	}
+	var wire *sdk.WireError
+	if !errors.As(err, &wire) {
+		return &model.AskError{Code: "transport", Message: err.Error(), Dispatched: dispatched}
+	}
+	askErr = &model.AskError{Code: "channel_error", Message: wire.Message}
+	data, ok := wire.Data.(map[string]any)
+	if !ok {
+		return askErr
+	}
+	if detail, ok := data["detail"].(map[string]any); ok {
+		data = detail
+	}
+	if code, ok := data["code"].(string); ok && strings.TrimSpace(code) != "" {
+		askErr.Code = strings.TrimSpace(code)
+	}
+	if message, ok := data["message"].(string); ok && strings.TrimSpace(message) != "" {
+		askErr.Message = strings.TrimSpace(message)
+	}
+	if flag, ok := data["dispatched"].(bool); ok {
+		askErr.Dispatched = flag
+	}
+	return askErr
 }
 
 // Dispatch executes a downstream behavior within its execution boundary.

@@ -21,8 +21,8 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/outbox"
 	"github.com/arcadia/amg/internal/plugin"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -621,11 +621,14 @@ func serve(args []string) error {
 		// spawn receives.
 		Vault: vault,
 		// The plugin registry is also the generic App capability provider: it
-		// authorizes App access and composes App-owned messages. Both are wired
-		// explicitly rather than derived, so a protected App stays closed and an
-		// App-targeted send is never silently re-interpreted locally.
+		// authorizes App access, composes App-owned messages and relays questions to
+		// channel Apps that declared the ask capability. All are wired explicitly
+		// rather than derived, so a protected App stays closed, an App-targeted send
+		// is never silently re-interpreted locally, and the ask tool has no channel
+		// unless a plugin actually provides one.
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
+		Asker:           registry,
 		Runtimes:        runtimes,
 	})
 	if err != nil {

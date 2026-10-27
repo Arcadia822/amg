@@ -7,12 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestOperationReceiptRouteRoundTrip drives the receipt over the real HTTP
@@ -26,13 +27,17 @@ func TestOperationReceiptRouteRoundTrip(t *testing.T) {
 		t.Fatalf("new registry: %v", err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	svc, err := core.New(ctx, core.Options{DataDir: dir, Catalog: reg, MessageComposer: reg, AppAuthorizer: reg})
+	svc, err := core.New(ctx, core.Options{DataDir: dir, Catalog: reg, AppAuthorizer: reg, MessageComposer: reg})
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
 	t.Cleanup(func() { svc.Close() })
+	// The sender and receiver register one launch context, so they share the
+	// derived owner identity: the publisher's receipt reads the admitted event
+	// through the same-owner session relation the Inbox App authorizes.
 	for _, id := range []string{"sess_sender", "sess_receiver"} {
-		if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: id, Title: id}); err != nil {
+		sub := model.Subscriber{ID: id, Title: id, Harness: "omp", Workspace: filepath.Join(dir, "workspace")}
+		if _, err := svc.RegisterSession(ctx, sub); err != nil {
 			t.Fatalf("register %s: %v", id, err)
 		}
 	}
@@ -70,7 +75,7 @@ func TestOperationReceiptRouteRoundTrip(t *testing.T) {
 		return resp.StatusCode, payload
 	}
 
-	sendBody := []byte(`{"format":"amg.message.v1","target":"session.sess_sender","content":"offline hello"}`)
+	sendBody := []byte(`{"format":"amg.message.v1","target":"session.sess_receiver","content":"offline hello"}`)
 	status, sent := call(http.MethodPost, "/api/v1/tools/amg_send", sendBody, "op-http-1")
 	if status != http.StatusOK {
 		t.Fatalf("send status = %d: %s", status, sent)

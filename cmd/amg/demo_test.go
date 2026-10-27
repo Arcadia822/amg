@@ -22,9 +22,9 @@ import (
 
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 type demoGateway struct {

@@ -150,6 +150,10 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			return batches, fmt.Errorf("failed to commit recovered event seq %d: %w", seq, commitErr)
 		}
 
+		// Settling the question an answer belongs to is local state, so both an
+		// admission gap and a restart recovery finish it here; it wakes nothing and
+		// launches nothing, which is what recovery forbids anyway.
+		s.resolveAskOnEvent(ctx, event)
 		if mode == modeRecovery {
 			// Completing an admission restores local state only: no external side
 			// effect is re-run. Recovery must not wake in-memory waiters either, because
@@ -1322,6 +1326,11 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	if len(ownNotify)+len(ownDispatch)+len(ownRuntime) > 0 {
 		batches = append(batches, dispatchBatch{notify: ownNotify, behavior: ownDispatch, runtime: ownRuntime})
 	}
+
+	// The answer is already durable and the caller's notification is already in
+	// place; settling the question it answers is local state after that commit, so
+	// a failure here can only leave a question to be settled by its deadline.
+	s.resolveAskOnEvent(ctx, event)
 	return event, batches, nil
 }
 
@@ -1900,6 +1909,25 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
 
+	// A question ends with the session that asked it. The answer is still stored as
+	// the channel's own event when it arrives - no subscription, no notification and
+	// no new session - so the wait itself is what ends here: the question leaves the
+	// caller's one-outstanding-question slot and its deadline stops firing.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, resolved_at = ?, updated_at = ?
+		WHERE caller_session_id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusEnded, endedAt, endedAt, id, model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown); err != nil {
+		return fmt.Errorf("failed to end pending questions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ?
+		WHERE enabled = 1 AND owner_id = ? AND id IN (
+			SELECT schedule_id FROM ask_requests
+			WHERE caller_session_id = ? AND status = ? AND schedule_id IS NOT NULL
+		)
+	`, endedAt, endedAt, askScheduleOwner, id, model.AskStatusEnded); err != nil {
+		return fmt.Errorf("failed to cancel pending question deadlines: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit end session tx: %w", err)
 	}
