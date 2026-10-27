@@ -62,6 +62,30 @@ func waitDeliveryOutcome(t *testing.T, svc *Service, ownerID, subscriptionID str
 	}
 }
 
+// waitCreationRequests waits for the consumer-observable fact behind a window: the
+// Runtime was actually asked to create the session. A window's decision commits
+// (state=dispatched) before the creation request is sent on its delivery goroutine,
+// so a count read right after the state is a race with the consumer, not a fact
+// about the gateway. A count above want is never a race - it is a second creation -
+// so it fails immediately instead of being waited out.
+func waitCreationRequests(t *testing.T, runtimes *stubRuntimes, want int) []model.RuntimeCreateRequest {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		requests := runtimes.creationRequests()
+		if len(requests) > want {
+			t.Fatalf("expected %d creation requests, got %d", want, len(requests))
+		}
+		if len(requests) == want {
+			return requests
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected %d creation requests, got %d", want, len(requests))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // ingestDeliveryEvents admits n matching github events and returns their ids.
 func ingestDeliveryEvents(t *testing.T, svc *Service, n int) []string {
 	t.Helper()
@@ -368,10 +392,11 @@ func TestDeliveryWindowNewSessionOneLaunchNamesEveryID(t *testing.T) {
 	if decided.Delivery.EventCount != 3 {
 		t.Fatalf("expected three collected events, got %+v", decided.Delivery)
 	}
-	if got := len(runtimes.creationRequests()); got != 1 {
-		t.Fatalf("one window means one creation request, got %d", got)
-	}
-	request := runtimes.creationRequests()[0]
+	// The decision commits before its creation request leaves on the delivery
+	// goroutine, so the consumer's own fact - exactly one real create call - is what
+	// this waits for; an over-count is a second creation and fails immediately.
+	requests := waitCreationRequests(t, runtimes, 1)
+	request := requests[0]
 	for _, id := range ids {
 		if !strings.Contains(request.Instruction, id) {
 			t.Fatalf("the creation instruction must name %s, got %q", id, request.Instruction)
@@ -635,9 +660,9 @@ func TestDeliveryWindowBudgetChargesOncePerBatch(t *testing.T) {
 
 	ingestDeliveryEvents(t, svc, 2)
 	waitDeliveryOutcome(t, svc, sub.OwnerID, sub.ID, model.DeliveryBatchDispatched)
-	if got, want := len(runtimes.creationRequests()), 1; got != want {
-		t.Fatalf("one window must charge one launch, got %d", got)
-	}
+	// The charge is one real creation call; wait for that consumer fact instead of
+	// reading the counter while the delivery goroutine may not have run yet.
+	waitCreationRequests(t, runtimes, 1)
 
 	// The next window is refused by the already spent window.
 	time.Sleep(1100 * time.Millisecond)
@@ -855,22 +880,9 @@ func TestDeliveryWindowCreationCreditsOneDeliveryThenCloses(t *testing.T) {
 	ingestDeliveryEvents(t, svc, 2)
 
 	waitDeliveryOutcome(t, svc, sub.OwnerID, sub.ID, model.DeliveryBatchDispatched)
-	// The decision commits before the creation is sent, so the request is awaited
-	// rather than read once.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got := len(runtimes.creationRequests())
-		if got > 1 {
-			t.Fatalf("one window means one creation request, got %d", got)
-		}
-		if got == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the dispatched window must send its one creation request")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// One window is one real creation call: the helper waits for the consumer fact
+	// and fails immediately on a second creation.
+	waitCreationRequests(t, runtimes, 1)
 	closed := make(chan error, 1)
 	go func() { closed <- svc.Close() }()
 	select {
