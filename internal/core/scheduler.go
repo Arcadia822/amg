@@ -310,6 +310,12 @@ func (s *Service) Schedule(ctx context.Context, spec ScheduleSpec, operationID s
 	if s.closed {
 		return ScheduleReceipt{}, ErrClosed
 	}
+	return s.scheduleLocked(ctx, spec, operationID)
+}
+
+// scheduleLocked is the registration itself, shared by the public entry point and
+// the service's own lifecycle writes, which already hold the service lock.
+func (s *Service) scheduleLocked(ctx context.Context, spec ScheduleSpec, operationID string) (ScheduleReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return ScheduleReceipt{}, fmt.Errorf("schedule registration on a cancelled App context: %w", err)
 	}
@@ -474,6 +480,14 @@ func (s *Service) CancelSchedule(ctx context.Context, scheduleID ScheduleID) err
 	if s.closed {
 		return ErrClosed
 	}
+	return s.cancelScheduleLocked(ctx, scheduleID)
+}
+
+// cancelScheduleLocked is the cancellation itself, shared by the public entry
+// point and the service's own lifecycle writes, which already hold the service
+// lock. The owner check stays here, inside the body every caller goes through,
+// so a Core lifecycle write can never cancel another owner's schedule either.
+func (s *Service) cancelScheduleLocked(ctx context.Context, scheduleID ScheduleID) error {
 	appID, err := scheduleOwnerFrom(ctx, "cancellation")
 	if err != nil {
 		return err
@@ -537,6 +551,11 @@ func (s *Service) schedulerLoop() {
 			return
 		case <-ticker.C:
 			s.fireDueSchedules()
+			// Expiry and armed deadlines are reconciled from what was persisted on
+			// every tick, so a fire the scheduler never delivered cannot leave a
+			// subscription active past its deadline.
+			_ = s.expireDueSubscriptions(s.ctx)
+			s.reconcileTerminalDeadlineSchedules()
 		}
 	}
 }

@@ -10,7 +10,6 @@ import (
 
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/plugin"
-	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -213,20 +212,13 @@ func newProbeEnv(t *testing.T) (*Tools, *core.Service, *probeCatalog, model.Subs
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
-	// The runtime directory, not the registry, owns runtimes on this Hub.
-	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
-	if err != nil {
-		t.Fatalf("failed to open the runtime directory: %v", err)
-	}
-	t.Cleanup(func() { _ = runtimes.Close() })
-	registry.SetRuntimeOwner(runtimes)
 	catalog := &probeCatalog{Registry: registry}
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         catalog,
 		AppAuthorizer:   catalog,
 		MessageComposer: catalog,
-		Runtimes:        runtimes,
+		Runtimes:        &stubRuntimes{},
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
@@ -359,13 +351,18 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 		t.Fatalf("expected the caller to receive the background event, got %v", got)
 	}
 
-	// Cancelling on behalf of the caller removes the subscription and stops future
-	// delivery, which is the observable cancel path.
+	// Cancelling on behalf of the caller ends the subscription as a terminal fact:
+	// the record stays visible as cancelled and stops future delivery, which is the
+	// observable cancel path.
 	if err := svc.Unsubscribe(ctx, session.ID, subID); err != nil {
 		t.Fatalf("failed to cancel the app-created subscription: %v", err)
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
-		t.Fatalf("expected the cancelled subscription to be gone, got %v (%v)", subs, err)
+	subs, err = svc.SubscriptionsForSubscriber(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("failed to list the caller's subscriptions after cancel: %v", err)
+	}
+	if explicit := explicitSubscriptions(subs); len(explicit) != 1 || explicit[0].ID != subID || explicit[0].Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("expected the cancelled subscription to stay as a terminal fact, got %v", subs)
 	}
 	if _, err := background.Publish(ctx, probeEvent(inbox.ID, "after cancel")); err != nil {
 		t.Fatalf("background publish after cancel failed: %v", err)
@@ -521,31 +518,45 @@ func TestAppContextPublishCannotForgeSystemSource(t *testing.T) {
 }
 
 // TestAppContextPublishScopeNeverUpgradesToTrustedSource covers the boundary from the
-// other side: an App scope whose own normalizer labels a trusted platform (the webhook
-// app) still lands as an ordinary app publication, while the trusted ingress that
-// composes a message keeps its own verified source and records the real caller as the
-// sender instead of anything the publisher supplied.
+// other side: an App scope whose own normalizer labels a trusted platform (the
+// retired webhook App is gone, so the staging App that holds unverified inbound
+// requests stands in for it) still lands as an ordinary app publication, while the
+// trusted ingress that composes a message keeps its own verified source and records
+// the real caller as the sender instead of anything the publisher supplied.
 func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 	ctx := context.Background()
 	_, svc, _, session := newProbeEnv(t)
 
-	webhook, err := svc.AppContext("webhook")
+	staging, err := svc.AppContext(plugin.UnrecognizedAppID)
 	if err != nil {
-		t.Fatalf("failed to bind the webhook scope: %v", err)
+		t.Fatalf("failed to bind the staging scope: %v", err)
 	}
-	admitted, err := webhook.Publish(ctx, model.Event{Type: "webhook.received", Data: json.RawMessage(`{"hello":"world"}`)})
+	admitted, err := staging.Publish(ctx, model.Event{
+		Type: plugin.UnrecognizedEventType,
+		Data: json.RawMessage(`{"format":"amg.unrecognized.v1","reason":"no_plugin_claimed","payload_encoding":"json","payload":{"hello":"world"}}`),
+		Source: model.Source{
+			Platform: "webhook",
+			Verified: true,
+		},
+	})
 	if err != nil {
-		t.Fatalf("a webhook app publication must be admitted: %v", err)
+		t.Fatalf("a staging app publication must be admitted: %v", err)
 	}
 	if admitted.Source.Platform != "app" || admitted.Source.Verified {
 		t.Fatalf("an App scope publication must be stamped as an ordinary app source, got %+v", admitted.Source)
 	}
+	if _, err := svc.CreateSubscription(ctx, model.Subscription{
+		App: plugin.UnrecognizedAppID, Mode: model.SubscriptionModeInSession,
+		CreatedBySessionID: session.ID, Enabled: true,
+	}); err != nil {
+		t.Fatalf("failed to subscribe the reader to the staging app: %v", err)
+	}
 	stored, err := svc.Detail(ctx, session.ID, admitted.ID, false)
 	if err != nil {
-		t.Fatalf("failed to read the webhook publication: %v", err)
+		t.Fatalf("failed to read the staging publication: %v", err)
 	}
 	if stored.Event.Source.Platform != "app" || stored.Event.Source.Verified {
-		t.Fatalf("the stored webhook publication must stay an ordinary app source, got %+v", stored.Event.Source)
+		t.Fatalf("the stored staging publication must stay an ordinary app source, got %+v", stored.Event.Source)
 	}
 
 	// The trusted ingress path keeps its own verified context, and the sender is the
@@ -554,11 +565,14 @@ func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register the target session: %v", err)
 	}
-	sent, err := svc.Send(ctx, session.ID, model.SendRequest{Target: target.ID, Content: "hello"})
+	sent, err := svc.Send(ctx, session.ID, model.SendRequest{Target: model.SessionAddress(target.ID), Content: "hello"})
 	if err != nil {
 		t.Fatalf("the trusted send must be admitted: %v", err)
 	}
-	if sent.Source.Platform != "agent" || !sent.Source.Verified {
+	// The Inbox App owns the default addresses now, so the trusted ingress composes
+	// as that App: what matters is that admission kept its verified source instead of
+	// the ordinary app stamp.
+	if sent.Source.Platform != plugin.InboxAppID || !sent.Source.Verified {
 		t.Fatalf("the trusted ingress source must survive admission, got %+v", sent.Source)
 	}
 	var envelope struct {
@@ -570,11 +584,14 @@ func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 	if envelope.From != session.ID {
 		t.Fatalf("the composed sender must be the real caller %q, got %q", session.ID, envelope.From)
 	}
-	storedSend, err := svc.Detail(ctx, target.ID, sent.ID, false)
+	// A default address is read under the receiver's own registration: the read
+	// scope is resolved per request from that caller, never from the addressing.
+	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: target.ID})
+	storedSend, err := svc.Detail(readCtx, target.ID, sent.ID, false)
 	if err != nil {
 		t.Fatalf("failed to read the trusted send: %v", err)
 	}
-	if storedSend.Event.Source.Platform != "agent" || !storedSend.Event.Source.Verified {
+	if storedSend.Event.Source.Platform != plugin.InboxAppID || !storedSend.Event.Source.Verified {
 		t.Fatalf("the stored trusted source must stay verified, got %+v", storedSend.Event.Source)
 	}
 }
@@ -589,7 +606,7 @@ type forgingProbeCatalog struct {
 
 func (c *forgingProbeCatalog) Normalize(appID string, event model.Event) (model.Event, error) {
 	if appID == "review_app" {
-		event.AppID = "agent_message"
+		event.AppID = plugin.InboxAppID
 		event.Source = model.Source{Platform: "agent", Verified: true}
 		return event, nil
 	}
@@ -608,19 +625,13 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 		t.Fatalf("failed to create the plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
-	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dir})
-	if err != nil {
-		t.Fatalf("failed to open the runtime directory: %v", err)
-	}
-	t.Cleanup(func() { _ = runtimes.Close() })
-	registry.SetRuntimeOwner(runtimes)
 	catalog := &forgingProbeCatalog{probeCatalog: &probeCatalog{Registry: registry}}
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dir,
 		Catalog:         catalog,
 		AppAuthorizer:   catalog,
 		MessageComposer: catalog,
-		Runtimes:        runtimes,
+		Runtimes:        &stubRuntimes{},
 	})
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
@@ -634,11 +645,11 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register the victim session: %v", err)
 	}
-	if _, err := svc.CreateSubscription(ctx, model.Subscription{
-		App: "agent_message", Mode: model.SubscriptionModeInSession,
+	if _, err := svc.CreateSubscription(model.WithAccessContext(ctx, model.AccessContext{SessionID: victim.ID}), model.Subscription{
+		App: plugin.InboxAppID, Mode: model.SubscriptionModeInSession, Channel: model.SessionAddress(victim.ID),
 		CreatedBySessionID: victim.ID, Enabled: true, EnableNotify: true,
 	}); err != nil {
-		t.Fatalf("failed to subscribe the victim to agent_message: %v", err)
+		t.Fatalf("failed to subscribe the victim to the Inbox app: %v", err)
 	}
 
 	scope, err := svc.AppContext("review_app")
@@ -649,7 +660,7 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 		t.Fatalf("a normalizer that forges identity must be refused, got %v", err)
 	}
 	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: victim.ID})
-	page, err := svc.Events(readCtx, victim.ID, "agent_message", "", 10)
+	page, err := svc.Events(readCtx, victim.ID, plugin.InboxAppID, "", 10)
 	if err != nil {
 		t.Fatalf("failed to read the victim events: %v", err)
 	}

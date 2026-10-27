@@ -4,7 +4,7 @@ People inspect summaries and details without changing an Agent's unread state. A
 
 ## Sub-features
 
-- `pad-view` displays the receiver, Agent 消息 tile, unread badge and event summary.
+- `pad-view` displays the receiver, Inbox tile, unread badge and event summary. After the FAC-23 cutover the seeded direct message arrives at the receiver's Inbox default address (`session.<id>`); the removed Agent 消息 App is only visible as the read-only `historical` archive.
 - `human-detail` displays full detail without marking the event seen.
 - `agent-open` returns payload, sets seen and clears the event's badge/notification.
 - `clear-badges-seen` clearing badges marks selected authorized events `seen=true` and clears unread count, while clearing notifications independently removes notification cards without marking seen or deleting events.
@@ -22,12 +22,12 @@ Preconditions:
 - Complete Launch, Doctor and seed in SKILL.md for run `skill-proof`.
 - Read `fixture.json` for the event ID; use the instance URL for the browser.
 
-- Capture the initial page and ARIA snapshot. Click `[data-view="sess"]`, `[data-sess="verify-receiver"]`, then `[data-open-app="agent_message"]`. Wait for `[data-open-event]` and verify the exact seeded message and unread badge 1.
+- Capture the initial page and ARIA snapshot. Click `[data-view="sess"]`, `[data-sess="verify-receiver"]`, then `[data-open-app="inbox"]`. Wait for `[data-open-event]` and verify the exact seeded message and unread badge 1.
 - Click `[data-open-event="<fixture event_id>"]` using the real ID. Capture detail.png and its ARIA snapshot. Require the content `verify-amg message 渐进披露`.
 - Run `$H check --run skill-proof --expect-seen no`. It requires receiver unread 1, sender unread 0, and `seen=false` after the human viewed detail.
 - Run `$H open --run skill-proof`. This uses the real CLI `amg_open`, then checks independent detail/badge/notification queries. Require `seen=true` and receiver unread 0.
-- Reload the browser, return to Verify receiver and Agent 消息, and capture after.png. The event remains in history and its unread badge is gone.
-- For notification-card entry, first create a notification-enabled channel subscription as described in subscriptions.md, for example `$H subscribe --run skill-proof --session verify-receiver --app agent_message --channel 'verify.>' --enable-notify yes`. Click `[data-pull]`, observe the current notification card's `[data-open-event]` handle, open it, and assert `seen=false` until Agent `amg_open`.
+- Reload the browser, return to Verify receiver and Inbox, and capture after.png. The event remains in history and its unread badge is gone.
+- For notification-card entry, first create a notification-enabled address subscription as described in subscriptions.md, for example `$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify yes`. Click `[data-pull]`, observe the current notification card's `[data-open-event]` handle, open it, and assert `seen=false` until Agent `amg_open`.
 - For clear targets verification, invoke `$H clear --run skill-proof --session verify-receiver --target badges` to verify that clearing badges marks authorized events `seen=true` and drops the badge count to 0 while leaving notifications intact. Separately invoke `$H clear --run skill-proof --session verify-receiver --target notifications` to verify notifications are removed without marking unread events seen.
 - For payload paging and retained cursor pagination, run `go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/verify-amg/event-paging --runtime-plugin examples/plugins/tern_runtime --runtime-harness omp --runtime-id tern-local`. Require `open.projection_and_character_paging`, `detail.readonly_versus_amg_open`, `clear.targets_separated` and `inbox.history_cursor_pages_with_key` to pass.
 

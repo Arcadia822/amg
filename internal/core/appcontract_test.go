@@ -29,8 +29,8 @@ func (c *stubCatalog) Validate(string, []model.Condition) error {
 func (c *stubCatalog) Normalize(_ string, event model.Event) (model.Event, error) {
 	return event, nil
 }
-func (c *stubCatalog) Recognize(context.Context, map[string]string, json.RawMessage) (model.Event, error) {
-	return model.Event{}, errStubUnsupported
+func (c *stubCatalog) RecognizeInbound(context.Context, map[string]string, []byte) (*model.Event, model.InboundFailure) {
+	return nil, model.InboundFailure{Reason: "no_plugin_claimed"}
 }
 func (c *stubCatalog) Dispatch(context.Context, model.BehaviorEvent) error { return nil }
 

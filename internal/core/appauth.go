@@ -94,9 +94,9 @@ func (s *Service) appCallerFacts(ctx context.Context, sessionID, appID string) m
 	// history inside retention is never capped by a sibling count.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT channel FROM subscriptions
-		WHERE mode = ? AND owner_id = ? AND app_id = ? AND enabled = 1
+		WHERE mode = ? AND owner_id = ? AND app_id = ? AND enabled = 1 AND status = ?
 		  AND channel IS NOT NULL AND channel != ''
-	`, model.SubscriptionModeInSession, sessionID, appID)
+	`, model.SubscriptionModeInSession, sessionID, appID, model.SubscriptionStatusActive)
 	if err != nil {
 		return facts
 	}

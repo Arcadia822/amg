@@ -12,7 +12,7 @@ title: 数据模型与 Schema 边界
 | 应用 | 事件的归属，分内置应用和三方应用 | 三方应用由插件定义解析规则、可订阅字段、通知模板、合并键与去重键 |
 | Event | 带业务内容的 JSON 事件信封，归属且只归属一个应用 | `data` 可含结构化内容或文本，大型产物携带链接引用；全局每条事件唯一存储，不因多会话接收或触发新 Session 而复制 |
 | Agent 设定 | Agent 执行设定对象，由人在该订阅者 Pad 中配置 | 仅 Agent 级订阅者的 Pad 提供该入口，Session 级订阅者不显示；仅包含执行目标 `runtime` 与 `harness`、`workspace`、`args` 共四个字段；展示名称沿用订阅者标题，无独立名称或就绪状态字段；只在订阅创建时提供默认值，匹配时读取的是订阅快照而不是实时设置，因此修改不改变已创建订阅的启动配置，也不迁移会话事件状态 |
-| 订阅（Subscription，统一模型） | 由 Agent 用 `amg_subscribe` 创建的接收配置，`mode` 为 `in-session`（默认）或 `new-session` | 字段为 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`，以及既有的 `channel` / `behaviors`（仅 `in-session`）；`enable-notify` 只控制通知，不控制是否启动新会话；`new-session` 归属稳定 `owner_id`（不是会话行），生命周期独立于创建它的会话；`in-session` 归属创建它的会话，会话结束时失效；非法组合（`new-session` 带 `channel`/`behaviors`、`in-session` 带 `new-session-setup`、setup 中给 `args`）被拒绝；两种模式共用同一记录形状、发现与取消入口，在管理界面以只读列表展示，持久配置经 JSON 配置文件与 CLI 写入 |
+| 订阅（Subscription，统一模型） | 由 Agent 用 `amg_subscribe` 创建的接收配置，`mode` 为 `in-session`（默认）或 `new-session` | 字段为 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`once`、`deadline`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`，既有的 `channel` / `behaviors`（仅 `in-session`），以及服务端持有的 `status`（`active` / `consumed` / `expired` / `cancelled`）、`expired_at`、`terminated_at`、`terminal_event_id`；`enable-notify` 只控制通知，不控制是否启动新会话；`once` 在首个匹配事件被选中后终止，`deadline` 到期即终止（事件只在到达时间早于截止时匹配），一次终止只有一个结果且不会因修改配置复活；`new-session` 归属稳定 `owner_id`（不是会话行），生命周期独立于创建它的会话；`in-session` 归属创建它的会话，会话结束时失效；非法组合（`new-session` 带 `channel`/`behaviors`、`in-session` 带 `new-session-setup`、setup 中给 `args`）被拒绝；两种模式共用同一记录形状、发现与取消入口，在管理界面以只读列表展示（含状态与截止/到期时间），持久配置经 JSON 配置文件与 CLI 写入 |
 | 事件触发记录（Trigger） | `new-session` 订阅匹配事件并向 Runtime 请求创建 Session 的记录 | 保存稳定 request ID、Runtime、事件和订阅引用、冻结启动配置、概要与指令、真实会话引用和入口；状态取值分别为 `pending`（索引恢复时保留触发意图、不执行交付）、`launching`、`started`、`failed` 与 `unknown`，交付尝试、创建回执与 Harness 已开始是不同事实；同一事件对同一订阅不重复创建 |
 | 会话（Session） | Agent 在 Harness 中的一次工作上下文 | 人可直接启动；订阅触发的新会话由指定 Runtime 托管。Core 不运行 Harness；会话结束时仅使其自身的 `in-session` 订阅失效 |
 | 会话事件状态 | 某条事件对某个会话的独立关注和通知状态 | `seen`、通知已清除、通知已替换分别保存；红点由未看状态派生，运行期不再维护独立 `badge_cleared`。新 Session 关联事件时初始未看，Agent 打开或清红点后已看 |
@@ -78,9 +78,9 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 ## 来源与授权
 
-Webhook 入口收到的请求先交给已安装插件识别：识别成功的归入对应三方应用，识别失败的留在内置 Webhook 应用。来源状态为未验证。事件已有的 owner、触发者与 installation 按原值提取，缺失保持未知，不等于授权账户，不自动选择操作凭据。
+`POST /webhook` 是 server 自带的入站 endpoint，没有账户凭据门禁。请求先交给已安装插件识别：识别成功的归入对应三方应用；无认领、或认领后被 App 规范化拒绝（类型/字段/内容不合法）时，请求以 `unrecognized.received` 事件暂存在内置 Unrecognized App：信封为 `{format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`（`reason` 为 `no_plugin_claimed` / `schema_invalid`，预留 `signature_invalid`）。原始字节无损保存（JSON 原样、文本 JSON 字符串、其余 base64），凭据类头部不落库；该 App 只声明 in-session 且默认不通知，所以暂存永不唤醒会话；只有真实 provider 投递身份（如 `X-GitHub-Delivery`）才作为去重键，无身份的同内容请求各自独立。来源状态一律 `verified=false`；信任判定留给后续入站签名环节。
 
-Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
+退役 App 的历史（`agent_message` 的 `direct`/`channel` 事件与旧 `webhook` 事件）由一次性迁移重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、`summary`、`source` 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息，索引行与流检查点在同一事务内切换；`event_states`、triggers 与更早的检查点进度不变。归档没有 catalog 条目，只授予读权限（未看徽标、按原 ID `amg_open`、`scope=retained` 分页），拒绝发布、订阅与规范化。`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在原载荷内保留。
 
 Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 
