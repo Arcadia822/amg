@@ -41,6 +41,14 @@ func (s *Service) Runtimes() []model.RuntimeSpec {
 	return s.runtimes.Runtimes()
 }
 
+// pendingLaunch is one trigger row a reconciliation may still settle: the row,
+// the runtime its frozen snapshot names, and the original creation request id.
+type pendingLaunch struct {
+	triggerID string
+	runtime   string
+	requestID string
+}
+
 // reconcileInterruptedLaunches resolves every trigger a previous process left
 // unresolved. Each row is resolved against its own original request id: a runtime
 // that reports the creation keeps its receipt, one that reports a rejection fails,
@@ -53,19 +61,47 @@ func (s *Service) Runtimes() []model.RuntimeSpec {
 // runtime that owns the original request id may be able to state it now. The row
 // is still settled by that same original request id, never by a new one.
 func (s *Service) reconcileInterruptedLaunches(ctx context.Context) {
-	s.mu.Lock()
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, runtime, runtime_request_id FROM triggers WHERE status IN (?, ?)
-	`, TriggerStatusLaunching, TriggerStatusUnknown)
-	if err != nil {
-		s.mu.Unlock()
+	for _, p := range s.pendingLaunches(ctx, nil) {
+		s.resolveInterruptedLaunch(ctx, p.triggerID, p.runtime, p.requestID)
+	}
+}
+
+// ReconcileRuntimes resolves every unresolved launch whose frozen target is one
+// of runtimeIDs, each against its own original request id. It is the entry the
+// runtime directory calls when a host becomes ready again: it never issues a
+// creation request, never rewrites the frozen launch and never changes the
+// runtime. The single outcome transition in this file settles every row.
+func (s *Service) ReconcileRuntimes(ctx context.Context, runtimeIDs []string) {
+	if len(runtimeIDs) == 0 {
 		return
 	}
-	type pendingLaunch struct {
-		triggerID string
-		runtime   string
-		requestID string
+	for _, p := range s.pendingLaunches(ctx, runtimeIDs) {
+		s.resolveInterruptedLaunch(ctx, p.triggerID, p.runtime, p.requestID)
 	}
+}
+
+// pendingLaunches reads the trigger rows a reconciliation may still settle.
+// runtimeIDs narrows the read to the targets that just came back; an empty set
+// means every unresolved row.
+func (s *Service) pendingLaunches(ctx context.Context, runtimeIDs []string) []pendingLaunch {
+	query := `SELECT id, runtime, runtime_request_id FROM triggers WHERE status IN (?, ?)`
+	args := []any{TriggerStatusLaunching, TriggerStatusUnknown}
+	if len(runtimeIDs) > 0 {
+		marks := make([]string, len(runtimeIDs))
+		for i, id := range runtimeIDs {
+			marks[i] = "?"
+			args = append(args, id)
+		}
+		query += " AND runtime IN (" + strings.Join(marks, ", ") + ")"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
 	var pending []pendingLaunch
 	for rows.Next() {
 		var p pendingLaunch
@@ -77,12 +113,7 @@ func (s *Service) reconcileInterruptedLaunches(ctx context.Context) {
 		p.requestID = requestID.String
 		pending = append(pending, p)
 	}
-	rows.Close()
-	s.mu.Unlock()
-
-	for _, p := range pending {
-		s.resolveInterruptedLaunch(ctx, p.triggerID, p.runtime, p.requestID)
-	}
+	return pending
 }
 
 // resolveInterruptedLaunch asks the runtime that owns one request what happened to

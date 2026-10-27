@@ -3,6 +3,16 @@ title: Project AMG 总览
 ---
 # Project AMG
 
+## 给你的 Agent / For your agent
+
+把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
+
+> **一句话（中文）**：按仓库内 `.agents/skills/amg-install/SKILL.md` 在这台机器上安装 AMG：检测 OS/架构与 Go 版本，构建 amg 并以默认本机模式启动网关，检测并接入我当前使用的 Harness，用 amg doctor 验证，完成后报告 Harness、配置位置与 doctor 原始输出。
+
+> **One line (English)**: Follow `.agents/skills/amg-install/SKILL.md` in this repository to install AMG on this machine: detect OS, architecture, and Go, build amg, start the gateway in default local mode, connect the harness you detect, verify with amg doctor, then report the harness, config locations, and doctor's raw output.
+
+本仓库当前为私有。上面的相对链接对具有仓库访问权限的人有效；绝对地址 `https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md` 同样只对有权访问该私有仓库的人生效。项目没有对外公开站点，请勿把本地 checkout 路径当作公网 URL 转发。服务器与远端 Hub 的部署执行（安装服务、开启监听、创建云资源）不在该 Skill 范围内：Skill 交付的是部署判定、只读预检与可审查的部署命令交接，实际部署由你明确选择后自行执行。
+
 Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；集中问答仍为待实现目标。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
 
 ## 当前状态
@@ -31,6 +41,37 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - Core 在真实会话登记事务提交后发布 `registered` 事实，在显式结束事务提交后发布 `ended` 事实；重连不重发事实，重复结束被拒绝且不重放，断线、单轮空闲与网关重启都不猜测结束。事实只含会话标识、trigger/owner/harness/workspace 与两个时间，不含凭据或传输/存储细节。
 - 事实由 Core 唯一写入并持久（`subscribers.status` 与 `ended_at`），重启后仍可读。`SessionFact` / `SessionFacts` 提供单次与批量读，供后续 Task/ctx 接入对账；App 经 `SubscribeSessionFacts(appID)` 的有界 channel（容量 64）只收通知，Core 从不执行 App 代码，停读或丢弃不阻断登记与结束，App 以事实读取恢复。详见 [实施契约](docs/development/implementation-contract.md#会话生命周期事实与-app-观察者fac-322026-10-26)。
 
+
+### 2026-10-26 App 存储后端（FAC-56）
+
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→目录链逐级 sync；同步范围在任何创建之前确定并持久记录于 `appstate/CEILING`，覆盖本轮新建的目录及创建时已存在的各级祖先，失败的初始化由重试补齐整条链后才可报成功，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎；默认引擎先于 DataDir 创建完成同步范围判定）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）尚未接线，SDK 不得宣称已支持。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+
+
+### 2026-10-26 App 存储后端（FAC-56）
+
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- **尚未接线**：ctx（FAC-20）与插件 SDK（FAC-21）尚未暴露该能力，SDK 不得宣称已支持；不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+
+### 2026-10-26 Timer App（FAC-51）
+
+- 内置应用 `timer` 让一次会话给自己（`target=session`，默认）或自身的稳定 owner（`target=agent`）安排定时，到期由 App 自己发布 `timer.fired` 事件，订阅仍是唯一交付方式：定时不会直接启动 Harness。工具只有 `amg_timer_set`（`at`/`in`/`every`/`cron` 恰一，另可带 `note`、任意 JSON `data`、`target`）与 `amg_timer_cancel`（`id`）；发现、详情和历史继续走 `amg_app`/`amg_open`，不新增 list/watch 工具。
+- 一次 `amg_timer_set` 先提交 preparing 记录与 operation，再由 caller scope 建固定身份订阅 `timer.sub.<timer_id>`（`created_by_app=timer`，filter `type eq timer.fired` + `data.timer_id eq`），最后由 App 后台 scope 持久登记调度并写入 `due_at`；同 operation 同请求重放返回首次提交的回执（不再回算，timer 之后触发或被取消也不改写），异请求报 `timer_conflict`。
+- 到期先 CAS 落 `fire{state:pending}`，再用 `dedup_key=timer.fired:<timer_id>:<due RFC3339Nano>` 发布（`data` 中的大整数等原始字节不经浮点丢失），最后置 confirmed。重启先绑回调，再用同一 operation 重放登记读取调度器当前下一次触发：若调度器已越过记录（claim 已提交而 App 未落事实），Timer 只补一次 late 并推进原节奏；停机错过多次也只补一次。取消只停未来触发并把条目留作 tombstone，已 claim 的触发不回滚。回执的 `next_fire_at` 只在 timer 仍 armed 时给出。
+- **显式限制**：Core 当前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此返回 `subscription_retained: true`；该订阅行仍会出现在 `amg_subscriptions` 中，且在本会话结束前不会收到该 timer 的任何事件，不冒充已退订。损坏的存储 failClosed；达到任一容量上限（条数或单条 note/data 字节数）报 `timer_store_full`，满额时只清理超出 30 天保留期的终结条目，active 定时不因容量被删。本节同时取代 README 其他位置“首版不做定时任务”的表述：通用工作流与集中问答仍不在交付内。
+
+
+### 2026-10-26 App 存储后端（FAC-56）
+
+- Core 内新增按 App 隔离的文档存储后端：`internal/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→新建目录及各级父目录逐级 sync 至 DataDir 边界，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭一次转交引擎）。契约正本为 `docs/development/app-storage-contract.md`，由主分支归档后接入本仓库文档。
+- **尚未接线**：ctx（FAC-20）与插件 SDK（FAC-21）尚未暴露该能力，SDK 不得宣称已支持；不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+
+
+### 2026-10-26 客户端离线发件箱（FAC-50）
+
+- `amg tool amg_send --offline --outbox-dir DIR` 把一次显式选择的发送持久入队并回报 `delivery: "local-queued"`（不是 Hub 发送成功）；在线发送行为不变，失败不静默排队。`amg outbox status` 只读队列，`amg outbox flush` 是唯一投递入口，没有后台常驻进程。
+- 队列复用 FAC-56 的文档引擎（自有目录与跨进程锁、1 MiB 文档上限、入队预留状态转换头寸、损坏与异版本 fail closed、`amg outbox prune` 清理终态），身份与 Core 一致为 `(caller session, operation id)`，保存格式版本、payload 原文文本与覆盖重放字节的 sha256、`pending`/`unknown`/`confirmed`/`failure` 状态；排队 payload 与报告不含 bearer token，flush 时从 `--token-file` 现读。
+- Core 新增通用只读回执 `GET /api/v1/operations/receipt`：按 session + operation 身份返回 retention 内的准入元数据（不含 payload），对每条匹配事件分别授权（未授权与未准入不可区分，一个 Inbox 的 token 看不到另一个的准入）；flush 先查回执再以同一身份重放 `amg_send`，因此响应丢失或客户端崩溃不会产生第二条事件；已尝试且超 retention 报 gap 不盲重发，Core 明确拒绝保留可见 failure 且不自动重试。说明见 [离线发件箱](docs/development/offline-outbox.md) 与 [接口语义](docs/interfaces.md#传输操作身份操作回执与离线发件箱fac-50)。
 
 ## 实现与验收状态（2026-10-16）
 
@@ -67,6 +108,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
+| [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
 ## 已确认的核心决定
 

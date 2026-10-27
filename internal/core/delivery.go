@@ -517,18 +517,21 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 	}
 	now := time.Now().UTC()
 
-	var ownerID, appID, mode string
+	var ownerID, appID, mode, subscriptionStatus string
 	var enabledInt int
 	err = tx.QueryRowContext(ctx, `
-		SELECT owner_id, app_id, mode, enabled FROM subscriptions WHERE id = ?
-	`, batch.SubscriptionID).Scan(&ownerID, &appID, &mode, &enabledInt)
+		SELECT owner_id, app_id, mode, enabled, status FROM subscriptions WHERE id = ?
+	`, batch.SubscriptionID).Scan(&ownerID, &appID, &mode, &enabledInt, &subscriptionStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, blockDeliveryBatchTx(ctx, tx, batchID, deliveryCancelledReason, now)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the subscription of batch %s: %w", batchID, err)
 	}
-	if enabledInt == 0 {
+	// A cancelled or consumed record is terminal: its open windows stay visibly
+	// blocked instead of waking a plan that already ended. A disabled record does
+	// the same, so re-enabling can never revive a collected window.
+	if enabledInt == 0 || subscriptionStatus != model.SubscriptionStatusActive {
 		return nil, blockDeliveryBatchTx(ctx, tx, batchID, deliveryCancelledReason, now)
 	}
 	if batch.Mode == model.SubscriptionModeInSession {

@@ -16,6 +16,7 @@ import (
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 // TestVercelDeploymentSignalsThroughGateway installs the real Vercel App plugin
@@ -33,6 +34,14 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		t.Fatalf("failed to create plugin registry: %v", err)
 	}
 	t.Cleanup(func() { registry.Close() })
+	// The runtime directory is the single owner of runtime ids on this gateway,
+	// so it is built before the plugin install claims any id.
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
 
 	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "vercel_app"))
 	if err != nil {
@@ -47,7 +56,7 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
@@ -247,8 +256,18 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	if err := json.Unmarshal(body, &fallback); err != nil {
 		t.Fatalf("decode fallback: %v", err)
 	}
-	if fallback.AppID != "webhook" {
-		t.Fatalf("a non-deployment Vercel body must fall through to the generic webhook app, got %q", fallback.AppID)
+	if fallback.AppID != plugin.UnrecognizedAppID {
+		t.Fatalf("a non-deployment Vercel body must be staged under the unrecognized App, got %q", fallback.AppID)
+	}
+	var staged struct {
+		Format string `json:"format"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(fallback.Data, &staged); err != nil {
+		t.Fatalf("decode staged envelope: %v", err)
+	}
+	if staged.Format != plugin.UnrecognizedEnvelopeFormat || staged.Reason != plugin.UnrecognizedReasonNoPluginClaimed {
+		t.Fatalf("staged envelope = %+v, want the unclaimed-request record", staged)
 	}
 
 	// The current-state notification of one project environment is replaced;

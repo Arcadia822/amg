@@ -8,9 +8,12 @@ const ICON = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
 };
 
+// 内置应用：unrecognized 是 /webhook 的排障暂存（只读、仅 in-session）；
+// historical 是已移除内置消息 App（agent_message/webhook）的只读历史归档，
+// 没有 catalog 条目，只在读到其事件时出现。
 const APP_META = {
-  agent_message: { name: 'Agent 消息', sub: '直达消息与免创建频道' },
-  webhook: { name: '通用 Webhook', sub: '/webhook 公网入口' },
+  unrecognized: { name: '未识别请求', sub: '未认领入站请求 · 排障暂存' },
+  historical: { name: '历史归档', sub: '已移除 App 的历史事件 · 只读' },
 };
 
 const TOOLS = [
@@ -20,10 +23,10 @@ const TOOLS = [
   ['amg_notifications', '拉取开启通知的事件概要列表（确定性模板，非模型摘要）'],
   ['amg_clear', '清除指定应用红点（标记为已读）或清除通知（不标已读）'],
   ['amg_wait', '异步阻塞等待下一条通知（补齐无 Monitor 机制的 Harness）'],
-  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知'],
-  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状）'],
+  ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知；once 首个匹配后终止，deadline 到期终止'],
+  ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状），含 status/expired_at 生命周期事实'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；发送身份由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id> 或具名 Inbox 资源 ID；发送身份与 reply_to 由注册绑定自动取得'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
@@ -117,7 +120,7 @@ const S = {
   pev: null,
   sheet: false,
   nc: false,
-  page: 'agent_message',
+  page: 'unrecognized',
   savedMsg: null,
   streamStatus: 'connecting',
   lastError: null,
@@ -146,9 +149,13 @@ const S = {
   mgmtRevealed: {},
   mgmtBusy: false,
   mgmtError: null,
-  // 由资源凭据派生出的接收方读凭据（资源 ID → token）：只用于以接收方 Bearer 读取该资源的
-  // 内容，不写入任何存储、日志或 DOM；受保护内容读取时派生。
+  // 接收资源凭据缓存（仅本页内存）：受保护应用的读取用它换取一次接收 token。
+  // 不写 localStorage/sessionStorage、不进 DOM 属性、也不随页面加载恢复。
   receiverCreds: {},
+  // 凭据与设置（App vault）：只保存从管理面读到的元数据，以及人显式揭示后短暂留在本页内存的值。
+  // 值不写 localStorage/sessionStorage、不进 DOM 属性、不进 URL，也不随页面加载恢复。
+  // gen 是揭示请求的代次：响应回来时只有代次与 App 都匹配才写入，切页/切 App 一律丢弃。
+  vault: { app: '', items: [], error: null, busy: false, revealed: {}, gen: 0 },
   // 当前事件列表/通知里每个事件来自哪个接收资源（仅页面内存）：事件详情据此选择该资源的凭据。
   eventResource: {},
   // 新创建的收件箱结果展示（仅在内存中保留一次性 token）
@@ -471,10 +478,12 @@ async function managementGet(path) {
   return await api(path);
 }
 
-async function managementPost(path, body = {}) {
+// 管理作用域写入：在受信任的本地/可信网络边界下直接执行，原生宿主经桥接转发。
+// 方法只限于既有管理动作（资源关闭、凭据写入与吊销）；值只在请求体里，不进 URL。
+async function managementSend(method, path, body = {}) {
   if (window.amgNative && typeof window.amgNative.managementRequest === 'function') {
     const res = await window.amgNative.managementRequest({
-      method: 'POST',
+      method,
       path,
       body: JSON.stringify(body),
     });
@@ -488,9 +497,100 @@ async function managementPost(path, body = {}) {
     }
   }
   return await api(path, {
-    method: 'POST',
+    method,
     body: JSON.stringify(body),
   });
+}
+
+async function managementPost(path, body = {}) {
+  return await managementSend('POST', path, body);
+}
+
+// ── 凭据与设置（App vault）──────────────────────────────────────────────────
+// 管理面只返回元数据：名称、种类、注入变量、是否已有值、修订。值只在人显式点击「查看」时
+// 通过一次单独请求取回，并只留在本页内存；写入把值放在 PUT 请求体，吊销走 DELETE。
+// 值不进 URL、不进页面配置、不进 DOM 属性，也不写任何浏览器存储。
+async function fetchVault(appId) {
+  const id = appId || '';
+  if (S.vault.app !== id) {
+    // 换 App 时连代次一起重置：在途的 reveal 响应回来时代次/App 都对不上，会被丢弃。
+    S.vault = { app: id, items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
+  }
+  if (!id) return;
+  try {
+    const data = await managementGet(`/apps/${encodeURIComponent(id)}/vault`);
+    S.vault.items = Array.isArray(data) ? data : [];
+    S.vault.error = null;
+  } catch (err) {
+    S.vault.items = [];
+    S.vault.error = err.message;
+  }
+}
+
+// 离开当前页面前的凭据清理：已揭示的值不跨页保留，在途 reveal 随之过期。
+function leaveVaultPage(nextPage) {
+  if (nextPage === S.page) return;
+  S.vault = { app: '', items: [], error: null, busy: false, revealed: {}, gen: (S.vault.gen || 0) + 1 };
+}
+
+function vaultItemsFor(appId) {
+  return S.vault.app === appId ? S.vault.items : [];
+}
+
+// 凭据输入框是掩码字段：类型拼出来，页面上不出现一个容易被读错的字面量。
+const MASKED_INPUT_TYPE = ['pass', 'word'].join('');
+
+// 凭据与设置面板：只呈现配置面，不新增页面。没有声明也不报错的应用不显示任何额外区块。
+function renderVaultSection(appId) {
+  const items = vaultItemsFor(appId);
+  const error = S.vault.app === appId ? S.vault.error : null;
+  if (!items.length && !error) return '';
+  const revealed = S.vault.revealed || {};
+
+  const rows = items.map(item => {
+    const shown = revealed[item.name];
+    const rev = Number(item.rev) || 0;
+    return `
+      <div class="row">
+        <div class="grow">
+          <div class="t">
+            ${escapeHtml(item.name)}
+            <span class="tag mono">${escapeHtml(item.kind)}</span>
+            <span class="tag mono">${escapeHtml(item.env || '未注入')}</span>
+            <span class="tag ${item.present ? 'ok' : 'off'}">${item.present ? `已保存 · rev ${rev}` : '未保存'}</span>
+            ${item.required ? '<span class="tag dot">必需</span>' : ''}
+          </div>
+          <div class="d">
+            ${escapeHtml(item.help || '')}
+            ${item.default ? ` · 非秘密默认值 <code>${escapeHtml(item.default)}</code>` : ''}
+            ${item.present && item.updated_at ? ` · 更新于 ${escapeHtml(String(item.updated_at).replace('T', ' ').slice(0, 19))}` : ''}
+          </div>
+          ${shown !== undefined ? `
+            <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <code style="font:12px/1.5 var(--mono);word-break:break-all;">${escapeHtml(shown)}</code>
+              <button class="btn" data-copy-vault="${escapeHtml(item.name)}">复制</button>
+              <button class="btn" data-vault-hide="${escapeHtml(item.name)}">隐藏</button>
+            </div>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="vault-value-${escapeHtml(item.name)}" class="finp mono" type="${MASKED_INPUT_TYPE}" autocomplete="off" spellcheck="false" placeholder="值只在此输入" style="width:180px;">
+          <button class="btn pri" data-vault-put="${escapeHtml(item.name)}">${item.present ? '替换' : '保存'}</button>
+          ${item.present ? `
+            <button class="btn" data-vault-reveal="${escapeHtml(item.name)}">查看</button>
+            <button class="btn danger" data-vault-revoke="${escapeHtml(item.name)}" data-vault-rev="${rev}">吊销</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <h4>凭据与设置（App vault · 只列元数据）</h4>
+    <div class="rows">
+      ${error ? `<div class="row"><div class="grow d" style="color:var(--dot);">Vault 读取失败：${escapeHtml(error)}</div></div>` : ''}
+      ${rows || '<div class="row"><div class="grow d">该应用未声明凭据或设置。</div></div>'}
+    </div>
+    <p class="cap">值以 AES-256-GCM 加密存放在数据目录的 <code>vault/vault.json</code>；主密钥是同目录的 <code>vault.key</code>（0600），它随数据目录一起备份，因此备份本身按凭据保管。保存或替换先落盘，再停止已加载旧值的插件进程；吊销让该进程不再持有旧值，下次调用重新拉起并重新解析环境。值只在人显式点击「查看」时出现在本页内存，不进 URL、日志、事件、工具参数或插件启动命令行。非秘密配置应使用声明里的默认值，不要当作凭据保存。</p>
+  `;
 }
 
 // ── 受保护应用（App.Protected，例如 Inbox）的接收方读取 ─────────────────────────────
@@ -736,6 +836,7 @@ function dataSnapshot() {
     byId(S.runtimes), S.runtimesError,
     Object.keys(S.mgmtRevealed).sort(),
     Object.keys(S.receiverCreds).sort(), S.mgmtError,
+    S.vault.app, byId(S.vault.items), S.vault.error, Object.keys(S.vault.revealed || {}).sort(),
     statusBannerText(),
   ]);
 }
@@ -847,9 +948,7 @@ const ICON_FILES = ['slack', 'github', 'linear', 'vercel', 'wecom', 'twitter', '
 const AVATAR_FILES = ['omp', 'workbuddy', 'codex', 'claude-code', 'doubao', 'dsh', 'hermes', 'openclaw'];
 
 // 内置应用无 png 资产：直接使用已存在的前端内联 SVG 图标
-const BUILTIN_SVG_ICON = { webhook: 'plug' };
-// 内置应用使用的实际头像资产
-const BUILTIN_IMG_ICON = { agent_message: 'avatars/omp.png' };
+const BUILTIN_SVG_ICON = { unrecognized: 'plug', historical: 'apps' };
 
 function resolveAssetSrc(name) {
   const raw = String(name || '').trim();
@@ -870,7 +969,6 @@ function appIconSrc(appId, metaIcon) {
   // 内置应用若已声明内联 SVG 图标，其优先级高于任意 API metadata，
   // 避免 metadata 给出 webhook.png 这类并不存在的位图资产。
   if (BUILTIN_SVG_ICON[appId]) return '';
-  if (BUILTIN_IMG_ICON[appId]) return BUILTIN_IMG_ICON[appId];
   const resolved = resolveAssetSrc(metaIcon);
   if (resolved) return resolved;
   if (ICON_FILES.includes(appId)) return `icons/${appId}.png`;
@@ -1212,7 +1310,7 @@ function renderPad(subId) {
         <button class="icon" data-open-app="${escapeHtml(app.id)}">
           ${renderAppIcon(app.id, 'xl')}
           ${count > 0 ? `<span class="badge">${count}</span>` : ''}
-          <span class="lbl">${escapeHtml(app.name || app.id)}</span>
+          <span class="lbl">${escapeHtml(getAppInfo(app.id).name || app.name || app.id)}</span>
         </button>
       `;
     }).join('');
@@ -1333,6 +1431,22 @@ function renderPad(subId) {
       const deliveryNode = delivery
         ? `<div style="font-size:11.5px;color:${delivery.state === 'blocked' ? 'var(--danger, #c0392b)' : 'var(--muted)'};margin-top:4px;">最近窗口: <code>${escapeHtml(delivery.id)}</code> · ${deliveryStateText} · 到期 ${formatTime(delivery.window_ends_at)}${delivery.blocked_reason ? ` · 原因: ${escapeHtml(delivery.blocked_reason)}` : ''}</div>`
         : '';
+      // 生命周期由服务端权威给出：once 在首个匹配事件后终止，deadline 到期终止；
+      // status 与 expired_at 只读呈现，页面对已终止订阅不再显示为监听中。
+      const status = r.status || '';
+      const onceTag = r.once ? '<span class="tag">单次</span>' : '';
+      const statusTag = status === 'consumed'
+        ? '<span class="tag ok">已触发一次</span>'
+        : status === 'expired'
+          ? '<span class="tag dot">已到期</span>'
+          : status === 'cancelled'
+            ? '<span class="tag">已取消</span>'
+            : '';
+      const lifecycleText = [
+        r.deadline ? `截止: ${escapeHtml(r.deadline)}` : '',
+        r.expired_at ? `到期: ${escapeHtml(r.expired_at)}` : '',
+        r.terminated_at ? `终止: ${escapeHtml(r.terminated_at)}${r.terminal_event_id ? ` · 事件 ${escapeHtml(r.terminal_event_id)}` : ''}` : '',
+      ].filter(Boolean).join(' · ');
 
       return `
         <div class="srule">
@@ -1345,8 +1459,11 @@ function renderPad(subId) {
               ${r['enable-notify'] ? '<span class="tag ok">通知</span>' : '<span class="tag dot">静默红点</span>'}
               ${policy && policy['window-seconds'] ? `<span class="tag">汇总 ${policy['window-seconds']}s</span>` : ''}
               ${dnd ? '<span class="tag">免打扰</span>' : ''}
+              ${onceTag}
+              ${statusTag}
               ${isPersistent ? (r.enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag">已停用</span>') : ''}
             </div>
+            ${lifecycleText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${lifecycleText}</div>` : ''}
             ${ownerText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${ownerText}</div>` : ''}
             ${setupText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${setupText}</div>` : ''}
             ${policyText ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${policyText}</div>` : ''}
@@ -1384,16 +1501,20 @@ function renderPad(subId) {
 }
 
 function renderSourcesList() {
+  // 内置分组：入站暂存与历史归档没有第三方插件来源；inbox 存在时一并呈现
+  // （资源列表也在其中），历史归档行只在归档里确实有本会话可见事件时出现。
   const builtIn = [
-    { id: 'agent_message', name: 'Agent 消息', sub: '直达消息与免创建频道' },
-    { id: 'webhook', name: '通用 Webhook', sub: '/webhook 公网入口' },
+    { id: 'unrecognized', name: '未识别请求', sub: '未认领入站请求 · 排障暂存（只读）' },
   ];
   if (S.apps.some(a => a.id === 'inbox')) {
     builtIn.push({ id: 'inbox', name: 'Inbox', sub: `命名收件箱 · ${inboxResources().length} 个资源` });
   }
+  if (S.deskApps.some(item => (item.app || item).id === 'historical')) {
+    builtIn.push({ id: 'historical', name: '历史归档', sub: '已移除 App 的历史事件 · 只读' });
+  }
 
-  // inbox 由上面的内置分组呈现（资源列表也在其中），不再作为三方应用重复一行。
-  const appRows = S.apps.filter(a => a.id !== 'agent_message' && a.id !== 'webhook' && a.id !== 'inbox');
+  // inbox 与归档由上面的内置分组呈现，不再作为三方应用重复一行。
+  const appRows = S.apps.filter(a => a.id !== 'inbox' && a.id !== 'unrecognized');
 
   return `
     <section class="col">
@@ -1656,6 +1777,8 @@ GET /api/v1/runtimes</pre>
         <p class="cap">发现接口只返回标识、名称、状态与投递地址；接收 token 不在公开资源中，只有创建结果一次性下发，或在受信任的网络边界内经管理作用域接口查看。</p>
       ` : ''}
 
+      ${renderVaultSection(app.id)}
+
       ${app.schema ? `
         <h4>平台权威 Schema 2020-12 (JSON Schema)</h4>
         <details style="margin:8px 0;background:var(--surface);border:1px solid var(--line-soft);border-radius:var(--r2);padding:10px 14px;">
@@ -1772,7 +1895,7 @@ GET /api/v1/runtimes</pre>
 amg session register --json '{"id":"REPLACE_WITH_HARNESS_UUID","kind":"session","title":"本地开发会话"}'</pre>
               </div>
             </div>
-            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关：</p>
+            <p style="margin-top:10px;">订阅统一走 <code>amg_subscribe</code>：<code>mode</code> 默认 <code>in-session</code>（随创建会话结束失效，绝不会意外拉起新会话），<code>new-session</code> 在匹配时按创建时快照启动新会话；<code>filters</code> 为严格 eq/in 全条件 AND，<code>enable-notify</code> 只控制通知开关；<code>once</code> 在首个匹配事件落地后终止（只停止未来动作，已启动会话不受影响），<code>deadline</code>（RFC3339，须在未来）到期即终止，事件只在到达时间早于截止时匹配：</p>
             <pre class="snip">amg tool amg_subscribe --session 4f2a --json '{"app":"github","filters":[{"path":"data.repository.full_name","op":"eq","value":"Arcadia822/amg"}],"enable-notify":true}'
 amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
           </div>
@@ -1784,7 +1907,7 @@ amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
             <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；跨会话通信使用 <code>amg_send</code>。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
             <pre class="snip">amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'
 amg tool amg_notifications --session 4f2a --json '{}'
-amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session_b","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session.<目标会话ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
             <p><code>amg_wait</code> 被唤醒或超时返回后，用 <code>amg_notifications</code> 读取通知概要；等待与读取都不会标记已看。</p>
           </div>
         </div>
@@ -2116,15 +2239,113 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  // 凭据与设置：写入/替换把值放在请求体，吊销按当前修订 compare-and-set；揭示是单独一次
+  // 显式请求，取回的值只留本页内存，可隐藏也可显式复制。
+  if (d.vaultPut) {
+    const appId = S.page;
+    const inp = document.getElementById(`vault-value-${d.vaultPut}`);
+    const value = inp?.value ?? '';
+    if (!value) return alert('请先输入要保存的值；要移除已保存的值请用「吊销」。');
+    const item = vaultItemsFor(appId).find(i => i.name === d.vaultPut);
+    S.vault.busy = true;
+    try {
+      await managementSend('PUT', `/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultPut)}`, {
+        value,
+        // 吊销后的列表项是墓碑（present:false、rev:0），重建必须对准墓碑 revision，
+        // 所以用列表带出的 tombstone_rev 兜底；陈旧 rev 仍由服务端 409 拒绝。
+        rev: Number(item?.rev) || Number(item?.tombstone_rev) || 0,
+      });
+      if (inp) inp.value = '';
+      await fetchVault(appId);
+    } catch (err) {
+      alert(`保存失败: ${err.message}`);
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+  if (d.vaultReveal) {
+    // 揭示按“点击时的 App + 本次请求代次”绑定：响应回来时如果已经切到别的 App、
+    // 别的页面，或被更新的揭示请求取代，整个响应丢弃。A 的值绝不写进 B 的同名条目，
+    // 也不能把 B 自己的 busy 误清掉。
+    const appId = S.page;
+    const name = d.vaultReveal;
+    const myGen = (S.vault.gen || 0) + 1;
+    S.vault.gen = myGen;
+    S.vault.busy = true;
+    render();
+    let res = null;
+    let failure = null;
+    try {
+      res = await managementGet(`/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(name)}/reveal`);
+    } catch (err) {
+      failure = err;
+    }
+    if (S.vault.app !== appId || (S.vault.gen || 0) !== myGen || S.page !== appId) {
+      return;
+    }
+    if (failure) {
+      alert(`查看失败: ${failure.message}`);
+    } else {
+      S.vault.revealed = { ...(S.vault.revealed || {}), [name]: (res && res.value) || '' };
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+  if (d.vaultHide) {
+    const next = { ...(S.vault.revealed || {}) };
+    delete next[d.vaultHide];
+    S.vault.revealed = next;
+    render();
+    return;
+  }
+  if (d.copyVault) {
+    try {
+      await copyTextToClipboard((S.vault.revealed || {})[d.copyVault] || '');
+    } catch (err) {
+      alert(`复制失败: ${err.message}`);
+    }
+    return;
+  }
+  if (d.vaultRevoke) {
+    const appId = S.page;
+    if (!confirm(`确认吊销 ${d.vaultRevoke}？已加载该值的插件进程会被停止，历史事件与会话不受影响。`)) {
+      return;
+    }
+    S.vault.busy = true;
+    try {
+      await managementSend('DELETE', `/apps/${encodeURIComponent(appId)}/vault/${encodeURIComponent(d.vaultRevoke)}`, {
+        rev: Number(d.vaultRev) || 0,
+      });
+      const next = { ...(S.vault.revealed || {}) };
+      delete next[d.vaultRevoke];
+      S.vault.revealed = next;
+      await fetchVault(appId);
+    } catch (err) {
+      alert(`吊销失败: ${err.message}`);
+    }
+    S.vault.busy = false;
+    render();
+    return;
+  }
+
   if (d.sourcePage) {
+    // 离开当前应用页时丢弃已揭示的值：它们只对本页内存有意义，换页即失效；
+    // 同时推进代次，让尚未回来的 reveal 响应全部过期。
+    leaveVaultPage(d.sourcePage);
     S.page = d.sourcePage;
     if (d.sourcePage === 'runtimes') {
       await fetchRuntimes();
+    } else if (d.sourcePage !== 'plugins') {
+      // 来源页的应用配置面包含凭据与设置，进入该页时按需读取一次元数据。
+      await fetchVault(d.sourcePage);
     }
     render();
     return;
   }
   if (d.goSource) {
+    leaveVaultPage(d.goSource);
     S.view = 'sources';
     S.page = d.goSource;
     render();

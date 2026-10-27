@@ -40,6 +40,29 @@ func WithOperationID(ctx context.Context, opID string) context.Context {
 	return WithAccessContext(ctx, scope)
 }
 
+// AppAccessCaller is the registration fact Core resolves for the session making
+// one access request: the identity an App needs to decide addresses derived from
+// registration (an implicit session or agent address) without Core ever learning
+// the App's own address rules. RuleChannels are the canonical channels of the
+// caller's active in-session rules for this App, so an App can require a rule
+// without reading Core's tables.
+type AppAccessCaller struct {
+	SessionID    string   `json:"session_id,omitempty"`
+	OwnerID      string   `json:"owner_id,omitempty"`
+	Registered   bool     `json:"registered,omitempty"`
+	RuleChannels []string `json:"rule_channels,omitempty"`
+}
+
+// SameOwnerSessions is the owner relation an authorized scope may carry: the
+// default session addresses of every session registered under Owner except
+// Caller. Core evaluates it as a general owner-relation fact instead of a
+// materialized sibling list, so same-owner history inside the retention window
+// is never silently capped by a bound.
+type SameOwnerSessions struct {
+	Owner  string `json:"owner"`
+	Caller string `json:"caller"`
+}
+
 type AppAccessRequest struct {
 	App       string      `json:"app"`
 	Operation string      `json:"operation"`
@@ -49,6 +72,15 @@ type AppAccessRequest struct {
 	// (in-session or new-session). An App that authorizes only one lifecycle can
 	// therefore refuse the other without Core knowing anything App specific.
 	Mode string `json:"mode,omitempty"`
+	// SameOwnerSessionChannel is filled by Core for a read of one Channel: it
+	// reports that the Channel is the default session address of a session this
+	// caller's owner registered, other than the caller itself. Core resolves it
+	// from the owner relation in SQL, so a known older address inside retention
+	// is authorized by fact instead of a bounded list of newer siblings.
+	SameOwnerSessionChannel bool `json:"same_owner_session_channel,omitempty"`
+	// Caller is filled by Core from the registered session behind this request;
+	// a caller the gateway never registered arrives with Registered false.
+	Caller AppAccessCaller `json:"caller,omitempty"`
 }
 
 type AppAccessScope struct {
@@ -56,6 +88,9 @@ type AppAccessScope struct {
 	Channels     []string `json:"channels,omitempty"`
 	Unrestricted bool     `json:"unrestricted,omitempty"`
 	Retained     bool     `json:"retained,omitempty"`
+	// SameOwnerSessions extends Channels to the session addresses the owner
+	// relation resolves; an empty Owner carries no such history.
+	SameOwnerSessions SameOwnerSessions `json:"same_owner_sessions"`
 }
 
 type AppAuthorizer interface {
@@ -66,11 +101,14 @@ type AppToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
+	// App is the App that owns this tool. The catalog fills it at discovery time;
+	// it is never part of the served definition and never supplied by a model.
+	App string `json:"-"`
 }
 
 type AppToolCatalog interface {
 	AppTools() []AppToolDefinition
-	CallAppTool(ctx context.Context, name string, args json.RawMessage) (any, error)
+	CallAppTool(ctx context.Context, call AppToolCall, args json.RawMessage) (any, error)
 }
 
 type AppResourceManager interface {
@@ -137,12 +175,20 @@ type Source struct {
 }
 
 type Event struct {
-	ID         string          `json:"id"`
-	AppID      string          `json:"app_id"`
-	Type       string          `json:"type"`
-	Channel    string          `json:"channel,omitempty"`
-	DedupKey   string          `json:"dedup_key,omitempty"`
-	MergeKey   string          `json:"merge_key,omitempty"`
+	ID       string `json:"id"`
+	AppID    string `json:"app_id"`
+	Type     string `json:"type"`
+	Channel  string `json:"channel,omitempty"`
+	DedupKey string `json:"dedup_key,omitempty"`
+	MergeKey string `json:"merge_key,omitempty"`
+	// CorrelationID links a reply or receipt back to the request it answers; it is
+	// filled by the tools that own that relationship (Task, amg_ask), never by a
+	// message sender.
+	CorrelationID string `json:"correlation_id,omitempty"`
+	// ReplyTo is the address an answer reaches the sender at. Core stamps it from
+	// the registered sending session, so a model can never claim another sender's
+	// reply address.
+	ReplyTo    string          `json:"reply_to,omitempty"`
 	OccurredAt time.Time       `json:"occurred_at"`
 	ReceivedAt time.Time       `json:"received_at"`
 	Summary    Summary         `json:"summary"`
@@ -601,6 +647,18 @@ const (
 	SubscriptionModeNewSession = "new-session"
 )
 
+// Subscription lifecycle states. A subscription starts active and ends in exactly
+// one terminal state: consumed when a once subscription selects its first event,
+// expired when its deadline passes, or cancelled when it is unsubscribed. The
+// terminal state is a recorded fact: a later configuration write never revives it,
+// and only a new subscription id starts a new active record.
+const (
+	SubscriptionStatusActive    = "active"
+	SubscriptionStatusConsumed  = "consumed"
+	SubscriptionStatusExpired   = "expired"
+	SubscriptionStatusCancelled = "cancelled"
+)
+
 // NewSessionSetup is the launch snapshot of a new-session subscription: the
 // Runtime that owns session creation, the Harness configuration the Runtime is
 // asked to create the session with, and the instruction a launched session
@@ -696,22 +754,36 @@ func (b *LaunchBudget) UnmarshalJSON(data []byte) error {
 // that created it, a new-session record by a stable Agent identity (never a
 // session row). NewSessionSetup is set for new-session records only.
 type Subscription struct {
-	ID                 string                `json:"id"`
-	Mode               string                `json:"mode"`
-	OwnerID            string                `json:"owner_id"`
-	CreatedBySessionID string                `json:"created_by_session_id,omitempty"`
-	App                string                `json:"app"`
-	Channel            string                `json:"channel,omitempty"`
-	Filters            []Condition           `json:"filters"`
-	EnableNotify       bool                  `json:"enable-notify"`
-	ExplicitNotify     *bool                 `json:"-"`
-	NewSessionSetup    *NewSessionSetup      `json:"new-session-setup,omitempty"`
-	LaunchBudget       *LaunchBudget         `json:"launch-budget,omitempty"`
-	Enabled            bool                  `json:"enabled"`
-	Behaviors          []string              `json:"behaviors,omitempty"`
-	CreatedAt          time.Time             `json:"created_at"`
-	DeliveryPolicy     *DeliveryPolicy       `json:"delivery-policy,omitempty"`
-	Delivery           *DeliveryBatchSummary `json:"delivery,omitempty"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id,omitempty"`
+	// CreatedByApp is the App that created this subscription on its caller's
+	// behalf. It is always an App ID, never a plugin ID, and only the App scope
+	// sets it: a request can restate neither it nor the owner.
+	CreatedByApp    string           `json:"created_by_app,omitempty"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel,omitempty"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    bool             `json:"enable-notify"`
+	ExplicitNotify  *bool            `json:"-"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	Once            bool             `json:"once"`
+	Deadline        string           `json:"deadline,omitempty"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         bool             `json:"enabled"`
+	Behaviors       []string         `json:"behaviors,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
+	// Status and the terminal facts are server-owned lifecycle state. Status is
+	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
+	// an expired record, TerminatedAt when the terminal transition was recorded,
+	// and TerminalEventID the event a consumed record selected.
+	Status          string                `json:"status"`
+	ExpiredAt       string                `json:"expired_at,omitempty"`
+	TerminatedAt    string                `json:"terminated_at,omitempty"`
+	TerminalEventID string                `json:"terminal_event_id,omitempty"`
+	DeliveryPolicy  *DeliveryPolicy       `json:"delivery-policy,omitempty"`
+	Delivery        *DeliveryBatchSummary `json:"delivery,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -719,42 +791,62 @@ type Subscription struct {
 // different from an explicit false: enabled defaults to true and enable-notify to
 // false. Subscription applies those defaults and yields the stored record.
 type SubscriptionRequest struct {
-	ID                 string           `json:"id"`
-	Mode               string           `json:"mode"`
-	OwnerID            string           `json:"owner_id"`
-	CreatedBySessionID string           `json:"created_by_session_id"`
-	App                string           `json:"app"`
-	Channel            string           `json:"channel"`
-	Filters            []Condition      `json:"filters"`
-	EnableNotify       *bool            `json:"enable-notify"`
-	NewSessionSetup    *NewSessionSetup `json:"new-session-setup"`
-	LaunchBudget       *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled            *bool            `json:"enabled"`
-	Behaviors          []string         `json:"behaviors"`
-	CreatedAt          time.Time        `json:"created_at"`
-	DeliveryPolicy     *DeliveryPolicy  `json:"delivery-policy,omitempty"`
+	ID                 string `json:"id"`
+	Mode               string `json:"mode"`
+	OwnerID            string `json:"owner_id"`
+	CreatedBySessionID string `json:"created_by_session_id"`
+	// CreatedByApp is bound by the App scope, never decoded from a request.
+	CreatedByApp    string           `json:"-"`
+	App             string           `json:"app"`
+	Channel         string           `json:"channel"`
+	Filters         []Condition      `json:"filters"`
+	EnableNotify    *bool            `json:"enable-notify"`
+	Once            bool             `json:"once,omitempty"`
+	Deadline        string           `json:"deadline,omitempty"`
+	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
+	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
+	Enabled         *bool            `json:"enabled"`
+	Behaviors       []string         `json:"behaviors"`
+	CreatedAt       time.Time        `json:"created_at"`
+	DeliveryPolicy  *DeliveryPolicy  `json:"delivery-policy,omitempty"`
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
-// tool surface: an explicit null launch-budget or delivery-policy is a stated
-// invalid value, not an omitted one - a pointer field alone cannot tell the two
-// apart - and unknown fields stay refused exactly as the decoding entries always
-// refused them. The standard decoder matches field names case-insensitively, so
-// every spelling of a key must refuse an explicit null the same way.
+// tool surface: an explicit null once, deadline, launch-budget or delivery-policy
+// is a stated invalid value, not an omitted one - a decoded default cannot tell
+// the two apart - an empty deadline never silently becomes an omitted one, and
+// unknown fields stay refused exactly as the decoding entries always refused
+// them. The standard decoder matches field names case-insensitively, so every
+// spelling of a stated key is checked here; otherwise a case variant could slip a
+// null past the boundary.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 	for key, raw := range fields {
-		if string(raw) != "null" {
-			continue
-		}
-		if strings.EqualFold(key, "launch-budget") {
-			return errors.New("launch-budget must be a JSON object, got null")
-		}
-		if strings.EqualFold(key, "delivery-policy") {
-			return errors.New("delivery-policy must be a JSON object, got null")
+		switch {
+		case strings.EqualFold(key, "once"):
+			if string(raw) == "null" {
+				return errors.New("once must be a boolean, got null")
+			}
+		case strings.EqualFold(key, "deadline"):
+			if string(raw) == "null" {
+				return errors.New("deadline must be an RFC3339 timestamp, got null")
+			}
+			var literal string
+			if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+				return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+			}
+		case strings.EqualFold(key, "launch-budget"):
+			// A case variant may never widen a stated budget into the default.
+			if string(raw) == "null" {
+				return errors.New("launch-budget must be a JSON object, got null")
+			}
+		case strings.EqualFold(key, "delivery-policy"):
+			if string(raw) == "null" {
+				return errors.New("delivery-policy must be a JSON object, got null")
+			}
 		}
 	}
 	type plain SubscriptionRequest
@@ -786,10 +878,13 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Mode:               r.Mode,
 		OwnerID:            r.OwnerID,
 		CreatedBySessionID: r.CreatedBySessionID,
+		CreatedByApp:       r.CreatedByApp,
 		App:                r.App,
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		Once:               r.Once,
+		Deadline:           r.Deadline,
 		ExplicitNotify:     r.EnableNotify,
 		DeliveryPolicy:     r.DeliveryPolicy,
 		NewSessionSetup:    r.NewSessionSetup,
@@ -910,6 +1005,52 @@ type AppDelivery struct {
 	ByEventType   map[string][]string `json:"by_event_type,omitempty"`
 }
 
+// Inbound signature schemes the gateway executes. A scheme names one digest and its
+// exact header framing together, so a declaration either describes a complete
+// verification the gateway can perform or is refused at compile time.
+const (
+	// AppSignatureSHA256 is HMAC-SHA256 framed as "sha256=<hex>", the shape GitHub
+	// sends in X-Hub-Signature-256.
+	AppSignatureSHA256 = "sha256"
+	// AppSignatureSHA256Hex is bare lowercase hex HMAC-SHA256, the shape Linear sends
+	// in Linear-Signature.
+	AppSignatureSHA256Hex = "sha256-hex"
+	// AppSignatureSHA1 is HMAC-SHA1 framed as "sha1=<hex>", the shape Vercel sends
+	// in x-vercel-signature.
+	AppSignatureSHA1 = "sha1"
+)
+
+// AppSignatureSchemes lists the schemes the gateway can execute.
+var AppSignatureSchemes = []string{AppSignatureSHA256, AppSignatureSHA256Hex, AppSignatureSHA1}
+
+// AppSignature declares how the gateway authenticates this App's inbound webhook
+// requests. It is a declaration only: the gateway inbound boundary executes it on
+// the raw request body and headers before anything is parsed, sanitized or stored,
+// and no plugin process ever sees the signature or the secret.
+type AppSignature struct {
+	// Header carries the signature, for example "X-Hub-Signature-256".
+	Header string `json:"header"`
+	// Scheme is the digest and framing the gateway verifies.
+	Scheme string `json:"scheme"`
+	// Secret names the App vault credential holding the shared signing secret. The
+	// value never appears in the declaration.
+	Secret string `json:"secret"`
+	// Identity headers mark a request as belonging to this App. When one is present
+	// the signature header is required: a request that claims this source without
+	// proving it is refused instead of being stored as an unverified event.
+	Identity []string `json:"identity,omitempty"`
+}
+
+// SupportsSignatureScheme reports whether the gateway can execute one declared scheme.
+func SupportsSignatureScheme(scheme string) bool {
+	for _, supported := range AppSignatureSchemes {
+		if scheme == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportedModes returns the modes supported for a specific event type,
 // or the overall Modes if the event type has no specific restriction.
 func (d AppDelivery) SupportedModes(eventType string) []string {
@@ -961,22 +1102,51 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 	return types
 }
 
+// HistoricalAppID is the read-only archive identity the FAC-23 cutover
+// rewrites the stored events of the removed builtin messaging Apps
+// (agent_message, webhook) into. It has no catalog entry and accepts no
+// publication, subscription or normalization: it exists so the past stays
+// readable through the ordinary read paths without reviving a living App API.
+const HistoricalAppID = "historical"
+
+// HistoricalEnvelopeFormat identifies the data envelope a migrated event
+// carries. Original carries the source identity facts (app_id, type, channel)
+// and Payload the source payload verbatim, so the migration is a lossless
+// identity rewrite rather than a reinterpretation of the past.
+const (
+	HistoricalEnvelopeFormat = "amg.historical.v1"
+	HistoricalOriginalKey    = "original"
+	HistoricalPayloadKey     = "payload"
+)
+
 type App struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	Icon            string          `json:"icon,omitempty"`
-	PluginID        string          `json:"plugin_id"`
-	Enabled         bool            `json:"enabled"`
-	Protected       bool            `json:"protected,omitempty"`
-	RetainedHistory bool            `json:"retained_history,omitempty"`
-	Delivery        AppDelivery     `json:"delivery"`
-	Schema          json.RawMessage `json:"schema"`
-	EventTypes      []string        `json:"event_types"`
-	Fields          []Field         `json:"fields"`
-	Templates       []RuleTemplate  `json:"templates"`
-	TitleTemplate   string          `json:"title_template,omitempty"`
-	BodyTemplate    string          `json:"body_template,omitempty"`
-	Resources       []AppResource   `json:"resources,omitempty"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Icon            string      `json:"icon,omitempty"`
+	PluginID        string      `json:"plugin_id"`
+	Enabled         bool        `json:"enabled"`
+	Protected       bool        `json:"protected,omitempty"`
+	RetainedHistory bool        `json:"retained_history,omitempty"`
+	Delivery        AppDelivery `json:"delivery"`
+	// Signature declares how the gateway authenticates this App's inbound webhook
+	// requests. The gateway executes it; an App never marks its own source verified.
+	Signature     *AppSignature   `json:"signature,omitempty"`
+	Schema        json.RawMessage `json:"schema"`
+	EventTypes    []string        `json:"event_types"`
+	Fields        []Field         `json:"fields"`
+	Templates     []RuleTemplate  `json:"templates"`
+	TitleTemplate string          `json:"title_template,omitempty"`
+	BodyTemplate  string          `json:"body_template,omitempty"`
+	Resources     []AppResource   `json:"resources,omitempty"`
+	// Credentials and Settings are the values this App needs from the vault. They are
+	// declared per App, never per plugin, so a value belongs to exactly one App and is
+	// only ever injected into a process for the plugin that declares that App. A
+	// credential's value never appears in the manifest: the declaration only names it,
+	// names the environment variable it is injected as, and says whether the plugin
+	// refuses to start without it. A setting carries a non-secret default; a value that
+	// must stay secret is declared as a credential instead of a default here.
+	Credentials []CredentialSpec `json:"credentials,omitempty"`
+	Settings    []SettingSpec    `json:"settings,omitempty"`
 }
 
 type PluginInfo struct {
@@ -1011,11 +1181,24 @@ type BehaviorResult struct {
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 }
 
+// InboundFailure is why one raw inbound request was not admitted under a
+// claiming App: no installed plugin claimed it, or the claiming App refused the
+// payload. The reason vocabulary is a shared contract, so the /webhook
+// admission path that stages a rejected request and a later admission gate (for
+// example inbound signature verification) record the same result shape.
+type InboundFailure struct {
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+}
+
 type Catalog interface {
 	Apps() []App
 	Validate(appID string, conditions []Condition) error
 	Normalize(appID string, event Event) (Event, error)
-	Recognize(context.Context, map[string]string, json.RawMessage) (Event, error)
+	// RecognizeInbound probes the catalog for a claim on one raw inbound
+	// request. A claim is returned as the plugin's normalized-candidate event;
+	// nil with a failure means nothing admitted the payload.
+	RecognizeInbound(context.Context, map[string]string, []byte) (*Event, InboundFailure)
 	Dispatch(context.Context, BehaviorEvent) error
 }
 
@@ -1085,4 +1268,69 @@ type RuntimeDirectory interface {
 	Runtimes() []RuntimeSpec
 	CreateRuntimeSession(ctx context.Context, req RuntimeCreateRequest) (RuntimeCreateResult, error)
 	RuntimeRequestStatus(ctx context.Context, runtimeID, requestID string) (RuntimeCreateResult, error)
+}
+
+// App document storage (FAC-56). The persistent engine behind DocumentStore is
+// Core's own; an App sees only this interface, bound to its namespace by the host.
+
+// DocName is one document's name inside a single App's storage namespace. The
+// namespace itself is bound by the host, so a caller never passes an App ID or a
+// path alongside it.
+type DocName string
+
+// DocRevision is the Core-assigned version of one document. Revision and payload
+// are versioned together in one persistence envelope, and each successful Commit
+// advances the revision by one.
+type DocRevision uint64
+
+// RevisionAbsent is the revision of a document that does not exist: what Read
+// returns for a missing document, and the expected value that makes Commit a
+// creation.
+const RevisionAbsent DocRevision = 0
+
+// MaxDocBytes bounds one document's payload. A larger payload is refused before
+// anything is written, so the limit is a contract a caller can check rather than
+// a failure discovered mid-commit.
+const MaxDocBytes = 1 << 20
+
+// Typed storage errors. ErrDocConflict is the normal outcome of a concurrent
+// Commit, not a fault. ErrDocCorrupt fails closed on unreadable state.
+// ErrDocUnknown reports a commit whose on-disk result must be confirmed by
+// re-reading after a reopen; ErrDocUnavailable reports a store that could not
+// write.
+var (
+	ErrDocConflict    = errors.New("document revision conflict")
+	ErrDocCorrupt     = errors.New("document content unreadable")
+	ErrDocUnknown     = errors.New("document commit result unknown")
+	ErrDocUnavailable = errors.New("document store unavailable")
+	ErrDocInvalid     = errors.New("invalid document request")
+)
+
+// DocConflictError carries the revision the store actually holds, so a caller
+// re-reads and retries with a fresh revision instead of replaying a stale one.
+type DocConflictError struct {
+	Doc      DocName
+	Expected DocRevision
+	Actual   DocRevision
+}
+
+func (e *DocConflictError) Error() string {
+	return fmt.Sprintf("document %q: revision conflict (expected %d, actual %d)", e.Doc, e.Expected, e.Actual)
+}
+
+func (e *DocConflictError) Unwrap() error { return ErrDocConflict }
+
+// DocumentStore is one App's view of its own namespace. The atomic boundary is a
+// single document replaced whole under CAS: there is no unconditional write, no
+// delete, no cross-document transaction, and no secret surface — a document is
+// ordinary state, never a vault.
+type DocumentStore interface {
+	// Read returns the document's revision and payload. A missing document
+	// returns RevisionAbsent with a nil payload and no error.
+	Read(ctx context.Context, doc DocName) (DocRevision, json.RawMessage, error)
+
+	// Commit replaces the document when its current revision equals expected and
+	// returns the new revision. expected == RevisionAbsent creates the document;
+	// a mismatch returns *DocConflictError and writes nothing.
+	Commit(ctx context.Context, doc DocName, expected DocRevision, payload json.RawMessage) (DocRevision, error)
 }

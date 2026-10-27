@@ -197,37 +197,29 @@ func pluginInfoByID(reg *Registry, id string) (model.PluginInfo, bool) {
 	return model.PluginInfo{}, false
 }
 
-// TestComposeAgentMessageMatchesDefaultSend pins that a request naming the builtin
-// agent_message App is composed exactly like the same request that names no App at
-// all: the payload keeps envelope format, from, target and message content, and the channel is the
-// default one, so a direct delivery still resolves its recipient and a channel
-// message still merges on the same channel. The App owns its payload shape, so a
-// caller-supplied business payload stays inside message.data.
-func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
+// TestComposeInboxDefaultAddressAndRefusedTargets pins the cutover's send
+// contract: a request naming no App resolves through the Inbox App, so a
+// default address yields the inbox envelope with the address as its channel,
+// while the removed agent_message targets (a bare session id and a
+// channel:<name> broadcast) resolve to nothing and are refused instead of
+// being reinterpreted.
+func TestComposeInboxDefaultAddressAndRefusedTargets(t *testing.T) {
 	reg := newRegistry(t)
 	ctx := context.Background()
 	req := model.SendRequest{
 		Format:  "amg.message.v1",
-		Target:  "sess_target",
+		Target:  "session.sess_target",
 		Title:   "Direct Greeting",
 		Content: "hello",
 		Data:    json.RawMessage(`{"opaque":true}`),
 	}
 
-	explicit, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", req)
-	if err != nil {
-		t.Fatalf("compose explicit agent_message: %v", err)
-	}
-	omitted, err := reg.ComposeMessage(ctx, "", "sess_sender", req)
+	composed, err := reg.ComposeMessage(ctx, "", "sess_sender", req)
 	if err != nil {
 		t.Fatalf("compose without an app: %v", err)
 	}
-
-	if string(explicit.Data) != string(omitted.Data) {
-		t.Errorf("explicit app payload %s differs from the default payload %s", explicit.Data, omitted.Data)
-	}
-	var env AgentMessageEnvelope
-	if err := json.Unmarshal(explicit.Data, &env); err != nil {
+	var env InboxMessageEnvelope
+	if err := json.Unmarshal(composed.Data, &env); err != nil {
 		t.Fatalf("unmarshal composed data: %v", err)
 	}
 	if env.Format != "amg.message.v1" {
@@ -236,55 +228,40 @@ func TestComposeAgentMessageMatchesDefaultSend(t *testing.T) {
 	if env.From != "sess_sender" {
 		t.Errorf("expected data.from to name the sender, got %v", env.From)
 	}
-	if env.Target != "sess_target" {
-		t.Errorf("expected data.target to reach the direct recipient, got %v", env.Target)
+	if env.InboxID != "session.sess_target" {
+		t.Errorf("expected data.inbox_id to name the default address, got %v", env.InboxID)
 	}
 	if env.Message.Content != "hello" {
-		t.Errorf("expected data.content to carry the message, got %v", env.Message.Content)
+		t.Errorf("expected data.message.content to carry the message, got %v", env.Message.Content)
 	}
 	var msgData map[string]any
 	if err := json.Unmarshal(env.Message.Data, &msgData); err != nil || msgData["opaque"] != true {
 		t.Errorf("expected message data to preserve caller opaque data, got %v", msgData)
 	}
-
-	for _, ev := range []model.Event{explicit, omitted} {
-		if ev.AppID != "agent_message" {
-			t.Errorf("expected app agent_message, got %q", ev.AppID)
-		}
-		if ev.Type != "direct" {
-			t.Errorf("expected direct message type, got %q", ev.Type)
-		}
-		if ev.Channel != "direct" {
-			t.Errorf("expected a targeted message on the default direct channel, got %q", ev.Channel)
-		}
-		if ev.Source.Platform != "agent" || !ev.Source.Verified {
-			t.Errorf("expected the default agent source, got %+v", ev.Source)
-		}
-		if ev.DedupKey != "" {
-			t.Errorf("expected no dedup key, got %q", ev.DedupKey)
-		}
+	if composed.AppID != InboxAppID {
+		t.Errorf("expected app inbox, got %q", composed.AppID)
+	}
+	if composed.Type != InboxEventType {
+		t.Errorf("expected inbox message type, got %q", composed.Type)
+	}
+	if composed.Channel != "session.sess_target" {
+		t.Errorf("expected the default address channel, got %q", composed.Channel)
+	}
+	if composed.Source.Platform != InboxAppID || !composed.Source.Verified {
+		t.Errorf("expected the default inbox source, got %+v", composed.Source)
 	}
 
-	// A channel message keeps the named channel and carries no direct target.
-	broadcast, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", model.SendRequest{
-		Format:  "amg.message.v1",
-		Target:  "channel:ops",
-		Content: "broadcast",
-	})
-	if err != nil {
-		t.Fatalf("compose channel message: %v", err)
+	// The removed agent_message targets are refused, not rewritten.
+	for _, target := range []string{"channel:ops", "sess_target"} {
+		if _, err := reg.ComposeMessage(ctx, "", "sess_sender", model.SendRequest{Format: "amg.message.v1", Target: target, Content: "x"}); err == nil {
+			t.Errorf("expected target %q to be refused", target)
+		}
 	}
-	if broadcast.Channel != "ops" {
-		t.Errorf("expected the named channel, got %q", broadcast.Channel)
+	// Naming the removed App is refused as well.
+	if _, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", req); err == nil {
+		t.Error("expected the removed agent_message App to be refused")
 	}
-	var broadcastEnv AgentMessageEnvelope
-	if err := json.Unmarshal(broadcast.Data, &broadcastEnv); err != nil {
-		t.Fatalf("unmarshal channel data: %v", err)
-	}
-	if broadcastEnv.Target != "" {
-		t.Error("a channel message must not carry a direct target")
-	}
-	// The managed app keeps refusing unknown targets.
+	// The managed app keeps refusing unknown apps.
 	if _, err := reg.ComposeMessage(ctx, "no_such_app", "sess_sender", model.SendRequest{Format: "amg.message.v1", Target: "target", Content: "x"}); err == nil {
 		t.Error("expected an unknown app to be refused")
 	}
@@ -298,10 +275,10 @@ func TestDisabledAppKeepsHistoryReadable(t *testing.T) {
 	reg := newRegistry(t)
 	ctx := context.Background()
 
-	if err := reg.SetEnabled(ctx, "agent_message", false); err != nil {
+	if err := reg.SetEnabled(ctx, "github", false); err != nil {
 		t.Fatalf("disable a public app: %v", err)
 	}
-	scope, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: "agent_message", Operation: "read"})
+	scope, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: "github", Operation: "read"})
 	if err != nil {
 		t.Fatalf("a disabled public app must stay readable: %v", err)
 	}
@@ -309,7 +286,7 @@ func TestDisabledAppKeepsHistoryReadable(t *testing.T) {
 		t.Errorf("expected the public read scope, got %+v", scope)
 	}
 	for _, op := range []string{"subscribe", "publish"} {
-		if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: "agent_message", Operation: op}); !errors.Is(err, model.ErrForbidden) {
+		if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: "github", Operation: op}); !errors.Is(err, model.ErrForbidden) {
 			t.Errorf("expected %s on a disabled app to be forbidden, got %v", op, err)
 		}
 	}
@@ -467,8 +444,9 @@ func TestRestoreRejectsHandshakeOnlyRuntimeClaim(t *testing.T) {
 		t.Fatalf("restore: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
-	spec, ok := reg.Runtime("shared_target")
+	spec, ok := runtimes.Runtime("shared_target")
 	if !ok {
 		t.Fatal("expected the accepted owner to keep the runtime resolvable")
 	}
@@ -476,7 +454,7 @@ func TestRestoreRejectsHandshakeOnlyRuntimeClaim(t *testing.T) {
 		t.Errorf("runtime claim resolved to %q instead of the accepted owner", spec.PluginID)
 	}
 	owners := 0
-	for _, listed := range reg.Runtimes() {
+	for _, listed := range runtimes.Runtimes() {
 		if listed.ID == "shared_target" {
 			owners++
 			if listed.PluginID != "runtime_owner" {
@@ -526,13 +504,14 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 		t.Fatalf("restore: %v", err)
 	}
 	defer reg.Close()
+	runtimes := wireRuntimeDirectory(t, reg, dataDir)
 
 	// The refused duplicate declared nothing in its manifest, so it was refused at
 	// the ownership check and never started.
 	if info, ok := pluginInfoByID(reg, "aaa_claimant"); !ok || info.Enabled || strings.TrimSpace(info.Error) == "" {
 		t.Fatalf("expected a refused duplicate kept disabled with its error, got %+v (present=%v)", info, ok)
 	}
-	if _, ok := reg.Runtime("shared_target"); ok {
+	if _, ok := runtimes.Runtime("shared_target"); ok {
 		t.Error("a disabled owner's runtime must not be resolvable")
 	}
 
@@ -540,7 +519,7 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 	if err := reg.SetEnabled(ctx, "runtime_owner", true); err != nil {
 		t.Fatalf("a refused claim must not block the legitimate owner: %v", err)
 	}
-	spec, ok := reg.Runtime("shared_target")
+	spec, ok := runtimes.Runtime("shared_target")
 	if !ok {
 		t.Fatal("expected the re-enabled owner's runtime to resolve")
 	}
@@ -553,7 +532,7 @@ func TestRejectedClaimReleasesRuntimeReservation(t *testing.T) {
 	if err := reg.SetEnabled(ctx, "aaa_claimant", true); err == nil {
 		t.Error("a plugin whose declarations were refused must not become live")
 	}
-	if spec, ok := reg.Runtime("shared_target"); ok && spec.PluginID != "runtime_owner" {
+	if spec, ok := runtimes.Runtime("shared_target"); ok && spec.PluginID != "runtime_owner" {
 		t.Errorf("runtime claim moved to %q after the refused claimant was toggled", spec.PluginID)
 	}
 }

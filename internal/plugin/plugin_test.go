@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/internal/runtime"
 )
 
 func newRegistry(t *testing.T) *Registry {
@@ -27,6 +28,42 @@ func newRegistry(t *testing.T) *Registry {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 	return reg
+}
+
+// newRegistryWithRuntimes builds a registry together with the runtime directory
+// it publishes through, in the order serve wires them: the directory loads its
+// persisted ownership first, plugins restore, then the owner claims.
+func newRegistryWithRuntimes(t *testing.T) (*Registry, *runtime.Directory) {
+	t.Helper()
+	dataDir := t.TempDir()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	reg, err := New(context.Background(), Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	reg.SetRuntimeOwner(runtimes)
+	t.Cleanup(func() {
+		_ = reg.Close()
+		_ = runtimes.Close()
+	})
+	return reg, runtimes
+}
+
+// wireRuntimeDirectory creates the runtime directory over dataDir and makes reg
+// publish through it, mirroring serve: plugins restore first, then the owner
+// claims what they declared.
+func wireRuntimeDirectory(t *testing.T, reg *Registry, dataDir string) *runtime.Directory {
+	t.Helper()
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New runtime directory: %v", err)
+	}
+	t.Cleanup(func() { _ = runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+	return runtimes
 }
 
 // testDelivery is the delivery declaration every test-compiled app carries so
@@ -49,7 +86,7 @@ func testDeliveryMap() map[string]any {
 func TestBuiltinAppsCompileWithDerivedCatalog(t *testing.T) {
 	reg := newRegistry(t)
 
-	for _, id := range []string{"agent_message", "webhook", "github", "linear"} {
+	for _, id := range []string{"unrecognized", "github", "linear"} {
 		compiled, ok := reg.Compiled(id)
 		if !ok {
 			t.Fatalf("missing app %q", id)
@@ -482,19 +519,20 @@ func TestNormalizeRejectsUnknownAndDisabled(t *testing.T) {
 	if _, err := reg.Normalize("nope", model.Event{ID: "e"}); err == nil {
 		t.Error("expected unknown app normalization to be rejected")
 	}
-	if _, err := reg.Normalize("webhook", model.Event{ID: "e", Data: json.RawMessage(`{}`)}); err != nil {
+	staged := model.Event{ID: "e", Type: UnrecognizedEventType, Data: json.RawMessage(`{"format":"amg.unrecognized.v1","reason":"no_plugin_claimed","payload_encoding":"text","payload":"staged"}`)}
+	if _, err := reg.Normalize(UnrecognizedAppID, staged); err != nil {
 		t.Errorf("expected fresh app normalization to succeed, got %v", err)
 	}
 
-	if err := reg.SetEnabled(ctx, "webhook", false); err != nil {
-		t.Fatalf("disable webhook: %v", err)
+	if err := reg.SetEnabled(ctx, UnrecognizedAppID, false); err != nil {
+		t.Fatalf("disable unrecognized: %v", err)
 	}
-	if _, err := reg.Normalize("webhook", model.Event{ID: "e", Data: json.RawMessage(`{}`)}); err == nil {
+	if _, err := reg.Normalize(UnrecognizedAppID, staged); err == nil {
 		t.Error("expected disabled app normalization to be rejected")
 	}
 
 	// Historical schema stays readable after disabling.
-	compiled, ok := reg.Compiled("webhook")
+	compiled, ok := reg.Compiled(UnrecognizedAppID)
 	if !ok || len(compiled.App.Fields) == 0 {
 		t.Error("expected disabled app schema to remain cached for historical reads")
 	}
@@ -525,23 +563,23 @@ func TestConditionMatchingFullEnvelopePaths(t *testing.T) {
 	}
 }
 
-func TestRecognizeFallsBackToWebhook(t *testing.T) {
+func TestRecognizeInboundStagesUnclaimed(t *testing.T) {
 	reg := newRegistry(t)
 
-	ev, err := reg.Recognize(context.Background(), map[string]string{"Content-Type": "application/json"}, json.RawMessage(`{"unknown":true}`))
-	if err != nil {
-		t.Fatalf("Recognize: %v", err)
+	claimed, failure := reg.RecognizeInbound(context.Background(), map[string]string{"Content-Type": "application/json"}, []byte(`{"unknown":true}`))
+	if claimed != nil {
+		t.Fatalf("expected no claim for an unknown payload, got %+v", claimed)
 	}
-	if ev.AppID != "webhook" || ev.Source.Verified {
-		t.Errorf("expected unverified webhook fallback, got app=%s verified=%v", ev.AppID, ev.Source.Verified)
+	if failure.Reason != UnrecognizedReasonNoPluginClaimed {
+		t.Errorf("expected reason %q, got %+v", UnrecognizedReasonNoPluginClaimed, failure)
 	}
 
-	gh, err := reg.Recognize(context.Background(), map[string]string{
+	gh, failure := reg.RecognizeInbound(context.Background(), map[string]string{
 		"X-GitHub-Event":    "pull_request",
 		"X-GitHub-Delivery": "d-1",
-	}, json.RawMessage(`{"action":"opened","repository":{"full_name":"arcadia/amg"},"pull_request":{"number":42,"title":"t"}}`))
-	if err != nil {
-		t.Fatalf("Recognize github: %v", err)
+	}, []byte(`{"action":"opened","repository":{"full_name":"arcadia/amg"},"pull_request":{"number":42,"title":"t"}}`))
+	if gh == nil || failure.Reason != "" {
+		t.Fatalf("expected a github claim, got event=%+v failure=%+v", gh, failure)
 	}
 	if gh.AppID != "github" || gh.Type != "pull_request.opened" || gh.DedupKey != "d-1" {
 		t.Errorf("unexpected github event: %+v", gh)
@@ -553,7 +591,6 @@ func TestRecognizeFallsBackToWebhook(t *testing.T) {
 		t.Error("summary exceeded truncation limits")
 	}
 }
-
 func TestExternalBehaviorPluginRealHTTP(t *testing.T) {
 	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "slack_forwarder"))
 	if err != nil {
@@ -1404,6 +1441,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("reopen data dir: %v", err)
 	}
 	defer second.Close()
+	secondRuntimes := wireRuntimeDirectory(t, second, dataDir)
 	second.mu.RLock()
 	host := second.hosts["herdr_runtime"]
 	second.mu.RUnlock()
@@ -1419,7 +1457,7 @@ func TestRuntimeOnlyPluginDisabledStateSurvivesRestart(t *testing.T) {
 		}
 	}
 	// The disabled plugin's runtime must not be dispatchable: no live claim.
-	if _, ok := second.Runtime("herdr_target"); ok {
+	if _, ok := secondRuntimes.Runtime("herdr_target"); ok {
 		t.Error("expected the disabled plugin's runtime to be unresolvable")
 	}
 
