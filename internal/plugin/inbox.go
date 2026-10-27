@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // InboxAppID is the builtin App that owns named Inbox instances. The App owns its

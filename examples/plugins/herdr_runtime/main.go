@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,223 +8,15 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+
+	"github.com/arcadia/amg/pkg/model"
+	"github.com/arcadia/amg/pkg/plugin"
 )
 
-// readOnlyLaneSlots bounds how many read-only requests are answered at once. The
-// ceiling is a resource guard, not a queue: a full lane never makes the read loop
-// wait for a slot, and a token is claimed before its goroutine exists so the lane
-// — not an unbounded spawn — is what bounds concurrent handlers.
-const readOnlyLaneSlots = 4
-
-func main() {
-	cfg := LoadConfig()
-	journal, err := NewJournal(cfg.JournalPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "herdr_runtime: failed to open journal: %v\n", err)
-		os.Exit(1)
-	}
-
-	provider := NewProvider(cfg, journal)
-
-	// The provider owns no long-lived child processes: native sessions are owned
-	// by Herdr itself and are never signalled from here. A termination request
-	// only ends this plugin process.
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		os.Exit(0)
-	}()
-
-	sink := &frameSink{}
-	reads := newReadLane(readOnlyLaneSlots)
-	creates := &createLane{}
-
-	// This loop stays the only reader of stdin, decoding one frame per line. What
-	// it does NOT do is run a handler to completion before reading the next frame:
-	// a native creation can legitimately run for minutes, and it must not be able
-	// to stop this process from answering metadata or status in the meantime.
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-
-		var req jsonrpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			sink.sendError(nil, -32700, fmt.Sprintf("parse error: %v", err))
-			continue
-		}
-
-		switch req.Method {
-		case "initialize", "apps", "runtimes", "runtime.status", "runtime.request_status":
-			// Read-only: it observes state that the creation lane owns, and it is
-			// answered without waiting for any creation to finish.
-			resp := jsonrpcResponse{JSONRPC: "2.0", ID: req.ID}
-			request := req
-			reads.dispatch(func() {
-				handleReadOnly(provider, request, &resp)
-				sink.send(resp)
-			})
-
-		case "runtime.create_session":
-			// Native creation stays one at a time, exactly as before: the lane is
-			// what preserves the journal's per-request attempt/created ordering.
-			resp := jsonrpcResponse{JSONRPC: "2.0", ID: req.ID}
-			request := req
-			creates.dispatch(func() {
-				handleCreate(provider, request, &resp)
-				sink.send(resp)
-			})
-
-		default:
-			sink.send(jsonrpcResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &jsonrpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
-			})
-		}
-	}
-
-	// The loop ended, so stdin is closed. Handlers that already started run to
-	// completion, exactly as they did while every handler ran inline: a creation
-	// that dispatched a native mutation still records its outcome, and how long it
-	// may take is the host's decision, not this loop's.
-	creates.wait()
-	reads.wait()
-}
-
-// handleReadOnly answers the methods that only observe: they never dispatch a
-// native mutation on their own.
-func handleReadOnly(provider *Provider, req jsonrpcRequest, resp *jsonrpcResponse) {
-	ctx := context.Background()
-
-	switch req.Method {
-	case "initialize":
-		resp.Result = map[string]any{"protocol_version": 1}
-
-	case "apps":
-		resp.Result = []any{}
-
-	case "runtimes":
-		resp.Result = provider.Runtimes()
-
-	case "runtime.status":
-		var params RuntimeStatusParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &jsonrpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)}
-			return
-		}
-		res, err := provider.HandleStatus(ctx, params)
-		if err != nil {
-			resp.Error = &jsonrpcError{Code: -32000, Message: err.Error()}
-			return
-		}
-		resp.Result = res
-
-	case "runtime.request_status":
-		var params RuntimeRequestStatusParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &jsonrpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)}
-			return
-		}
-		res, err := provider.HandleRequestStatus(ctx, params)
-		if err != nil {
-			resp.Error = &jsonrpcError{Code: -32000, Message: err.Error()}
-			return
-		}
-		resp.Result = res
-	}
-}
-
-// handleCreate answers runtime.create_session. It has no deadline of its own: a
-// dispatched creation is settled from native evidence, never from a deadline and
-// never by a retry.
-func handleCreate(provider *Provider, req jsonrpcRequest, resp *jsonrpcResponse) {
-	var createReq RuntimeCreateRequest
-	if err := json.Unmarshal(req.Params, &createReq); err != nil {
-		resp.Error = &jsonrpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)}
-		return
-	}
-
-	res, err := provider.HandleCreateSession(context.Background(), createReq)
-	if err != nil {
-		resp.Error = &jsonrpcError{Code: -32000, Message: err.Error()}
-		return
-	}
-	resp.Result = res
-}
-
-// frameSink is the single writer of stdout. Concurrent handlers may finish in any
-// order — JSON-RPC correlates by id, and the host already discards replies that
-// belong to an abandoned call — but no two frames may interleave their bytes, so
-// every reply is marshalled and written under one lock.
-type frameSink struct {
-	mu sync.Mutex
-}
-
-func (s *frameSink) send(resp jsonrpcResponse) {
-	out, err := json.Marshal(resp)
-	if err != nil {
-		// A response this provider built itself must always encode; there is
-		// nothing useful to answer with if it does not.
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	fmt.Println(string(out))
-}
-
-// sendError answers one frame that could not be handled at all, for example an
-// unparsable request line.
-func (s *frameSink) sendError(id any, code int, message string) {
-	s.send(jsonrpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error:   &jsonrpcError{Code: code, Message: message},
-	})
-}
-
-// readLane bounds how many read-only handlers run at once, without ever making
-// the read loop wait for a slot.
-//
-// A token is claimed before its goroutine exists, so concurrent handlers are
-// bounded by the lane. When the lane is full the request is answered inline
-// instead: the loop can be delayed by one already-bounded read-only answer, but a
-// burst is never dropped, never queued behind a native creation, and never turned
-// into an unbounded spawn of goroutines.
-type readLane struct {
-	slots chan struct{}
-	wg    sync.WaitGroup
-}
-
-func newReadLane(slots int) *readLane {
-	return &readLane{slots: make(chan struct{}, slots)}
-}
-
-func (l *readLane) dispatch(run func()) {
-	select {
-	case l.slots <- struct{}{}:
-		l.wg.Add(1)
-		go func() {
-			defer l.wg.Done()
-			defer func() { <-l.slots }()
-			run()
-		}()
-	default:
-		run()
-	}
-}
-
-// wait blocks until every dispatched read-only handler has finished.
-func (l *readLane) wait() { l.wg.Wait() }
-
 // createLane serializes native creation. One creation at a time is preserved
-// exactly as before, because a second create must not run beside the first: the
-// journal's attempt/created ordering per request id is what makes deduplication
-// and recorded diagnostics trustworthy.
+// because a second create must not run beside the first: the journal's
+// attempt/created ordering per request id is what makes deduplication and
+// recorded diagnostics trustworthy.
 //
 // It deliberately holds nothing that a read-only request needs, so a creation
 // waiting on a native target cannot stop a status or metadata answer.
@@ -246,3 +37,110 @@ func (l *createLane) dispatch(run func()) {
 
 // wait blocks until every dispatched creation has finished.
 func (l *createLane) wait() { l.wg.Wait() }
+
+func main() {
+	cfg := LoadConfig()
+	journal, err := NewJournal(cfg.JournalPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "herdr_runtime: failed to open journal: %v\n", err)
+		os.Exit(1)
+	}
+	provider := NewProvider(cfg, journal)
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
+	// The provider owns no long-lived child processes: native sessions are owned
+	// by Herdr itself and are never signalled from here. A termination request
+	// only ends this plugin process.
+	go func() {
+		<-sigChan
+		os.Exit(0)
+	}()
+
+	creates := &createLane{}
+	handlers := &plugin.Handlers{}
+	for _, spec := range provider.Runtimes() {
+		spec := spec
+		handlers.Runtimes = append(handlers.Runtimes, plugin.Runtime{
+			ID:          spec.ID,
+			Name:        spec.Name,
+			Harnesses:   spec.Harnesses,
+			Description: spec.Description,
+			Status: func(ctx context.Context) plugin.RuntimeStatus {
+				res, err := provider.HandleStatus(ctx, RuntimeStatusParams{RuntimeID: spec.ID})
+				if err != nil {
+					return plugin.RuntimeStatus{Detail: err.Error()}
+				}
+				return plugin.RuntimeStatus{Online: res.Online, State: res.State, Detail: res.Detail}
+			},
+			RequestStatus: func(ctx context.Context, requestID string) (model.RuntimeCreateResult, error) {
+				res, err := provider.HandleRequestStatus(ctx, RuntimeRequestStatusParams{
+					RuntimeID: spec.ID,
+					RequestID: requestID,
+				})
+				if err != nil {
+					return model.RuntimeCreateResult{}, err
+				}
+				return toModelResult(res), nil
+			},
+			CreateSession: func(ctx context.Context, req model.RuntimeCreateRequest) (model.RuntimeCreateResult, error) {
+				local, err := toLocalCreate(req)
+				if err != nil {
+					return model.RuntimeCreateResult{}, err
+				}
+				// The lane keeps native creation sequential; read-only requests
+				// keep their own path and are never queued behind it.
+				done := make(chan model.RuntimeCreateResult, 1)
+				failed := make(chan error, 1)
+				creates.dispatch(func() {
+					res, err := provider.HandleCreateSession(ctx, local)
+					if err != nil {
+						failed <- err
+						return
+					}
+					done <- toModelResult(res)
+				})
+				select {
+				case res := <-done:
+					return res, nil
+				case err := <-failed:
+					return model.RuntimeCreateResult{}, err
+				case <-ctx.Done():
+					return model.RuntimeCreateResult{}, ctx.Err()
+				}
+			},
+		})
+	}
+
+	if err := plugin.Serve(handlers); err != nil {
+		fmt.Fprintf(os.Stderr, "herdr_runtime: %v\n", err)
+	}
+	// Handlers that already started run to completion: a creation that
+	// dispatched a native mutation still records its outcome.
+	creates.wait()
+}
+
+// toLocalCreate converts the authoritative request into this provider's wire
+// DTO. The shapes are field-identical JSON contracts.
+func toLocalCreate(req model.RuntimeCreateRequest) (RuntimeCreateRequest, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return RuntimeCreateRequest{}, fmt.Errorf("encode create request: %w", err)
+	}
+	var local RuntimeCreateRequest
+	if err := json.Unmarshal(raw, &local); err != nil {
+		return RuntimeCreateRequest{}, fmt.Errorf("decode create request: %w", err)
+	}
+	return local, nil
+}
+
+// toModelResult converts this provider's answer into the authoritative result.
+func toModelResult(res RuntimeCreateResult) model.RuntimeCreateResult {
+	return model.RuntimeCreateResult{
+		Status:     res.Status,
+		SessionRef: res.SessionRef,
+		Entry:      res.Entry,
+		Error:      res.Error,
+	}
+}

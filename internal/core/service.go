@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	nats "github.com/nats-io/nats.go"
 )
 
@@ -150,6 +150,10 @@ func (s *Service) catchUpToSeq(ctx context.Context, targetSeq uint64, cutoff tim
 			return batches, fmt.Errorf("failed to commit recovered event seq %d: %w", seq, commitErr)
 		}
 
+		// Settling the question an answer belongs to is local state, so both an
+		// admission gap and a restart recovery finish it here; it wakes nothing and
+		// launches nothing, which is what recovery forbids anyway.
+		s.resolveAskOnEvent(ctx, event)
 		if mode == modeRecovery {
 			// Completing an admission restores local state only: no external side
 			// effect is re-run. Recovery must not wake in-memory waiters either, because
@@ -481,42 +485,31 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	sessRows.Close()
 
-	var targetSession string
-	if event.AppID == "agent_message" && len(event.Data) > 0 {
-		var d map[string]json.RawMessage
-		if err := json.Unmarshal(event.Data, &d); err == nil {
-			if rawTarget, ok := d["target"]; ok {
-				var t string
-				if err := json.Unmarshal(rawTarget, &t); err == nil {
-					targetSession = t
-				}
-			}
-		}
-	}
-
 	type subRow struct {
 		id         string
 		channel    string
 		conditions []model.Condition
 		notify     bool
 		behaviors  []string
+		once       bool
+		deadline   string
 	}
 
 	var notifyTasks []notifyTask
 	var dispatchTasks []dispatchTask
+	dispatchNow := time.Now().UTC()
 
 	for _, sess := range sessions {
-		isDirect := event.AppID == "agent_message" && targetSession != "" && targetSession == sess.id
-
 		// Match the subscription revision that was in effect when the event was
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT s.id, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json
+			SELECT s.id, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.once, rv.deadline
 			FROM subscriptions s
 			JOIN subscription_revisions rv ON rv.subscription_id = s.id
 			WHERE s.mode = ?
 			  AND s.owner_id = ?
+			  AND s.status = ?
 			  AND (rv.app_id = ? OR rv.app_id = '')
 			  AND rv.enabled = 1
 			  AND rv.effective_at <= ?
@@ -524,7 +517,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			      SELECT MAX(r2.revision) FROM subscription_revisions r2
 			      WHERE r2.subscription_id = s.id AND r2.effective_at <= ?
 			  )
-		`, model.SubscriptionModeInSession, sess.id, event.AppID, event.ReceivedAt, event.ReceivedAt)
+		`, model.SubscriptionModeInSession, sess.id, model.SubscriptionStatusActive, event.AppID, event.ReceivedAt, event.ReceivedAt)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to query subscriptions for %s: %w", sess.id, err)
 		}
@@ -532,10 +525,10 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var subs []subRow
 		for qRows.Next() {
 			var subID string
-			var ch sql.NullString
+			var ch, deadline sql.NullString
 			var condJSON, behavJSON string
-			var notifyInt int
-			if err := qRows.Scan(&subID, &ch, &condJSON, &notifyInt, &behavJSON); err != nil {
+			var notifyInt, onceInt int
+			if err := qRows.Scan(&subID, &ch, &condJSON, &notifyInt, &behavJSON, &onceInt, &deadline); err != nil {
 				qRows.Close()
 				return nil, nil, nil, fmt.Errorf("failed to scan subscription: %w", err)
 			}
@@ -549,6 +542,8 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				conditions: conds,
 				notify:     notifyInt != 0,
 				behaviors:  behavs,
+				once:       onceInt != 0,
+				deadline:   deadline.String,
 			})
 		}
 		if err := qRows.Err(); err != nil {
@@ -557,11 +552,22 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 		qRows.Close()
 
-		matched := isDirect
+		// Delivery is subscription-only: an event reaches a session through a
+		// rule the session holds, never because its payload names that session.
+		matched := false
 		notify := false
 		var matchedSubs []subRow
 
 		for _, sub := range subs {
+			if !subscriptionEventWithinDeadline(sub.deadline, event.ReceivedAt) {
+				// The event arrived at or after this subscription's deadline, so the
+				// window is over and the event never counts for it. The expiry is
+				// recorded here instead of waiting for the next reconcile tick.
+				if _, err := expireSubscriptionTx(ctx, tx, sub.id, sub.deadline, dispatchNow); err != nil {
+					return nil, nil, nil, err
+				}
+				continue
+			}
 			if !matchChannel(sub.channel, event.Channel) {
 				continue
 			}
@@ -640,6 +646,18 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 					})
 				}
 			}
+			// A once subscription ends with the event it selected. The terminal fact
+			// is committed in the same transaction that admits the event, for a
+			// silent red dot and a notification alike, and the status guard keeps a
+			// duplicate replay from consuming the record a second time.
+			for _, sub := range matchedSubs {
+				if !sub.once {
+					continue
+				}
+				if _, err := consumeSubscriptionTx(ctx, tx, sub.id, event.ID, dispatchNow); err != nil {
+					return nil, nil, nil, err
+				}
+			}
 		}
 	}
 
@@ -670,14 +688,17 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 		filters     []model.Condition
 		instruction string
 		notify      bool
+		once        bool
+		deadline    string
 		setup       model.NewSessionSetup
 		budgetJSON  string
 	}
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.budget_json
+		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.once, rv.deadline, rv.budget_json
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
+		  AND s.status = ?
 		  AND rv.app_id = ?
 		  AND rv.enabled = 1
 		  AND rv.effective_at <= ?
@@ -685,7 +706,7 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 		      SELECT MAX(r2.revision) FROM subscription_revisions r2
 		      WHERE r2.subscription_id = rv.subscription_id AND r2.effective_at <= ?
 		  )
-	`, model.SubscriptionModeNewSession, event.AppID, event.ReceivedAt, event.ReceivedAt)
+	`, model.SubscriptionModeNewSession, model.SubscriptionStatusActive, event.AppID, event.ReceivedAt, event.ReceivedAt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query new-session subscriptions: %w", err)
 	}
@@ -694,9 +715,9 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 	for nRows.Next() {
 		var row newSessionRow
 		var filtersJSON string
-		var setupJSON, budgetJSON sql.NullString
-		var notifyInt int
-		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &budgetJSON); err != nil {
+		var setupJSON, deadline, budgetJSON sql.NullString
+		var notifyInt, onceInt int
+		if err := nRows.Scan(&row.id, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &onceInt, &deadline, &budgetJSON); err != nil {
 			nRows.Close()
 			return nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
@@ -706,6 +727,8 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 			_ = json.Unmarshal([]byte(setupJSON.String), &row.setup)
 		}
 		row.notify = notifyInt != 0
+		row.once = onceInt != 0
+		row.deadline = deadline.String
 		pending = append(pending, row)
 	}
 	if err := nRows.Err(); err != nil {
@@ -715,8 +738,19 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 	nRows.Close()
 
 	var runtimeTasks []runtimeTask
+	// dispatchNow is the single clock of this matching pass: an expiry and a
+	// once-consumption recorded for one event share one timestamp.
+	dispatchNow := time.Now().UTC()
 
 	for _, subscription := range pending {
+		if !subscriptionEventWithinDeadline(subscription.deadline, event.ReceivedAt) {
+			// The event arrived at or after this subscription's deadline, so no
+			// session is launched for it and the expiry is recorded now.
+			if _, err := expireSubscriptionTx(ctx, tx, subscription.id, subscription.deadline, dispatchNow); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		condMatch, _ := MatchesConditions(event, subscription.filters)
 		if !condMatch {
 			continue
@@ -802,6 +836,15 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 			status, statusError, setup.Runtime, reqID, notifyInt, createdAt)
 		if err != nil {
 			return nil, fmt.Errorf("failed to insert trigger record: %w", err)
+		}
+
+		// A once subscription ends with the event that selected it, whatever the
+		// launch outcome becomes: the selection is the terminal fact, the recorded
+		// trigger stays as the visible outcome, and no later window re-runs it.
+		if subscription.once {
+			if _, err := consumeSubscriptionTx(ctx, tx, subscription.id, event.ID, dispatchNow); err != nil {
+				return nil, err
+			}
 		}
 
 		if status != "launching" {
@@ -1112,7 +1155,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	if s.catalog != nil && event.AppID != "" {
 		normalized, err := s.catalog.Normalize(event.AppID, event)
 		if err != nil {
-			return event, nil, fmt.Errorf("normalize failed: %w", err)
+			return event, nil, fmt.Errorf("%w: normalize failed: %v", ErrAdmissionRejected, err)
 		}
 		event = normalized
 	}
@@ -1145,7 +1188,7 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		}
 		s.mu.Unlock()
 		if publishErr != nil {
-			return event, nil, publishErr
+			return event, nil, fmt.Errorf("%w: %w", ErrAdmissionRejected, publishErr)
 		}
 	}
 
@@ -1283,6 +1326,11 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	if len(ownNotify)+len(ownDispatch)+len(ownRuntime) > 0 {
 		batches = append(batches, dispatchBatch{notify: ownNotify, behavior: ownDispatch, runtime: ownRuntime})
 	}
+
+	// The answer is already durable and the caller's notification is already in
+	// place; settling the question it answers is local state after that commit, so
+	// a failure here can only leave a question to be settled by its deadline.
+	s.resolveAskOnEvent(ctx, event)
 	return event, batches, nil
 }
 
@@ -1825,6 +1873,30 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
 
+	// The deadline one-shots of the subscriptions this session owns are cancelled
+	// before the rows disappear, so an ended session leaves nothing armed behind.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT deadline_schedule_id FROM subscriptions
+		WHERE mode = ? AND owner_id = ? AND deadline_schedule_id IS NOT NULL
+	`, model.SubscriptionModeInSession, id)
+	if err != nil {
+		return fmt.Errorf("failed to read subscriptions on session end: %w", err)
+	}
+	armed := []string{}
+	for rows.Next() {
+		var scheduleID string
+		if err := rows.Scan(&scheduleID); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan subscription on session end: %w", err)
+		}
+		armed = append(armed, scheduleID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("subscription rows error on session end: %w", err)
+	}
+	rows.Close()
+
 	_, err = tx.ExecContext(ctx, `
 		DELETE FROM subscription_revisions
 		WHERE subscription_id IN (SELECT id FROM subscriptions WHERE mode = ? AND owner_id = ?)
@@ -1837,8 +1909,33 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
 
+	// A question ends with the session that asked it. The answer is still stored as
+	// the channel's own event when it arrives - no subscription, no notification and
+	// no new session - so the wait itself is what ends here: the question leaves the
+	// caller's one-outstanding-question slot and its deadline stops firing.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ask_requests SET status = ?, resolved_at = ?, updated_at = ?
+		WHERE caller_session_id = ? AND status IN (?, ?, ?)
+	`, model.AskStatusEnded, endedAt, endedAt, id, model.AskStatusSending, model.AskStatusSent, model.AskStatusUnknown); err != nil {
+		return fmt.Errorf("failed to end pending questions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE app_schedules SET enabled = 0, canceled_at = ?, updated_at = ?
+		WHERE enabled = 1 AND owner_id = ? AND id IN (
+			SELECT schedule_id FROM ask_requests
+			WHERE caller_session_id = ? AND status = ? AND schedule_id IS NOT NULL
+		)
+	`, endedAt, endedAt, askScheduleOwner, id, model.AskStatusEnded); err != nil {
+		return fmt.Errorf("failed to cancel pending question deadlines: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit end session tx: %w", err)
+	}
+	for _, scheduleID := range armed {
+		// A leftover one-shot can only fire against a removed record and is a
+		// no-op, so its cancellation failure never turns the ended session into an
+		// error.
+		_ = s.cancelScheduleLocked(withCoreScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
 	}
 
 	// The end is durable before any App hears about it, and a hook can neither
@@ -1969,6 +2066,11 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		return sub, err
 	}
 	sub.Mode = normalized
+	deadline, err := s.subscriptionDeadlineLocked(ctx, sub.ID, sub.Deadline)
+	if err != nil {
+		return sub, err
+	}
+	sub.Deadline = deadline
 
 	// A request that omits enable-notify carries no explicit marker and the
 	// pre-default false, so the App's declared default fills it in; an explicit
@@ -2117,7 +2219,7 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 		// The caller's own binding and the owner row it needs are committed in the
 		// same transaction as the subscription and its revision, so a failed write
 		// never leaves a half-applied ownership behind.
-		return write(func(writeCtx context.Context, tx *sql.Tx) error {
+		stored, err := write(func(writeCtx context.Context, tx *sql.Tx) error {
 			if adoptSessionID != "" {
 				if err := adoptOwnerTx(writeCtx, tx, adoptSessionID, sub.OwnerID); err != nil {
 					return err
@@ -2128,9 +2230,17 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 			}
 			return nil
 		})
+		if err != nil {
+			return sub, err
+		}
+		return s.storedSubscriptionLocked(ctx, stored.ID)
 	}
 
-	return write(nil)
+	stored, err := write(nil)
+	if err != nil {
+		return sub, err
+	}
+	return s.storedSubscriptionLocked(ctx, stored.ID)
 }
 
 // validateSubscriptionDelivery enforces the App's declared delivery contract:
@@ -2392,15 +2502,19 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	if sub.EnableNotify {
 		notifyInt = 1
 	}
+	onceInt := 0
+	if sub.Once {
+		onceInt = 1
+	}
 
-	var prevRev, prevEnabled, prevNotify int
+	var prevRev, prevEnabled, prevNotify, prevOnce int
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
-	var prevChannel, prevSetup, prevCreatedByApp, prevBudget sql.NullString
+	var prevChannel, prevSetup, prevCreatedByApp, prevDeadline, prevBudget sql.NullString
 	var prevCreatedAt time.Time
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, budget_json
+		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevBudget)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget)
 	exists := false
 	if err == nil {
 		exists = true
@@ -2425,7 +2539,7 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		sameBehaviors := prevBehaviors == string(behaviorsJSON) || (emptyJSONList(prevBehaviors) && emptyJSONList(string(behaviorsJSON)))
 		if prevApp == sub.App && prevChannel.String == sub.Channel && sameFilters && sameBehaviors &&
 			prevNotify == notifyInt && prevEnabled == enabledInt && prevSetup.String == setupJSON && prevInstruction == instruction &&
-			prevBudget.String == budgetJSON {
+			prevOnce == onceInt && prevDeadline.String == sub.Deadline && prevBudget.String == budgetJSON {
 			// Unchanged: keep the stored revision and effective time untouched. The
 			// record itself is already what was asked for, so only the owner
 			// bookkeeping it still owes is written.
@@ -2459,7 +2573,7 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		rev = prevRev + 1
 	}
 
-	var channelArg, setupArg, createdByAppArg, budgetArg any
+	var channelArg, setupArg, createdByAppArg, deadlineArg, budgetArg any
 	if sub.Channel != "" {
 		channelArg = sub.Channel
 	}
@@ -2468,6 +2582,9 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 	if sub.CreatedByApp != "" {
 		createdByAppArg = sub.CreatedByApp
+	}
+	if sub.Deadline != "" {
+		deadlineArg = sub.Deadline
 	}
 	if budgetJSON != "" {
 		budgetArg = budgetJSON
@@ -2486,8 +2603,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, budget_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, enabled_at, revision, setup_json, instruction, once, deadline, budget_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2499,17 +2616,19 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			revision = excluded.revision,
 			setup_json = excluded.setup_json,
 			instruction = excluded.instruction,
+			once = excluded.once,
+			deadline = excluded.deadline,
 			budget_json = excluded.budget_json
 	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, createdByAppArg, sub.App, channelArg, string(filtersJSON), notifyInt,
-		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, budgetArg)
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, now, rev, setupArg, instruction, onceInt, deadlineArg, budgetArg)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, setup_json, budget_json, effective_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, setupArg, budgetArg, now)
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, once, deadline, setup_json, budget_json, effective_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, onceInt, deadlineArg, setupArg, budgetArg, now)
 	if err != nil {
 		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
 	}
@@ -2520,53 +2639,21 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	return sub, nil
 }
 
-// CancelSubscription removes one subscription and its revision history at the
-// administrative boundary. It authorizes nothing against a caller identity, so
-// session tools cancel through Unsubscribe instead. Triggers already recorded for
-// the subscription stay as history, and a running session is never terminated. A
-// launch-budget window that is still running outlives the subscription, so a
-// re-created id can never refresh a budget it already spent.
-//
-// A legacy counter's recovered expiry is persisted before its revision history
-// is removed, so the window it still holds survives that removal.
+// CancelSubscription ends one subscription at the administrative boundary. It
+// authorizes nothing against a caller identity, so session tools cancel through
+// Unsubscribe instead. The record keeps its revision and trigger history as a
+// cancelled terminal fact: an unknown or already-terminal id is reported as not
+// found, a cancelled subscription never matches again, and a running session is
+// never terminated. The launch-budget counter of the same id outlives the
+// terminal record, so a re-created id can never refresh a budget it already
+// spent.
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	if _, err := s.subscriptionLocked(ctx, id); err != nil {
-		return err
-	}
-	return s.deleteSubscriptionLocked(ctx, id)
-}
-
-func (s *Service) deleteSubscriptionLocked(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin delete subscription tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// A legacy counter without a stored expiry is judged by this subscription's
-	// revision history, and that history goes away below: materialize the
-	// recovered expiry now so a re-created id can never end a window that is
-	// still running.
-	if err := persistLegacyLaunchBudgetExpiry(ctx, tx, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_revisions WHERE subscription_id = ?`, id); err != nil {
-		return fmt.Errorf("failed to delete subscription revisions: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM launch_budget_counters WHERE subscription_id = ? AND expires_at IS NOT NULL AND expires_at <= ?
-	`, id, time.Now().UTC()); err != nil {
-		return fmt.Errorf("failed to delete expired launch budget counter: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE id = ?`, id); err != nil {
-		return fmt.Errorf("failed to delete subscription: %w", err)
-	}
-	return tx.Commit()
+	return s.terminateSubscriptionLocked(ctx, id)
 }
 
 // Unsubscribe cancels one subscription on behalf of the calling session. An
@@ -2608,10 +2695,10 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	default:
 		return fmt.Errorf("%w: subscription %s has unknown mode %q", ErrInvalid, subscriptionID, sub.Mode)
 	}
-	return s.deleteSubscriptionLocked(ctx, subscriptionID)
+	return s.terminateSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, budget_json`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, once, deadline, status, expired_at, terminated_at, terminal_event_id, budget_json`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -2619,11 +2706,11 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	result := []model.Subscription{}
 	for rows.Next() {
 		var sub model.Subscription
-		var createdBy, createdByApp, channel, setup, instruction, budget sql.NullString
+		var createdBy, createdByApp, channel, setup, instruction, deadline, status, expiredAt, terminatedAt, terminalEventID, budget sql.NullString
 		var filtersJSON, behaviorsJSON string
-		var notifyInt, enabledInt int
+		var notifyInt, enabledInt, onceInt int
 		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &createdByApp, &sub.App, &channel, &filtersJSON, &notifyInt,
-			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &budget); err != nil {
+			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &onceInt, &deadline, &status, &expiredAt, &terminatedAt, &terminalEventID, &budget); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
@@ -2637,6 +2724,12 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 		}
 		sub.EnableNotify = notifyInt != 0
 		sub.Enabled = enabledInt != 0
+		sub.Once = onceInt != 0
+		sub.Deadline = deadline.String
+		sub.Status = status.String
+		sub.ExpiredAt = expiredAt.String
+		sub.TerminatedAt = terminatedAt.String
+		sub.TerminalEventID = terminalEventID.String
 		sub.Filters = []model.Condition{}
 		_ = json.Unmarshal([]byte(filtersJSON), &sub.Filters)
 		if sub.Filters == nil {
@@ -3637,9 +3730,13 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 }
 
 // Send publishes one message on behalf of a session. The target determines the
-// destination App (inbox or agent_message): the App owns its target, its payload
-// shape and message composition, and Core admits and ingests the composed event.
-// Deduplication is scoped to session + operation ID when an operation ID is present.
+// destination App: the Inbox App owns every live message address, and the App
+// owns its payload shape and message composition, while Core admits and ingests
+// the composed event. A target no App resolves - a bare session id, a
+// channel:<name> broadcast, or anything else - is refused here instead of being
+// reinterpreted locally: the old agent_message paths were cut over, and channel
+// broadcast is not part of this contract. Deduplication is scoped to session +
+// operation ID when an operation ID is present.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -3666,10 +3763,7 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
 	}
 	if strings.HasPrefix(target, "channel:") {
-		channelName := strings.TrimSpace(strings.TrimPrefix(target, "channel:"))
-		if channelName == "" {
-			return model.Event{}, fmt.Errorf("%w: channel name cannot be empty", ErrInvalid)
-		}
+		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; address the receiver directly with session.<id>, agent.<owner> or an inbox.<id>", ErrInvalid)
 	}
 
 	app := ""
@@ -3689,39 +3783,37 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 				break
 			}
 		}
-		if app == "" {
-			if strings.HasPrefix(target, "channel:") {
-				app = "agent_message"
-			} else if model.IsDefaultAddress(target) {
-				app = "inbox"
-			} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-				app = "inbox"
-			} else {
-				app = "agent_message"
-			}
+	}
+	// The Inbox App's own address spelling stays routable even for a catalog that
+	// answers no target resolver: an explicit inbox.<id> names that App, while the
+	// removed agent_message spellings (a bare session id, channel:<name>) do not.
+	if app == "" && (strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_")) {
+		app = "inbox"
+	}
+	if app == "" {
+		// A bare session id was the removed agent_message direct path; the same
+		// receiver is reached through its default address.
+		hint := ""
+		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
+			hint = fmt.Sprintf("; %q is a registered session - use %s", target, model.SessionAddress(target))
 		}
-	} else {
-		if strings.HasPrefix(target, "channel:") {
-			app = "agent_message"
-		} else if model.IsDefaultAddress(target) {
-			app = "inbox"
-		} else if strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_") {
-			app = "inbox"
-		} else {
-			app = "agent_message"
-		}
+		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use session.<id>, agent.<owner> or an inbox.<id> address%s", ErrInvalid, target, hint)
 	}
 
-	if app == "agent_message" && !strings.HasPrefix(target, "channel:") {
-		targetSub, err := s.Subscriber(ctx, target)
+	// A session default address must name the Session the gateway registered: an
+	// Agent row behind the same prefix would take the message into an address no
+	// Session can ever claim, so the wrong kind is refused. An owner without a
+	// resident session keeps its agent address instead - that address needs no
+	// row, because it holds the message for later pickup - and an ended Session's
+	// address still accepts delivery: its rules died with it, so the message
+	// waits in retained history for a replacement of that owner.
+	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
+		targetSub, err := s.Subscriber(ctx, id)
 		if err != nil {
-			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, target, err)
+			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
 		}
 		if targetSub.Kind != "session" {
 			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
-		}
-		if targetSub.Status == "ended" {
-			return model.Event{}, fmt.Errorf("%w: target session %q has ended", ErrInvalid, target)
 		}
 	}
 
@@ -3766,14 +3858,109 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	composed.ReplyTo = model.SessionAddress(sessionID)
 
 	accessCtx := model.AccessContextFrom(ctx)
-	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" {
-		tuple, _ := json.Marshal([]string{sessionID, opID})
-		hash := sha256.Sum256(tuple)
-		dedupKey := fmt.Sprintf("op_%x", hash)
-		if composed.DedupKey == "" {
-			composed.DedupKey = dedupKey
-		}
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
+		composed.DedupKey = operationDedupKey(sessionID, opID)
 	}
 
 	return s.Ingest(ctx, composed)
+}
+
+// operationDedupKey is the one derivation of a transport operation's persistent
+// identity. It is scoped to the calling session, so two sessions may use the same
+// operation ID without colliding, and one session + one ID always names the same
+// admitted event for the whole retention window.
+func operationDedupKey(sessionID, operationID string) string {
+	tuple, _ := json.Marshal([]string{sessionID, operationID})
+	hash := sha256.Sum256(tuple)
+	return fmt.Sprintf("op_%x", hash)
+}
+
+// OperationReceipt reports whether Core already admitted an event for this
+// caller's transport operation identity, inside the retention window that makes
+// the answer authoritative. It is the read-only counterpart of admission
+// deduplication: a publisher that lost its response can ask instead of guessing,
+// so a retry is never blind.
+//
+// The receipt never returns the stored payload and never requires the session to
+// still be active, so a crashed or ended caller can still learn what Core
+// committed. It cannot answer for an operation older than retention: where Core
+// no longer holds the fact it reports not-found rather than a stale guess, and
+// the caller must treat that outcome as unknown.
+func (s *Service) OperationReceipt(ctx context.Context, sessionID, operationID string) (model.OperationReceipt, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	operationID = strings.TrimSpace(operationID)
+	if sessionID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
+	}
+	if operationID == "" {
+		return model.OperationReceipt{}, fmt.Errorf("%w: operation ID is required", ErrInvalid)
+	}
+	receipt := model.OperationReceipt{
+		RetentionSeconds: int64(s.retention / time.Second),
+	}
+	if receipt.RetentionSeconds < 1 {
+		receipt.RetentionSeconds = 1
+	}
+	cutoff := time.Now().UTC().Add(-s.retention)
+	// The read scope is resolved into the statement itself, before the result set
+	// owns the single database connection. Authorizing row by row while the cursor
+	// is open would ask for a second connection the pool cannot give, the same
+	// starvation the notification path had; here it would simply time out.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return model.OperationReceipt{}, ErrClosed
+	}
+	scopePredicate, scopeArgs, err := s.eventScopePredicateLocked(ctx, "", "")
+	s.mu.Unlock()
+	if err != nil {
+		return model.OperationReceipt{}, err
+	}
+	// An App that owns its dedup namespace keeps the transport key as the last
+	// segment of the stored key (for example the Inbox app scopes it to the
+	// instance), so the receipt matches the operation key itself and the same key
+	// carried as one App's final segment. A key the App replaced outright is not
+	// an admission fact this query can prove, and it reports not-found. Every
+	// match is filtered by the caller's own read authority, so holding one Inbox's
+	// token never reveals another Inbox's admission.
+	operationKey := operationDedupKey(sessionID, operationID)
+	query := `
+		SELECT id, app_id, type, channel, received_at
+		FROM events
+		WHERE (dedup_key = ? OR dedup_key LIKE ?) AND received_at >= ?`
+	args := []any{operationKey, "%:" + operationKey, cutoff}
+	if scopePredicate != "" {
+		query += " AND (" + scopePredicate + ")"
+		args = append(args, scopeArgs...)
+	}
+	query += `
+		ORDER BY received_at ASC, seq ASC
+		LIMIT 50
+	`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID, appID, typeName, channel string
+		var receivedAt time.Time
+		if err := rows.Scan(&eventID, &appID, &typeName, &channel, &receivedAt); err != nil {
+			return model.OperationReceipt{}, fmt.Errorf("failed to scan operation receipt: %w", err)
+		}
+		receipt.Matches++
+		if receipt.Found {
+			continue
+		}
+		receipt.Found = true
+		receipt.EventID = eventID
+		receipt.AppID = appID
+		receipt.Type = typeName
+		receipt.Channel = channel
+		receipt.ReceivedAt = receivedAt
+	}
+	if err := rows.Err(); err != nil {
+		return model.OperationReceipt{}, fmt.Errorf("failed to read operation receipt: %w", err)
+	}
+	return receipt, nil
 }

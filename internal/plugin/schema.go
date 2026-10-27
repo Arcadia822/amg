@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -99,6 +99,47 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 	app.Fields = fields
 	if len(eventTypes) > 0 {
 		app.EventTypes = eventTypes
+	}
+
+	// An ask-capable App answers questions with one declared event type, and the
+	// question's correlation id is what a subscription filters answers by. Both
+	// belong to the App's catalog view: the answer type has to be an event the
+	// schema already admits, and correlation_id becomes a declared envelope field
+	// so the forced in-session subscription Core creates for a question passes the
+	// same catalog validation as any caller's subscription.
+	if app.Ask != nil {
+		answerType := strings.TrimSpace(app.Ask.AnswerType)
+		if answerType == "" {
+			return nil, fmt.Errorf("app %q ask: answer_type is required", app.ID)
+		}
+		if len(eventTypes) > 0 {
+			declared := false
+			for _, et := range eventTypes {
+				if et == answerType {
+					declared = true
+					break
+				}
+			}
+			if !declared {
+				return nil, fmt.Errorf("app %q ask: answer_type %q is not a declared event type", app.ID, answerType)
+			}
+		}
+		app.Ask.AnswerType = answerType
+		if _, exists := validators["correlation_id"]; !exists {
+			correlation, err := CompileSchema(json.RawMessage(`{"type":"string"}`))
+			if err != nil {
+				return nil, fmt.Errorf("app %q ask: correlation schema: %w", app.ID, err)
+			}
+			validators["correlation_id"] = &FieldValidator{All: []*jsonschema.Schema{correlation}}
+			fields = append(fields, model.Field{
+				Path:        "correlation_id",
+				Type:        "string",
+				Types:       []string{"string"},
+				Description: "question correlation id stamped by Core on the answer event",
+			})
+			sort.Slice(fields, func(i, j int) bool { return fields[i].Path < fields[j].Path })
+			app.Fields = fields
+		}
 	}
 
 	for et := range app.Delivery.ByEventType {

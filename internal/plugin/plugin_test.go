@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func newRegistry(t *testing.T) *Registry {
@@ -86,7 +86,7 @@ func testDeliveryMap() map[string]any {
 func TestBuiltinAppsCompileWithDerivedCatalog(t *testing.T) {
 	reg := newRegistry(t)
 
-	for _, id := range []string{"agent_message", "webhook", "github", "linear"} {
+	for _, id := range []string{"unrecognized", "github", "linear"} {
 		compiled, ok := reg.Compiled(id)
 		if !ok {
 			t.Fatalf("missing app %q", id)
@@ -519,19 +519,20 @@ func TestNormalizeRejectsUnknownAndDisabled(t *testing.T) {
 	if _, err := reg.Normalize("nope", model.Event{ID: "e"}); err == nil {
 		t.Error("expected unknown app normalization to be rejected")
 	}
-	if _, err := reg.Normalize("webhook", model.Event{ID: "e", Data: json.RawMessage(`{}`)}); err != nil {
+	staged := model.Event{ID: "e", Type: UnrecognizedEventType, Data: json.RawMessage(`{"format":"amg.unrecognized.v1","reason":"no_plugin_claimed","payload_encoding":"text","payload":"staged"}`)}
+	if _, err := reg.Normalize(UnrecognizedAppID, staged); err != nil {
 		t.Errorf("expected fresh app normalization to succeed, got %v", err)
 	}
 
-	if err := reg.SetEnabled(ctx, "webhook", false); err != nil {
-		t.Fatalf("disable webhook: %v", err)
+	if err := reg.SetEnabled(ctx, UnrecognizedAppID, false); err != nil {
+		t.Fatalf("disable unrecognized: %v", err)
 	}
-	if _, err := reg.Normalize("webhook", model.Event{ID: "e", Data: json.RawMessage(`{}`)}); err == nil {
+	if _, err := reg.Normalize(UnrecognizedAppID, staged); err == nil {
 		t.Error("expected disabled app normalization to be rejected")
 	}
 
 	// Historical schema stays readable after disabling.
-	compiled, ok := reg.Compiled("webhook")
+	compiled, ok := reg.Compiled(UnrecognizedAppID)
 	if !ok || len(compiled.App.Fields) == 0 {
 		t.Error("expected disabled app schema to remain cached for historical reads")
 	}
@@ -562,23 +563,23 @@ func TestConditionMatchingFullEnvelopePaths(t *testing.T) {
 	}
 }
 
-func TestRecognizeFallsBackToWebhook(t *testing.T) {
+func TestRecognizeInboundStagesUnclaimed(t *testing.T) {
 	reg := newRegistry(t)
 
-	ev, err := reg.Recognize(context.Background(), map[string]string{"Content-Type": "application/json"}, json.RawMessage(`{"unknown":true}`))
-	if err != nil {
-		t.Fatalf("Recognize: %v", err)
+	claimed, failure := reg.RecognizeInbound(context.Background(), map[string]string{"Content-Type": "application/json"}, []byte(`{"unknown":true}`))
+	if claimed != nil {
+		t.Fatalf("expected no claim for an unknown payload, got %+v", claimed)
 	}
-	if ev.AppID != "webhook" || ev.Source.Verified {
-		t.Errorf("expected unverified webhook fallback, got app=%s verified=%v", ev.AppID, ev.Source.Verified)
+	if failure.Reason != UnrecognizedReasonNoPluginClaimed {
+		t.Errorf("expected reason %q, got %+v", UnrecognizedReasonNoPluginClaimed, failure)
 	}
 
-	gh, err := reg.Recognize(context.Background(), map[string]string{
+	gh, failure := reg.RecognizeInbound(context.Background(), map[string]string{
 		"X-GitHub-Event":    "pull_request",
 		"X-GitHub-Delivery": "d-1",
-	}, json.RawMessage(`{"action":"opened","repository":{"full_name":"arcadia/amg"},"pull_request":{"number":42,"title":"t"}}`))
-	if err != nil {
-		t.Fatalf("Recognize github: %v", err)
+	}, []byte(`{"action":"opened","repository":{"full_name":"arcadia/amg"},"pull_request":{"number":42,"title":"t"}}`))
+	if gh == nil || failure.Reason != "" {
+		t.Fatalf("expected a github claim, got event=%+v failure=%+v", gh, failure)
 	}
 	if gh.AppID != "github" || gh.Type != "pull_request.opened" || gh.DedupKey != "d-1" {
 		t.Errorf("unexpected github event: %+v", gh)
@@ -590,7 +591,6 @@ func TestRecognizeFallsBackToWebhook(t *testing.T) {
 		t.Error("summary exceeded truncation limits")
 	}
 }
-
 func TestExternalBehaviorPluginRealHTTP(t *testing.T) {
 	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "slack_forwarder"))
 	if err != nil {

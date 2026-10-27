@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // linearSchema models the Linear webhook envelope.

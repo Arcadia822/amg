@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // AppID is the Task App's own identity. It owns its event catalog, its tool

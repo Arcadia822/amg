@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // countingRuntime is a local PluginRuntime that records the requests routed to it.

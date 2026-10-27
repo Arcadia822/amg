@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // fakeVault is a small in-memory model.VaultAccess. The plugin layer only resolves

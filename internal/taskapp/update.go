@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // updateInput is the amg_task_update model surface. Actor, caller and effect

@@ -647,6 +647,18 @@ const (
 	SubscriptionModeNewSession = "new-session"
 )
 
+// Subscription lifecycle states. A subscription starts active and ends in exactly
+// one terminal state: consumed when a once subscription selects its first event,
+// expired when its deadline passes, or cancelled when it is unsubscribed. The
+// terminal state is a recorded fact: a later configuration write never revives it,
+// and only a new subscription id starts a new active record.
+const (
+	SubscriptionStatusActive    = "active"
+	SubscriptionStatusConsumed  = "consumed"
+	SubscriptionStatusExpired   = "expired"
+	SubscriptionStatusCancelled = "cancelled"
+)
+
 // NewSessionSetup is the launch snapshot of a new-session subscription: the
 // Runtime that owns session creation, the Harness configuration the Runtime is
 // asked to create the session with, and the instruction a launched session
@@ -756,15 +768,25 @@ type Subscription struct {
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
-	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
-	Enabled         bool             `json:"enabled"`
 	// CleanupRef is minted only when an App tool call created the subscription
 	// on its caller's behalf, and it stays bound to that App, caller, step and
 	// this id. It is a transient handle for background cleanup, never a stored
 	// row field and never authority over another owner's subscriptions.
-	CleanupRef CleanupRef `json:"-"`
-	Behaviors  []string   `json:"behaviors,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
+	CleanupRef   CleanupRef    `json:"-"`
+	Once         bool          `json:"once"`
+	Deadline     string        `json:"deadline,omitempty"`
+	LaunchBudget *LaunchBudget `json:"launch-budget,omitempty"`
+	Enabled      bool          `json:"enabled"`
+	Behaviors    []string      `json:"behaviors,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	// Status and the terminal facts are server-owned lifecycle state. Status is
+	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
+	// an expired record, TerminatedAt when the terminal transition was recorded,
+	// and TerminalEventID the event a consumed record selected.
+	Status          string `json:"status"`
+	ExpiredAt       string `json:"expired_at,omitempty"`
+	TerminatedAt    string `json:"terminated_at,omitempty"`
+	TerminalEventID string `json:"terminal_event_id,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -782,6 +804,8 @@ type SubscriptionRequest struct {
 	Channel         string           `json:"channel"`
 	Filters         []Condition      `json:"filters"`
 	EnableNotify    *bool            `json:"enable-notify"`
+	Once            bool             `json:"once,omitempty"`
+	Deadline        string           `json:"deadline,omitempty"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
 	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled         *bool            `json:"enabled"`
@@ -790,20 +814,37 @@ type SubscriptionRequest struct {
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
-// tool surface: an explicit null launch-budget is a stated invalid budget, not
-// an omitted one - a pointer field alone cannot tell the two apart - and unknown
-// fields stay refused exactly as the decoding entries always refused them.
+// tool surface: an explicit null once, deadline or launch-budget is a stated
+// invalid value, not an omitted one - a decoded default cannot tell the two
+// apart - an empty deadline never silently becomes an omitted one, and unknown
+// fields stay refused exactly as the decoding entries always refused them. The
+// standard decoder matches field names case-insensitively, so every spelling of
+// a stated key is checked here; otherwise a case variant could slip a null past
+// the boundary.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 	for key, raw := range fields {
-		// The standard decoder matches field names case-insensitively, so every
-		// spelling of the budget key must refuse an explicit null the same way:
-		// a case variant may never widen a stated budget into the default.
-		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
-			return errors.New("launch-budget must be a JSON object, got null")
+		switch {
+		case strings.EqualFold(key, "once"):
+			if string(raw) == "null" {
+				return errors.New("once must be a boolean, got null")
+			}
+		case strings.EqualFold(key, "deadline"):
+			if string(raw) == "null" {
+				return errors.New("deadline must be an RFC3339 timestamp, got null")
+			}
+			var literal string
+			if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+				return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+			}
+		case strings.EqualFold(key, "launch-budget"):
+			// A case variant may never widen a stated budget into the default.
+			if string(raw) == "null" {
+				return errors.New("launch-budget must be a JSON object, got null")
+			}
 		}
 	}
 	type plain SubscriptionRequest
@@ -840,6 +881,8 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		Once:               r.Once,
+		Deadline:           r.Deadline,
 		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
 		LaunchBudget:       r.LaunchBudget,
@@ -1053,15 +1096,36 @@ func ExtractSelectedEventTypes(filters []Condition) []string {
 	return types
 }
 
+// HistoricalAppID is the read-only archive identity the FAC-23 cutover
+// rewrites the stored events of the removed builtin messaging Apps
+// (agent_message, webhook) into. It has no catalog entry and accepts no
+// publication, subscription or normalization: it exists so the past stays
+// readable through the ordinary read paths without reviving a living App API.
+const HistoricalAppID = "historical"
+
+// HistoricalEnvelopeFormat identifies the data envelope a migrated event
+// carries. Original carries the source identity facts (app_id, type, channel)
+// and Payload the source payload verbatim, so the migration is a lossless
+// identity rewrite rather than a reinterpretation of the past.
+const (
+	HistoricalEnvelopeFormat = "amg.historical.v1"
+	HistoricalOriginalKey    = "original"
+	HistoricalPayloadKey     = "payload"
+)
+
 type App struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
-	Icon            string      `json:"icon,omitempty"`
-	PluginID        string      `json:"plugin_id"`
-	Enabled         bool        `json:"enabled"`
-	Protected       bool        `json:"protected,omitempty"`
-	RetainedHistory bool        `json:"retained_history,omitempty"`
-	Delivery        AppDelivery `json:"delivery"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Icon            string `json:"icon,omitempty"`
+	PluginID        string `json:"plugin_id"`
+	Enabled         bool   `json:"enabled"`
+	Protected       bool   `json:"protected,omitempty"`
+	RetainedHistory bool   `json:"retained_history,omitempty"`
+	// Ask declares the channel's question capability: the App accepts questions
+	// from Core's ask tool and emits exactly that answer event type back. Only a
+	// channel App declares it; Core refuses every other App.
+	Ask      *AppAsk     `json:"ask,omitempty"`
+	Delivery AppDelivery `json:"delivery"`
 	// Signature declares how the gateway authenticates this App's inbound webhook
 	// requests. The gateway executes it; an App never marks its own source verified.
 	Signature     *AppSignature   `json:"signature,omitempty"`
@@ -1115,11 +1179,24 @@ type BehaviorResult struct {
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 }
 
+// InboundFailure is why one raw inbound request was not admitted under a
+// claiming App: no installed plugin claimed it, or the claiming App refused the
+// payload. The reason vocabulary is a shared contract, so the /webhook
+// admission path that stages a rejected request and a later admission gate (for
+// example inbound signature verification) record the same result shape.
+type InboundFailure struct {
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+}
+
 type Catalog interface {
 	Apps() []App
 	Validate(appID string, conditions []Condition) error
 	Normalize(appID string, event Event) (Event, error)
-	Recognize(context.Context, map[string]string, json.RawMessage) (Event, error)
+	// RecognizeInbound probes the catalog for a claim on one raw inbound
+	// request. A claim is returned as the plugin's normalized-candidate event;
+	// nil with a failure means nothing admitted the payload.
+	RecognizeInbound(context.Context, map[string]string, []byte) (*Event, InboundFailure)
 	Dispatch(context.Context, BehaviorEvent) error
 }
 

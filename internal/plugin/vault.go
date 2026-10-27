@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Vault wiring on the plugin side. The vault itself belongs to Core; the registry only

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Sweep reconciles every task against its durable facts: deadlines whose

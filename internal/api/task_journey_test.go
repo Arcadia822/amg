@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/taskapp"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // journeyCatalog is the real registry plus one execution target Core can hand a
@@ -76,14 +76,19 @@ func newTaskJourneyEnv(t *testing.T) (*Tools, *core.Service, *journeyCatalog, mo
 	}
 	t.Cleanup(func() { svc.Close() })
 
-	bg, err := svc.AppContext(taskapp.AppID)
-	if err != nil {
-		t.Fatalf("failed to bind the task scope: %v", err)
+	task := registry.TaskApp()
+	if task == nil {
+		t.Fatalf("the registry must compile the task app")
 	}
-	task := taskapp.New(bg, taskapp.DefaultOptions())
-	registry.SetTaskApp(task)
-	if err := svc.SetAppScheduleHandler(ctx, taskapp.AppID, task.HandleDeadlineFire); err != nil {
+	handler, err := task.Attach(ctx, svc)
+	if err != nil {
+		t.Fatalf("failed to attach the task app: %v", err)
+	}
+	if err := svc.SetScheduleHandler(core.WithAppScope(ctx, task.AppID()), core.ModelScheduleHandler(handler)); err != nil {
 		t.Fatalf("failed to bind the task deadline handler: %v", err)
+	}
+	if err := task.Recover(ctx); err != nil {
+		t.Fatalf("failed to recover the task app: %v", err)
 	}
 
 	initiator, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_claude", Title: "Claude Code", Harness: "omp", Workspace: "/tmp/claude-ws"})

@@ -7,9 +7,30 @@ import (
 	"time"
 )
 
-// The M7 narrow query surface (FAC-33). Every method answers only facts about
-// the App the scope is bound to; no parameter restates an identity the host
-// already fixed, and no result exposes another App's rows or Core's tables.
+// ErrToolCallEnded reports use of a tool call scope after it was released or
+// its call context was canceled. It is the single domain sentinel for that
+// fact: Core returns it and the SDK maps the wire error back to it, so an App
+// compares against one public error.
+var ErrToolCallEnded = errors.New("tool call scope ended")
+
+// AppContext is the long-lived, identity-bound surface Core exposes to one App.
+// The App publishes only its own events and reads only its own named documents.
+// It carries no caller, so it can never create a subscription on someone's
+// behalf: a background connection, webhook forwarder or worker holds this scope.
+//
+// The M7 query methods (FAC-33) answer only facts about the bound App: no
+// parameter restates an identity the host already fixed, and no result exposes
+// another App's rows or Core's tables.
+type AppContext interface {
+	SchedulerContext
+	AppID() string
+	Publish(context.Context, Event) (Event, error)
+	Store() DocumentStore
+	SessionFacts(ctx context.Context, ids []string) ([]SessionFact, error)
+	MatchReceiverRules(ctx context.Context, target ReceiverTarget, event Event) ([]ReceiverRuleFact, error)
+	Deliveries(ctx context.Context, dedupKey string, target ReceiverTarget) (DeliveryFacts, error)
+	Cleanup(ctx context.Context, ref CleanupRef) error
+}
 
 // ReceiverTarget is one typed dispatch target an App resolves from its own
 // tool arguments. Kind names the addressing form ("session" routes into a
@@ -52,6 +73,43 @@ type DeliveryFacts struct {
 	EventID    string           `json:"event_id,omitempty"`
 	OccurredAt time.Time        `json:"occurred_at,omitempty"`
 	Launches   []DeliveryLaunch `json:"launches,omitempty"`
+}
+
+// CallerRef is the real transport identity of one tool call: the registered
+// Session that presented the request, the stable owner that Session resolves to,
+// and the operation identity when the transport carried one. A tool argument
+// never supplies any of these.
+type CallerRef struct {
+	SessionID   string
+	OwnerID     string
+	OperationID string
+}
+
+// ToolCallScope is the short-lived scope of one App tool call. It adds the real
+// caller Core resolved and the authority to create a subscription owned by that
+// caller. Release retires the scope and cancels the call context; after the tool
+// returns, or the call context is canceled, every method refuses to work.
+type ToolCallScope interface {
+	AppContext
+	Caller() CallerRef
+	Subscribe(context.Context, SubscriptionRequest) (Subscription, error)
+	Release()
+}
+
+// AppToolCall is one dispatch of an App-provided tool. Name and App are resolved by
+// the catalog and Core binds Scope; nothing here is taken from tool arguments.
+type AppToolCall struct {
+	Name  string
+	App   string
+	Scope ToolCallScope
+}
+
+// AppScopeProvider binds an App's long-lived scope and the short-lived scope of
+// one tool call. Core is the only implementation: a host asks it for a scope
+// instead of constructing authority from plugin input.
+type AppScopeProvider interface {
+	AppContext(appID string) (AppContext, error)
+	ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
 }
 
 // ScheduleKind selects how a registered schedule produces occurrences. The
@@ -125,54 +183,6 @@ type ScheduleHandler func(context.Context, ScheduleFire)
 type SchedulerContext interface {
 	Schedule(ctx context.Context, req ScheduleRequest) (ScheduleReceipt, error)
 	CancelSchedule(ctx context.Context, id string) error
-}
-
-type AppContext interface {
-	AppID() string
-	Publish(context.Context, Event) (Event, error)
-	Store() DocumentStore
-	SchedulerContext
-	SessionFacts(ctx context.Context, ids []string) ([]SessionFact, error)
-	MatchReceiverRules(ctx context.Context, target ReceiverTarget, event Event) ([]ReceiverRuleFact, error)
-	Deliveries(ctx context.Context, dedupKey string, target ReceiverTarget) (DeliveryFacts, error)
-	Cleanup(ctx context.Context, ref CleanupRef) error
-}
-
-// CallerRef is the real transport identity of one tool call: the registered
-// Session that presented the request, the stable owner that Session resolves to,
-// and the operation identity when the transport carried one. A tool argument
-// never supplies any of these.
-type CallerRef struct {
-	SessionID   string
-	OwnerID     string
-	OperationID string
-}
-
-// ToolCallScope is the short-lived scope of one App tool call. It adds the real
-// caller Core resolved and the authority to create a subscription owned by that
-// caller. Release retires the scope and cancels the call context; after the tool
-// returns, or the call context is canceled, every method refuses to work.
-type ToolCallScope interface {
-	AppContext
-	Caller() CallerRef
-	Subscribe(context.Context, SubscriptionRequest) (Subscription, error)
-	Release()
-}
-
-// AppToolCall is one dispatch of an App-provided tool. Name and App are resolved by
-// the catalog and Core binds Scope; nothing here is taken from tool arguments.
-type AppToolCall struct {
-	Name  string
-	App   string
-	Scope ToolCallScope
-}
-
-// AppScopeProvider binds an App's long-lived scope and the short-lived scope of
-// one tool call. Core is the only implementation: a host asks it for a scope
-// instead of constructing authority from plugin input.
-type AppScopeProvider interface {
-	AppContext(appID string) (AppContext, error)
-	ToolCall(ctx context.Context, appID string) (ToolCallScope, error)
 }
 
 // BackgroundApp is one in-process App's background lifecycle as the host wires

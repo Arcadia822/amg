@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	nats "github.com/nats-io/nats.go"
 )
 
@@ -616,8 +616,8 @@ func (m *mockCatalog) Validate(appID string, conditions []model.Condition) error
 func (m *mockCatalog) Normalize(appID string, event model.Event) (model.Event, error) {
 	return event, nil
 }
-func (m *mockCatalog) Recognize(ctx context.Context, headers map[string]string, body json.RawMessage) (model.Event, error) {
-	return model.Event{}, nil
+func (m *mockCatalog) RecognizeInbound(ctx context.Context, headers map[string]string, body []byte) (*model.Event, model.InboundFailure) {
+	return nil, model.InboundFailure{Reason: "no_plugin_claimed"}
 }
 func (m *mockCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent) error {
 	m.mu.Lock()
@@ -1538,7 +1538,10 @@ func TestLegacySubscriptionStorageMigration(t *testing.T) {
 	}
 
 	// The legacy in-session subscription becomes an in-session record owned by its
-	// session, with its channel, notify flag and creation time intact.
+	// session, with its channel, notify flag and creation time intact. Its channel
+	// was a named agent_message broadcast, which has no producer after the FAC-23
+	// cutover: the row and its snapshot are kept, and a disabled revision effective
+	// now records that it can never match again.
 	ephemeral, err := svc.Subscriptions(ctx, "legacy-receiver")
 	if err != nil || len(ephemeral) != 1 {
 		t.Fatalf("expected the legacy in-session subscription to survive, got %+v (err %v)", ephemeral, err)
@@ -1549,8 +1552,18 @@ func TestLegacySubscriptionStorageMigration(t *testing.T) {
 	if ephemeral[0].App != "agent_message" || ephemeral[0].Channel != "verify.migration" || !ephemeral[0].EnableNotify {
 		t.Fatalf("expected app, channel and notify preserved, got %+v", ephemeral[0])
 	}
+	if ephemeral[0].Enabled {
+		t.Fatalf("expected the retired-channel rule to be disabled, got %+v", ephemeral[0])
+	}
 	if !ephemeral[0].CreatedAt.Equal(createdAt) {
 		t.Fatalf("expected created_at preserved: %v -> %v", createdAt, ephemeral[0].CreatedAt)
+	}
+	var retiredRevisions int
+	if err := svc.db.QueryRowContext(ctx, `SELECT count(*) FROM subscription_revisions WHERE subscription_id = ?`, "sub_legacy_ephemeral").Scan(&retiredRevisions); err != nil {
+		t.Fatalf("failed to count retired rule revisions: %v", err)
+	}
+	if retiredRevisions != 2 {
+		t.Fatalf("expected the original snapshot plus one disabled revision, got %d", retiredRevisions)
 	}
 
 	// The legacy rule becomes a new-session record owned by the same Agent identity.
@@ -2036,8 +2049,8 @@ func TestNewSessionSubscriptionSurvivesCreator(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, later.ID, sub.ID); err != nil {
 		t.Fatalf("expected the same identity to cancel the subscription: %v", err)
 	}
-	if owned, err := svc.Subscriptions(ctx, sub.OwnerID); err != nil || len(owned) != 0 {
-		t.Fatalf("expected the cancelled subscription to be gone, got %+v (err %v)", owned, err)
+	if owned, err := svc.Subscriptions(ctx, sub.OwnerID); err != nil || len(owned) != 1 || owned[0].Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("expected the cancelled subscription to stay readable as cancelled, got %+v (err %v)", owned, err)
 	}
 	if _, err := svc.Ingest(ctx, model.Event{AppID: "github", Source: model.Source{Platform: "github", Verified: true}, Type: "pull_request",
 		Summary: model.Summary{Title: "Reopened again", Body: "x"},
@@ -2426,8 +2439,15 @@ func TestUnidentifiedSubscriptionsKeepDistinctAddressableIdentities(t *testing.T
 		t.Fatalf("failed to cancel the opened subscription by its own id: %v", err)
 	}
 	remaining, err := svc.SubscriptionsForSubscriber(ctx, sess.ID)
-	if err != nil || len(remaining) != 1 || remaining[0].ID != closed.ID {
-		t.Fatalf("cancelling %q must leave only %q, got %+v (err %v)", opened.ID, closed.ID, remaining, err)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("cancelling one subscription must keep both records readable, got %+v (err %v)", remaining, err)
+	}
+	statuses := map[string]string{}
+	for _, record := range remaining {
+		statuses[record.ID] = record.Status
+	}
+	if statuses[opened.ID] != model.SubscriptionStatusCancelled || statuses[closed.ID] != model.SubscriptionStatusActive {
+		t.Fatalf("cancelling %q must leave it cancelled and %q active, got %+v", opened.ID, closed.ID, statuses)
 	}
 
 	// The cancelled subscription stops matching its own filter, and the surviving

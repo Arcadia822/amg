@@ -195,7 +195,6 @@ func defaultLocalTern() (string, error) {
 	return "", fmt.Errorf("the local Tern CLI was not found; set AMG_TERN_BIN_LOCAL")
 }
 
-
 // defaultLocalCodex resolves the local Codex CLI for the local target.
 func defaultLocalCodex() string {
 	if explicit := strings.TrimSpace(os.Getenv("AMG_TERN_CODEX_BIN_LOCAL")); explicit != "" {
@@ -231,6 +230,7 @@ func defaultLocalOMP() string {
 	}
 	return "omp"
 }
+
 // parseTargetEnv reads one target's extra process environment. Each entry is
 // KEY=VALUE, entries are separated by newlines or semicolons.
 //

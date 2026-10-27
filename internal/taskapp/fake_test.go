@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // fakeDoc is an in-memory CAS document store. It is the App-side fake for the

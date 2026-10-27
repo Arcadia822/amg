@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // newInboxCore builds a gateway whose catalog, authorizer and composer are the
@@ -43,6 +43,9 @@ func inboxCaller(sessionID string) context.Context {
 	return model.WithAccessContext(context.Background(), model.AccessContext{SessionID: sessionID})
 }
 
+// inboxRuleChannels lists the Inbox rules currently in effect for a session. A
+// cancelled rule stays readable as a terminal fact, but it no longer receives on
+// its address, so it is not a rule in effect.
 func inboxRuleChannels(t *testing.T, svc *Service, sessionID string) map[string]model.Subscription {
 	t.Helper()
 	subs, err := svc.SubscriptionsForSubscriber(context.Background(), sessionID)
@@ -51,7 +54,7 @@ func inboxRuleChannels(t *testing.T, svc *Service, sessionID string) map[string]
 	}
 	rules := map[string]model.Subscription{}
 	for _, sub := range subs {
-		if sub.App == "inbox" {
+		if sub.App == "inbox" && sub.Status == model.SubscriptionStatusActive {
 			rules[sub.Channel] = sub
 		}
 	}

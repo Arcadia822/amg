@@ -75,11 +75,11 @@ OMP 进程以 `--cwd <临时 omp-workspace>` 启动（`amg serve` 传入的 work
 
 CLI：`cli.session_register_end`、`cli.agent_set`、`cli.subscription_put_delete`、`cli.tool_call_matches_other_transports`。
 
-会话与隔离（M1）：`session.register_independent_sessions`、`session.reregister_conflicts_rejected`、`subscription.notify_versus_silent`、`isolation.badges_independent`、`isolation.notifications_independent`、`notification.replacement_retains_events`、`detail.readonly_versus_amg_open`、`open.projection_and_character_paging`、`clear.targets_separated`、`message.direct_cross_session`、`message.channel_cross_session`、`message.schema_strict_refusal`、`message.business_kv_and_large_int_lossless`、`message.operation_id_dedup_and_repeat`、`message.target_inbox_resolution`、`lifecycle.reconnect_retains_history`、`lifecycle.end_invalidates_subscriptions`、`dedup.repeat_delivery_stable`、`retention.exclusive_window`、`retention.read_does_not_extend`、`retention.redelivery_does_not_retime`。
+会话与隔离（M1）：`session.register_independent_sessions`、`session.reregister_conflicts_rejected`、`subscription.notify_versus_silent`、`isolation.badges_independent`、`isolation.notifications_independent`、`notification.replacement_retains_events`、`detail.readonly_versus_amg_open`、`open.projection_and_character_paging`、`clear.targets_separated`、`message.direct_cross_session`、`message.removed_targets_refused`、`message.schema_strict_refusal`、`message.business_kv_and_large_int_lossless`、`message.operation_id_dedup_and_repeat`、`message.target_inbox_resolution`、`lifecycle.reconnect_retains_history`、`lifecycle.end_invalidates_subscriptions`、`dedup.repeat_delivery_stable`、`retention.exclusive_window`、`retention.read_does_not_extend`、`retention.redelivery_does_not_retime`。
 
 `open.projection_and_character_paging` 按 `has_more`/`next_offset` 遍历全部页（投影含非 ASCII 正文），要求逐页拼接与完整投影逐 rune 相等，并校验页数、末页 `has_more=false` 与非法 `offset`/未知字段被拒。
 
-入站、Schema 与目录（M1/M4）：`webhook.github_original_body_headers`、`webhook.linear_original_body_headers`、`webhook.unverified_fallback`、`webhook.reject_non_json`、`catalog.declared_apps_and_schemas`、`schema.accept_valid_enum`、`schema.subscribe_rejects_invalid_condition`、`schema.subscribe_input_contract`、`schema.send_input_contract`、`schema.catalog_refresh_on_install`、`catalog.template_expand_exact_match`、`catalog.template_missing_param_rejected`、`catalog.validate_template_conditions_exclusive`、`filter.template_exact_matching`、`filter.number_precision_strict`。
+入站、Schema 与目录（M1/M4）：`webhook.github_original_body_headers`、`webhook.linear_original_body_headers`、`unrecognized.staging_no_claim`、`unrecognized.staging_non_json`、`catalog.declared_apps_and_schemas`、`schema.accept_valid_enum`、`schema.subscribe_rejects_invalid_condition`、`schema.subscribe_input_contract`、`schema.send_input_contract`、`schema.catalog_refresh_on_install`、`catalog.template_expand_exact_match`、`catalog.template_missing_param_rejected`、`catalog.validate_template_conditions_exclusive`、`filter.template_exact_matching`、`filter.number_precision_strict`。
 
 模板检查不硬编码任何模板 id、参数路径或取值：先 `amg_catalog` 读取声明，按声明参数的类型/路径后缀构造参数值（`full_name`→`arcadia/amg`、`team.key`→`TACO` 等），再校验展开结果与声明逐条一致、无 `{{...}}` 残留、参数值确已代入。`filter.template_exact_matching` 自行挑选能区分「同仓库/异仓库」两个 payload 的声明模板；若目录中不存在这样的模板，记为失败并附目录声明，不伪造 fallback 模板。
 
@@ -97,6 +97,12 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
 
+渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，`pkg/plugin` SDK 的 App.Ask 处理器 + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
+
+入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>` 与裸 session ID 被拒、裸 ID 的拒绝信息给出 `session.<id>`。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
+
+归档可发现性由场景组 `historical.archive` 端到端证明（`--scenario historical.archive` 可单独执行，不依赖 Runtime/OMP）：独立网关先真实入站一条事件（其行索引真实 stream 消息，等价预切换库），停网关后把该行按 pre-cutover 身份改写为 `agent_message`/`direct`，再次启动让启动迁移归档，然后用**原始 event id** 走 HTTP `scope=retained` 列表、HTTP 详情路由与 CLI `amg tool amg_app` 读取；检查 `historical.archive_retained_reads`、`historical.archive_original_envelope`（`app_id=historical`、`data.format=amg.historical.v1`、`data.original` 保留原 app/type/channel、载荷逐字含 `>2^53` 整数）、`historical.archive_cli_retained` 与 `historical.archive_badge_and_restart`（未看事实跟随、退役 App 徽标与行不再存在、退役 id 只保留读授权且枚举为空、第三次启动不再搬动）。
+
 ## 状态口径
 
 报告只产生 `pass` 与 `fail`：任何「无法证实」的单项（缺前置、缺证据、窗口内未观测）一律记为 `fail` 并带上原因，`make smoke` 以非零退出；不存在把自己算作通过的 skip。
@@ -112,7 +118,7 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 - 无 App 下游插件：真实 HTTP 转发被本地 httptest 端点捕获并包含事件概要；转发失败（500）不影响入站、红点、通知，且该失败在只读详情的 `behavior_results` 中可见；停用后不再派发；卸载后主机移除、历史事件仍可读，并可重新安装（升级路径）。
 - 缺失 Runtime：创建新订阅时拒绝未注册目标；已注册但不可用的目标在匹配时记录可见失败并保留事件，缺 Runtime 的旧快照也不回退网关 runner。
 - 审计：`X-AMG-Session-ID` 缺失的工具调用被拒绝；同一事件不重复触发同一规则。
-- 消息五入参与 Target 解析：`amg_send` 仅公开 `format`（固定 `"amg.message.v1"`）、`target`、`title`（可选）、`content`、`data`（可选）。模型调用严禁自填 `app`、`channel`、`dedup_key`、`mentions`、`from`，违者严格拒绝（报 400 / error）；系统 `from` 自动从已注册 Session 派生且不可篡改。`target` 支持 `inbox.<id>` 或裸资源 ID（解析为 Inbox）、`channel:<name>`（解析为频道广播）、Session ID（直达会话）。
+- 消息五入参与 Target 解析：`amg_send` 仅公开 `format`（固定 `"amg.message.v1"`）、`target`、`title`（可选）、`content`、`data`（可选）。模型调用严禁自填 `app`、`channel`、`dedup_key`、`mentions`、`from`，违者严格拒绝（报 400 / error）；系统 `from` 自动从已注册 Session 派生且不可篡改。`target` 支持 `session.<id>` / `agent.<owner>` 默认地址、`inbox.<id>` 或裸资源 ID；`channel:<name>` 与裸 Session ID 随 FAC-23 删除并被拒绝（裸 ID 的拒绝信息给出 `session.<id>`）。
 - 操作身份与去重：重试幂等由传输层元信息提供（HTTP 请求头 `Idempotency-Key`、CLI `--operation-id`、MCP `_meta["amg/operation-id"]`），内部按 session ID + operation ID 作用域确定性去重；同内容不同 operation ID 正常产生独立事件，同 operation ID 稳定返回原事件且不重复增加未读；不向模型暴露第六参数。
 - 业务数据与大整数保真：`data` 允许包含与系统键同名的业务键（`from`、`target`、`inbox_id`、`mentions` 等），保存在 `event.data.message.data` 下且不覆盖系统层元信息；`>2^53` 的 JSON 大整数无损保留，不经 float64 四舍五入。
 - Raw Inbox 公开发布改版：外部 `POST /api/v1/events` 写入 Inbox 事件必须遵循 `format: "amg.message.v1"`，载荷位于 `data.message{title, content, data}`；严禁外部发布者自填顶层系统 `from`（显式 400 拒绝）；旧版扁平写入格式显式 400 拒绝并说明协议要求；无读权限发布者仅返回准入回执，不泄露详情。
@@ -244,6 +250,48 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 
 真实 HTTP 复现（提交 `5b29d58` 后干净构建，二进制 `vcs.revision=5b29d587149a`、`vcs.modified=false`，独立网关 `127.0.0.1:18931` + 临时数据目录）：同一 owner 的 A/B，A 默认地址通知开启并向 `session.A` 投递后，带 B 的 `X-AMG-Session-ID` 读 `GET /api/v1/subscribers/A/notifications` 返回该一条（1ms 级），并发无关 `POST /api/v1/sessions` 亦在同一时刻成功，两者合计 0.059s——旧实现下二者互相阻塞。跨 owner 读通知为空、`amg_open` 401；取消 A 自己地址的全部规则后 `amg_open` 401、`retained` 排除该事件、通知列表清空。证据 `/tmp/amg-fac22-p1-http/http-receipts.json`（10/10 检查通过）。网关进程为本次一次性拉起，已停止。
 
+## 本轮 FAC-23 切面聚焦真实执行（2026-10-26）
+
+在提交 `ee45065` 的独立工作树干净构建（`go version -m bin/amg` 报 `vcs.revision=ee45065672e8a6b0d50fe8d6bf8c59795864226f`、`vcs.modified=false`）后，按切面聚焦执行，不重跑需要 Runtime/OMP 的既有基线。证据目录 `.amg/logs/fac-23-p2/`（gitignored，下表目录均相对该目录）：
+
+| 运行 | 命令要点 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| FAC-23 相关组 | `--scenario message,inbox,webhook.ingest,catalog.schema,historical.archive` | **49 pass / 0 fail / 0 skip** | `focused/smoke-results.json`、`focused/gateway.log` |
+| 相邻回归组 | `--scenario message,webhook.ingest,session,notification,clear,dedup,detail,filter,stream,mcp,plugin.external` | **39 pass / 0 fail / 0 skip**（`ok=true`） | `extended/smoke-results.json`、`extended/gateway.log` |
+| 归档可发现性（单组） | `--scenario historical.archive` | **5 pass / 0 fail / 0 skip**：`historical.archive_retained_reads`、`historical.archive_original_envelope`、`historical.archive_cli_retained`、`historical.archive_badge_and_restart` 全 pass | `archive/smoke-results.json`、`archive/gateway.log` |
+| 统一订阅 | `--scenario subscription.unified` | **4 pass / 4 fail**：`subscription.defaults_in_session_silent`、`subscription.invalid_setup_rejected`、`subscription.ended_caller_cannot_manage` pass；其余 4 项仅因本环境未注册 Runtime（new-session 启动前置缺失）而 unconfirmed，记为 fail 并带原因 | `unified/smoke-results.json`、`unified/gateway.log` |
+
+`go build ./...`、`go vet ./...` 通过；`go test -count=1 ./internal/core ./internal/api ./internal/plugin` 全绿。迁移矩阵（均 PASS）：`TestRetiredEventArchiveKeepsFactsReadable`（真实 Service+JetStream：原 ID、channel/`data.original`/载荷、未看徽标、通知改归属、`event_states`/triggers 不变、二次启动不重复）、`TestHistoricalMigrationResumesAfterCrash`（去重窗口内崩溃续跑复用已发布消息）、`TestHistoricalMigrationReclaimsAfterDedupWindow`（**超出去重窗口**后重启仍认领原序列：注入 1s 去重窗口、发布后等待 1.2s，断言流消息仍 4 条且复用序列；红检为 5 条）、`TestRetiredDirectRuleMovesToInboxDefaultAddress`（direct 规则改写；**停用规则迁移后行与最新 revision 均为 `enabled=0` 且不再投递**，启用规则仍投递、二次启动不追加 revision；红检显示停用规则被复活）、`TestLegacySubscriptionStorageMigration`、`TestMigrateSubscriptionMessagePaths`。
+
+上一版回执中唯一的继承失败项 `inbox.history_cursor_pages_with_key` 已由 FAC-22 归属方在 `94c152f` 按契约拆分修正并合并进本分支，本轮新 head 复跑为 0 fail；细节见下节。本轮不声称完整 `make smoke` 通过，也不声称平台已验收。
 ### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
 
 该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。
+### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，合入 FAC-31 `56bbe0f` 与 fac-21 `9463237` 后复跑）
+
+场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（基于 `pkg/plugin` SDK：App 声明 ask 能力并由 Handlers.Ask 交付问题，SDK 负责 stdio JSON-RPC 与结果不明语义；平台传输换成受控目录，每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
+
+命令与结果（`make build` 后执行；证据 `.amg/logs/fac-42-smoke/smoke-results.json`，`ok=true`）：
+
+```sh
+go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario ask \
+  --evidence-dir .amg/logs/fac-42-smoke
+# [smoke] 6 passed, 0 failed, 0 skipped
+```
+
+| 检查 | 结论 |
+| --- | --- |
+| `serve.startup` | `amg serve` 在 127.0.0.1 动态端口以临时 data dir 启动并通过 /health |
+| `ask.answer_chain_wait_open` | `amg_ask` 经子进程渠道收到问题并返回平台 `pm_1`；渠道自己的答案事件 `evt_…` 先到 `amg_wait`（通知的 App 是渠道 App）再由 `amg_open` 读到同一 `correlation_id`，随后只读状态为 `answered` 且 `answer_event_id` 等于该事件 |
+| `ask.operation_replay_and_conflict` | 同一 `Idempotency-Key` 重放返回原问题、渠道收到的问题数不变（2→2）；同键换问题体返回 400 `ask operation conflict`；同会话第二个未决问题返回 400 `a question is already pending` |
+| `ask.refusal_cleans_up` | 渠道确定性拒绝（`Dispatched=false`）以 400 带出渠道自己的文本，且本次提问创建的问题/订阅/调度都被清理：紧接着的提问正常发出并记 `sent` |
+| `ask.expired_readable_fact` | 带 `deadline` 的问题发送后先记 `sent`（含平台 `message_id`），到期后只读状态成为 `expired` 并带 `resolved_at`；该事实由读取对账 `deadline_at` 持久确认，调度触发只是同一条终态的另一条路径 |
+| `ask.unknown_outcome_never_resent` | 渠道进程在收到问题后直接退出：问题记 `unknown`、无 `message_id`，渠道侧只收到一次（5→6）；同操作重放返回同一行且不再发送（6→6） |
+
+**到期可读事实的来源**：`ask_requests.deadline_at` 是唯一权威，`amg_ask` 只读状态在每次读取时用 `settleAskReadLocked` 对账（到期即写 `expired` + `resolved_at` 并清理订阅与调度）；Core 的到期调度是同一终态的另一条投递路径，重启或丢失 claim 都不会让问题失去终态。
+
+**强制订阅的精确过滤**：“答案归并”只认同一条事实链：事件必须属于声明该提问能力的同一 App（`event.AppID` 的 `ask.answer_type`）、类型等于该 App 声明的答案类型、`correlation_id` 等于本问题 Core 铸造的相关 id；三者任一不匹配都只保存事件、不移动状态。回归里另有一条“外来 correlation_id 的答案不归并”用例（`internal/plugin/ask_acceptance_test.go`）。
+
+**协议超时路径**：`TestAskProtocolTimeoutUnknownNeverResent` 用 `hang` 目标让渠道读到问题后永不回应，`amg_ask` 被 Core 自己的 15s 发送超时收束为 `unknown`（`Dispatched=true`、无 `message_id`），渠道只收到一次，同操作重放返回原状态且不重发；`die` 分支覆盖写入后进程失联，两者都落在“绝不重发”。
+
+**到期回调**：`internal/core/ask_deadline_callback_test.go` 不调用 `AskState`（读取会按 `deadline_at` 对账），直接读原始行等待调度回调把问题推进为 `expired` 并删除强制订阅，证明 ask 的到期登记与截止 handler 都在内部 `coreScope` 下真实生效（FAC-31 起 App scope 不得声明内部 owner，遗漏会在 `New`/登记处以 `ErrForbidden` 暴露）。同一提交树上 `go vet ./...` 干净、`go test ./...` 全部包通过（含此前 fac-21 基线红灯 `TestRestoreRejectsHandshakeOnlyRuntimeClaim`，由 `2d3515c` 修复后转绿）。

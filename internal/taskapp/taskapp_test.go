@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 var testStart = time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC)

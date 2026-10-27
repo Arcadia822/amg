@@ -3,8 +3,8 @@ package plugin
 import (
 	"encoding/json"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/taskapp"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // taskSchema is the Task App's compiled root schema. It governs the complete

@@ -11,9 +11,9 @@ import (
 
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/host"
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // fakeRuntime is one local runtime backend the host client exports to a Hub. It

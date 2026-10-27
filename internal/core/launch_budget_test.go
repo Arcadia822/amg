@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // setSpecs replaces the declared runtime specs of the shared stub, letting a test
@@ -650,9 +650,10 @@ func TestLaunchBudgetSettlementMatchesOneWindowOnce(t *testing.T) {
 	}
 }
 
-// TestLaunchBudgetCounterSurvivesCancellation pins the cancel rule: a cancelled
-// subscription stops matching, but the window it already spent keeps counting, so
-// re-creating the same id cannot refresh the budget it used.
+// TestLaunchBudgetCounterSurvivesCancellation pins the cancel rule against the
+// lifecycle record: a cancelled subscription is a terminal fact, so restating the
+// same id never revives it and can never spend the budget it already used. The
+// counter stays behind with the window it charged.
 func TestLaunchBudgetCounterSurvivesCancellation(t *testing.T) {
 	ctx := context.Background()
 	runtimes := newRuntimeStub()
@@ -669,18 +670,23 @@ func TestLaunchBudgetCounterSurvivesCancellation(t *testing.T) {
 	if err := svc.CancelSubscription(ctx, subscription.ID); err != nil {
 		t.Fatalf("failed to cancel subscription: %v", err)
 	}
-	if _, err := svc.CreateSubscription(ctx, subscription); err != nil {
-		t.Fatalf("the cancelled id must be re-creatable: %v", err)
+	restated, err := svc.CreateSubscription(ctx, subscription)
+	if err != nil {
+		t.Fatalf("restating a terminal id must be accepted as a no-op: %v", err)
+	}
+	if restated.Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("restating a cancelled id must never revive it, got %q", restated.Status)
 	}
 
-	blocked := ingestGithubPush(t, svc)
-	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
-	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
-		t.Fatalf("re-creating the id must keep the running window's usage, got status=%q error=%q",
-			refusal.Status, refusal.Error)
+	ingestGithubPush(t, svc)
+	if triggers, err := svc.Triggers(ctx, agentID); err != nil || len(triggers) != 1 {
+		t.Fatalf("a cancelled subscription must never launch again, got %+v (err %v)", triggers, err)
 	}
 	if got := len(runtimes.creationRequests()); got != 1 {
-		t.Fatalf("the re-created subscription may not launch again inside the window, got %d", got)
+		t.Fatalf("the cancelled subscription may not launch again, got %d", got)
+	}
+	if _, _, used := budgetCounter(t, svc, subscription.ID); used != 1 {
+		t.Fatalf("the cancelled subscription's spent window must stay counted, got %d", used)
 	}
 }
 
@@ -845,10 +851,10 @@ func TestLaunchBudgetLegacyRevisionHistoryStillReceives(t *testing.T) {
 	}
 }
 
-// TestCancelledLegacyCounterKeepsRecoveredWindow pins the cancellation order:
-// cancel materializes a legacy counter's recovered expiry before it removes the
-// revision history, so re-creating the same id with a shorter window can never
-// end the longer window that is still running.
+// TestCancelledLegacyCounterKeepsRecoveredWindow pins the cancellation order
+// against the lifecycle record: a cancelled id is terminal, so restating it can
+// neither revive it nor end the recovered window. The revision history the legacy
+// counter's expiry is recovered from stays behind with the terminal record.
 func TestCancelledLegacyCounterKeepsRecoveredWindow(t *testing.T) {
 	ctx := context.Background()
 	runtimes := newRuntimeStub()
@@ -877,21 +883,26 @@ func TestCancelledLegacyCounterKeepsRecoveredWindow(t *testing.T) {
 	}
 	edited := subscription
 	edited.LaunchBudget = &model.LaunchBudget{Limit: 1, Window: "1ns"}
-	if _, err := svc.CreateSubscription(ctx, edited); err != nil {
-		t.Fatalf("the cancelled id must be re-creatable: %v", err)
+	restated, err := svc.CreateSubscription(ctx, edited)
+	if err != nil {
+		t.Fatalf("restating the cancelled id must be accepted as a no-op: %v", err)
+	}
+	if restated.Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("a shorter window restated under the same id must not revive it, got %q", restated.Status)
 	}
 
-	blocked := ingestGithubPush(t, svc)
-	refusal := triggerForEvent(t, svc, agentID, blocked.ID)
-	if refusal.Status != TriggerStatusFailed || !strings.Contains(refusal.Error, "launch budget exhausted") {
-		t.Fatalf("a re-created id must not refresh the running recovered window, got status=%q error=%q",
-			refusal.Status, refusal.Error)
+	ingestGithubPush(t, svc)
+	if triggers, err := svc.Triggers(ctx, agentID); err != nil || len(triggers) != 1 {
+		t.Fatalf("a cancelled subscription must never launch again, got %+v (err %v)", triggers, err)
 	}
 	if got := len(runtimes.creationRequests()); got != 1 {
 		t.Fatalf("the recovered 24h window may not admit a launch after the rebuild, got %d", got)
 	}
-	windowStart, expiresAt, used := budgetCounter(t, svc, subscription.ID)
-	if used != 1 || !windowStart.Add(24*time.Hour).Equal(expiresAt) {
-		t.Fatalf("cancel must persist the recovered 24h expiry, got %d in %s..%s", used, windowStart, expiresAt)
+	var used int
+	if err := svc.db.QueryRow(`SELECT count FROM launch_budget_counters WHERE subscription_id = ?`, subscription.ID).Scan(&used); err != nil {
+		t.Fatalf("failed to read the legacy counter: %v", err)
+	}
+	if used != 1 {
+		t.Fatalf("cancel must keep the recovered window's usage, got %d", used)
 	}
 }

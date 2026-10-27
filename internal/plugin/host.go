@@ -2,20 +2,22 @@ package plugin
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
+	sdk "github.com/arcadia/amg/pkg/plugin"
 )
 
 const SupportedProtocolVersion = 1
@@ -36,33 +38,6 @@ type Manifest struct {
 	Runtimes []model.RuntimeSpec `json:"runtimes,omitempty"`
 }
 
-// JSONRPCRequest represents a standard JSON-RPC 2.0 request.
-type JSONRPCRequest struct {
-	JSONRPC string `json:"jsonrpc"`
-	ID      int64  `json:"id"`
-	Method  string `json:"method"`
-	Params  any    `json:"params,omitempty"`
-}
-
-// JSONRPCResponse represents a standard JSON-RPC 2.0 response.
-type JSONRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      int64           `json:"id"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *JSONRPCError   `json:"error,omitempty"`
-}
-
-// JSONRPCError represents a standard JSON-RPC 2.0 error.
-type JSONRPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-func (e *JSONRPCError) Error() string {
-	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
-}
-
 // hostState tracks subprocess lifecycle so start/stop races resolve deterministically.
 type hostState int
 
@@ -73,9 +48,12 @@ const (
 	hostStopping
 )
 
-// ExternalPluginHost owns one stdio JSON-RPC plugin process.
-// All calls are serialized per host (rpcSlot) and every reply is matched to the
-// request id that awaits it, so two callers can never swap responses.
+// ExternalPluginHost owns one stdio JSON-RPC plugin process. One generation's
+// reader routes every frame of that process: responses reach the waiter that
+// registered their id, plugin-initiated requests enter their own handler lane,
+// and control notifications are dispatched by name. No whole exchange is
+// serialized, so a tool call waiting on a reverse publish never blocks the
+// callbacks that publish itself requires.
 type ExternalPluginHost struct {
 	manifest     Manifest
 	baseDir      string
@@ -90,6 +68,7 @@ type ExternalPluginHost struct {
 	cachedApps   []model.App
 	runtimes     []model.RuntimeSpec
 	probes       map[string]runtimeProbe
+
 	// vault is Core's credential store, used only to resolve this plugin's declared
 	// values into the child environment at spawn time. vaultStale marks a process that
 	// a vault change stopped: the next call re-spawns it with the current values.
@@ -97,33 +76,16 @@ type ExternalPluginHost struct {
 	vaultStale bool
 	// injectedRefs is the set of declared refs this process generation actually
 	// resolved from the vault at spawn time. The stop decision reads this, never
-	// the current catalog: a dynamic apps handshake may replace the app list, but
-	// it cannot change what a running child already holds. Cleared with the
-	// generation it describes.
+	// the current catalog: a dynamic apps handshake may replace the app list while
+	// the running child still holds the old values.
 	injectedRefs []model.VaultRef
 
-	// The read pump of the current process generation, and the request ids this
-	// generation's callers already abandoned. Both are created with the generation
-	// and dropped with it, so neither can describe a process that is no longer live.
-	frames  *frameStream
-	retired map[int64]struct{}
+	// cur is the live transport of the current process generation. It is
+	// created with the generation and dropped with it, so no request can wait
+	// on a reader that belongs to a process that is no longer live.
+	cur *generation
 
-	rpcSlot chan struct{} // one request/response round trip at a time
-	reqID   int64
-	gen     int64 // bumped on every successful spawn; identifies one handshake
-}
-
-// frameStream is the read side of one process generation: the pump that owns that
-// generation's stdout, the teardown signal that releases every caller waiting on it,
-// and the broadcast end of that stream once it happened. One reader per generation
-// is what lets a caller whose deadline expired stop waiting without tearing down the
-// plugin that every later call still shares, and a broadcast end is what stops every
-// later caller from waiting for a reply that can never arrive.
-type frameStream struct {
-	lines  chan string
-	done   chan struct{}
-	ended  chan struct{}
-	endErr error
+	gen int64 // bumped on every successful spawn; identifies one handshake
 }
 
 // runtimeProbe is the last observed status of one runtime of this plugin. Online is
@@ -196,12 +158,6 @@ func NewExternalPluginHost(manifestPath string) (*ExternalPluginHost, error) {
 		m.Runtimes[i].PluginID = m.ID
 		m.Runtimes[i].Enabled = true
 	}
-	// Vault declarations are checked here, at load time: an environment name that
-	// shadows the parent, a duplicate name, or a plaintext copy of a credential must
-	// fail the install instead of surfacing later as a runtime mystery.
-	if err := validateVaultDeclarations(&m); err != nil {
-		return nil, err
-	}
 
 	return &ExternalPluginHost{
 		manifestPath: absPath,
@@ -211,7 +167,6 @@ func NewExternalPluginHost(manifestPath string) (*ExternalPluginHost, error) {
 		cachedApps:   m.Apps,
 		runtimes:     m.Runtimes,
 		probes:       map[string]runtimeProbe{},
-		rpcSlot:      make(chan struct{}, 1),
 	}, nil
 }
 
@@ -311,10 +266,12 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 	h.cmd, h.stdin, h.stdout = cmd, stdin, stdout
 	h.gen++
 	myGen := h.gen
+	g := newGeneration(myGen, h, stdout, stdin)
+	h.cur = g
 	h.state = hostStarting
 	h.mu.Unlock()
 
-	initErr := h.handshake(ctx, stdin, stdout, myGen)
+	initErr := h.handshake(ctx, g)
 
 	h.mu.Lock()
 	// This handshake may only promote its own stream: a Stop (which resets to
@@ -335,45 +292,13 @@ func (h *ExternalPluginHost) Start(ctx context.Context) error {
 	}
 	h.state = hostRunning
 	// This process was built from the values in effect right now, so a vault change
-	// that stopped its predecessor is fully applied.
+	// from here on is what makes it stale.
 	h.vaultStale = false
 	h.mu.Unlock()
 	return nil
 }
 
-// pumpFrames owns the stdout read loop of one process generation and delivers every
-// frame line to that generation's waiters. Reading here, once per generation, is what
-// makes a caller's deadline a purely caller-side fact: the wait is abandoned by id,
-// and a later call is never served by a reader that belongs to an earlier one.
-// When the stream ends, the terminal failure is recorded and broadcast so no later
-// caller can wait on a stream that can never answer again.
-func pumpFrames(stdout *bufio.Reader, frames *frameStream) {
-	for {
-		line, err := stdout.ReadString('\n')
-		if err != nil {
-			if len(line) > 0 {
-				select {
-				case frames.lines <- line:
-				case <-frames.done:
-				}
-			}
-			frames.endErr = err
-			close(frames.ended)
-			return
-		}
-		select {
-		case frames.lines <- line:
-		case <-frames.done:
-			return
-		}
-	}
-}
-
 // spawn builds and starts the child process. Caller holds h.mu.
-//
-// The environment is built once, here, from the manifest and the vault: a declared
-// credential exists as a variable in exactly this child, never as an RPC parameter, a
-// tool result, an event field or a gateway log line.
 func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteCloser, *bufio.Reader, error) {
 	cmdPath := h.manifest.Command
 	if !filepath.IsAbs(cmdPath) && h.baseDir != "" {
@@ -383,6 +308,9 @@ func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteClos
 		}
 	}
 
+	// The environment is built once, here, from the manifest and the vault: a declared
+	// credential exists as a variable in exactly this child, never as an RPC parameter,
+	// a tool result, an event field or a gateway log line.
 	env, err := h.spawnEnv(ctx)
 	if err != nil {
 		h.lastErr = err.Error()
@@ -412,11 +340,6 @@ func (h *ExternalPluginHost) spawn(ctx context.Context) (*exec.Cmd, io.WriteClos
 		return nil, nil, nil, fmt.Errorf("plugin %s start: %w", h.manifest.ID, err)
 	}
 	reader := bufio.NewReader(stdout)
-	frames := &frameStream{lines: make(chan string, 8), done: make(chan struct{}), ended: make(chan struct{})}
-	h.frames, h.retired = frames, map[int64]struct{}{}
-	// The pump owns this generation's reads from the moment the generation exists, so
-	// no call can find a live stream whose reader belongs to a different caller.
-	go pumpFrames(reader, frames)
 	h.lastErr = ""
 	return cmd, stdin, reader, nil
 }
@@ -436,11 +359,11 @@ func (h *ExternalPluginHost) Stop() error {
 	return nil
 }
 
-// shutdownGeneration detaches and reaps the stream of one process generation, then
-// marks the host stopped. A non-zero generation that no longer matches is a no-op,
-// so a timeout or initialization failure can never kill a replacement process. Any
-// caller waiting on this stream is released by the generation's own teardown signal,
-// so no waiter and no reader survives into a later start. No caller lock may be held.
+// shutdownGeneration detaches and reaps the transport of one process generation,
+// then marks the host stopped. A non-zero generation that no longer matches is a
+// no-op, so a timeout or initialization failure can never kill a replacement
+// process. Every waiter of that generation is failed by its own teardown, so no
+// waiter and no reader survives into a later start. No caller lock may be held.
 func (h *ExternalPluginHost) shutdownGeneration(gen int64, graceful bool) {
 	h.mu.Lock()
 	if gen != 0 && h.gen != gen {
@@ -448,10 +371,8 @@ func (h *ExternalPluginHost) shutdownGeneration(gen int64, graceful bool) {
 		return
 	}
 	stdin, cmd := h.stdin, h.cmd
-	frames := h.frames
-	h.stdin, h.stdout, h.cmd = nil, nil, nil
-	h.frames, h.retired = nil, nil
-	h.injectedRefs = nil
+	g := h.cur
+	h.stdin, h.stdout, h.cmd, h.cur = nil, nil, nil, nil
 	h.state = hostStopped
 	h.mu.Unlock()
 
@@ -474,36 +395,23 @@ func (h *ExternalPluginHost) shutdownGeneration(gen int64, graceful bool) {
 		}
 	}
 
-	// Releasing this generation's waiters last keeps a reply the plugin already
-	// produced readable by the caller waiting for it, while still returning every
-	// waiter within the bound above instead of depending on the child dying.
-	if frames != nil {
-		close(frames.done)
+	// Failing the generation last keeps a reply the plugin already produced
+	// readable by the caller waiting for it, while still returning every waiter
+	// within the bound above instead of depending on the child dying.
+	if g != nil {
+		g.fail(fmt.Errorf("plugin %s stopped before the request was answered", h.manifest.ID))
 	}
 }
 
-// handles copies the live stream handles with the process generation they belong
-// to, so a caller cancelled later can only ever tear down its own stream.
-func (h *ExternalPluginHost) handles() (io.WriteCloser, *bufio.Reader, int64, error) {
+// currentGeneration resolves the live transport so a request is registered with
+// the generation that owns the process it will write to.
+func (h *ExternalPluginHost) currentGeneration() (*generation, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if (h.state != hostRunning && h.state != hostStarting) || h.stdin == nil || h.stdout == nil {
-		return nil, nil, 0, fmt.Errorf("plugin %s is not running", h.manifest.ID)
+	if (h.state != hostRunning && h.state != hostStarting) || h.cur == nil {
+		return nil, fmt.Errorf("plugin %s is not running", h.manifest.ID)
 	}
-	return h.stdin, h.stdout, h.gen, nil
-}
-
-// framesFor resolves the read pump of the generation the caller holds, verified the
-// same way Start verifies its own stream: the generation number and the exact stdout
-// handle must still be the live ones. A generation that was torn down or replaced
-// yields nil, so a caller can never wait on a stream that is no longer its own.
-func (h *ExternalPluginHost) framesFor(gen int64, stdout *bufio.Reader) *frameStream {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.gen != gen || h.stdout != stdout {
-		return nil
-	}
-	return h.frames
+	return h.cur, nil
 }
 
 // recordErr publishes the last diagnostic error of this host, which Info reports.
@@ -518,72 +426,7 @@ func (h *ExternalPluginHost) recordErr(err error) {
 	h.mu.Unlock()
 }
 
-// retireRequest marks one request of a generation whose caller already gave up, so a
-// reply that arrives after the fact is dropped instead of being mistaken for a later
-// call's answer or reported as a protocol violation. The set is bounded by the
-// abandoned requests of one generation and goes away with that generation's stream.
-func (h *ExternalPluginHost) retireRequest(gen int64, id int64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.gen != gen || h.retired == nil {
-		return
-	}
-	h.retired[id] = struct{}{}
-}
-
-// takeRetiredReply reports whether id belongs to a request whose caller already gave
-// up, consuming that retirement so one late reply is dropped exactly once.
-func (h *ExternalPluginHost) takeRetiredReply(id int64) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.retired == nil {
-		return false
-	}
-	if _, ok := h.retired[id]; !ok {
-		return false
-	}
-	delete(h.retired, id)
-	return true
-}
-
-// answerFor folds one frame line into the reply the caller awaits. It reports whether
-// the line was this call's answer (and the resulting error), or whether the line
-// belonged to a request some caller already abandoned and this call must keep waiting.
-func (h *ExternalPluginHost) answerFor(line string, reqID int64, result any) (bool, error) {
-	var resp JSONRPCResponse
-	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &resp); err != nil {
-		return true, fmt.Errorf("unmarshal rpc response: %w", err)
-	}
-	if h.takeRetiredReply(resp.ID) {
-		return false, nil
-	}
-	if resp.ID != reqID {
-		return true, fmt.Errorf("plugin %s replied with id %d while %d was awaited", h.manifest.ID, resp.ID, reqID)
-	}
-	if resp.Error != nil {
-		return true, resp.Error
-	}
-	if result != nil && len(resp.Result) > 0 {
-		if err := json.Unmarshal(resp.Result, result); err != nil {
-			return true, fmt.Errorf("unmarshal rpc result: %w", err)
-		}
-	}
-	return true, nil
-}
-
-// exchangeSlot returns the single-exchange slot, creating it for a host that was
-// built without NewExternalPluginHost. A nil slot would leave the select unable to
-// acquire, so an RPC under a deadline-less context would block forever.
-func (h *ExternalPluginHost) exchangeSlot() chan struct{} {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.rpcSlot == nil {
-		h.rpcSlot = make(chan struct{}, 1)
-	}
-	return h.rpcSlot
-}
-
-func (h *ExternalPluginHost) handshake(ctx context.Context, stdin io.WriteCloser, stdout *bufio.Reader, gen int64) error {
+func (h *ExternalPluginHost) handshake(ctx context.Context, g *generation) error {
 	// Every handshake step is bounded: a plugin that answers the first call and
 	// then stops reading or replying must fail startup instead of holding the
 	// caller forever.
@@ -591,8 +434,11 @@ func (h *ExternalPluginHost) handshake(ctx context.Context, stdin io.WriteCloser
 	defer cancel()
 	var initResp struct {
 		ProtocolVersion int `json:"protocol_version"`
+		Capabilities    struct {
+			Cancel bool `json:"cancel"`
+		} `json:"capabilities"`
 	}
-	if err := h.exchange(ctx, stdin, stdout, gen, "initialize", map[string]any{
+	if err := g.call(ctx, "initialize", map[string]any{
 		"protocol_version": h.manifest.ProtocolVersion,
 		"plugin_id":        h.manifest.ID,
 	}, &initResp); err != nil {
@@ -601,9 +447,12 @@ func (h *ExternalPluginHost) handshake(ctx context.Context, stdin io.WriteCloser
 	if initResp.ProtocolVersion != SupportedProtocolVersion {
 		return fmt.Errorf("plugin returned protocol version %d, expected %d", initResp.ProtocolVersion, SupportedProtocolVersion)
 	}
+	g.mu.Lock()
+	g.cancelCapable = initResp.Capabilities.Cancel
+	g.mu.Unlock()
 
 	var dynamicApps []model.App
-	if err := h.exchange(ctx, stdin, stdout, gen, "apps", nil, &dynamicApps); err == nil && len(dynamicApps) > 0 {
+	if err := g.call(ctx, "apps", nil, &dynamicApps); err == nil && len(dynamicApps) > 0 {
 		enabled := h.isEnabled()
 		for i := range dynamicApps {
 			dynamicApps[i].PluginID = h.manifest.ID
@@ -619,7 +468,7 @@ func (h *ExternalPluginHost) handshake(ctx context.Context, stdin io.WriteCloser
 	// id are dropped rather than registered under an empty name a snapshot could
 	// never name.
 	var dynamicRuntimes []model.RuntimeSpec
-	if err := h.exchange(ctx, stdin, stdout, gen, "runtimes", nil, &dynamicRuntimes); err == nil && len(dynamicRuntimes) > 0 {
+	if err := g.call(ctx, "runtimes", nil, &dynamicRuntimes); err == nil && len(dynamicRuntimes) > 0 {
 		enabled := h.isEnabled()
 		declared := make([]model.RuntimeSpec, 0, len(dynamicRuntimes))
 		for _, spec := range dynamicRuntimes {
@@ -785,9 +634,31 @@ func (h *ExternalPluginHost) CreateRuntimeSession(ctx context.Context, req model
 			Err:        fmt.Errorf("runtime %q create session error: %w", req.Runtime, err),
 		}
 	}
-	result, verr := model.ValidateRuntimeCreateResult(req.Runtime, result)
-	if verr != nil {
-		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
+
+	switch result.Status {
+	case model.RuntimeStatusCreated:
+		if strings.TrimSpace(result.SessionRef) == "" {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", req.Runtime),
+			}
+		}
+		if err := validateRuntimeEntry(result.Entry); err != nil {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", req.Runtime, err),
+			}
+		}
+	case model.RuntimeStatusRejected:
+		if strings.TrimSpace(result.Error) == "" {
+			result.Error = fmt.Sprintf("runtime %q rejected the creation request", req.Runtime)
+		}
+	case model.RuntimeStatusUnknown:
+	default:
+		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+			Dispatched: true,
+			Err:        fmt.Errorf("runtime %q returned unknown creation status %q", req.Runtime, result.Status),
+		}
 	}
 	return result, nil
 }
@@ -828,11 +699,68 @@ func (h *ExternalPluginHost) RuntimeRequestStatus(ctx context.Context, spec mode
 			Err:        fmt.Errorf("runtime %q request status error: %w", spec.ID, err),
 		}
 	}
-	result, verr := model.ValidateRuntimeCreateResult(spec.ID, result)
-	if verr != nil {
-		return result, model.RuntimeDeliveryError{Dispatched: true, Err: verr}
+
+	switch result.Status {
+	case model.RuntimeStatusCreated:
+		if strings.TrimSpace(result.SessionRef) == "" {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q reported a created session without a session reference", spec.ID),
+			}
+		}
+		if err := validateRuntimeEntry(result.Entry); err != nil {
+			return result, model.RuntimeDeliveryError{
+				Dispatched: true,
+				Err:        fmt.Errorf("runtime %q returned invalid entry: %w", spec.ID, err),
+			}
+		}
+	case model.RuntimeStatusRejected:
+		if strings.TrimSpace(result.Error) == "" {
+			result.Error = fmt.Sprintf("runtime %q rejected the request", spec.ID)
+		}
+	case model.RuntimeStatusUnknown:
+	default:
+		return model.RuntimeCreateResult{}, model.RuntimeDeliveryError{
+			Dispatched: true,
+			Err:        fmt.Errorf("runtime %q returned unknown request status %q", spec.ID, result.Status),
+		}
 	}
 	return result, nil
+}
+
+func validateRuntimeEntry(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("runtime entry is required")
+	}
+	var entry model.RuntimeEntry
+	if err := json.Unmarshal(trimmed, &entry); err != nil {
+		return fmt.Errorf("unmarshal runtime entry: %w", err)
+	}
+	switch entry.Kind {
+	case "url":
+		u := strings.TrimSpace(entry.URL)
+		if u == "" {
+			return fmt.Errorf("url entry requires non-empty url")
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+			return fmt.Errorf("url entry requires valid absolute URL, got %q", u)
+		}
+		return nil
+	case "command":
+		if len(entry.Command) == 0 {
+			return fmt.Errorf("command entry requires non-empty command argv")
+		}
+		for i, arg := range entry.Command {
+			if strings.TrimSpace(arg) == "" {
+				return fmt.Errorf("command entry argv[%d] is empty", i)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid runtime entry kind %q, must be \"url\" or \"command\"", entry.Kind)
+	}
 }
 
 // Recognize calls plugin recognize RPC if running.
@@ -872,6 +800,84 @@ func (h *ExternalPluginHost) Normalize(ctx context.Context, appID string, event 
 	return resp.Event, nil
 }
 
+// Ask hands one question to this plugin's channel App. One round trip is the
+// channel's send: a result is its receipt and carries the platform message id,
+// while an error is its structured refusal. A transport failure reports whether
+// the frame may have reached the plugin at all, so Core can tell a send that
+// certainly did not happen from an outcome nobody knows and must never resend.
+func (h *ExternalPluginHost) Ask(ctx context.Context, app, caller string, req model.AskRequest) (model.AskReceipt, error) {
+	h.mu.Lock()
+	enabled, hasCmd := h.enabled, h.manifest.Command != ""
+	h.mu.Unlock()
+	if !enabled || !hasCmd {
+		return model.AskReceipt{}, &model.AskError{Code: "channel_unavailable", Message: fmt.Sprintf("plugin %s is not running", h.manifest.ID)}
+	}
+
+	var resp struct {
+		Receipt model.AskReceipt `json:"receipt"`
+	}
+	dispatched, err := h.callDispatched(ctx, "ask", map[string]any{
+		"app_id":  app,
+		"caller":  caller,
+		"request": req,
+	}, &resp)
+	if err != nil {
+		return model.AskReceipt{}, askRPCError(err, dispatched)
+	}
+	if strings.TrimSpace(resp.Receipt.MessageID) == "" {
+		// A success without a platform message id would claim a send nobody can
+		// reconcile, so it is an unknown outcome rather than a receipt.
+		return model.AskReceipt{}, &model.AskError{
+			Code:       "invalid_receipt",
+			Message:    fmt.Sprintf("plugin %s returned no message id for the question", h.manifest.ID),
+			Dispatched: true,
+		}
+	}
+	return resp.Receipt, nil
+}
+
+// askRPCError maps one failed exchange to the structured shape Core acts on. An
+// error response is the plugin's own statement and is definitive unless it says
+// it dispatched; a transport failure stays unknown exactly while the frame may
+// have reached the plugin.
+//
+// The SDK wraps an App's *model.AskError as kind=ask and the transport already
+// reconstructs that shape, so it passes through; a raw wire error is read in
+// the flat form too so a plugin that answers the raw method directly is read
+// the same way. Anything else is a transport failure whose dispatch state says
+// whether the frame may have reached the plugin.
+func askRPCError(err error, dispatched bool) error {
+	var askErr *model.AskError
+	if errors.As(err, &askErr) {
+		if strings.TrimSpace(askErr.Code) == "" {
+			askErr.Code = "channel_error"
+		}
+		return askErr
+	}
+	var wire *sdk.WireError
+	if !errors.As(err, &wire) {
+		return &model.AskError{Code: "transport", Message: err.Error(), Dispatched: dispatched}
+	}
+	askErr = &model.AskError{Code: "channel_error", Message: wire.Message}
+	data, ok := wire.Data.(map[string]any)
+	if !ok {
+		return askErr
+	}
+	if detail, ok := data["detail"].(map[string]any); ok {
+		data = detail
+	}
+	if code, ok := data["code"].(string); ok && strings.TrimSpace(code) != "" {
+		askErr.Code = strings.TrimSpace(code)
+	}
+	if message, ok := data["message"].(string); ok && strings.TrimSpace(message) != "" {
+		askErr.Message = strings.TrimSpace(message)
+	}
+	if flag, ok := data["dispatched"].(bool); ok {
+		askErr.Dispatched = flag
+	}
+	return askErr
+}
+
 // Dispatch executes a downstream behavior within its execution boundary.
 func (h *ExternalPluginHost) Dispatch(ctx context.Context, event model.BehaviorEvent) error {
 	h.mu.Lock()
@@ -892,7 +898,9 @@ func (h *ExternalPluginHost) Dispatch(ctx context.Context, event model.BehaviorE
 	return nil
 }
 
-// call resolves the live stream and performs one exchange.
+// call performs one request on the live generation. Waiting for its own reply
+// holds no shared slot: the generation's single reader delivers answers, so a
+// slow round trip never blocks an unrelated call or a reverse callback.
 func (h *ExternalPluginHost) call(ctx context.Context, method string, params any, result any) error {
 	_, err := h.callDispatched(ctx, method, params, result)
 	return err
@@ -905,130 +913,9 @@ func (h *ExternalPluginHost) callDispatched(ctx context.Context, method string, 
 	if err := h.ensureFresh(ctx); err != nil {
 		return false, err
 	}
-	stdin, stdout, gen, err := h.handles()
+	g, err := h.currentGeneration()
 	if err != nil {
 		return false, err
 	}
-	return h.exchangeDispatched(ctx, stdin, stdout, gen, method, params, result)
-}
-
-// exchange performs exactly one serialized request/response round trip.
-// A deadline that expires ends only that one wait: the generation's own reader stays
-// with the process, and the abandoned request id retires its late reply.
-func (h *ExternalPluginHost) exchange(ctx context.Context, stdin io.WriteCloser, stdout *bufio.Reader, gen int64, method string, params any, result any) error {
-	_, err := h.exchangeDispatched(ctx, stdin, stdout, gen, method, params, result)
-	return err
-}
-
-func (h *ExternalPluginHost) exchangeDispatched(ctx context.Context, stdin io.WriteCloser, stdout *bufio.Reader, gen int64, method string, params any, result any) (bool, error) {
-	// Waiting for the single exchange slot is cancellation-aware: a caller queued
-	// behind a slow round trip can give up instead of holding up shutdown.
-	slot := h.exchangeSlot()
-	select {
-	case slot <- struct{}{}:
-		defer func() { <-slot }()
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
-
-	// A request that waited past its deadline must not start a round trip, or a
-	// stale queue would otherwise be able to stop a healthy stream.
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-
-	reqID := atomic.AddInt64(&h.reqID, 1)
-	frame, err := json.Marshal(JSONRPCRequest{JSONRPC: "2.0", ID: reqID, Method: method, Params: params})
-	if err != nil {
-		return false, fmt.Errorf("marshal rpc request: %w", err)
-	}
-	frame = append(frame, '\n')
-
-	sent, err := h.writeFrame(ctx, stdin, gen, frame)
-	if err != nil {
-		if sent {
-			h.retireRequest(gen, reqID)
-		}
-		return sent, err
-	}
-	dispatched := true
-
-	// The generation owns the read, not this call: its deadline expiring means only
-	// that this caller ran out of patience. The request id is retired so a reply that
-	// arrives later is dropped instead of being read as this call's or a later one's
-	// answer, and the process is left running, because a plugin too slow to answer one
-	// call is not a plugin whose lifecycle that call may end.
-	stream := h.framesFor(gen, stdout)
-	if stream == nil {
-		return dispatched, fmt.Errorf("plugin %s was replaced before %d could be answered", h.manifest.ID, reqID)
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			h.retireRequest(gen, reqID)
-			return dispatched, ctx.Err()
-		case <-stream.done:
-			return dispatched, fmt.Errorf("plugin %s stopped before %d was answered", h.manifest.ID, reqID)
-		case <-stream.ended:
-			for {
-				select {
-				case line := <-stream.lines:
-					if done, err := h.answerFor(line, reqID, result); done {
-						return dispatched, err
-					}
-					continue
-				default:
-				}
-				break
-			}
-			h.recordErr(stream.endErr)
-			return dispatched, fmt.Errorf("read rpc response: %w", stream.endErr)
-		case line := <-stream.lines:
-			if done, err := h.answerFor(line, reqID, result); done {
-				return dispatched, err
-			}
-		}
-	}
-}
-
-// writeFrame writes one request frame without blocking past the deadline, and
-// reports whether the whole frame reached the pipe. A pipe the plugin stopped
-// draining would otherwise hold the write forever and make the RPC timeout
-// meaningless; cancelling tears down this exact generation, whose closed pipe
-// releases the blocked write. An incomplete frame is no request at all, so the
-// caller may treat "not sent" as a failure the Runtime never saw.
-func (h *ExternalPluginHost) writeFrame(ctx context.Context, stdin io.WriteCloser, gen int64, frame []byte) (bool, error) {
-	written := make(chan error, 1)
-	go func() {
-		_, err := stdin.Write(frame)
-		written <- err
-	}()
-	select {
-	case err := <-written:
-		if err != nil {
-			h.recordErr(err)
-			return false, fmt.Errorf("write rpc request: %w", err)
-		}
-		return true, nil
-	case <-ctx.Done():
-		// A frame that already reached the pipe is delivered, so a deadline that
-		// expires in the same instant it completed must never be read as "not sent":
-		// the write result is preferred whenever it is already available, and only a
-		// write that is still blocked is an incomplete frame that desynchronises the
-		// stream and requires tearing this generation down.
-		select {
-		case err := <-written:
-			if err != nil {
-				h.recordErr(err)
-				return false, fmt.Errorf("write rpc request: %w", err)
-			}
-			return true, ctx.Err()
-		default:
-		}
-		h.shutdownGeneration(gen, false)
-		if err := <-written; err != nil {
-			return false, ctx.Err()
-		}
-		return true, ctx.Err()
-	}
+	return g.request(ctx, method, params, result)
 }

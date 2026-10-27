@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // cleanupRefPrefix versions the opaque cleanup credential so a stale or foreign
@@ -65,28 +65,6 @@ func parseCleanupRef(ref model.CleanupRef) (cleanupRefPayload, error) {
 		return payload, fmt.Errorf("%w: unknown cleanup ref kind %q", ErrInvalid, payload.Kind)
 	}
 	return payload, nil
-}
-
-// SetAppScheduleHandler binds the due callback of one App, adapting the shared
-// model handler shape to the scheduler's own. Host wiring binds each App's
-// handler; the scheduler never invents an App callback of its own.
-func (s *Service) SetAppScheduleHandler(ctx context.Context, appID string, handler model.ScheduleHandler) error {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return fmt.Errorf("%w: app is required", ErrInvalid)
-	}
-	var bound ScheduleHandler
-	if handler != nil {
-		bound = func(ctx context.Context, fire ScheduleFire) {
-			handler(ctx, model.ScheduleFire{
-				ScheduleID: fire.ScheduleID,
-				DueAt:      fire.DueAt,
-				Late:       fire.Late,
-				Payload:    fire.Payload,
-			})
-		}
-	}
-	return s.SetScheduleHandler(WithAppScope(ctx, appID), bound)
 }
 
 // SessionFacts returns the persisted lifecycle facts of the requested sessions.
@@ -275,45 +253,6 @@ func (c *appContext) Deliveries(ctx context.Context, dedupKey string, target mod
 	return facts, nil
 }
 
-// Schedule registers one durable schedule for the bound App through the Core
-// scheduler and returns its receipt plus the scoped cleanup credential. The
-// operation id is the App's own step identity; the scheduler's owner is always
-// the bound App, so one App's identity can never adopt another's registration.
-func (c *appContext) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	// A background App scope never acts for a caller: a caller a transport
-	// happened to leave on the context is dropped, so this scope's scheduling
-	// semantics never depend on who (if anyone) called it.
-	background := model.WithAccessContext(ctx, model.AccessContext{})
-	receipt, err := c.svc.Schedule(WithAppScope(background, c.appID), ScheduleSpec{
-		Kind:    ScheduleKind(req.Kind),
-		At:      req.At,
-		In:      req.In,
-		Every:   req.Every,
-		Cron:    req.Cron,
-		Payload: req.Payload,
-	}, strings.TrimSpace(req.OperationID))
-	if err != nil {
-		return model.ScheduleReceipt{}, err
-	}
-	return model.ScheduleReceipt{
-		ID:         receipt.ID,
-		CleanupRef: mintCleanupRef(c.appID, cleanupKindSchedule, strings.TrimSpace(req.OperationID), c.appID, receipt.ID),
-		NextFireAt: receipt.NextFireAt,
-	}, nil
-}
-
-func (c *appContext) CancelSchedule(ctx context.Context, id string) error {
-	if err := c.svc.CancelSchedule(WithAppScope(ctx, c.appID), id); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			// Cancelling converges on "not scheduled": an unknown or already
-			// cancelled schedule is the end state the caller wanted.
-			return model.ErrScheduleAbsent
-		}
-		return err
-	}
-	return nil
-}
-
 // Cleanup cancels one preparative resource through its opaque ref. The ref's
 // binding is re-verified against the stored resource, so a ref is only ever a
 // handle on something this App created for that exact step and caller.
@@ -341,6 +280,13 @@ func (c *appContext) Cleanup(ctx context.Context, ref model.CleanupRef) error {
 		// minted under, and the resource itself.
 		if sub.CreatedByApp != payload.App || sub.OwnerID != payload.Owner || payload.Step != sub.ID || payload.Resource != sub.ID {
 			return fmt.Errorf("%w: the cleanup ref no longer names a resource this App created for that step and caller", ErrForbidden)
+		}
+		// A record that already reached a terminal state is the end state cleanup
+		// converges on: the second call succeeds without rewriting anything, and a
+		// cancellation recorded by another path (once, deadline, explicit cancel)
+		// is never turned into an error here.
+		if sub.Status != model.SubscriptionStatusActive {
+			return nil
 		}
 		return c.svc.CancelSubscription(ctx, payload.Resource)
 	case cleanupKindSchedule:
@@ -398,27 +344,6 @@ func (t *toolCallScope) Deliveries(ctx context.Context, dedupKey string, target 
 		return model.DeliveryFacts{}, err
 	}
 	return t.appContext.Deliveries(ctx, dedupKey, target)
-}
-
-func (t *toolCallScope) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	if err := t.valid(ctx); err != nil {
-		return model.ScheduleReceipt{}, err
-	}
-	// A tool call may only register a one-shot schedule. The rule is enforced by
-	// the scope itself, not by whether the caller's context happens to carry a
-	// session: a tool handler passing a bare context still cannot arm a
-	// recurring schedule.
-	if req.Kind != model.ScheduleKindAt {
-		return model.ScheduleReceipt{}, fmt.Errorf("%w: a tool call may register one-shot at/in schedules only", ErrForbidden)
-	}
-	return t.appContext.Schedule(ctx, req)
-}
-
-func (t *toolCallScope) CancelSchedule(ctx context.Context, id string) error {
-	if err := t.valid(ctx); err != nil {
-		return err
-	}
-	return t.appContext.CancelSchedule(ctx, id)
 }
 
 func (t *toolCallScope) Cleanup(ctx context.Context, ref model.CleanupRef) error {

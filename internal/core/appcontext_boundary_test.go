@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 	nats "github.com/nats-io/nats.go"
 )
 
@@ -136,8 +136,8 @@ func (c *schemalessCatalog) Validate(string, []model.Condition) error {
 func (c *schemalessCatalog) Normalize(_ string, event model.Event) (model.Event, error) {
 	return event, nil
 }
-func (c *schemalessCatalog) Recognize(context.Context, map[string]string, json.RawMessage) (model.Event, error) {
-	return model.Event{}, errStubUnsupported
+func (c *schemalessCatalog) RecognizeInbound(context.Context, map[string]string, []byte) (*model.Event, model.InboundFailure) {
+	return nil, model.InboundFailure{Reason: "no_plugin_claimed"}
 }
 func (c *schemalessCatalog) Dispatch(context.Context, model.BehaviorEvent) error { return nil }
 

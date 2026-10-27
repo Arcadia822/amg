@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func TestInboxAppRegistrationAndSchema(t *testing.T) {
@@ -526,9 +526,11 @@ func (c fixtureToolCall) Deliveries(context.Context, string, model.ReceiverTarge
 	return model.DeliveryFacts{}, nil
 }
 func (c fixtureToolCall) Schedule(context.Context, model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	return model.ScheduleReceipt{}, nil
+	return model.ScheduleReceipt{}, errors.New("fixture tool call does not schedule")
 }
-func (c fixtureToolCall) CancelSchedule(context.Context, string) error { return nil }
+func (c fixtureToolCall) CancelSchedule(context.Context, string) error {
+	return errors.New("fixture tool call does not schedule")
+}
 func (c fixtureToolCall) Cleanup(context.Context, model.CleanupRef) error {
 	return nil
 }

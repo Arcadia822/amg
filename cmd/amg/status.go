@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // StatusReport is the stable machine document `amg status --json` prints. It is a

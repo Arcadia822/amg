@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func taskCatalog() *stubCatalog {
@@ -231,8 +231,8 @@ func TestCtxCleanupRefIsBoundToAppStepAndResource(t *testing.T) {
 	if err := scope.Cleanup(ctx, sub.CleanupRef); err != nil {
 		t.Fatalf("Cleanup failed: %v", err)
 	}
-	if subscriptionExists(t, svc, "sess_caller", sub.ID) {
-		t.Fatalf("cleanup must cancel the subscription")
+	if status := subscriptionStatus(t, svc, "sess_caller", sub.ID); status != model.SubscriptionStatusCancelled {
+		t.Fatalf("cleanup must terminate the subscription, got status %q", status)
 	}
 	if err := scope.Cleanup(ctx, sub.CleanupRef); err != nil {
 		t.Fatalf("cleanup must be idempotent, got %v", err)
@@ -251,8 +251,8 @@ func TestCtxCleanupRefIsBoundToAppStepAndResource(t *testing.T) {
 	if err := scope.Cleanup(ctx, claim); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for a subscription created outside the App scope, got %v", err)
 	}
-	if !subscriptionExists(t, svc, "sess_caller", foreignSub.ID) {
-		t.Fatalf("a refused claim must leave the subscription alone")
+	if status := subscriptionStatus(t, svc, "sess_caller", foreignSub.ID); status != model.SubscriptionStatusActive {
+		t.Fatalf("a refused claim must leave the subscription active, got status %q", status)
 	}
 
 	// Schedules get the same treatment through the background scope.
@@ -380,8 +380,11 @@ func TestCtxSessionFactsReportsRegisteredAndEnded(t *testing.T) {
 	}
 }
 
-// subscriptionExists reports whether the owner still holds one subscription id.
-func subscriptionExists(t *testing.T, svc *Service, ownerID, id string) bool {
+// subscriptionStatus reports the stored lifecycle status of one subscription, or
+// "" when the owner holds no such record. FAC-47 keeps a cancelled subscription
+// as a terminal row instead of deleting it, so "no longer active" - never
+// "absent" - is what a cancellation must be proven with.
+func subscriptionStatus(t *testing.T, svc *Service, ownerID, id string) string {
 	t.Helper()
 	subs, err := svc.Subscriptions(context.Background(), ownerID)
 	if err != nil {
@@ -389,10 +392,10 @@ func subscriptionExists(t *testing.T, svc *Service, ownerID, id string) bool {
 	}
 	for _, sub := range subs {
 		if sub.ID == id {
-			return true
+			return sub.Status
 		}
 	}
-	return false
+	return ""
 }
 
 // TestCtxCleanupRejectsTamperedBindings proves the cleanup credential checks
@@ -425,8 +428,8 @@ func TestCtxCleanupRejectsTamperedBindings(t *testing.T) {
 	if err := scope.Cleanup(ctx, wrongStep); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for a changed step, got %v", err)
 	}
-	if !subscriptionExists(t, svc, "sess_caller", sub.ID) {
-		t.Fatalf("a refused step change must leave the subscription alone")
+	if status := subscriptionStatus(t, svc, "sess_caller", sub.ID); status != model.SubscriptionStatusActive {
+		t.Fatalf("a refused step change must leave the subscription active, got status %q", status)
 	}
 	if err := scope.Cleanup(ctx, sub.CleanupRef); err != nil {
 		t.Fatalf("the original ref must still work: %v", err)
