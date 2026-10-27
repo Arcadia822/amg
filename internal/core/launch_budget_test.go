@@ -59,8 +59,8 @@ func ingestGithubPush(t *testing.T, svc *Service) model.Event {
 	event, err := svc.Ingest(context.Background(), model.Event{
 		AppID: "github",
 		Type:  "push",
-		// A new-session dispatch only ever follows a verified inbound event, so the
-		// fixture has to be one.
+		// A signed inbound delivery; `verified` records that provenance and is not
+		// what decides the launch - the subscription rule is.
 		Source:  model.Source{Platform: "github", Verified: true},
 		Summary: model.Summary{Title: "Push", Body: "launch budget"},
 		Data:    json.RawMessage(`{"action":"opened"}`),
