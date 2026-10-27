@@ -23,6 +23,9 @@ type memStore struct {
 	conflicts int
 	// failCommit forces one error from Commit.
 	failCommit error
+	// failRead forces one error from Read: an unavailable document store, which a
+	// caller must see as a failure rather than as "nothing is recorded".
+	failRead error
 }
 
 func newMemStore() *memStore {
@@ -32,6 +35,9 @@ func newMemStore() *memStore {
 func (s *memStore) Read(_ context.Context, doc model.DocName) (model.DocRevision, json.RawMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failRead != nil {
+		return 0, nil, s.failRead
+	}
 	if s.failCommit != nil {
 		return 0, nil, nil
 	}

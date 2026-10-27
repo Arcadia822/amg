@@ -184,9 +184,19 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 	answered := false
 	if chatID != "" && senderType != channel.SenderTypeBot {
 		// Only a human's thread reply can answer, and only when it matches the
-		// question this App recorded for that thread.
-		if pending, answer, ok := b.matchThreadAnswer(ctx, app, chatID, sender,
-			[]string{rootID, parentID, value(msg.ThreadId)}, data.Text); ok {
+		// question this App recorded for that thread. The roots are ordered: the
+		// message this one replies to is the question it answers, and the thread
+		// root only names whichever question came first in the thread.
+		pending, answer, ok, err := b.matchThreadAnswer(ctx, app, chatID, sender,
+			[]string{parentID, rootID, threadRoot}, data.Text)
+		if err != nil {
+			// The record could not be read, so whether this reply answers a
+			// question is unknown. Publishing now would store an answer without
+			// its correlation under a dedup key the redelivery reuses, which would
+			// lose it for good: ask the platform to deliver again instead.
+			return built{}, err
+		}
+		if ok {
 			answered = true
 			data.Answer = &answer
 			out.correlation = pending.CorrelationID
@@ -248,7 +258,15 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 	out := built{toast: "已收到"}
 	answered := false
 	if correlation != "" {
-		if pending, option, ok := b.matchCardAnswer(ctx, app, correlation, chatID, messageID, optionID); ok {
+		pending, option, ok, err := b.matchCardAnswer(ctx, app, correlation, chatID, messageID, optionID)
+		if err != nil {
+			// Same contract as a thread reply: an unreadable record means the
+			// click's meaning is unknown, so the callback fails and the platform
+			// delivers it again rather than a correlation-less event taking the
+			// dedup key of the answer.
+			return built{}, err
+		}
+		if ok {
 			answered = true
 			answer := channel.Answer{
 				OptionID:  option.ID,
@@ -282,21 +300,28 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 // question. All of these must hold: the reply is a reply to the question card, the
 // conversation is the one the question was asked in, a human wrote it, and the text
 // selects a declared option when the question declared any.
-func (b *bridge) matchThreadAnswer(ctx context.Context, app model.AppContext, chatID, responder string, replyRoots []string, text string) (channel.Pending, channel.Answer, bool) {
+//
+// A lookup failure is returned, never reported as "no question matched": the
+// caller must fail the frame so the platform redelivers it, otherwise the answer
+// would be stored without its correlation and the platform's own redelivery would
+// be deduplicated against that stored event.
+func (b *bridge) matchThreadAnswer(ctx context.Context, app model.AppContext, chatID, responder string, replyRoots []string, text string) (channel.Pending, channel.Answer, bool, error) {
 	pending, ok, err := pendingBook(app).Outstanding(ctx, replyRoots)
 	if err != nil {
-		b.logger.Warnf("look up outstanding question: %v", err)
-		return channel.Pending{}, channel.Answer{}, false
+		return channel.Pending{}, channel.Answer{}, false, fmt.Errorf("look up outstanding question: %w", err)
 	}
 	if !ok {
-		return channel.Pending{}, channel.Answer{}, false
+		return channel.Pending{}, channel.Answer{}, false, nil
 	}
+	// The card's message id is the reply's identity, so the conversation is only
+	// compared when this App knows it: a thread question whose reply body did not
+	// name the conversation stays answerable by the message id alone.
 	if pending.ChatID != "" && pending.ChatID != chatID {
-		return channel.Pending{}, channel.Answer{}, false
+		return channel.Pending{}, channel.Answer{}, false, nil
 	}
 	option, matched := channel.MatchOption(pending.Options, text)
 	if !matched {
-		return channel.Pending{}, channel.Answer{}, false
+		return channel.Pending{}, channel.Answer{}, false, nil
 	}
 	label := strings.TrimSpace(text)
 	if len(pending.Options) > 0 {
@@ -307,37 +332,44 @@ func (b *bridge) matchThreadAnswer(ctx context.Context, app model.AppContext, ch
 		Text:      label,
 		Responder: responder,
 		Via:       channel.AnswerViaThreadReply,
-	}, true
+	}, true, nil
 }
 
 // matchCardAnswer reports whether one card click answers an outstanding question.
-// The correlation must be recorded, the click must come from the conversation the
-// question was asked in, the card it was clicked on must be the one this App sent
-// when that message id is already backfilled, and the option must be one this
-// question declared.
-func (b *bridge) matchCardAnswer(ctx context.Context, app model.AppContext, correlation, chatID, messageID, optionID string) (channel.Pending, model.AskOption, bool) {
+// The correlation must be recorded, the option must be one this question declared,
+// and every part of the card's identity this App knows must be echoed by the
+// callback and equal: the conversation when it was recorded, and the card's message
+// id once the platform backfilled it.
+//
+// A callback that omits a known part - no context, no conversation, no message id -
+// is not an answer. The SDK lets those fields be absent and Core only checks the
+// app, the answer type and the correlation, so accepting a correlation without its
+// identity would let any card carrying it settle a question this App never showed
+// to that conversation.
+//
+// A lookup failure is returned for the same reason as in matchThreadAnswer.
+func (b *bridge) matchCardAnswer(ctx context.Context, app model.AppContext, correlation, chatID, messageID, optionID string) (channel.Pending, model.AskOption, bool, error) {
 	pending, ok, err := pendingBook(app).Get(ctx, correlation)
 	if err != nil {
-		b.logger.Warnf("look up question %s: %v", correlation, err)
-		return channel.Pending{}, model.AskOption{}, false
+		return channel.Pending{}, model.AskOption{}, false, fmt.Errorf("look up question %s: %w", correlation, err)
 	}
 	if !ok {
-		return channel.Pending{}, model.AskOption{}, false
+		return channel.Pending{}, model.AskOption{}, false, nil
 	}
-	if pending.ChatID != "" && chatID != "" && pending.ChatID != chatID {
-		return channel.Pending{}, model.AskOption{}, false
+	if pending.ChatID != "" && (chatID == "" || pending.ChatID != chatID) {
+		return channel.Pending{}, model.AskOption{}, false, nil
 	}
-	if pending.MessageID != "" && messageID != "" && pending.MessageID != messageID {
-		return channel.Pending{}, model.AskOption{}, false
+	if pending.MessageID != "" && (messageID == "" || pending.MessageID != messageID) {
+		return channel.Pending{}, model.AskOption{}, false, nil
 	}
 	option, found := channel.FindOption(pending.Options, optionID)
 	if !found {
 		// A question with declared options accepts only one of them; a question
 		// without options is answered by a thread reply, so a click on it is an
 		// ordinary card action.
-		return channel.Pending{}, model.AskOption{}, false
+		return channel.Pending{}, model.AskOption{}, false, nil
 	}
-	return pending, option, true
+	return pending, option, true, nil
 }
 
 // ---- platform value helpers ----

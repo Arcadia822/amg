@@ -33,9 +33,32 @@ const (
 // unrelated event.
 const PendingRetention = 24 * time.Hour
 
+// PendingExpiryGrace is how long an unanswered question survives its own
+// deadline. Core refuses an answer that arrives at or after that deadline, so the
+// record cannot settle anything anymore; the grace only absorbs clock skew between
+// this process and Core before the correlation stops validating.
+const PendingExpiryGrace = time.Hour
+
+// PendingStale is how long an unanswered question without a deadline is kept.
+// Core expires a question only at its own deadline, and the App scope exposes no
+// Session lifecycle, so a question whose asking Session ended cannot be observed
+// from here: as far as Core is concerned it is still answerable. Age is therefore
+// the only bound this store can promise - a card older than this is no longer
+// accepted as an answer, and its record leaves the document - because the
+// alternative is a document that eventually refuses every question (see
+// PendingMax).
+const PendingStale = 30 * 24 * time.Hour
+
 // PendingMax bounds the document. Core allows one outstanding question per
-// session, so the cap only ever trims settled entries.
+// Session, but Sessions come and go, so unanswered records do accumulate: the cap
+// trims settled entries first, and once unanswered questions alone fill it, Add
+// refuses instead of letting the document grow past the store's byte limit.
 const PendingMax = 64
+
+// ErrPendingFull reports that the document holds as many unanswered questions as
+// it may. The caller must refuse the question before it is sent: sending a card
+// whose correlation cannot be recorded would make it unanswerable.
+var ErrPendingFull = errors.New("pending questions: the record is full")
 
 // Pending is one question this channel sent, as the answer path needs it. It
 // carries no credential and no platform token: the card's button value holds only
@@ -60,6 +83,37 @@ type Pending struct {
 
 // Settled reports whether this question can no longer move.
 func (p Pending) Settled() bool { return p.Status == PendingAnswered }
+
+// Reclaimed reports whether this question's record has outlived its own answer:
+// past its deadline (Core refuses an answer then) or past the age bound that stands
+// in for the Session lifecycle this process cannot see. A reclaimed record still
+// exists only until the next write prunes it; it never validates an answer.
+func (p Pending) Reclaimed(now time.Time) bool {
+	if p.Settled() {
+		return false
+	}
+	if p.Deadline != nil && !p.Deadline.IsZero() {
+		return p.Deadline.Add(PendingExpiryGrace).Before(now)
+	}
+	// Without a deadline the question stays open in Core, so the record is kept
+	// for the full bounded lifetime. The sent time is when the platform could first
+	// have delivered the card; an unsent record has only its creation time.
+	since := p.CreatedAt
+	if p.SentAt != nil {
+		since = *p.SentAt
+	}
+	if since.IsZero() {
+		// The record carries no date, so it has no usable lifetime either: keeping
+		// it forever would eventually fill the document. Every record this store
+		// writes has one.
+		return true
+	}
+	return since.Add(PendingStale).Before(now)
+}
+
+// Live reports whether this question can still be answered from the platform: an
+// unsettled record that has not been reclaimed.
+func (p Pending) Live(now time.Time) bool { return !p.Settled() && !p.Reclaimed(now) }
 
 // pendingDoc is the stored shape. A version field lets a later change refuse to
 // read what it cannot interpret instead of silently dropping correlation ids.
@@ -92,7 +146,9 @@ func NewPendingBook(store model.DocumentStore) *PendingBook {
 
 // Add records a question as "sending" before the platform is asked. A duplicate
 // correlation is refused: two questions may never share one identity, because the
-// answer would be ambiguous.
+// answer would be ambiguous. A document whose unanswered records already fill
+// PendingMax refuses the question before it is sent: a card without a record could
+// never be answered, and growing past the bound would eventually fail every send.
 func (b *PendingBook) Add(ctx context.Context, entry Pending) error {
 	if strings.TrimSpace(entry.CorrelationID) == "" {
 		return errors.New("pending question: correlation id is required")
@@ -109,7 +165,11 @@ func (b *PendingBook) Add(ctx context.Context, entry Pending) error {
 				return entries, fmt.Errorf("pending question %q already recorded", entry.CorrelationID)
 			}
 		}
-		return append(entries, entry), nil
+		updated := append(entries, entry)
+		if kept := prunePending(updated, b.now().UTC()); len(kept) > PendingMax {
+			return entries, fmt.Errorf("%w: %d unanswered questions are recorded", ErrPendingFull, len(kept))
+		}
+		return updated, nil
 	})
 }
 
@@ -163,42 +223,63 @@ func (b *PendingBook) MarkAnswered(ctx context.Context, correlationID string, an
 	return previous, found, nil
 }
 
-// Get returns one question by correlation id.
+// Get returns one question by correlation id. A record that outlived its own
+// answer is reported as unknown, exactly as if it had already been pruned: the
+// question it names can no longer move.
 func (b *PendingBook) Get(ctx context.Context, correlationID string) (Pending, bool, error) {
 	entries, err := b.load(ctx)
 	if err != nil {
 		return Pending{}, false, err
 	}
+	now := b.now().UTC()
 	for _, entry := range entries {
-		if entry.CorrelationID == correlationID {
-			return entry, true, nil
+		if entry.CorrelationID != correlationID {
+			continue
 		}
+		if entry.Reclaimed(now) {
+			return Pending{}, false, nil
+		}
+		return entry, true, nil
 	}
 	return Pending{}, false, nil
 }
 
 // Outstanding returns the question whose platform message the given message is a
-// thread reply to. A reply that matches no record is an ordinary message.
+// reply to. A reply that matches no record is an ordinary message.
+//
+// replyRoots is ordered most specific first. A reply quotes its direct parent, and
+// only then the root of the thread it belongs to: two Sessions can ask in the same
+// thread, so a reply to the second card carries the first card as its root. The
+// parent therefore wins, and a root or thread id never overrides it; treating the
+// ids as an unordered set would bind the answer to the earlier question.
 func (b *PendingBook) Outstanding(ctx context.Context, replyRoots []string) (Pending, bool, error) {
 	entries, err := b.load(ctx)
 	if err != nil {
 		return Pending{}, false, err
 	}
-	wanted := make(map[string]bool, len(replyRoots))
+	now := b.now().UTC()
 	for _, root := range replyRoots {
-		if trimmed := strings.TrimSpace(root); trimmed != "" {
-			wanted[trimmed] = true
-		}
-	}
-	if len(wanted) == 0 {
-		return Pending{}, false, nil
-	}
-	for _, entry := range entries {
-		if entry.Settled() || entry.MessageID == "" {
+		wanted := strings.TrimSpace(root)
+		if wanted == "" {
 			continue
 		}
-		if wanted[entry.MessageID] {
-			return entry, true, nil
+		var (
+			match Pending
+			found bool
+		)
+		for _, entry := range entries {
+			if entry.MessageID != wanted || !entry.Live(now) {
+				continue
+			}
+			// One platform message id identifies one card, so a second live record
+			// for it is a duplicate identity. The newest is the question the reply
+			// is answering; picking by creation order would be arbitrary instead.
+			if !found || entry.CreatedAt.After(match.CreatedAt) {
+				match, found = entry, true
+			}
+		}
+		if found {
+			return match, true, nil
 		}
 	}
 	return Pending{}, false, nil
@@ -314,14 +395,20 @@ func decodePending(payload json.RawMessage) ([]Pending, error) {
 	return doc.Entries, nil
 }
 
-// prunePending keeps every unsettled question and drops settled ones past their
-// retention, then trims the oldest settled entries so the document stays bounded.
-// An unsettled entry is never dropped: it is the only record that makes a click or
-// a thread reply an answer instead of an unrelated event.
+// prunePending drops the records that can no longer validate anything and trims
+// the oldest settled ones so the document stays bounded. An unanswered question
+// that is still live is never dropped: it is the only record that makes a click or
+// a thread reply an answer instead of an unrelated event. It leaves the document
+// only when its own deadline or the age bound that stands in for the Session
+// lifecycle is reached - see Pending.Reclaimed - and Add refuses new questions
+// while unanswered records fill the cap.
 func prunePending(entries []Pending, now time.Time) []Pending {
 	kept := make([]Pending, 0, len(entries))
 	settled := make([]int, 0, len(entries))
 	for _, entry := range entries {
+		if entry.Reclaimed(now) {
+			continue
+		}
 		if !entry.Settled() {
 			kept = append(kept, entry)
 			continue
@@ -348,9 +435,11 @@ func prunePending(entries []Pending, now time.Time) []Pending {
 		drop[index] = true
 	}
 	if len(drop) < overflow {
-		// More unsettled questions than the cap allows is a state Core's one-
-		// outstanding-question rule should prevent. Keeping them all is the safe
-		// answer: a dropped record would silently stop validating an answer.
+		// Unanswered records alone exceed the cap, which only a document written
+		// before Add enforced it can do. Keeping them is the safe answer - a dropped
+		// record would silently stop validating an answer - and the excess shrinks
+		// by itself as each record reaches its deadline or its age bound, which is
+		// when Add starts accepting questions again.
 		return kept
 	}
 	trimmed := make([]Pending, 0, len(kept)-len(drop))

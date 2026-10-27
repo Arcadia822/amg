@@ -73,7 +73,12 @@ func (b *bridge) deliverQuestion(ctx context.Context, app model.AppContext, call
 		Status:        channel.PendingSending,
 	}); err != nil {
 		// Without a durable record a click could never be validated, and the
-		// question would be unanswerable: refuse instead of sending it.
+		// question would be unanswerable: refuse instead of sending it. A full
+		// record is the one refusal Core may retry after the channel has reclaimed
+		// the records that outlived their own answers, so it names its own reason.
+		if errors.Is(err, channel.ErrPendingFull) {
+			return model.AskReceipt{}, channel.Refusal("pending_full", err.Error())
+		}
 		return model.AskReceipt{}, channel.Refusal("state_unavailable", err.Error())
 	}
 

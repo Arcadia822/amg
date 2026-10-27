@@ -558,3 +558,214 @@ func TestReplyFromABotIsNotAnAnswer(t *testing.T) {
 		t.Fatalf("a bot reply must not answer a question, got %q", app.last().Type)
 	}
 }
+
+// TestRedeliveredReplyAnswersAfterPendingReadFailure proves a question record that
+// cannot be read makes the frame fail instead of publishing a correlation-less
+// answer: the platform's redelivery then finds the record and becomes the answer.
+// Confirming the first delivery would store that answer under the message id the
+// redelivery is deduplicated against, losing it for good.
+func TestRedeliveredReplyAnswersAfterPendingReadFailure(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+	seedPending(t, app, "cor_read_1", "oc_group", "om_card_1", []model.AskOption{{ID: "yes", Label: "Yes"}})
+	reply := messageEnvelope(userSender("ou_bob"), larkim.EventMessage{
+		MessageId:   new("om_300"),
+		ChatId:      new("oc_group"),
+		ChatType:    new("group"),
+		RootId:      new("om_card_1"),
+		ParentId:    new("om_card_1"),
+		MessageType: new("text"),
+		Content:     textContent("yes"),
+	})
+
+	app.setReadErr(errors.New("document store unavailable"))
+	if err := b.onMessage(context.Background(), reply); err == nil {
+		t.Fatal("an unreadable question record must fail the frame, not be published as a plain reply")
+	}
+	if events := app.events(); len(events) != 0 {
+		t.Fatalf("a failed lookup must publish nothing, got %+v", events)
+	}
+
+	app.setReadErr(nil)
+	if err := b.onMessage(context.Background(), reply); err != nil {
+		t.Fatalf("the redelivery must be accepted: %v", err)
+	}
+	event := app.last()
+	if event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_read_1" {
+		t.Fatalf("the redelivered reply must answer the question, got %+v", event)
+	}
+	pending, ok, err := channel.NewPendingBook(app.Store()).Get(context.Background(), "cor_read_1")
+	if err != nil || !ok || !pending.Settled() {
+		t.Fatalf("the redelivered answer must settle the question, got %+v %v %v", pending, ok, err)
+	}
+}
+
+// TestCardClickWithoutCallbackIdentityIsNotAnAnswer proves the click must echo the
+// card's identity: the SDK lets the callback omit the conversation and the message
+// id, and Core only checks the app, the answer type and the correlation, so a
+// correlation alone must never settle a question.
+func TestCardClickWithoutCallbackIdentityIsNotAnAnswer(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+	seedPending(t, app, "cor_card_ctx", "oc_group", "om_card_ctx", []model.AskOption{{ID: "yes", Label: "Yes"}})
+
+	noContext := &larkcallback.CardActionTriggerEvent{
+		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_ctx_1"}},
+		Event: &larkcallback.CardActionTriggerRequest{
+			Operator: &larkcallback.Operator{OpenID: "ou_carol"},
+			Action:   &larkcallback.CallBackAction{Tag: "button", Value: map[string]any{"amg_cor": "cor_card_ctx", "opt": "yes"}},
+		},
+	}
+	if _, err := b.onCardAction(context.Background(), noContext); err != nil {
+		t.Fatalf("onCardAction: %v", err)
+	}
+	if event := app.last(); event.Type != channel.TypeCardAction || event.CorrelationID != "" {
+		t.Fatalf("a click without its card identity must stay an unrelated action, got %+v", event)
+	}
+
+	emptyContext := cardActionEnvelope("evt_ctx_2", "", "", "ou_carol",
+		map[string]any{"amg_cor": "cor_card_ctx", "opt": "yes"})
+	if _, err := b.onCardAction(context.Background(), emptyContext); err != nil {
+		t.Fatalf("onCardAction: %v", err)
+	}
+	if event := app.last(); event.Type != channel.TypeCardAction || event.CorrelationID != "" {
+		t.Fatalf("a callback with empty identity fields must not answer, got %+v", event)
+	}
+	pending, ok, err := channel.NewPendingBook(app.Store()).Get(context.Background(), "cor_card_ctx")
+	if err != nil || !ok || pending.Settled() {
+		t.Fatalf("an unidentified click must leave the question answerable, got %+v %v %v", pending, ok, err)
+	}
+}
+
+// TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed drives one thread with
+// two questions from two Sessions plus a record that outlived its deadline: the
+// reply settles the card it replies to, the expired record never answers anything,
+// and the next write reclaims it while the question that can still be answered
+// stays.
+func TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed(t *testing.T) {
+	ctx := context.Background()
+	app := newFakeApp()
+	b := newBridge(t, app)
+
+	now := time.Now().UTC()
+	expiredDeadline := now.Add(-channel.PendingExpiryGrace - time.Minute)
+	openDeadline := now.Add(time.Hour)
+	seed := []channel.Pending{
+		{
+			CorrelationID: "cor_expired",
+			ChatID:        "oc_group",
+			Options:       []model.AskOption{{ID: "yes", Label: "Yes"}},
+			Deadline:      &expiredDeadline,
+			Status:        channel.PendingSent,
+			MessageID:     "om_card_expired",
+			CreatedAt:     now.Add(-2 * time.Hour),
+			SentAt:        &now,
+		},
+		{
+			CorrelationID: "cor_open",
+			ChatID:        "oc_group",
+			Options:       []model.AskOption{{ID: "yes", Label: "Yes"}},
+			Deadline:      &openDeadline,
+			Status:        channel.PendingSent,
+			MessageID:     "om_card_open",
+			CreatedAt:     now.Add(-2 * time.Hour),
+			SentAt:        &now,
+		},
+		{
+			// A question Core still holds open and the channel cannot date: no
+			// deadline, delivery state unknown. It stays answerable.
+			CorrelationID: "cor_unknown",
+			ChatID:        "oc_group",
+			Options:       []model.AskOption{{ID: "yes", Label: "Yes"}},
+			Status:        channel.PendingSending,
+			MessageID:     "om_card_unknown",
+			CreatedAt:     now.Add(-time.Hour),
+		},
+	}
+	payload, err := json.Marshal(map[string]any{"version": 1, "entries": seed})
+	if err != nil {
+		t.Fatalf("encode the seeded record: %v", err)
+	}
+	if _, err := app.store.Commit(ctx, channel.PendingDoc, model.RevisionAbsent, payload); err != nil {
+		t.Fatalf("seed the pending record: %v", err)
+	}
+
+	reply := func(messageID, rootID, parentID string) error {
+		return b.onMessage(ctx, messageEnvelope(userSender("ou_bob"), larkim.EventMessage{
+			MessageId:   new(messageID),
+			ChatId:      new("oc_group"),
+			ChatType:    new("group"),
+			RootId:      new(rootID),
+			ParentId:    new(parentID),
+			MessageType: new("text"),
+			Content:     textContent("yes"),
+		}))
+	}
+
+	// The expired question is beyond its deadline, so Core would refuse this answer:
+	// the reply stays an ordinary thread reply and never claims the correlation.
+	if err := reply("om_400", "om_card_expired", "om_card_expired"); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if event := app.last(); event.Type != channel.TypeThreadReply || event.CorrelationID != "" {
+		t.Fatalf("an expired question must not be answered, got %+v", event)
+	}
+
+	// The open question answers normally and its settle write reclaims the expired
+	// record, while the unknown one and the answered one survive.
+	if err := reply("om_401", "om_card_open", "om_card_open"); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if event := app.last(); event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_open" {
+		t.Fatalf("the open question must be answered, got %+v", event)
+	}
+	book := channel.NewPendingBook(app.Store())
+	if _, ok, err := book.Get(ctx, "cor_expired"); err != nil || ok {
+		t.Fatalf("the expired record must be reclaimed, got %v %v", ok, err)
+	}
+	if _, ok, err := book.Get(ctx, "cor_unknown"); err != nil || !ok {
+		t.Fatalf("an unanswered question without a deadline must be kept, got %v %v", ok, err)
+	}
+	if pending, ok, err := book.Get(ctx, "cor_open"); err != nil || !ok || !pending.Settled() {
+		t.Fatalf("the answered question must stay recorded as settled, got %+v %v %v", pending, ok, err)
+	}
+}
+
+// TestThreadReplyPrefersDirectParent proves the reply is attributed to the card it
+// replies to: two Sessions asking in one thread must not have their answers
+// swapped because the earlier card happens to be the thread root.
+func TestThreadReplyPrefersDirectParent(t *testing.T) {
+	ctx := context.Background()
+	app := newFakeApp()
+	b := newBridge(t, app)
+	options := []model.AskOption{{ID: "yes", Label: "Yes"}, {ID: "no", Label: "No"}}
+	seedPending(t, app, "cor_first", "oc_group", "om_card_first", options)
+	seedPending(t, app, "cor_second", "oc_group", "om_card_second", options)
+
+	err := b.onMessage(ctx, messageEnvelope(userSender("ou_bob"), larkim.EventMessage{
+		MessageId:   new("om_500"),
+		ChatId:      new("oc_group"),
+		ChatType:    new("group"),
+		RootId:      new("om_card_first"),
+		ParentId:    new("om_card_second"),
+		ThreadId:    new("omt_thread"),
+		MessageType: new("text"),
+		Content:     textContent("no"),
+	}))
+	if err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	event := app.last()
+	if event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_second" {
+		t.Fatalf("the answer must belong to the card it replies to, got %+v", event)
+	}
+	book := channel.NewPendingBook(app.Store())
+	first, ok, err := book.Get(ctx, "cor_first")
+	if err != nil || !ok || first.Settled() {
+		t.Fatalf("the earlier question must stay unanswered, got %+v %v %v", first, ok, err)
+	}
+	second, ok, err := book.Get(ctx, "cor_second")
+	if err != nil || !ok || !second.Settled() || second.OptionID != "no" {
+		t.Fatalf("the replied-to question must be settled with the answer, got %+v %v %v", second, ok, err)
+	}
+}

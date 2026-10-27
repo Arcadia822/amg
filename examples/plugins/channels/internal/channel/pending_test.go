@@ -2,6 +2,8 @@ package channel
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -263,5 +265,159 @@ func TestPrunePendingDropsExpiredSettled(t *testing.T) {
 
 	if kept := prunePending([]Pending{entry}, now); len(kept) != 0 {
 		t.Fatalf("an expired settled question must be dropped, got %+v", kept)
+	}
+}
+
+// TestPendingBookOutstandingPrefersDirectParent proves the reply roots are
+// ordered, not a set: two Sessions can ask in one thread, so the message a reply
+// answers must win over the thread root that names the earlier question.
+func TestPendingBookOutstandingPrefersDirectParent(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	book := NewPendingBook(newMemStore())
+
+	first := testPending("cor_first")
+	first.CreatedAt = now.Add(-time.Minute)
+	if err := book.Add(ctx, first); err != nil {
+		t.Fatalf("add first question: %v", err)
+	}
+	if _, err := book.MarkSent(ctx, "cor_first", "oc_1", "om_card_a", now); err != nil {
+		t.Fatalf("mark first sent: %v", err)
+	}
+	second := testPending("cor_second")
+	second.CreatedAt = now
+	if err := book.Add(ctx, second); err != nil {
+		t.Fatalf("add second question: %v", err)
+	}
+	if _, err := book.MarkSent(ctx, "cor_second", "oc_1", "om_card_b", now); err != nil {
+		t.Fatalf("mark second sent: %v", err)
+	}
+
+	// A reply to the second card quotes it as parent and the first card as root.
+	pending, ok, err := book.Outstanding(ctx, []string{"om_card_b", "om_card_a", "om_card_a"})
+	if err != nil || !ok {
+		t.Fatalf("a reply to the second card must match it, got %v %v", ok, err)
+	}
+	if pending.CorrelationID != "cor_second" {
+		t.Fatalf("the direct parent must win over the thread root, got %q", pending.CorrelationID)
+	}
+
+	// A parent that is not a card leaves the root as the only match.
+	pending, ok, err = book.Outstanding(ctx, []string{"om_human_line", "om_card_a"})
+	if err != nil || !ok || pending.CorrelationID != "cor_first" {
+		t.Fatalf("the root must match when the parent is not a card, got %+v %v %v", pending, ok, err)
+	}
+}
+
+// TestPendingBookReportsReadFailure proves an unavailable document store is an
+// error, not an empty answer: a caller that treated it as "no question matched"
+// would publish a correlation-less event and confirm the platform, losing the
+// answer for good.
+func TestPendingBookReportsReadFailure(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	book := NewPendingBook(store)
+	if err := book.Add(ctx, testPending("cor_1")); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	store.mu.Lock()
+	store.failRead = errors.New("document store unavailable")
+	store.mu.Unlock()
+
+	if _, _, err := book.Get(ctx, "cor_1"); err == nil {
+		t.Fatal("a failed read must be reported by Get, not hidden as not found")
+	}
+	if _, _, err := book.Outstanding(ctx, []string{"om_card_1"}); err == nil {
+		t.Fatal("a failed read must be reported by Outstanding, not hidden as no match")
+	}
+}
+
+// TestPendingBookReclaimsRecordsPastTheirDeadline proves a question that reached
+// its deadline stops validating answers even before the next write prunes it: Core
+// refuses an answer at or after that deadline, so the record can never settle
+// anything again.
+func TestPendingBookReclaimsRecordsPastTheirDeadline(t *testing.T) {
+	ctx := context.Background()
+	deadline := time.Now().UTC().Add(time.Minute)
+	book := NewPendingBook(newMemStore())
+	entry := testPending("cor_1")
+	entry.Deadline = &deadline
+	if err := book.Add(ctx, entry); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, err := book.MarkSent(ctx, "cor_1", "oc_1", "om_card_1", time.Now().UTC()); err != nil {
+		t.Fatalf("mark sent: %v", err)
+	}
+	if _, ok, err := book.Outstanding(ctx, []string{"om_card_1"}); err != nil || !ok {
+		t.Fatalf("a question before its deadline must still match, got %v %v", ok, err)
+	}
+
+	book.now = func() time.Time { return deadline.Add(PendingExpiryGrace + time.Second) }
+	if _, ok, err := book.Get(ctx, "cor_1"); err != nil || ok {
+		t.Fatalf("a record past its deadline must read as unknown, got %v %v", ok, err)
+	}
+	if _, ok, err := book.Outstanding(ctx, []string{"om_card_1"}); err != nil || ok {
+		t.Fatalf("a record past its deadline must not match a reply, got %v %v", ok, err)
+	}
+}
+
+// TestPrunePendingReclaimsOnlyWhatOutlivedItsAnswer pins the retention contract:
+// records past their deadline or past the age bound leave the document, while an
+// unanswered question Core still holds - deadline ahead, or no deadline at all and
+// young - is kept, because dropping it would silently stop validating an answer.
+func TestPrunePendingReclaimsOnlyWhatOutlivedItsAnswer(t *testing.T) {
+	now := time.Now().UTC()
+	pastDeadline := now.Add(-PendingExpiryGrace - time.Minute)
+	aheadDeadline := now.Add(time.Hour)
+
+	expired := testPending("cor_expired")
+	expired.Deadline = &pastDeadline
+	open := testPending("cor_open")
+	open.Deadline = &aheadDeadline
+	unknown := testPending("cor_unknown")
+	unknown.CreatedAt = now.Add(-time.Hour)
+	stale := testPending("cor_stale")
+	stale.CreatedAt = now.Add(-PendingStale - time.Hour)
+
+	kept := prunePending([]Pending{expired, open, unknown, stale}, now)
+	got := map[string]bool{}
+	for _, entry := range kept {
+		got[entry.CorrelationID] = true
+	}
+	if got["cor_expired"] || got["cor_stale"] {
+		t.Fatalf("records that outlived their answer must be reclaimed, got %+v", kept)
+	}
+	if !got["cor_open"] || !got["cor_unknown"] {
+		t.Fatalf("a question that can still be answered must be kept, got %+v", kept)
+	}
+}
+
+// TestPendingBookRefusesWhenFull proves the bound is enforced before a question is
+// sent: unanswered records that fill the cap refuse the next question instead of
+// growing the document until every send fails, and settling one frees a slot.
+func TestPendingBookRefusesWhenFull(t *testing.T) {
+	ctx := context.Background()
+	book := NewPendingBook(newMemStore())
+	for i := range PendingMax {
+		if err := book.Add(ctx, testPending(fmt.Sprintf("cor_%d", i))); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if err := book.Add(ctx, testPending("cor_over")); !errors.Is(err, ErrPendingFull) {
+		t.Fatalf("a full record must refuse the question, got %v", err)
+	}
+	entries, err := book.load(ctx)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(entries) != PendingMax {
+		t.Fatalf("a refused question must not be written, got %d entries", len(entries))
+	}
+
+	if _, _, err := book.MarkAnswered(ctx, "cor_0", AnswerRecord{OptionID: "yes", Via: AnswerViaCard}); err != nil {
+		t.Fatalf("mark answered: %v", err)
+	}
+	if err := book.Add(ctx, testPending("cor_after")); err != nil {
+		t.Fatalf("a settled question must free a slot, got %v", err)
 	}
 }

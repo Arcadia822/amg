@@ -113,6 +113,14 @@ func (a *fakeApp) setPublishErr(err error) {
 	a.mu.Unlock()
 }
 
+// setReadErr makes the App document store unreadable, which is how a handler that
+// must ask the platform to redeliver an answer is driven.
+func (a *fakeApp) setReadErr(err error) {
+	a.store.mu.Lock()
+	a.store.failRead = err
+	a.store.mu.Unlock()
+}
+
 func (a *fakeApp) events() []model.Event {
 	a.mu.Lock()
 	defer a.mu.Unlock()
