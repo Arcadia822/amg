@@ -39,8 +39,8 @@ func registerLifecycleAgent(t *testing.T, svc *Service, id string) {
 	}
 }
 
-// ingestGithub admits one verified github event: only a verified event may launch a
-// new-session subscription, so the launch half of a lifecycle test needs one.
+// ingestGithub admits one github event: whether it launches is decided by the
+// subscription rule, so the lifecycle tests only need an event the rule selects.
 func ingestGithub(t *testing.T, svc *Service, action string, dedupKey string) model.Event {
 	t.Helper()
 	event, err := svc.Ingest(context.Background(), model.Event{

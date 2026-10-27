@@ -49,21 +49,51 @@ func (a *remoteApp) Publish(ctx context.Context, event model.Event) (model.Event
 	return accepted, nil
 }
 
+// Schedule registers one durable schedule for the bound scope. The gateway owns
+// the kind restriction: a tool-call scope may register the single occurrence its
+// call is about to report, while interval and cron entries belong to the App's
+// background scope.
+func (a *remoteApp) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
+	if err := a.alive(); err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	input, err := json.Marshal(req)
+	if err != nil {
+		return model.ScheduleReceipt{}, fmt.Errorf("marshal schedule request: %w", err)
+	}
+	var receipt model.ScheduleReceipt
+	if err := a.conn.request(ctx, "ctx.schedule", reverseParams{
+		ScopeID: a.scopeID,
+		AppID:   a.appID,
+		Input:   input,
+	}, &receipt); err != nil {
+		return model.ScheduleReceipt{}, err
+	}
+	return receipt, nil
+}
+
+// CancelSchedule retires one of the bound App's schedules. Cancelling converges
+// on "no future occurrence": the gateway reports an unknown or already-cancelled
+// id as model.ErrScheduleAbsent.
+func (a *remoteApp) CancelSchedule(ctx context.Context, id string) error {
+	if err := a.alive(); err != nil {
+		return err
+	}
+	input, err := json.Marshal(struct {
+		ID string `json:"id"`
+	}{ID: id})
+	if err != nil {
+		return fmt.Errorf("marshal schedule id: %w", err)
+	}
+	return a.conn.request(ctx, "ctx.schedule.cancel", reverseParams{
+		ScopeID: a.scopeID,
+		AppID:   a.appID,
+		Input:   input,
+	}, nil)
+}
+
 func (a *remoteApp) Store() model.DocumentStore {
 	return remoteStore{conn: a.conn, scope: a}
-}
-
-// Schedule reports the transport boundary instead of pretending to schedule: the
-// gateway's stdio protocol carries no schedule authority for a plugin process, so
-// only an in-process App scope can register durable work. A plugin that needs it
-// receives a definite refusal it can report, never a silently dropped timer.
-func (a *remoteApp) Schedule(context.Context, model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	return model.ScheduleReceipt{}, fmt.Errorf("a stdio plugin scope has no schedule authority: %w", model.ErrForbidden)
-}
-
-// CancelSchedule is the same boundary as Schedule.
-func (a *remoteApp) CancelSchedule(context.Context, string) error {
-	return fmt.Errorf("a stdio plugin scope has no schedule authority: %w", model.ErrForbidden)
 }
 
 // remoteToolCall is the SDK-side implementation of model.ToolCallScope for
@@ -120,20 +150,6 @@ func (t *remoteToolCall) Subscribe(ctx context.Context, req model.SubscriptionRe
 
 func (t *remoteToolCall) Store() model.DocumentStore {
 	return remoteStore{conn: t.conn, scope: &t.remoteApp, guard: t}
-}
-
-func (t *remoteToolCall) Schedule(ctx context.Context, req model.ScheduleRequest) (model.ScheduleReceipt, error) {
-	if err := t.alive(); err != nil {
-		return model.ScheduleReceipt{}, err
-	}
-	return t.remoteApp.Schedule(ctx, req)
-}
-
-func (t *remoteToolCall) CancelSchedule(ctx context.Context, id string) error {
-	if err := t.alive(); err != nil {
-		return err
-	}
-	return t.remoteApp.CancelSchedule(ctx, id)
 }
 
 // remoteStore is the SDK-side implementation of model.DocumentStore. Both

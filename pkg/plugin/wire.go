@@ -44,6 +44,7 @@ const (
 	KindStateUnavailable = "state_unavailable"
 	KindInvalid          = "invalid"
 	KindBusy             = "busy"
+	KindScheduleAbsent   = "schedule_absent"
 	KindApp              = "app"
 	KindAsk              = "ask"
 )
@@ -62,6 +63,7 @@ const (
 	CodeStateUnavailable = -32010
 	CodeInvalid          = -32011
 	CodeBusy             = -32012
+	CodeScheduleAbsent   = -32013
 	CodeAppError         = -32099
 )
 
@@ -142,6 +144,8 @@ func WireErrorFrom(err error) *WireError {
 		return wireError(CodeStateUnavailable, KindStateUnavailable, err.Error(), nil)
 	case errors.Is(err, model.ErrDocInvalid):
 		return wireError(CodeInvalid, KindInvalid, err.Error(), nil)
+	case errors.Is(err, model.ErrScheduleAbsent):
+		return wireError(CodeScheduleAbsent, KindScheduleAbsent, err.Error(), nil)
 	case errors.Is(err, ErrBusy):
 		return wireError(CodeBusy, KindBusy, err.Error(), nil)
 	default:
@@ -193,6 +197,10 @@ func ErrFromWire(e *WireError) error {
 		return fmt.Errorf("%s: %w", e.Message, model.ErrDocUnavailable)
 	case KindInvalid:
 		return fmt.Errorf("%s: %w", e.Message, model.ErrDocInvalid)
+	case KindScheduleAbsent:
+		// Cancellation converges on "no future occurrence": the caller can branch
+		// on the same sentinel Core returns in-process.
+		return fmt.Errorf("%s: %w", e.Message, model.ErrScheduleAbsent)
 	case KindAsk:
 		askErr := &model.AskError{Message: e.Message}
 		if outer, ok := e.Data.(map[string]any); ok {

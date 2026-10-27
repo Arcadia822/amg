@@ -661,26 +661,23 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
-	// A new-session subscription is what an event buys; only a verified event may
-	// spend it. An unverified event is still admitted and readable, but an
-	// unauthenticated source can never launch anything.
-	var runtimeTasks []runtimeTask
-	if event.Source.Verified {
-		tasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		runtimeTasks = tasks
+	// Whether an event launches a new session is decided by the subscription rules
+	// alone. `source.verified` records whether an inbound boundary authenticated the
+	// source; it is not a launch precondition. A deployment that wants such a gate
+	// belongs at its own admission entry, not here.
+	runtimeTasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	return notifyTasks, dispatchTasks, runtimeTasks, nil
 }
 
-// matchNewSessionsTx matches one verified event against the new-session
-// subscriptions that were in effect when it was received, so a later filter,
-// instruction or launch-setup change never applies retroactively to an older
-// event. The launch configuration is read from that revision, never from the
-// owner's current Agent settings.
+// matchNewSessionsTx matches one event against the new-session subscriptions that
+// were in effect when it was received, so a later filter, instruction or
+// launch-setup change never applies retroactively to an older event. The launch
+// configuration is read from that revision, never from the owner's current Agent
+// settings.
 func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event model.Event, mode indexMode, summaryBytes []byte) ([]runtimeTask, error) {
 	type newSessionRow struct {
 		id          string

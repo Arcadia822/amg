@@ -516,6 +516,44 @@ func (g *generation) serveInbound(frame wireFrame) {
 		}
 		_ = g.writeResponse(ctx, id, sub, nil)
 
+	case "ctx.schedule":
+		var req model.ScheduleRequest
+		if err := json.Unmarshal(params.Input, &req); err != nil {
+			g.replyErr(ctx, id, fmt.Errorf("invalid schedule request: %w", err))
+			return
+		}
+		// The scope decides which schedule kinds are open: a tool call may
+		// register its own single occurrence, and recurring authority belongs to
+		// the App background scope.
+		var scheduler model.SchedulerContext = rec.app
+		if rec.tool != nil {
+			scheduler = rec.tool
+		}
+		receipt, err := scheduler.Schedule(ctx, req)
+		if err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		_ = g.writeResponse(ctx, id, receipt, nil)
+
+	case "ctx.schedule.cancel":
+		var input struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(params.Input, &input); err != nil || strings.TrimSpace(input.ID) == "" {
+			g.replyErr(ctx, id, fmt.Errorf("schedule id is required"))
+			return
+		}
+		var scheduler model.SchedulerContext = rec.app
+		if rec.tool != nil {
+			scheduler = rec.tool
+		}
+		if err := scheduler.CancelSchedule(ctx, input.ID); err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		_ = g.writeResponse(ctx, id, struct{}{}, nil)
+
 	case "ctx.state.read":
 		var input struct {
 			Doc string `json:"doc"`

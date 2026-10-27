@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -42,13 +43,14 @@ func main() {
 				event.Summary.Title = "normalized:" + event.Type
 				return event, nil
 			},
-			OnActivate: backgroundDrain,
+			OnActivate: onActivate,
 			Tools: []plugin.Tool{
 				stateTool(),
 				publishTool(),
 				blockTool(),
 				lateUseTool(),
 				shadowTool(),
+				scheduleTool(),
 			},
 		}},
 		Ask: func(_ context.Context, _ model.AppContext, _ string, _ model.AskRequest) (model.AskReceipt, error) {
@@ -227,6 +229,100 @@ func lateUseTool() plugin.Tool {
 			}()
 			return map[string]any{"scheduled": true}, nil
 		},
+	}
+}
+
+// scheduleTool exercises ctx.schedule / ctx.schedule.cancel from a tool-call
+// scope: one single-occurrence registration, its cancellation, the typed
+// ErrScheduleAbsent an unknown id must report, and the kind restriction the
+// gateway owns.
+func scheduleTool() plugin.Tool {
+	return plugin.Tool{
+		Name:        "probe_schedule",
+		Description: "exercise ctx.schedule and ctx.schedule.cancel",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{"type": "string"},
+			},
+		},
+		Handler: func(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
+			var args struct {
+				Action string `json:"action"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+			switch args.Action {
+			case "register_and_cancel":
+				receipt, err := scope.Schedule(ctx, model.ScheduleRequest{
+					Kind:    model.ScheduleKindAt,
+					At:      time.Now().UTC().Add(10 * time.Minute),
+					Payload: json.RawMessage(`{"probe":true}`),
+				})
+				if err != nil {
+					return map[string]any{"error": err.Error()}, nil
+				}
+				if err := scope.CancelSchedule(ctx, receipt.ID); err != nil {
+					return map[string]any{"id": receipt.ID, "cancel_error": err.Error()}, nil
+				}
+				return map[string]any{"id": receipt.ID, "cancelled": true}, nil
+			case "cancel_absent":
+				err := scope.CancelSchedule(ctx, "sched-does-not-exist")
+				return map[string]any{
+					"absent": errors.Is(err, model.ErrScheduleAbsent),
+					"error":  fmt.Sprint(err),
+				}, nil
+			case "interval_refused":
+				_, err := scope.Schedule(ctx, model.ScheduleRequest{
+					Kind:    model.ScheduleKindInterval,
+					Every:   time.Minute,
+					Payload: json.RawMessage(`{"probe":true}`),
+				})
+				return map[string]any{
+					"forbidden": errors.Is(err, model.ErrForbidden),
+					"error":     fmt.Sprint(err),
+				}, nil
+			default:
+				return nil, fmt.Errorf("unknown schedule action %q", args.Action)
+			}
+		},
+	}
+}
+
+// onActivate records every activation before running the background worker, so
+// a test can prove the gateway activated this App exactly once.
+func onActivate(ctx context.Context, app model.AppContext) {
+	countActivation(ctx, app)
+	backgroundDrain(ctx, app)
+}
+
+// countActivation appends one activation record through the App's own store.
+func countActivation(ctx context.Context, app model.AppContext) {
+	store := app.Store()
+	for range 3 {
+		rev, raw, err := store.Read(ctx, "activations.json")
+		if err != nil {
+			return
+		}
+		var count int
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &count); err != nil {
+				return
+			}
+		}
+		count++
+		payload, err := json.Marshal(count)
+		if err != nil {
+			return
+		}
+		_, err = store.Commit(ctx, "activations.json", rev, payload)
+		if err == nil {
+			return
+		}
+		if !isConflict(err) {
+			return
+		}
 	}
 }
 

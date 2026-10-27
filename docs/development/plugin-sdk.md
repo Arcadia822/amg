@@ -221,7 +221,7 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 
 凭据与设置按 **App** 声明，不按插件：一个值只属于一个 App，只注入给声明该 App 的那个插件进程，管理面、吊销与元数据都以 `(app, name)` 为单位。安装期校验以下情况并拒绝：名称为空或含非法字符、同一 App 内重复、同一插件内 env 名重复、env 名非法、env 用 `AMG_VAULT_` 前缀（主密钥命名空间）、以及 credential/setting 的 env 与清单 `env` 的明文变量重名（否则无法确定谁生效）。
 
-验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**只有已验证事件可以触发 new-session 启动**。
+验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**验签只决定 `source.verified` 这一事实记录；是否拉起 new-session 由订阅规则决定**，接入层策略不在这里隐式承担。
 
 ---
 
@@ -279,6 +279,8 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 | host→plugin | `ctx.cancel` | `{id}`（通知，自身无 id） | 无 | 宿主放弃等待该请求时通知插件停止工作 |
 | plugin→host | `ctx.publish` | `{scope_id, app_id, input: Event, step_id?}` | 已接纳的 `Event` | 以绑定 App 走完整准入（Normalize → 根 Schema → 授权 → Ingest） |
 | plugin→host | `ctx.subscribe` | `{scope_id, app_id, input: SubscriptionRequest, step_id?}` | `model.Subscription` | 仅限存活工具 scope；background scope 无 caller，拒绝 |
+| plugin→host | `ctx.schedule` | `{scope_id, app_id, input: ScheduleRequest, step_id?}` | `model.ScheduleReceipt` | 登记一条持久调度；工具 scope 只能登记单次 at/in，interval/cron 只属于 background App scope，kind 限制由网关裁决 |
+| plugin→host | `ctx.schedule.cancel` | `{scope_id, app_id, input: {id}}` | `{}` | 取消只停未来触发；未知或已取消的 id 以 kind=`schedule_absent` 返回 typed `model.ErrScheduleAbsent` |
 | plugin→host | `ctx.state.read` | `{scope_id, app_id, input: {doc}}` | `{revision, payload}` | 单文档读；缺失返回 `revision=0`、`payload=null` |
 | plugin→host | `ctx.state.commit` | `{scope_id, app_id, input: {doc, expected, payload}}` | `{revision}` | 单文档 CAS；`expected=0` 创建，冲突返回 typed 错误 |
 | host→plugin | `shutdown` | `null` | `{}` | 优雅退出 |
@@ -433,9 +435,10 @@ Ask: func(ctx context.Context, app model.AppContext, caller string, req model.As
 
 - `examples/plugins/tern_runtime/`：第二个 Runtime 提供方，按同一 stdio JSON-RPC 协议实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`，manifest 使用独立 ID `tern-local` / `tern-host-c1` / `tern-box-c1` 映射实际的本机 / `host-c1` / `box-c1` 目标；Runtime ID 是冻结快照的持久身份，跨全部已安装插件保留、停用也不释放，故不复用 Herdr 的 ID。其创建回执把 `session_ref` 写作 `tern://<runtime id>/session/amg-<request_id>/block/<native block id>`（权威取值是上面的 Runtime ID 本身），`entry` 对本机与远端同形：本机 Tern 的 `ctl session switch <会话名>`，使一个形状既能打开本机会话也能打开远端会话。提供方自身的部署与配置说明见该目录的 README。该实现正按已批准通用协议实施，真实验收证据待主协调器在完成的 E2E 运行后补齐。
 
-- `examples/plugins/sentry_app/`：可安装的 Sentry issue 告警包。`plugin.json` 是 schema、模板与 delivery 的单一来源（`//go:embed` 进进程并由 `apps` RPC 原样返回）。只认领官方 issue Webhook 的三种状态：`created` → `issue.created`、`unresolved` + `regressed` → `issue.regressed`、`resolved` → `issue.resolved`；其余官方动作返回 `recognized:false` 交给普通 Webhook App。`merge_key` 锚定 Sentry issue id（source 的归并身份），`dedup_key` 追加 action/substatus/lastSeen 使重放幂等而新回归独立。包内 README 说明真实 Sentry 凭据与验签（FAC-35/FAC-34）未就绪时的验收缺口。
+- `examples/plugins/sentry_app/`：可安装的 Sentry issue 告警包。`plugin.json` 是 schema、模板与 delivery 的单一来源（`//go:embed` 进进程并由 `apps` RPC 原样返回）。只认领官方 issue Webhook 的三种状态：`created` → `issue.created`、`unresolved` + `regressed` → `issue.regressed`、`resolved` → `issue.resolved`；其余官方动作返回 `recognized:false` 交给普通 Webhook App。`merge_key` 锚定 Sentry issue id（source 的归并身份），`dedup_key` 锚定投递身份（`Sentry-Delivery`，缺失时退回 `Request-ID`）：同一投递重放幂等，同一 issue 的后续状态变更各是一次新投递、因此各自独立；无投递头的请求不去重。包内 README 说明真实 Sentry 凭据与验签（FAC-35/FAC-34）未就绪时的验收缺口。
 - `examples/plugins/slack_forwarder/`：无 App（`apps: []`）、`behaviors: ["slack_forward"]`，真实 HTTP POST，缺端点显式报错。
+
 - `examples/plugins/vercel_app/`：Vercel 部署信号 App（`deployment.created` / `ready` / `error` / `canceled` / `promoted`，按项目与环境合并当前状态；`promoted` 官方语义为开始承载 production 流量，归入 production 状态）。`plugin.json` 是 App 声明的唯一来源（`apps` RPC 直接透传 manifest 声明）；normalizer 确定性生成概要，去重键取官方 delivery id；每个环境记住当前占用的 deployment，被替代或已判定更旧的 deployment 的后续事件只进历史并在概要保留 `(stale)` 标记，不覆盖更新的当前状态。payload 数字与未知键无损；plugin 协议按行分隔、网关还会再次序列化，因此不承诺 JSON 空白逐字节保留（真正字节透传属 FAC-21 协议范围）。签名校验属于网关入站边界（FAC-35，尚未开始），plugin 始终不把 source 标记为 verified。安装与验证说明见该目录 README。
 
-- 四个示例都已迁移到 `pkg/plugin`：sentry 提供工具（state CAS + caller 订阅）与 background outbox 发布，slack 通过 `Dispatch` 执行真实 HTTP，tern/herdr 的传输收口到同一 SDK 并保留 provider/journal 与创建串行语义。
+- `slack_forwarder`、`tern_runtime`、`herdr_runtime` 三个示例已迁移到 `pkg/plugin`：slack 通过 `Dispatch` 执行真实 HTTP，tern/herdr 的传输收口到同一 SDK 并保留 provider/journal 与创建串行语义。`sentry_app` 与 `vercel_app` 保留各自的 stdio 传输，两者的 `plugin.json` 都由 `//go:embed` 进进程并由 `apps` RPC 原样返回，网关在握手声明处编译同一份 schema、模板与 delivery。
 - 外部 App 工具在激活时发现并由 Registry 维护唯一所有权：工具名冲突时后来的声明被拒绝并记入插件错误，绝不覆盖内置或其他 App 的工具。
