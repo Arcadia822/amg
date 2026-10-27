@@ -65,6 +65,17 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - 状态机为 `sending` / `sent` / `unknown` / `answered` / `expired` / `ended`：只有真实平台 `message_id` 才记 `sent`；`Dispatched=false` 的确定性拒绝会清理本次提问创建的行、订阅与调度并返回错误；超时、写入后失联、渠道进程退出与缺 `message_id` 的回执一律记 `unknown` 且绝不重发。提问会话结束后答案仍作为渠道事件保存，不新建会话、不新触发。详见 [数据模型](docs/data-model.md) 与 [接口语义](docs/interfaces.md)。
 - 验收：真实子进程渠道 App 的行为测试（`go test ./internal/plugin -run TestAsk`）与真实网关黑盒场景（`--scenario ask`），回执见 [smoke](docs/development/smoke.md)。渠道验收使用 `pkg/plugin` SDK 的 App.Ask 处理器（FAC-21 `a1a09aa` 已合入本分支）；未注册处理器的插件仍由宿主按“确定未发出”拒绝。
 
+### 2026-10-27 里程碑收口（M5–M10）与规划入口
+
+- 规划正本：[M5 至 M10 规划](docs/research/2026-10-25-app-roadmap.md)；实施契约：[App ctx 与 Plugin SDK](docs/development/app-context-contract.md)、[Task](docs/development/task-contract.md)、[App 存储](docs/development/app-storage-contract.md)。规划与契约记录目标行为与边界，当前能力以实现和已执行验收为准。
+- 已交付并合入主线（截至 `9199bc9`）：M5 含 FAC-18（`92db854`）、FAC-19（`443a069`）、FAC-20（`9fde702`）、FAC-21（`1943ec3`）、FAC-56（`77916e1`）、FAC-22（`5c1f4e1`）、FAC-23（`c5de8b8`）；M6 含 FAC-24（`f3972bb`）、FAC-25（`58a75e4`）、FAC-26（`a34b07b`）、FAC-27（`39762be`）、FAC-28（`b3438de`）、FAC-29（`bf24703`）、FAC-30（`2685202`）；M7 含 FAC-31（`0a48dbd`）、FAC-32（`abf2517`）、FAC-33（`9199bc9`）、FAC-34（`9b72494`）、FAC-35（`2596b9b`）、FAC-54（`59824fc`）、FAC-55（`ed3693f`）；M8 含 FAC-36（`b5681e1`）、FAC-37（`17dc93e`）、FAC-38（`9e96bac`）、FAC-39（`75e87dc`）；M10 含 FAC-46（`3a95753`）、FAC-47（`fd14d8f`）、FAC-48（`a276c91`）、FAC-50（`4af7309`）、FAC-51（`f084097`）。
+- M9 仍在收尾：FAC-41 汇总与免打扰（`55f545b`）、FAC-42 渠道提问（`9beccf2`）、FAC-44 Sentry 告警（`9125c04`）已交付；仅 FAC-43 飞书渠道进行中，按官方 SDK（`oapi-sdk-go`）隔离接入并以假飞书平台完成验收。
+- Task（FAC-33）已交付：真实 Tern + OMP 旅程 13/13、Cleanup 定向 race 检查与独立 review 通过，Linear 已 Done。真实 Codex Runtime 侧的端到端结论仍以 FAC-55 的验收记录为准，不用本次旅程代替。
+- 平台验收限制照实记录：Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据、签名 secret 与租户链路均未验证。代码合入、假平台或 SDK 级验收不写成官方平台 passed。
+- 入站验签只决定 `source.verified` 这一事实记录，不作为 `new-session` 的启动前置，也不新增 Origin 字段或接入层门禁（`d8209dc`，决议见 `.amg/decisions.tsv` 2026-10-27 两行）。
+- 暂缓：FAC-45、FAC-49（A2A 对话）、FAC-52（Chat App）按用户 2026-10-26 决定本轮不实现，保留 Backlog，不作为本轮 milestone 的完成阻塞；不影响 FAC-22 Inbox 直达消息、具名 Inbox 多订阅者与 FAC-33 Task 派活回执。
+- 模型层统一为 `pkg/model`（`internal/model` 已不存在），插件 SDK 与插件宿主统一为 `pkg/plugin` 与 `internal/plugin`。
+
 
 ## 实现与验收状态（2026-10-16）
 
@@ -87,7 +98,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 当前网关 Core 保持无具体 Runtime 依赖，Herdr 与 Tern 为平级独立可选插件，全量分项已由真实可验证证据支撑。详见 [smoke](docs/development/smoke.md) 和 [Harness 事实清单](docs/development/harness-capabilities.md)。
 
-**支持边界**：2026-10-13 的 OMP、pi 与 Codex 托管及工具记录与 2026-10-16 的 Herdr 实测仅为对应时期的历史事实，旧网关 runner 不再作为支持路径。当前按 Runtime 声明的 Harness 和实际环境判断可用性；Herdr 与 Tern 均为独立可选插件，Core 保持无具体 Runtime 依赖；其余 Harness 的已核实前提见能力记录。平台 OAuth、集中问答、持久 `idle` 状态、记事本、定时任务与通用工作流仍不在交付中，Webhook 来源继续标为未验证。
+**支持边界**：2026-10-13 的 OMP、pi 与 Codex 托管及工具记录与 2026-10-16 的 Herdr 实测仅为对应时期的历史事实，旧网关 runner 不再作为支持路径。当前按 Runtime 声明的 Harness 和实际环境判断可用性；Herdr 与 Tern 均为独立可选插件，Core 保持无具体 Runtime 依赖；其余 Harness 的已核实前提见能力记录。平台 OAuth、集中问答、持久 `idle` 状态、记事本与通用工作流仍不在交付中；Timer App 与订阅 `once`/`deadline` 已合入主线（FAC-51 `f084097`、FAC-47 `fd14d8f`），Vercel、Sentry 与飞书的真实平台链路仍未验证；Webhook 来源继续标为未验证。
 
 ## 全局文档导航
 
@@ -99,6 +110,10 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
 | [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
+| [后续迭代规划](docs/research/2026-10-25-app-roadmap.md) | M5 至 M10 的规划范围、依赖与验收目标；当前里程碑状态见「2026-10-27 里程碑收口」 |
+| [App ctx 与 Plugin SDK 契约](docs/development/app-context-contract.md) | App scope、能力分期与双向 Plugin SDK 实施设计；FAC-20 `9fde702`、FAC-21 `1943ec3` 已合入 |
+| [Task 契约](docs/development/task-contract.md) | 派活、状态、回执恢复与 Codex 新会话验收；推荐行为 T1–T7 已确认，FAC-33 `9199bc9` 已交付 |
+| [App 存储契约](docs/development/app-storage-contract.md) | Core 存储抽象、ctx state 读写与原子快照后端；FAC-56 `77916e1` 已合入 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
 | [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 | [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
