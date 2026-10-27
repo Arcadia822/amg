@@ -70,11 +70,13 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
-		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭。", map[string]any{
+		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作。", map[string]any{
 			"app":               str("应用稳定标识"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
 			"enable-notify":     map[string]any{"type": []string{"boolean", "null"}, "description": "是否通知，省略或 null 时取 App 声明的默认通知，显式 false 保持关闭"},
+			"once":              map[string]any{"type": "boolean", "description": "单次订阅：首个匹配事件落地即终止，默认 false；终止的订阅不会因再次修改而复活，续订须新订阅"},
+			"deadline":          map[string]any{"type": "string", "format": "date-time", "description": "RFC3339 截止时间，必须在未来；到期即终止，事件只在到达早于截止时匹配；无截止请省略字段（空串与 null 一律拒绝）"},
 			"new-session-setup": newSessionSetup,
 			"launch-budget": map[string]any{
 				"type":        "object",
@@ -88,7 +90,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"channel":   str("作用域地址：App 声明的 canonical channel（Inbox 为 session.<id>/agent.<owner>/inbox.<id> 地址）；仅 in-session"),
 			"behaviors": stringsArray("订阅命中时执行的行为标识；仅 in-session"),
 		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
-		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅。", map[string]any{}, nil, nil, nil},
+		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
 		{"amg_send", "发送消息，target 决定接收目标（session.<id>、agent.<owner>、inbox.<id> 或注册 App 资源 ID）。回复地址 reply_to 由网关按发送会话自动填写，不能自报。", map[string]any{
 			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
@@ -845,6 +847,18 @@ func validateSubscribeArguments(fields map[string]json.RawMessage, p *model.Subs
 	}
 	p.Mode = mode
 
+	if raw, ok := fields["once"]; ok && string(raw) == "null" {
+		return errors.New("once must be a boolean, got null")
+	}
+	if raw, ok := fields["deadline"]; ok {
+		if string(raw) == "null" {
+			return errors.New("deadline must be an RFC3339 timestamp, got null")
+		}
+		var literal string
+		if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+			return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+		}
+	}
 	_, hasSetup := fields["new-session-setup"]
 	_, hasBudget := fields["launch-budget"]
 	if hasSetup && p.NewSessionSetup == nil {

@@ -647,6 +647,18 @@ const (
 	SubscriptionModeNewSession = "new-session"
 )
 
+// Subscription lifecycle states. A subscription starts active and ends in exactly
+// one terminal state: consumed when a once subscription selects its first event,
+// expired when its deadline passes, or cancelled when it is unsubscribed. The
+// terminal state is a recorded fact: a later configuration write never revives it,
+// and only a new subscription id starts a new active record.
+const (
+	SubscriptionStatusActive    = "active"
+	SubscriptionStatusConsumed  = "consumed"
+	SubscriptionStatusExpired   = "expired"
+	SubscriptionStatusCancelled = "cancelled"
+)
+
 // NewSessionSetup is the launch snapshot of a new-session subscription: the
 // Runtime that owns session creation, the Harness configuration the Runtime is
 // asked to create the session with, and the instruction a launched session
@@ -756,10 +768,20 @@ type Subscription struct {
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup,omitempty"`
+	Once            bool             `json:"once"`
+	Deadline        string           `json:"deadline,omitempty"`
 	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled         bool             `json:"enabled"`
 	Behaviors       []string         `json:"behaviors,omitempty"`
 	CreatedAt       time.Time        `json:"created_at"`
+	// Status and the terminal facts are server-owned lifecycle state. Status is
+	// one of the SubscriptionStatus values; ExpiredAt is the deadline that ended
+	// an expired record, TerminatedAt when the terminal transition was recorded,
+	// and TerminalEventID the event a consumed record selected.
+	Status          string `json:"status"`
+	ExpiredAt       string `json:"expired_at,omitempty"`
+	TerminatedAt    string `json:"terminated_at,omitempty"`
+	TerminalEventID string `json:"terminal_event_id,omitempty"`
 }
 
 // SubscriptionRequest is the management and configuration body of one
@@ -777,6 +799,8 @@ type SubscriptionRequest struct {
 	Channel         string           `json:"channel"`
 	Filters         []Condition      `json:"filters"`
 	EnableNotify    *bool            `json:"enable-notify"`
+	Once            bool             `json:"once,omitempty"`
+	Deadline        string           `json:"deadline,omitempty"`
 	NewSessionSetup *NewSessionSetup `json:"new-session-setup"`
 	LaunchBudget    *LaunchBudget    `json:"launch-budget,omitempty"`
 	Enabled         *bool            `json:"enabled"`
@@ -785,20 +809,37 @@ type SubscriptionRequest struct {
 }
 
 // UnmarshalJSON keeps the management and configuration entries as strict as the
-// tool surface: an explicit null launch-budget is a stated invalid budget, not
-// an omitted one - a pointer field alone cannot tell the two apart - and unknown
-// fields stay refused exactly as the decoding entries always refused them.
+// tool surface: an explicit null once, deadline or launch-budget is a stated
+// invalid value, not an omitted one - a decoded default cannot tell the two
+// apart - an empty deadline never silently becomes an omitted one, and unknown
+// fields stay refused exactly as the decoding entries always refused them. The
+// standard decoder matches field names case-insensitively, so every spelling of
+// a stated key is checked here; otherwise a case variant could slip a null past
+// the boundary.
 func (r *SubscriptionRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 	for key, raw := range fields {
-		// The standard decoder matches field names case-insensitively, so every
-		// spelling of the budget key must refuse an explicit null the same way:
-		// a case variant may never widen a stated budget into the default.
-		if strings.EqualFold(key, "launch-budget") && string(raw) == "null" {
-			return errors.New("launch-budget must be a JSON object, got null")
+		switch {
+		case strings.EqualFold(key, "once"):
+			if string(raw) == "null" {
+				return errors.New("once must be a boolean, got null")
+			}
+		case strings.EqualFold(key, "deadline"):
+			if string(raw) == "null" {
+				return errors.New("deadline must be an RFC3339 timestamp, got null")
+			}
+			var literal string
+			if err := json.Unmarshal(raw, &literal); err == nil && strings.TrimSpace(literal) == "" {
+				return errors.New("deadline must be an RFC3339 timestamp; omit the field to state no deadline")
+			}
+		case strings.EqualFold(key, "launch-budget"):
+			// A case variant may never widen a stated budget into the default.
+			if string(raw) == "null" {
+				return errors.New("launch-budget must be a JSON object, got null")
+			}
 		}
 	}
 	type plain SubscriptionRequest
@@ -835,6 +876,8 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		Channel:            r.Channel,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
+		Once:               r.Once,
+		Deadline:           r.Deadline,
 		ExplicitNotify:     r.EnableNotify,
 		NewSessionSetup:    r.NewSessionSetup,
 		LaunchBudget:       r.LaunchBudget,

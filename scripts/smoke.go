@@ -1034,10 +1034,16 @@ type wireSubscription struct {
 	Channel            string          `json:"channel"`
 	Filters            []wireCondition `json:"filters"`
 	EnableNotify       bool            `json:"enable-notify"`
+	Once               bool            `json:"once"`
+	Deadline           string          `json:"deadline"`
 	NewSessionSetup    *wireSetup      `json:"new-session-setup"`
 	Enabled            bool            `json:"enabled"`
 	Behaviors          []string        `json:"behaviors"`
 	CreatedAt          time.Time       `json:"created_at"`
+	Status             string          `json:"status"`
+	ExpiredAt          string          `json:"expired_at"`
+	TerminatedAt       string          `json:"terminated_at"`
+	TerminalEventID    string          `json:"terminal_event_id"`
 }
 
 type wireValidate struct {

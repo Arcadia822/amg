@@ -379,6 +379,23 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	engineOwned = true
 	vaultOwned = true
 
+	// The deadline callback is bound before the scheduler loop starts: a due fire
+	// of any subscription deadline is handed to this service's own lifecycle
+	// handler, under the Core-owned schedule owner, never an App's handler slot.
+	if err := svc.SetScheduleHandler(withCoreScope(svcCtx, subscriptionDeadlineScheduleOwner), svc.handleSubscriptionDeadline); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to bind the subscription deadline handler: %w", err)
+	}
+
+	// Expiry is reconciled from persisted deadlines before any recovered event is
+	// indexed: an event that arrived inside a window which has since closed must
+	// never be delivered retroactively as a new selection.
+	if err := svc.expireDueSubscriptions(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to reconcile subscription deadlines: %w", err)
+	}
+	svc.reconcileTerminalDeadlineSchedules()
+
 	// Completing a previously published-but-unindexed admission must not re-run
 	// historical side effects (no new Session, no downstream behavior execution).
 	if err := svc.recoverUnindexedJetStream(ctx); err != nil {

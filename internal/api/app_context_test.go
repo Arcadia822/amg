@@ -351,13 +351,18 @@ func TestAppContextToolCallSubscribesAndPublishes(t *testing.T) {
 		t.Fatalf("expected the caller to receive the background event, got %v", got)
 	}
 
-	// Cancelling on behalf of the caller removes the subscription and stops future
-	// delivery, which is the observable cancel path.
+	// Cancelling on behalf of the caller ends the subscription as a terminal fact:
+	// the record stays visible as cancelled and stops future delivery, which is the
+	// observable cancel path.
 	if err := svc.Unsubscribe(ctx, session.ID, subID); err != nil {
 		t.Fatalf("failed to cancel the app-created subscription: %v", err)
 	}
-	if subs, err := svc.SubscriptionsForSubscriber(ctx, session.ID); err != nil || len(explicitSubscriptions(subs)) != 0 {
-		t.Fatalf("expected the cancelled subscription to be gone, got %v (%v)", subs, err)
+	subs, err = svc.SubscriptionsForSubscriber(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("failed to list the caller's subscriptions after cancel: %v", err)
+	}
+	if explicit := explicitSubscriptions(subs); len(explicit) != 1 || explicit[0].ID != subID || explicit[0].Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("expected the cancelled subscription to stay as a terminal fact, got %v", subs)
 	}
 	if _, err := background.Publish(ctx, probeEvent(inbox.ID, "after cancel")); err != nil {
 		t.Fatalf("background publish after cancel failed: %v", err)
