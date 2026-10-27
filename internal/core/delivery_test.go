@@ -736,10 +736,14 @@ func TestDeliveryDisableBlocksOpenWindow(t *testing.T) {
 	}
 }
 
-// TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow proves that cancelling and
-// re-creating the same id starts a fresh window generation: the new subscription's
-// event is delivered, while the cancelled window stays blocked.
-func TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow(t *testing.T) {
+// TestDeliveryTerminalSubscriptionKeepsItsWindowLifetime proves window identity
+// under the terminal contract: cancelling closes the subscription lifetime, so a
+// later configuration write under the same id is accepted and bumps the revision
+// but keeps the cancelled fact, the generation and the window that lifetime already
+// opened - it never collects or dispatches again. A new subscription id is the
+// documented way to another lifetime; it mints its own generation and owns its own
+// window.
+func TestDeliveryTerminalSubscriptionKeepsItsWindowLifetime(t *testing.T) {
 	ctx := context.Background()
 	svc := newTestService(t, Options{})
 	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_recreate_window", Title: "Recreate"})
@@ -758,55 +762,76 @@ func TestDeliveryRecreatedSubscriptionKeepsItsOwnWindow(t *testing.T) {
 	if err := svc.Unsubscribe(ctx, session.ID, sub.ID); err != nil {
 		t.Fatalf("failed to cancel the subscription: %v", err)
 	}
-	// The management API accepts and preserves the public created_at, so a caller
-	// can replay it on a re-created id. The generation must not follow it.
-	recreated := subscribeInSession(t, svc, session.ID, model.Subscription{
-		ID: sub.ID, CreatedAt: sub.CreatedAt, App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+
+	// The management API accepts and preserves the public created_at, so a caller is
+	// free to replay every field of the cancelled record. The write is accepted and
+	// the revision moves, and the terminal fact still wins: this row is a closed
+	// lifetime, not a template for a second one under the same id.
+	restated, err := svc.CreateSubscription(ctx, model.Subscription{
+		ID: sub.ID, Mode: model.SubscriptionModeInSession, OwnerID: session.ID,
+		CreatedAt: sub.CreatedAt, App: "github", EnableNotify: true, Enabled: true,
+		DeliveryPolicy: deliveryPolicy(2),
 	})
-	if recreated.ID != sub.ID {
-		t.Fatalf("expected the same subscription id, got %q", recreated.ID)
+	if err != nil {
+		t.Fatalf("a configuration write on a terminal record must be accepted: %v", err)
+	}
+	if restated.Status != model.SubscriptionStatusCancelled {
+		t.Fatalf("a configuration write must not revive a cancelled record, got %+v", restated)
+	}
+	var storedStatus, storedGeneration string
+	if err := svc.db.QueryRow(`SELECT status, generation FROM subscriptions WHERE id = ?`, sub.ID).Scan(&storedStatus, &storedGeneration); err != nil {
+		t.Fatalf("failed to read the cancelled record: %v", err)
+	}
+	if storedStatus != model.SubscriptionStatusCancelled || storedGeneration != firstGeneration {
+		t.Fatalf("the restated write must leave the cancelled lifetime's generation untouched, got %s %q", storedStatus, storedGeneration)
+	}
+
+	// A new id is the documented way to start another lifetime; it gets its own
+	// generation and its own window, and it never inherits the cancelled one.
+	replacement := subscribeInSession(t, svc, session.ID, model.Subscription{
+		App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(2),
+	})
+	if replacement.ID == sub.ID {
+		t.Fatalf("the replacement must be a new subscription id, got %q", replacement.ID)
 	}
 	var secondGeneration string
-	if err := svc.db.QueryRow(`SELECT generation FROM subscriptions WHERE id = ?`, sub.ID).Scan(&secondGeneration); err != nil || secondGeneration == "" {
-		t.Fatalf("the re-created subscription must own a generation, got %q (err %v)", secondGeneration, err)
+	if err := svc.db.QueryRow(`SELECT generation FROM subscriptions WHERE id = ?`, replacement.ID).Scan(&secondGeneration); err != nil || secondGeneration == "" {
+		t.Fatalf("the new subscription must own a generation, got %q (err %v)", secondGeneration, err)
 	}
 	if secondGeneration == firstGeneration {
-		t.Fatalf("a re-created id must not reuse the cancelled generation %q", firstGeneration)
+		t.Fatalf("a new subscription must not reuse the cancelled generation %q", firstGeneration)
 	}
 	deliveredIDs := ingestDeliveryEvents(t, svc, 1)
 
-	decided := waitDeliveryOutcome(t, svc, session.ID, sub.ID, model.DeliveryBatchDispatched)
+	decided := waitDeliveryOutcome(t, svc, session.ID, replacement.ID, model.DeliveryBatchDispatched)
 	if decided.Delivery.EventCount != 1 {
-		t.Fatalf("the rebuilt subscription must own its own one-event window, got %+v", decided.Delivery)
+		t.Fatalf("the new subscription must own its own one-event window, got %+v", decided.Delivery)
 	}
 	notifications, err := svc.Notifications(ctx, session.ID)
 	if err != nil || len(notifications) != 1 {
-		t.Fatalf("re-created subscription must deliver its event once, got %d (err %v)", len(notifications), err)
+		t.Fatalf("the new subscription must deliver its event once, got %d (err %v)", len(notifications), err)
 	}
 	if !strings.Contains(notifications[0].Summary.Body, deliveredIDs[0]) || strings.Contains(notifications[0].Summary.Body, cancelledIDs[0]) {
 		t.Fatalf("the new window must carry only its own event, got %q", notifications[0].Summary.Body)
 	}
 
-	rows, err := svc.db.QueryContext(ctx, `
-		SELECT state, event_ids_json FROM delivery_batches WHERE subscription_id = ? ORDER BY created_at
-	`, sub.ID)
-	if err != nil {
-		t.Fatalf("failed to read the windows: %v", err)
-	}
-	defer rows.Close()
-	var states []string
-	for rows.Next() {
+	// Each lifetime keeps exactly its own window: the cancelled one stays blocked
+	// with the event it collected, the new one is dispatched with its own event.
+	windowState := func(id string) (string, string) {
+		t.Helper()
 		var state, idsJSON string
-		if err := rows.Scan(&state, &idsJSON); err != nil {
-			t.Fatalf("failed to scan a window: %v", err)
+		if err := svc.db.QueryRow(`
+			SELECT state, event_ids_json FROM delivery_batches WHERE subscription_id = ?
+		`, id).Scan(&state, &idsJSON); err != nil {
+			t.Fatalf("failed to read the window of %s: %v", id, err)
 		}
-		states = append(states, state)
-		if state == model.DeliveryBatchDispatched && !strings.Contains(idsJSON, deliveredIDs[0]) {
-			t.Fatalf("the delivered window must name the rebuilt subscription's event, got %s", idsJSON)
-		}
+		return state, idsJSON
 	}
-	if len(states) != 2 {
-		t.Fatalf("expected one cancelled and one delivered window, got %v", states)
+	if state, idsJSON := windowState(sub.ID); state != model.DeliveryBatchBlocked || !strings.Contains(idsJSON, cancelledIDs[0]) {
+		t.Fatalf("the cancelled lifetime must keep its own blocked window, got %s %s", state, idsJSON)
+	}
+	if state, idsJSON := windowState(replacement.ID); state != model.DeliveryBatchDispatched || !strings.Contains(idsJSON, deliveredIDs[0]) {
+		t.Fatalf("the new lifetime must own a dispatched window with its own event, got %s %s", state, idsJSON)
 	}
 }
 

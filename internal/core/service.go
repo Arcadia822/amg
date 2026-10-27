@@ -719,26 +719,27 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
-	// A new-session subscription is what an event buys; only a verified event may
-	// spend it. An unverified event is still admitted and readable, but an
-	// unauthenticated source can never launch anything.
-	var runtimeTasks []runtimeTask
-	if event.Source.Verified {
-		tasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		runtimeTasks = tasks
+	// A new-session subscription is what an event buys, and that decision belongs to
+	// the subscription's own state - its mode, filters, delivery window and launch
+	// budget - never to whether this gateway could prove the sender's signature. The
+	// inbound boundary still records what it could verify in source.verified, which
+	// stays false for an App event nothing authenticated; that verdict is a reported
+	// fact about provenance, so it must not also be a wake gate that silently spends
+	// no subscription.
+	runtimeTasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	return notifyTasks, dispatchTasks, runtimeTasks, nil
 }
 
-// matchNewSessionsTx matches one verified event against the new-session
+// matchNewSessionsTx matches one admitted event against the new-session
 // subscriptions that were in effect when it was received, so a later filter,
 // instruction or launch-setup change never applies retroactively to an older
 // event. The launch configuration is read from that revision, never from the
-// owner's current Agent settings.
+// owner's current Agent settings. The source verdict is not consulted: what stops
+// a wake is the subscription's own state, so provenance and spend stay separate.
 func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event model.Event, mode indexMode, summaryBytes []byte) ([]runtimeTask, error) {
 	type newSessionRow struct {
 		id          string
@@ -2668,7 +2669,6 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return sub, fmt.Errorf("failed to read subscription: %w", err)
 	}
-
 	if exists {
 		if prevMode != sub.Mode {
 			return sub, fmt.Errorf("%w: subscription %s already exists with mode %s", ErrInvalid, sub.ID, prevMode)

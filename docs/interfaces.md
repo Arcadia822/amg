@@ -73,7 +73,7 @@ AMG 采用**事件渐进式披露**向 Agent 交付信息：保存事件与生�
 - 汇总窗口按 UTC epoch 对齐并固定翻滚：同一订阅修订、同一窗口内的匹配事件只产生一次唤醒。`in-session` 在窗口结束时写入一条汇总通知，标题说明事件条数，正文按收集顺序列出事件 ID（超过 100 条时内联前 100 条并给出剩余条数），等待中的 `amg_wait` 恰好返回这一次通知。窗口内每条事件仍是独立的未看红点，可分别 `amg_open`，打开一条不会标记其余事件。
 - `new-session` 的同一窗口只记录一个触发、扣减一次启动预算并向 Runtime 发一次创建请求；汇总概要、冻结的 instruction 与窗口内全部事件 ID 一起进入创建请求，不按事件逐个重复创建。
 - 免打扰在窗口到期时刻按 `tz` 的墙钟判定，区间为半开的 `[start, end)`，`end` 不晚于 `start` 表示跨午夜。到期落在时段内的窗口落 `blocked` 并记录可读原因：不唤醒、不启动新会话，时段结束后也不自动补发；`in-session` 的通知与红点保留可见，`new-session` 另在触发记录上记 `failed` 与同一原因且不扣预算。未配置汇总窗口的订阅在时段内仍生成通知/红点，但不唤醒等待方。
-- 取消订阅、停用或归属会话结束发生在窗口中途时，窗口在同一事务内落 `blocked`（原因为取消或结束），之后不会投递；已经投递的窗口不受影响。窗口身份含服务端为每次订阅生命周期生成的世代，客户端可回放的 `created_at` 不参与判定，因此取消后同 ID 重建各自成窗，不继承旧窗口。
+- 取消订阅、停用或归属会话结束发生在窗口中途时，窗口在同一事务内落 `blocked`（原因为取消或结束），之后不会投递；已经投递的窗口不受影响。窗口身份含服务端为每次订阅生命周期生成的世代，客户端可回放的 `created_at` 不参与判定；生命周期以订阅 ID 为界，已终止的记录不再匹配也不再开新窗，续订须用新订阅 ID 才能自成新窗、不继承旧窗口。
 - 窗口到期由调度器以至多一次 claim 推进；进程在 claim 与决策之间退出时，启动对 `due`/`dispatching` 只恢复一次。停机期间到期的窗口在重启后按原事件 ID 顺序投递一次，再次重启不会重复。
 - 可见原因：`GET /api/v1/subscriptions?owner_id=<owner>` 的每条记录带只读 `delivery` 摘要（`state`、`window_ends_at`、`event_count`、`blocked_reason`），管理界面的订阅只读列表显示同一份字段；`new-session` 的投递阻止原因同时出现在对应触发记录的 `error`。五个运行期状态与原因来源见 [数据模型](data-model.md) 的投递窗口状态机。
 
@@ -208,7 +208,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 通用 Webhook 入口按请求头和正文交给已安装插件识别，不要求事先连接账户。识别成功的事件归入对应应用，不再出现在 Webhook 应用里；识别失败的保留为原始请求。同一事件经账户连接和 Webhook 两条路径到达时，由插件声明的去重键合并为一条。
 
-入站边界按 App 声明的签名规则，用**原始请求体与原始请求头**先验签、再脱敏入库；`source.verified` 如实记录结果。签名 secret 取自 App 凭据保险箱（`amg vault put APP webhook_secret`，见 FAC-34），摘要比较为 constant-time。失败分类可读且不回显正文或 secret：`missing signature`、`missing secret`、`bad signature`、`unsupported scheme`。请求携带 App 身份头（GitHub `X-GitHub-Event`、Linear `Linear-Event`）却没有有效签名时整条拒绝；不匹配任何已声明签名的请求仍按原规则识别并以未验证入库。**只有已验证事件可以触发 new-session 启动**；未验证事件可以入库并在 in-session 订阅中呈现，但绝不拉起会话。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
+入站边界按 App 声明的签名规则，用**原始请求体与原始请求头**先验签、再脱敏入库；`source.verified` 如实记录结果。签名 secret 取自 App 凭据保险箱（`amg vault put APP webhook_secret`，见 FAC-34），摘要比较为 constant-time。失败分类可读且不回显正文或 secret：`missing signature`、`missing secret`、`bad signature`、`unsupported scheme`。请求携带 App 身份头（GitHub `X-GitHub-Event`、Linear `Linear-Event`）却没有有效签名时整条拒绝；不匹配任何已声明签名的请求仍按原规则识别并以未验证入库。**验签只决定 `source.verified` 这一事实记录；是否拉起新会话由订阅规则决定**（若日后需要接入层策略另立，不在此处隐式承担）。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
 OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 

@@ -286,70 +286,103 @@ func TestWebhookVerifiesBeforeParsing(t *testing.T) {
 	}
 }
 
-// TestWebhookOnlyVerifiedEventsLaunchSessions covers the delivery rule end to end: a
-// signed event inside a new-session subscription creates its trigger, while an
-// unverified event for the same owner creates none.
-func TestWebhookOnlyVerifiedEventsLaunchSessions(t *testing.T) {
+// TestWebhookLaunchFollowsSubscriptionRules covers the delivery rule end to end:
+// an inbound request that no declared signature covers is still stored with
+// `source.verified=false`, and a matching new-session rule launches a session for
+// it. Verification records provenance; the subscription rule decides the launch.
+// A request that claims a signed App without a valid signature is still refused
+// before storage, so it stores nothing and launches nothing.
+func TestWebhookLaunchFollowsSubscriptionRules(t *testing.T) {
 	env := newSignatureEnv(t)
 	ctx := context.Background()
 	env.storeSecret(t, "github", "webhook_secret", inboundSecret)
 
-	agentID := "agent_webhook_signature"
+	agentID := "agent_webhook_launch_rule"
 	if err := env.svc.PutAgent(ctx, model.Subscriber{ID: agentID, Title: "Agent"}, model.AgentSettings{
 		Harness: "omp", Workspace: "/tmp/sig-ws",
 	}); err != nil {
 		t.Fatalf("put agent: %v", err)
 	}
 	sub, err := env.svc.CreateSubscription(ctx, model.Subscription{
-		Mode: model.SubscriptionModeNewSession, App: "github", OwnerID: agentID, Enabled: true,
+		Mode: model.SubscriptionModeNewSession, App: "linear", OwnerID: agentID, Enabled: true,
+		Filters:         []model.Condition{{Path: "data.action", Op: "eq", Value: json.RawMessage(`"create"`)}},
 		NewSessionSetup: &model.NewSessionSetup{Runtime: "sig-runtime", Harness: "omp", Workspace: "/tmp/sig-ws", Instruction: "handle it"},
 	})
 	if err != nil {
 		t.Fatalf("create subscription: %v", err)
 	}
 
-	// A payload no declared rule signs is unclaimed, so the cutover stages it under
-	// the Unrecognized App: it may be stored, but the staging App declares in-session
-	// delivery only, so an unverified inbound request can never launch a session.
+	// The staging App declares in-session delivery only, so an unclaimed request is
+	// never a launch candidate regardless of its source record.
 	if _, err := env.svc.CreateSubscription(ctx, model.Subscription{
 		Mode: model.SubscriptionModeNewSession, App: plugin.UnrecognizedAppID, OwnerID: agentID, Enabled: true,
 		NewSessionSetup: &model.NewSessionSetup{Runtime: "sig-runtime", Harness: "omp", Workspace: "/tmp/sig-ws", Instruction: "handle it"},
 	}); err == nil {
 		t.Fatal("the staging App must not accept a new-session subscription")
 	}
-	status, raw := env.post(t, []byte(`{"hello":"unverified"}`), map[string]string{"X-Custom-Source": "probe"})
+
+	// A Linear delivery that carries neither its identity header nor a signature is
+	// admitted unverified: the gateway records that fact and stores the event.
+	unsigned := []byte(`{"action":"create","type":"Issue","data":{"id":"issue-unsigned","identifier":"FAC-40","title":"Unsigned delivery","priority":2,"state":{"name":"In Progress","type":"started"},"team":{"key":"FAC"}}}`)
+	status, raw := env.post(t, unsigned, map[string]string{"Linear-Delivery": "lin-unsigned"})
 	if status != http.StatusOK {
-		t.Fatalf("unverified inbound request rejected with HTTP %d: %s", status, raw)
+		t.Fatalf("an unsigned inbound request must be admitted, got HTTP %d: %s", status, raw)
 	}
-	var genericEvent model.Event
-	if err := json.Unmarshal(raw, &genericEvent); err != nil {
-		t.Fatalf("decode staged event: %v", err)
+	var unsignedEvent model.Event
+	if err := json.Unmarshal(raw, &unsignedEvent); err != nil {
+		t.Fatalf("decode unsigned event: %v", err)
 	}
-	if genericEvent.AppID != plugin.UnrecognizedAppID {
-		t.Fatalf("an unclaimed body must be staged, got app %q", genericEvent.AppID)
+	if unsignedEvent.AppID != "linear" {
+		t.Fatalf("an unsigned linear delivery must be attributed to linear, got %q", unsignedEvent.AppID)
 	}
-	if genericEvent.Source.Verified {
-		t.Fatal("a payload no declared rule signed must stay unverified")
+	if unsignedEvent.Source.Verified {
+		t.Fatal("a request no declared rule signed must stay unverified")
 	}
 
-	body := githubPullPayload()
-	status, raw = env.post(t, body, githubSignedHeaders("delivery-launch", signSHA256Prefixed(inboundSecret, body)))
-	if status != http.StatusOK {
-		t.Fatalf("signed webhook rejected with HTTP %d: %s", status, raw)
-	}
-	var signed model.Event
-	if err := json.Unmarshal(raw, &signed); err != nil {
-		t.Fatalf("decode signed event: %v", err)
-	}
-
+	// The rule matches it, so the session launches: verification is provenance, not
+	// a launch precondition.
 	trgs, err := env.svc.Triggers(ctx, agentID)
 	if err != nil || len(trgs) != 1 {
-		t.Fatalf("exactly the verified event must launch, got %+v (err %v)", trgs, err)
+		t.Fatalf("the matching unverified event must launch once, got %+v (err %v)", trgs, err)
 	}
-	if trgs[0].SubscriptionID != sub.ID || trgs[0].EventID != signed.ID {
-		t.Fatalf("the trigger must name the verified subscription and event, got %+v", trgs[0])
+	if trgs[0].SubscriptionID != sub.ID || trgs[0].EventID != unsignedEvent.ID {
+		t.Fatalf("the trigger must name the subscription and the unsigned event, got %+v", trgs[0])
 	}
-	if genericEvent.ID == signed.ID {
-		t.Fatal("test bug: the staged and the signed delivery must differ")
+
+	// An event the rule does not select launches nothing, whatever its source says.
+	other := []byte(`{"action":"remove","type":"Issue","data":{"id":"issue-removed","identifier":"FAC-41","title":"Removed delivery","priority":2,"state":{"name":"Done","type":"completed"},"team":{"key":"FAC"}}}`)
+	if status, raw = env.post(t, other, map[string]string{"Linear-Delivery": "lin-removed"}); status != http.StatusOK {
+		t.Fatalf("an unsigned non-matching delivery must be admitted, got HTTP %d: %s", status, raw)
+	}
+	if trgs, err = env.svc.Triggers(ctx, agentID); err != nil || len(trgs) != 1 {
+		t.Fatalf("an event outside the rule must launch nothing, got %+v (err %v)", trgs, err)
+	}
+
+	// Inbound verification is unchanged: a request claiming GitHub without a valid
+	// signature is refused before storage, so it neither stores nor launches.
+	reader, err := env.svc.RegisterSession(ctx, model.Subscriber{ID: "sess_launch_rule_reader", Title: "Reader"})
+	if err != nil {
+		t.Fatalf("register reader: %v", err)
+	}
+	if _, err := env.svc.CreateSubscription(ctx, model.Subscription{
+		Mode: model.SubscriptionModeInSession, CreatedBySessionID: reader.ID, App: "github",
+		Enabled: true, Filters: []model.Condition{},
+	}); err != nil {
+		t.Fatalf("subscribe reader: %v", err)
+	}
+	body := githubPullPayload()
+	status, raw = env.post(t, body, githubSignedHeaders("delivery-bad-launch", signSHA256Prefixed("not-the-secret", body)))
+	if status != http.StatusUnauthorized || !strings.Contains(string(raw), "bad signature") {
+		t.Fatalf("a bad signature must still be refused, got HTTP %d: %s", status, raw)
+	}
+	if trgs, err = env.svc.Triggers(ctx, agentID); err != nil || len(trgs) != 1 {
+		t.Fatalf("a refused request must launch nothing, got %+v (err %v)", trgs, err)
+	}
+	page, err := env.svc.Events(ctx, reader.ID, "github", "", 10)
+	if err != nil {
+		t.Fatalf("read the refused App's events: %v", err)
+	}
+	if len(page.Events) != 0 {
+		t.Fatalf("a refused request must store nothing, got %+v", page.Events)
 	}
 }
