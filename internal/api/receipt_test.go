@@ -26,7 +26,7 @@ func TestOperationReceiptRouteRoundTrip(t *testing.T) {
 		t.Fatalf("new registry: %v", err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	svc, err := core.New(ctx, core.Options{DataDir: dir, Catalog: reg, MessageComposer: reg})
+	svc, err := core.New(ctx, core.Options{DataDir: dir, Catalog: reg, MessageComposer: reg, AppAuthorizer: reg})
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestOperationReceiptRouteRoundTrip(t *testing.T) {
 		return resp.StatusCode, payload
 	}
 
-	sendBody := []byte(`{"format":"amg.message.v1","target":"sess_receiver","content":"offline hello"}`)
+	sendBody := []byte(`{"format":"amg.message.v1","target":"session.sess_sender","content":"offline hello"}`)
 	status, sent := call(http.MethodPost, "/api/v1/tools/amg_send", sendBody, "op-http-1")
 	if status != http.StatusOK {
 		t.Fatalf("send status = %d: %s", status, sent)
