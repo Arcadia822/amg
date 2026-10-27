@@ -719,13 +719,10 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
-	// A new-session subscription is what an event buys, and that decision belongs to
-	// the subscription's own state - its mode, filters, delivery window and launch
-	// budget - never to whether this gateway could prove the sender's signature. The
-	// inbound boundary still records what it could verify in source.verified, which
-	// stays false for an App event nothing authenticated; that verdict is a reported
-	// fact about provenance, so it must not also be a wake gate that silently spends
-	// no subscription.
+	// Whether an event launches a new session is decided by the subscription rules
+	// alone. `source.verified` records whether an inbound boundary authenticated the
+	// source; it is not a launch precondition. A deployment that wants such a gate
+	// belongs at its own admission entry, not here.
 	runtimeTasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
 	if err != nil {
 		return nil, nil, nil, err
@@ -734,12 +731,11 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	return notifyTasks, dispatchTasks, runtimeTasks, nil
 }
 
-// matchNewSessionsTx matches one admitted event against the new-session
-// subscriptions that were in effect when it was received, so a later filter,
-// instruction or launch-setup change never applies retroactively to an older
-// event. The launch configuration is read from that revision, never from the
-// owner's current Agent settings. The source verdict is not consulted: what stops
-// a wake is the subscription's own state, so provenance and spend stay separate.
+// matchNewSessionsTx matches one event against the new-session subscriptions that
+// were in effect when it was received, so a later filter, instruction or
+// launch-setup change never applies retroactively to an older event. The launch
+// configuration is read from that revision, never from the owner's current Agent
+// settings.
 func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event model.Event, mode indexMode, summaryBytes []byte) ([]runtimeTask, error) {
 	type newSessionRow struct {
 		id          string
