@@ -5,7 +5,7 @@ title: 整体架构
 
 ## 已确认的逻辑架构
 
-[整体架构图](diagrams/System.mmd)与[界面原型](prototype/app.html)展示组件职责与交互关系（2026-10-13 授权统一订阅 Pad 与三字段 Agent 设定，仅 Agent 级订阅者显示；2026-10-14 授权统一订阅协议；2026-10-15 批准 Inbox 与通用 Runtime 架构实施方案）。原型仍使用演示数据；生产三页界面与真实链路已实现并通过评审，各模块已于 2026-10-16 完成该方案的集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40），实际进展见 [实施契约](development/implementation-contract.md:76)。
+[整体架构图](diagrams/System.mmd)与[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)展示组件职责与交互关系（2026-10-13 授权统一订阅 Pad 与三字段 Agent 设定，仅 Agent 级订阅者显示；2026-10-14 授权统一订阅协议；2026-10-15 批准 Inbox 与通用 Runtime 架构实施方案）。原型仍使用演示数据；生产三页界面与真实链路已实现并通过评审，各模块已于 2026-10-16 完成该方案的集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40），实际进展见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。
 
 AMG 是 Harness 中立的消息中间件，核心围绕**持久订阅与跨 Session 接续**、**未预知外部事件响应**与**事件渐进式披露（含 Event 概要与静默 Event）**设计；同时按运行中的会话维护 `in-session` 订阅与交付状态（包括为无原生 Monitor 的 Harness 补齐会话内监听能力）。网关自身绝不直接启动或运行 Harness，所有新 Session 创建统一交由注册的 Runtime 插件承载；AMG 只在匹配启用中的 `new-session` 订阅时向其绑定的 Runtime 交付创建请求，不恢复已结束的旧 Session，也不做通用任务调度器。Agent 查询来源系统或执行业务操作时，直接调用对应系统的 MCP 或工具。首版不包含记事本与定时任务。
 

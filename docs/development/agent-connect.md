@@ -74,24 +74,28 @@ amg connect \
 - 验证会话在网关的工具调用通路畅通且无副作用。若探测失败，记录失败原因至 `QueryProbe`，保留 `Missing` 与 `NextSteps` 并显式返回失败，不继续生成配置文件，不覆盖前序缺项。
 
 ### 5. 独立配置文件生成（Standalone Configuration Generation）
-- 生成包含 `mcpServers` 的独立 JSON 配置。例如 Claude Code 格式：
-  ```json
-  {
-    "mcpServers": {
-      "amg": {
-        "command": "/absolute/path/to/amg",
-        "args": [
-          "mcp",
-          "--url",
-          "http://127.0.0.1:17890",
-          "--session",
-          "<session-id>"
-        ]
-      }
+
+生成包含 `mcpServers` 的独立 JSON 配置。例如 Claude Code 格式：
+
+```json
+{
+  "mcpServers": {
+    "amg": {
+      "command": "/absolute/path/to/amg",
+      "args": [
+        "mcp",
+        "--url",
+        "http://127.0.0.1:17890",
+        "--session",
+        "<session-id>"
+      ]
     }
   }
-  ```
-  （若配置了 `--token-file`，`args` 中自动追加 `--token-file <abs-path>`；`--url` 使用规范化后的地址，远端 Hub 即写远端地址）。
+}
+```
+
+若配置了 `--token-file`，`args` 中自动追加 `--token-file <abs-path>`；`--url` 使用规范化后的地址，远端 Hub 即写远端地址。
+
 - `command` 取自当前 `amg` 真实可执行路径；若获取失败则明确报错，绝不 fallback 伪装 `"amg"`。
 - **原子创建与防覆盖保护规则（O_EXCL）**：
   - 使用 `O_WRONLY|O_CREATE|O_EXCL` 原子创建目标文件，避免 ReadFile 与 WriteFile 之间的 TOCTOU 竞态。

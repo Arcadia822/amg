@@ -26,7 +26,7 @@ title: 产品 Roadmap
 
 ## M0 至 M4 的实现与历史验收
 
-M0 已完成，项目发起者于 2026-10-13 确认沿用已更新结论并授权启动 M1～M4 开发。AMG 的核心是订阅在外部事件到达时按创建时快照启动全新 Session，以及事件渐进式披露。静默事件只累积红点，通知与新 Session 初始输入仅携带模板概要与标识，完整详情按需读取。专业平台事件与订阅规则表达作为补充价值。管理界面保留订阅、来源、接入引导三页和统一 Pad，生产三页界面已由用户评审通过并实现。2026-10-14 用户授权统一订阅协议；2026-10-15 用户批准 Inbox 资源隔离与通用 Runtime 架构实施方案，该方案已于 2026-10-16 完成集成并通过当轮（Herdr 临时适配）验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip），实际进展见 [实施契约](development/implementation-contract.md:76)。通用 Runtime 架构的当前边界为两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 不绑定任一具体 Runtime；Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。下列阶段按实际完成度标注，未验证项不视为已支持，也不构成发布日期承诺。
+M0 已完成，项目发起者于 2026-10-13 确认沿用已更新结论并授权启动 M1～M4 开发。AMG 的核心是订阅在外部事件到达时按创建时快照启动全新 Session，以及事件渐进式披露。静默事件只累积红点，通知与新 Session 初始输入仅携带模板概要与标识，完整详情按需读取。专业平台事件与订阅规则表达作为补充价值。管理界面保留订阅、来源、接入引导三页和统一 Pad，生产三页界面已由用户评审通过并实现。2026-10-14 用户授权统一订阅协议；2026-10-15 用户批准 Inbox 资源隔离与通用 Runtime 架构实施方案，该方案已于 2026-10-16 完成集成并通过当轮（Herdr 临时适配）验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip），实际进展见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。通用 Runtime 架构的当前边界为两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 不绑定任一具体 Runtime；Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐，未验收前不宣称通过。下列阶段按实际完成度标注，未验证项不视为已支持，也不构成发布日期承诺。
 
 | 阶段 | 状态 | 产出 | 进入下一阶段的依据 |
 | --- | --- | --- | --- |
@@ -149,7 +149,7 @@ M1 核心、M2 桌面、M3 Harness 适配与 M4 插件共用已实现契约；�
 
 ## 已批准实施：内置 Inbox 资源与通用权限隔离（2026-10-16 已完成并通过验收）
 
-状态：2026-10-15 经用户明确批准启动推进，2026-10-16 完成集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40）。产品场景见[命名 Inbox 与 Agent 发现](Product.md#命名-inbox-与-agent-发现2026-10-15-已批准实施集成中)，实施契约见[实施契约](development/implementation-contract.md:76)。
+状态：2026-10-15 经用户明确批准启动推进，2026-10-16 完成集成并通过验收（`make check` 与 `make mac` 退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40）。产品场景见[命名 Inbox 与 Agent 发现](Product.md#命名-inbox-与-agent-发现2026-10-15-已批准实施集成中)，实施契约见[实施契约](development/implementation-contract.md#会话登记稳定身份ended-拒绝与重连事实保留)。
 
 验收需覆盖：
 

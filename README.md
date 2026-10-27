@@ -5,7 +5,7 @@ title: Project AMG 总览
 
 ## 给你的 Agent / For your agent
 
-把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
+把这个仓库的地址和下面任意一句话交给你的 Agent，它就能按 [`.agents/skills/amg-install/SKILL.md`](https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md) 完成单机安装：检测环境并构建 CLI、以默认本机模式启动网关、检测当前 Harness 并按该 Harness 的原生方式接入、用 `amg doctor` 验证，最后报告 Harness、配置位置与 doctor 原始输出。安装不需要账户、API Key，也不需要加入任何服务；缺失的 Harness 不会被自动安装，宿主不会被重启，凭据只以文件路径传递。出现多机、服务器或团队等强特征时，Skill 先用只读预检给出部署判定、说明理由并请你确认，不会自行部署或对外监听；已指向 Hub 的配置则只按既有客户端接入并用 `amg doctor` 验证。
 
 > **一句话（中文）**：按仓库内 `.agents/skills/amg-install/SKILL.md` 在这台机器上安装 AMG：检测 OS/架构与 Go 版本，构建 amg 并以默认本机模式启动网关，检测并接入我当前使用的 Harness，用 amg doctor 验证，完成后报告 Harness、配置位置与 doctor 原始输出。
 
@@ -17,7 +17,7 @@ Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间�
 
 ## 当前状态
 
-M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式），其实现与验收证据见下方“实现与验收状态”与 [smoke](docs/development/smoke.md)。主导航为**订阅、来源、接入引导**三页，订阅者统一通过 Pad 查看事件与详情；**Agent 设定**仅含 `runtime`、`harness`、`workspace`、`args`，只在 Agent 级订阅者显示；Runtime 目录是来源页中的一节，也是 Agent 设定 Runtime 选项的来源，不构成第四个主导航。Pad 内订阅保持只读列表，订阅由 Agent 工具创建，持久配置经 JSON 配置文件与 CLI 维护。用户已批准的生产界面由 `web/` 实现并连接真实网关；[界面原型](docs/prototype/app.html)仍为演示数据。八个 Harness 分别记录实际可用能力和缺失前提，未验证项不宣称支持。新会话执行由独立可选的 Runtime 提供方插件承载（现有 Herdr 与 Tern 两个实现），网关 Core 不依赖任一具体 Runtime。
+M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授权统一订阅协议（Agent 发起的 `in-session` / `new-session` 两种模式），其实现与验收证据见下方“实现与验收状态”与 [smoke](docs/development/smoke.md)。主导航为**订阅、来源、接入引导**三页，订阅者统一通过 Pad 查看事件与详情；**Agent 设定**仅含 `runtime`、`harness`、`workspace`、`args`，只在 Agent 级订阅者显示；Runtime 目录是来源页中的一节，也是 Agent 设定 Runtime 选项的来源，不构成第四个主导航。Pad 内订阅保持只读列表，订阅由 Agent 工具创建，持久配置经 JSON 配置文件与 CLI 维护。用户已批准的生产界面由 `web/` 实现并连接真实网关；[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)仍为演示数据。八个 Harness 分别记录实际可用能力和缺失前提，未验证项不宣称支持。新会话执行由独立可选的 Runtime 提供方插件承载（现有 Herdr 与 Tern 两个实现），网关 Core 不依赖任一具体 Runtime。
 
 订阅页左侧统一列出订阅者，覆盖豆包工作、WorkBuddy、dsh、Hermes、OpenClaw 与 OMP 的办公、开发与 OPC 演示：同事补充周报、客户报价反馈、社媒提及、付款到账、会话间交接，以及无运行会话时由 `new-session` 订阅按创建时快照触发新 Session。默认展示 WorkBuddy 的客户跟进桌面，应用为企业微信、Twitter、WhatsApp、Stripe 和 Agent 消息；这些品牌、连接、消息和会话启动均为示例，专用接入能力仍需验证。
 
@@ -109,13 +109,13 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [整体架构](docs/Architecture.md) | 组件职责、部署边界与已落地选型 |
 | [接口语义](docs/interfaces.md) | 统一订阅（`in-session` / `new-session`）与会话接入、按订阅快照启动新会话、红点与通知、Agent 工具和平台接入的已确认行为 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与稳定身份、Session 及启动关联的约束与生命周期 |
-| [运维 Skill](.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
+| [运维 Skill](https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-ops/SKILL.md) | 只读 health/hello/status/doctor 探针、doctor 失败项排障、整组冷备与手动恢复、local/hub 网络边界 |
 | [后续迭代规划](docs/research/2026-10-25-app-roadmap.md) | M5 至 M10 的规划范围、依赖与验收目标；当前里程碑状态见「2026-10-27 里程碑收口」 |
 | [App ctx 与 Plugin SDK 契约](docs/development/app-context-contract.md) | App scope、能力分期与双向 Plugin SDK 实施设计；FAC-20 `9fde702`、FAC-21 `1943ec3` 已合入 |
 | [Task 契约](docs/development/task-contract.md) | 派活、状态、回执恢复与 Codex 新会话验收；推荐行为 T1–T7 已确认，FAC-33 `9199bc9` 已交付 |
 | [App 存储契约](docs/development/app-storage-contract.md) | Core 存储抽象、ctx state 读写与原子快照后端；FAC-56 `77916e1` 已合入 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
-| [界面原型](docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
+| [界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 | [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
 ## 已确认的核心决定
