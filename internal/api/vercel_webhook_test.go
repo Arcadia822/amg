@@ -175,7 +175,8 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 	)
 
 	// Official-shape deliveries. The signature header must be stripped by the
-	// gateway before recognition and must never verify the source by itself.
+	// gateway before recognition, and no header can by itself mark the source
+	// verified.
 	createdEvent := postVercelWebhook(t, handler, "deployment.created", "wh_created", created, "null", "dpl_a")
 	if createdEvent.AppID != "vercel" || createdEvent.Type != "deployment.created" {
 		t.Fatalf("created event = %q/%q", createdEvent.AppID, createdEvent.Type)
@@ -184,7 +185,7 @@ func TestVercelDeploymentSignalsThroughGateway(t *testing.T) {
 		t.Fatalf("created merge key = %q", createdEvent.MergeKey)
 	}
 	if createdEvent.Source.Verified {
-		t.Fatal("the gateway must not verify a source without inbound signature verification (FAC-35)")
+		t.Fatal("the gateway verifies no inbound signature, so a delivery must stay unverified")
 	}
 	if _, ok := createdEvent.Source.Headers["X-Vercel-Signature"]; ok {
 		t.Fatal("signature material must never reach recognition or persistence")

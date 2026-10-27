@@ -1162,7 +1162,16 @@ func (r *Registry) Normalize(appID string, event model.Event) (model.Event, erro
 	if host != nil && host.isEnabled() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		return host.Normalize(ctx, appID, event)
+		normalized, err := host.Normalize(ctx, appID, event)
+		if err != nil {
+			return event, err
+		}
+		// Whether a source is verified is the gateway's fact, not a plugin's: a
+		// normalizer shapes payload, type and summary, and whatever it wrote into
+		// the source descriptor's trust field is discarded in favour of the value
+		// the admitting entry point decided.
+		normalized.Source.Verified = event.Source.Verified
+		return normalized, nil
 	}
 
 	event.AppID = appID

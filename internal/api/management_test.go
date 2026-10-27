@@ -254,18 +254,16 @@ func TestWebhookHeadersDropCredentials(t *testing.T) {
 	header.Set("X-Api-Key", "key-material")
 	header.Set("Cookie", "session=secret")
 	header.Set("X-Hub-Signature-256", "sha256=abc")
-	// An App may declare any header as its signature carrier; the boundary drops it
-	// by declaration because no keyword list can know the name in advance.
-	header.Set("X-Digest", "sha1=abc")
+	header.Set("Linear-Signature", "deadbeef")
 	header.Set("X-Gitlab-Token", "glpat-material")
 	header.Set("X-Amz-Security-Token", "aws-material")
 	header.Set("X-AMG-Session-ID", "sess_1")
 	header.Set("X-GitHub-Event", "check_run")
 	header.Set("X-GitHub-Delivery", "delivery-1")
 
-	sanitized := sanitizeWebhookHeaders(header, []string{"X-Digest"})
+	sanitized := sanitizeWebhookHeaders(header)
 
-	for _, dropped := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "X-Hub-Signature-256", "X-Gitlab-Token", "X-Amz-Security-Token", "X-AMG-Session-ID", "X-Digest"} {
+	for _, dropped := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "X-Hub-Signature-256", "Linear-Signature", "X-Gitlab-Token", "X-Amz-Security-Token", "X-AMG-Session-ID"} {
 		if _, ok := sanitized[http.CanonicalHeaderKey(dropped)]; ok {
 			t.Fatalf("header %q must be dropped before plugin recognition", dropped)
 		}

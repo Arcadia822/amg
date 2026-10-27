@@ -185,22 +185,6 @@ func BuildGitHubApp() (*CompiledApp, error) {
 			DefaultMode:   model.SubscriptionModeInSession,
 			DefaultNotify: false,
 		},
-		Credentials: []model.CredentialSpec{
-			{
-				Name: "webhook_secret",
-				Env:  "GITHUB_WEBHOOK_SECRET",
-				Help: "The secret configured on the GitHub webhook; the gateway verifies X-Hub-Signature-256 with it before an event is stored.",
-			},
-		},
-		// The gateway inbound boundary executes this declaration on the raw body and
-		// headers. No plugin process receives the signature or the secret, and the App
-		// never marks its own source verified.
-		Signature: &model.AppSignature{
-			Header:   "X-Hub-Signature-256",
-			Scheme:   model.AppSignatureSHA256,
-			Secret:   "webhook_secret",
-			Identity: []string{"X-GitHub-Event"},
-		},
 		Schema: gitHubSchema,
 		Templates: []model.RuleTemplate{
 			{

@@ -276,9 +276,9 @@ amg_watch_create {all:[
 **关键规则**：
 
 - 每条事件带 `source.verified`。~~三方 App 可以声明“只接受已验证来源的事件触发 `new-session`”~~ —— **2026-10-27 已废弃**：验签只记录事实，是否拉起新会话由订阅规则决定，不引入 App 侧 verified 门禁（`d8209dc`，决议见 `.amg/decisions.tsv`）。
-- 签名校验需要原始请求体，因此由 Core 在 Ingest 层完成，校验算法由插件声明，例如 GitHub 的 `X-Hub-Signature-256`、Linear 的签名头。
+- ~~签名校验需要原始请求体，因此由 Core 在 Ingest 层完成，校验算法由插件声明，例如 GitHub 的 `X-Hub-Signature-256`、Linear 的签名头。~~ **2026-10-27 下撤**：入站验签按用户要求整体撤除，`/webhook` 不验签；签名头仍作为凭据头在识别前剥掉。本节其余内容保留为设计记录，`source.verified` 字段本身保留。
 
-**所需能力**：账户凭据保险箱（保存端点 secret）、插件的 `recognize` 接口（已有）、签名声明（新）。
+**所需能力**：账户凭据保险箱（保存端点 secret）、插件的 `recognize` 接口（已有）。~~签名声明（新）~~（2026-10-27 下撤，不实施）。
 
 **场景**：GitHub、Linear 的 Webhook（为现有两个 App 补上签名校验）；没有专属插件的 APM 或脚本推送原始 JSON；Hookdeck 转发。
 
@@ -287,7 +287,7 @@ amg_watch_create {all:[
 ### 4.1 GitHub、Linear（现有，补充）
 
 - 补充事件类型：`review_requested`、`mention`、`assigned`，并支持“与我有关”的过滤（`data.requested_reviewer.login eq <me>`），覆盖“帮我盯 Review”这类场景。
-- 通过 Ingest 校验签名。
+- 通过 Ingest 校验签名（2026-10-27 下撤：网关不验签，签名头在识别前被剥掉）。
 - 合并键继续按 PR 或 issue 维护最新状态，作为 Watch 的输入。
 - 操作仍然通过 `gh`、Linear 自己的 MCP 或 CLI 完成，AMG 不提供写操作。
 

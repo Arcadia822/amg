@@ -734,9 +734,10 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 
 	// Whether an event launches a new session is decided by the subscription rules
-	// alone. `source.verified` records whether an inbound boundary authenticated the
-	// source; it is not a launch precondition. A deployment that wants such a gate
-	// belongs at its own admission entry, not here.
+	// alone. `source.verified` records whether some boundary authenticated the
+	// source, and no inbound boundary does: it is a recorded fact, never a launch
+	// precondition. A deployment that wants such a gate belongs at its own
+	// admission entry, not here.
 	runtimeTasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
 	if err != nil {
 		return nil, nil, nil, err

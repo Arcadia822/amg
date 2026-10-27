@@ -36,7 +36,7 @@ var (
 	// a failed App validation (type, field or payload content) or a refused
 	// publication. A transport that stages rejected inbound requests classifies
 	// on this sentinel instead of parsing error text, so the /webhook admission
-	// path and the later signature gate share one admission-result vocabulary.
+	// path records a refusal through one admission-result vocabulary.
 	ErrAdmissionRejected = errors.New("admission rejected")
 	ErrUnauthorized      = model.ErrUnauthorized
 	ErrForbidden         = model.ErrForbidden

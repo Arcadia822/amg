@@ -498,8 +498,8 @@ func TestVerifiedComesFromInboundContextOnly(t *testing.T) {
 		t.Fatal("the plugin must never self-report a verified source")
 	}
 
-	// A gateway that verified the inbound signature may pass verified=true; the
-	// normalizer must not downgrade that trusted statement.
+	// A gateway that observes verification elsewhere may pass verified=true; the
+	// normalizer must not downgrade that statement.
 	trusted := recognized
 	trusted.Source.Verified = true
 	normalized, err := normalizeEvent(trusted, &orderState{})

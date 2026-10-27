@@ -103,18 +103,18 @@ remembers up to 64 replaced deployments per environment (enough for the 24-hour
 retry window). It rebuilds from the first event after a restart and never
 affects dedup or history.
 
-## Signature: declared here, verified at the inbound boundary
+## Signature: stripped at the inbound boundary
 
 Vercel signs the raw body with the webhook secret and sends the result in
-`x-vercel-signature` (HMAC-SHA1, hex). Signature verification belongs to the
-gateway's trusted inbound boundary (FAC-35), which has not started yet.
+`x-vercel-signature` (HMAC-SHA1, hex). The gateway does not verify inbound
+signatures, so nothing in this App treats that header as proof.
 
 This App therefore never marks a source verified. The gateway strips credential
 headers, including anything named like a signature, before plugin recognition, so
-the plugin cannot see the signature and does not pretend to check it. Until
-FAC-35 verifies an inbound request, `source.verified` stays `false`; when the
-trusted boundary later states `verified=true`, normalization preserves that
-statement instead of overwriting it. The plugin itself never sets it.
+the plugin cannot see the signature and does not pretend to check it. Every
+`/webhook` admission is recorded as `source.verified=false`; the gateway also
+overrides a recognize result that asserts otherwise. The plugin itself never sets
+it, and normalization preserves whatever statement the inbound context supplies.
 
 ## Ordinary App surfaces
 
@@ -159,9 +159,8 @@ never acts on them.
 
 No real Vercel account, project or webhook signature was used. Real-platform
 acceptance (a real preview failure plus a production ready through Vercel's own
-delivery) is blocked until a real project and its webhook secret exist; this App
-does not need that secret to run because verification is the FAC-35 boundary's
-job. Do not claim real-platform verification before it is performed.
+delivery) is blocked until a real project exists; the webhook signature secret
+plays no part, because the gateway performs no inbound verification.
 
 ## Future wiring
 

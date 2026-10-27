@@ -9,7 +9,7 @@
 // Official shape this implementation is derived from:
 //   - envelope and deployment payload fields: https://vercel.com/docs/webhooks/webhooks-api#payload
 //   - deployment event types: https://vercel.com/docs/webhooks/webhooks-api#supported-event-types
-//   - signature header (verified at the gateway boundary, see README):
+//   - signature header (never reaches this process; see README):
 //     https://vercel.com/docs/webhooks/webhooks-api#securing-webhooks
 package main
 
@@ -38,9 +38,8 @@ const (
 	// The official event type travels in this request header; the body must
 	// agree with it when both are present. Signature material
 	// (x-vercel-signature) never reaches this process: the gateway drops
-	// credential headers before recognition, so verification can only happen
-	// on the trusted inbound side (FAC-35), and this App never marks a source
-	// verified itself.
+	// credential headers before recognition, and the gateway performs no
+	// inbound verification, so this App never marks a source verified itself.
 	eventHeader = "x-vercel-event"
 )
 
@@ -464,8 +463,9 @@ func recognize(headers map[string]string, body json.RawMessage, state *orderStat
 		OccurredAt: view.OccurredAt,
 		ReceivedAt: time.Now().UTC(),
 		Data:       append(json.RawMessage(nil), trimmed...),
-		// never true: verified is the trusted inbound context's statement, not
-		// this plugin's. FAC-35 owns signature verification.
+		// never true: verified is the gateway's statement about the inbound
+		// request, not this plugin's, and the gateway verifies no inbound
+		// signature.
 		Source: wireSource{Platform: "vercel", Verified: false, Headers: headers},
 	}
 	normalized, err := normalizeEvent(ev, state)

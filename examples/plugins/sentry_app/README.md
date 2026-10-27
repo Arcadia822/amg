@@ -14,7 +14,7 @@ Sentry 侧（人工步骤，本仓库不自动化）：
 
 1. 在 Sentry 组织内创建 Internal Integration，勾选 issue Webhook 订阅（`issue` resource）。
 2. Webhook URL 填 `http://<gateway-host>:<port>/webhook`。AMG 复用普通 Webhook 入站，不新增端点。
-3. Client Secret 目前不参与任何校验：入站验签是 FAC-35 的范围，网关在识别前就会剥掉 `Sentry-Hook-Signature` 等凭据头。不要为了“先跑起来”把 secret 放进 `plugin.json` 的 `env`。
+3. Client Secret 目前不参与任何校验：网关不提供入站验签，并在识别前就剥掉 `Sentry-Hook-Signature` 等凭据头。不要为了“先跑起来”把 secret 放进 `plugin.json` 的 `env`。
 
 ## 事件格式来源（官方）
 
@@ -38,7 +38,7 @@ Sentry 侧（人工步骤，本仓库不自动化）：
 `merge_key = sentry:issue:<issue id>`：Sentry 以 fingerprint 把事件归并成 issue，官方 issue 载荷不暴露原始 fingerprint，所以用 issue id 作为这个 source 的稳定归并身份；同一 issue 的解决事件会替换该订阅上一条通知，旧事件仍可读。
 `dedup_key = sentry:issue:<issue id>:delivery:<投递标识>`：投递标识取入站请求里记录的 `Sentry-Delivery`，缺失时取 `Request-ID`。同一投递的重放标识相同 → 同一事件（幂等）；解决、人工重开、再次解决这类真实状态转换是新的投递 → 独立事件。若入站既无 `Sentry-Delivery` 也无 `Request-ID`，插件不做任何去重：任何由状态派生的键（issue + action + substatus + lastSeen）都会把“重放”和“人工重开后再解决”混为一谈并吞掉后一次转换，因此这里宁可让重投递各自入库，也不丢真实状态变化。
 
-`source.verified` 恒为 `false`。插件从未验签，也不应声称验过；FAC-35 引入入站验签后由入站层标记。
+`source.verified` 恒为 `false`。插件从未验签，也不应声称验过；网关也不验签，因此该字段只是如实记录事实。
 
 ## 过滤
 
@@ -80,5 +80,5 @@ Sentry 侧（人工步骤，本仓库不自动化）：
 未验证 / 缺口（不得当成通过）：
 
 - 没有真实 Sentry Cloud 或自托管实例的投递与凭据，因此**真实平台端到端验收未执行，不能标为通过**；smoke 与单测里的 payload 是按官方文档手写的请求，投递标识也由脚本提供，不是 Sentry 发出的真实投递。
-- 入站验签（FAC-35）与凭据保险箱（FAC-34）未实现，所以 `source.verified` 只能是 false，插件也不读取 signature 头。
+- 入站验签不在网关范围内（2026-10-27 已按用户要求下撤 FAC-35），所以 `source.verified` 只能是 false，插件也不读取 signature 头；凭据保险箱（FAC-34）与 Sentry 真实凭据未验证。
 - `new-session` 是否真的能唤醒值守会话取决于已注册的 Runtime 与启动限额（FAC-19/FAC-31/FAC-54）；本包只声明意图与模板，不伪造会话创建。
