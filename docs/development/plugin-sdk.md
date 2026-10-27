@@ -221,7 +221,7 @@ App ID 与插件 ID 全局唯一，冲突在安装时拒绝。App 不再重复�
 
 凭据与设置按 **App** 声明，不按插件：一个值只属于一个 App，只注入给声明该 App 的那个插件进程，管理面、吊销与元数据都以 `(app, name)` 为单位。安装期校验以下情况并拒绝：名称为空或含非法字符、同一 App 内重复、同一插件内 env 名重复、env 名非法、env 用 `AMG_VAULT_` 前缀（主密钥命名空间）、以及 credential/setting 的 env 与清单 `env` 的明文变量重名（否则无法确定谁生效）。
 
-验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**只有已验证事件可以触发 new-session 启动**。
+验签属于**网关入站边界**，不实现在插件内：`POST /webhook` 读取一次原始正文后，先按已启用 App 的 `signature` 声明用原始正文与请求头做 constant-time 比较，通过后才脱敏、识别与入库，`source.verified` 如实记录结果。插件进程永远看不到签名或 secret，也不自行把来源标为已验证。失败以可读分类拒绝（`missing signature` / `missing secret` / `bad signature` / `unsupported scheme`），响应不回显正文或 secret。**验签只决定 `source.verified` 这一事实记录；是否拉起 new-session 由订阅规则决定**，接入层策略不在这里隐式承担。
 
 ---
 
