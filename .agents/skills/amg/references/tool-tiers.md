@@ -48,7 +48,7 @@ Progressive disclosure is therefore behavioral and discoverable, not a destructi
 Five properties, no others:
 
 - `format`: `amg.message.v1` (required)
-- `target`: `inbox.<id>`, a bare resource ID for an Inbox, `channel:<name>`, or a session ID (required)
+- `target`: `session.<id>`, `agent.<owner>`, `inbox.<id>`, or a bare resource ID for a named Inbox; a bare session ID and `channel:<name>` are refused (required)
 - `content`: message body (required)
 - `title`: optional; an empty title falls back to the app name
 - `data`: optional JSON object; normalized to `{}` when omitted
