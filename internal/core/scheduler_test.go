@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // appOwner returns a background App-scope context for one owner, the identity

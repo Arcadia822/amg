@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestRetiredEventArchiveKeepsFactsReadable drives the FAC-23 fact move through

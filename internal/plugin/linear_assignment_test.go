@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestLinearAssignmentTemplateRequiresAnAssignment pins the Linear assignment rule:

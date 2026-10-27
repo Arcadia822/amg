@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestInboxRejectsNonCanonicalInboxID pins the one identifier both sides of an Inbox

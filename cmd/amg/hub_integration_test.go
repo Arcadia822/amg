@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // hubIntegrationTimeout bounds every CLI process of the dual-process test. A

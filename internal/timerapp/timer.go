@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 const (

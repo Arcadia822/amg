@@ -97,6 +97,8 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
 
+渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，`pkg/plugin` SDK 的 App.Ask 处理器 + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
+
 入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>` 与裸 session ID 被拒、裸 ID 的拒绝信息给出 `session.<id>`。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
 
 归档可发现性由场景组 `historical.archive` 端到端证明（`--scenario historical.archive` 可单独执行，不依赖 Runtime/OMP）：独立网关先真实入站一条事件（其行索引真实 stream 消息，等价预切换库），停网关后把该行按 pre-cutover 身份改写为 `agent_message`/`direct`，再次启动让启动迁移归档，然后用**原始 event id** 走 HTTP `scope=retained` 列表、HTTP 详情路由与 CLI `amg tool amg_app` 读取；检查 `historical.archive_retained_reads`、`historical.archive_original_envelope`（`app_id=historical`、`data.format=amg.historical.v1`、`data.original` 保留原 app/type/channel、载荷逐字含 `>2^53` 整数）、`historical.archive_cli_retained` 与 `historical.archive_badge_and_restart`（未看事实跟随、退役 App 徽标与行不再存在、退役 id 只保留读授权且枚举为空、第三次启动不再搬动）。
@@ -265,3 +267,31 @@ Tern 提供方（`examples/plugins/tern_runtime`）当前分项验收如下，�
 ### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
 
 该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。
+### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，合入 FAC-31 `56bbe0f` 与 fac-21 `9463237` 后复跑）
+
+场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（基于 `pkg/plugin` SDK：App 声明 ask 能力并由 Handlers.Ask 交付问题，SDK 负责 stdio JSON-RPC 与结果不明语义；平台传输换成受控目录，每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
+
+命令与结果（`make build` 后执行；证据 `.amg/logs/fac-42-smoke/smoke-results.json`，`ok=true`）：
+
+```sh
+go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario ask \
+  --evidence-dir .amg/logs/fac-42-smoke
+# [smoke] 6 passed, 0 failed, 0 skipped
+```
+
+| 检查 | 结论 |
+| --- | --- |
+| `serve.startup` | `amg serve` 在 127.0.0.1 动态端口以临时 data dir 启动并通过 /health |
+| `ask.answer_chain_wait_open` | `amg_ask` 经子进程渠道收到问题并返回平台 `pm_1`；渠道自己的答案事件 `evt_…` 先到 `amg_wait`（通知的 App 是渠道 App）再由 `amg_open` 读到同一 `correlation_id`，随后只读状态为 `answered` 且 `answer_event_id` 等于该事件 |
+| `ask.operation_replay_and_conflict` | 同一 `Idempotency-Key` 重放返回原问题、渠道收到的问题数不变（2→2）；同键换问题体返回 400 `ask operation conflict`；同会话第二个未决问题返回 400 `a question is already pending` |
+| `ask.refusal_cleans_up` | 渠道确定性拒绝（`Dispatched=false`）以 400 带出渠道自己的文本，且本次提问创建的问题/订阅/调度都被清理：紧接着的提问正常发出并记 `sent` |
+| `ask.expired_readable_fact` | 带 `deadline` 的问题发送后先记 `sent`（含平台 `message_id`），到期后只读状态成为 `expired` 并带 `resolved_at`；该事实由读取对账 `deadline_at` 持久确认，调度触发只是同一条终态的另一条路径 |
+| `ask.unknown_outcome_never_resent` | 渠道进程在收到问题后直接退出：问题记 `unknown`、无 `message_id`，渠道侧只收到一次（5→6）；同操作重放返回同一行且不再发送（6→6） |
+
+**到期可读事实的来源**：`ask_requests.deadline_at` 是唯一权威，`amg_ask` 只读状态在每次读取时用 `settleAskReadLocked` 对账（到期即写 `expired` + `resolved_at` 并清理订阅与调度）；Core 的到期调度是同一终态的另一条投递路径，重启或丢失 claim 都不会让问题失去终态。
+
+**强制订阅的精确过滤**：“答案归并”只认同一条事实链：事件必须属于声明该提问能力的同一 App（`event.AppID` 的 `ask.answer_type`）、类型等于该 App 声明的答案类型、`correlation_id` 等于本问题 Core 铸造的相关 id；三者任一不匹配都只保存事件、不移动状态。回归里另有一条“外来 correlation_id 的答案不归并”用例（`internal/plugin/ask_acceptance_test.go`）。
+
+**协议超时路径**：`TestAskProtocolTimeoutUnknownNeverResent` 用 `hang` 目标让渠道读到问题后永不回应，`amg_ask` 被 Core 自己的 15s 发送超时收束为 `unknown`（`Dispatched=true`、无 `message_id`），渠道只收到一次，同操作重放返回原状态且不重发；`die` 分支覆盖写入后进程失联，两者都落在“绝不重发”。
+
+**到期回调**：`internal/core/ask_deadline_callback_test.go` 不调用 `AskState`（读取会按 `deadline_at` 对账），直接读原始行等待调度回调把问题推进为 `expired` 并删除强制订阅，证明 ask 的到期登记与截止 handler 都在内部 `coreScope` 下真实生效（FAC-31 起 App scope 不得声明内部 owner，遗漏会在 `New`/登记处以 `ErrForbidden` 暴露）。同一提交树上 `go vet ./...` 干净、`go test ./...` 全部包通过（含此前 fac-21 基线红灯 `TestRestoreRejectsHandshakeOnlyRuntimeClaim`，由 `2d3515c` 修复后转绿）。

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Gateway is the wire surface a flush replays: the operation receipt a caller

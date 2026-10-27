@@ -3,7 +3,7 @@ package plugin
 import (
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // retiredBuiltinApps are the App identities the FAC-23 cutover removed from

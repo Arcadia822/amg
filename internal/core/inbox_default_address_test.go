@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // newInboxCore builds a gateway whose catalog, authorizer and composer are the

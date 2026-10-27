@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // subscriptionDeadlineScheduleOwner is the schedule owner every subscription
@@ -377,6 +377,7 @@ func (s *Service) terminateSubscriptionLocked(ctx context.Context, id string) er
 		return fmt.Errorf("%w: subscription %s is no longer active", ErrNotFound, id)
 	}
 	s.releaseSubscriptionDeadlineLocked(ctx, id)
+	s.endAskOfSubscriptionLocked(ctx, id, now)
 	return nil
 }
 

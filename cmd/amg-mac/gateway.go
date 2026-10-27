@@ -17,10 +17,10 @@ import (
 
 // GatewayConfig holds paths for the amg serve child process.
 type GatewayConfig struct {
-	GatewayBin    string
-	DataDir       string
-	Config        string
-	WebDir        string
+	GatewayBin string
+	DataDir    string
+	Config     string
+	WebDir     string
 }
 
 // GatewayManager owns the lifecycle of a single amg serve child process.
@@ -28,14 +28,14 @@ type GatewayManager struct {
 	cfg    GatewayConfig
 	logger *Logger
 
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	childPID   int
-	actualURL  string
-	stopped    bool
-	readyCh    chan struct{}
-	doneCh     chan struct{}
-	exitErr    error
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	childPID  int
+	actualURL string
+	stopped   bool
+	readyCh   chan struct{}
+	doneCh    chan struct{}
+	exitErr   error
 }
 
 func NewGatewayManager(cfg GatewayConfig, logger *Logger) *GatewayManager {

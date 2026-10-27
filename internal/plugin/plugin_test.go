@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 func newRegistry(t *testing.T) *Registry {

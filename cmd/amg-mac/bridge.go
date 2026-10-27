@@ -21,7 +21,6 @@ func goOnUIReady() {
 	}
 }
 
-
 //export goOnMenuOpen
 func goOnMenuOpen() {
 	if gApp != nil {

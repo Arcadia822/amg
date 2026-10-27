@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // replyHost answers one host-transport request. Ownership and generation

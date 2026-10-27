@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 const officialCommit = "0123456789abcdef0123456789abcdef01234567"

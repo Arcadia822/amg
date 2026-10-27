@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // vaultTestSecret is a distinctive random-looking value: every test scans for it in the

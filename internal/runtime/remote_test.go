@@ -3,7 +3,7 @@ package runtime
 import (
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestRemoteBackendReportsDisconnectImmediately pins the disconnect boundary: once a
