@@ -36,5 +36,10 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 | Runtime-created interactive sessions, external harness onboarding and integration | Runtime registration, heartbeat, frozen runtime target, creation result, amg connect harness verification, and actual Runtime interaction | [Harness and transports](harness-transports.md) |
 | Client offline outbox and operation receipt | `amg tool amg_send --offline`, `amg outbox status/flush`, `GET /api/v1/operations/receipt` | [Offline outbox](offline-outbox.md) |
 | App credentials and settings vault | 来源 app page vault section, `amg vault` CLI, `/api/v1/apps/{app}/vault` routes | [Credentials and settings](vault.md) |
+| Task lifecycle dispatch and updates | `amg_task_create` / `amg_task_update`, retained `task.*` events, Task App page | [Task](task.md) |
+| Timer scheduling and fired occurrences | `amg_timer_set` / `amg_timer_cancel`, `timer.fired` events, durable scheduler | [Timer](timer.md) |
+| Channel questions and answers | `amg_ask`, a channel App declaring `answer_type`, answer events | [Ask](ask.md) |
+| App document storage | `<data-dir>/appstate`, ctx `Store()` read/commit, Task and Timer documents | [App storage](app-storage.md) |
+| Gateway diagnosis and caller status | `amg doctor --json`, `amg status --json`, `/health`; not the helper's `doctor` action | [Diagnosis and status](doctor-status.md) |
 
 Each required journey needs production actions and independently observed effects. A requested journey is complete only when all relevant local and remote cases pass. A focused baseline proof certifies only its executed feature, not the Inbox journey or Runtime integration.

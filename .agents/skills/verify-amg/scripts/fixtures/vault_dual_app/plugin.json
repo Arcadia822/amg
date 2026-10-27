@@ -1,0 +1,147 @@
+{
+  "id": "vault_dual_app",
+  "name": "Vault dual-App fixture",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "python3",
+  "args": ["fixture.py"],
+  "behaviors": ["vault_fixture_dispatch"],
+  "apps": [
+    {
+      "id": "vaulta",
+      "name": "Vault Fixture A",
+      "delivery": {
+        "modes": ["in-session"],
+        "default_mode": "in-session",
+        "default_notify": false
+      },
+      "credentials": [
+        {
+          "name": "shared_secret",
+          "env": "VAULT_FIXTURE_A_SECRET",
+          "required": true,
+          "help": "Fixture credential A. Deliberately the same name as vaultb's credential so the two Apps exercise one name with two independent stored values."
+        }
+      ],
+      "settings": [
+        {
+          "name": "endpoint",
+          "env": "VAULT_FIXTURE_A_ENDPOINT",
+          "default": "http://127.0.0.1:18080/vault-fixture",
+          "help": "Owned local HTTP endpoint that receives this App's behavior dispatch."
+        }
+      ],
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "VaultFixtureEvent",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["fixture.observed"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Caller text carried unchanged"
+              },
+              "fixture": {
+                "type": "object",
+                "description": "Stamped by this App's own normalize RPC inside the plugin child process",
+                "properties": {
+                  "normalized_by": {
+                    "type": "string",
+                    "description": "App id that normalized this event in the child process"
+                  },
+                  "secret": {
+                    "type": "object",
+                    "description": "Fingerprint of the value injected into this App's declared environment variable",
+                    "properties": {
+                      "sha256_prefix": {
+                        "type": "string"
+                      },
+                      "length": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": ["type"]
+      }
+    },
+    {
+      "id": "vaultb",
+      "name": "Vault Fixture B",
+      "delivery": {
+        "modes": ["in-session"],
+        "default_mode": "in-session",
+        "default_notify": false
+      },
+      "credentials": [
+        {
+          "name": "shared_secret",
+          "env": "VAULT_FIXTURE_B_SECRET",
+          "required": true,
+          "help": "Fixture credential B. Same name as vaulta's credential, different environment variable: one manifest may not claim an environment name twice."
+        }
+      ],
+      "settings": [
+        {
+          "name": "endpoint",
+          "env": "VAULT_FIXTURE_B_ENDPOINT",
+          "default": "http://127.0.0.1:18080/vault-fixture",
+          "help": "Owned local HTTP endpoint that receives this App's behavior dispatch."
+        }
+      ],
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "VaultFixtureEvent",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["fixture.observed"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Caller text carried unchanged"
+              },
+              "fixture": {
+                "type": "object",
+                "description": "Stamped by this App's own normalize RPC inside the plugin child process",
+                "properties": {
+                  "normalized_by": {
+                    "type": "string",
+                    "description": "App id that normalized this event in the child process"
+                  },
+                  "secret": {
+                    "type": "object",
+                    "description": "Fingerprint of the value injected into this App's declared environment variable",
+                    "properties": {
+                      "sha256_prefix": {
+                        "type": "string"
+                      },
+                      "length": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": ["type"]
+      }
+    }
+  ]
+}

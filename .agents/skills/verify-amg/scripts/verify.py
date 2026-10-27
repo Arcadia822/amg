@@ -53,43 +53,69 @@ def redact(secret):
     return {'sha256_prefix': digest[:12], 'length': len(secret)}
 
 
-def redact_response(raw):
-    """Preserve response evidence without serializing receiver credentials."""
+def _scrub(item, secret_keys):
+    """Replace every secret-keyed string with its fingerprint, recursively."""
+    if isinstance(item, dict):
+        return {key: redact(value) if key in secret_keys and isinstance(value, str) else _scrub(value, secret_keys)
+                for key, value in item.items()}
+    if isinstance(item, list):
+        return [_scrub(value, secret_keys) for value in item]
+    return item
+
+
+def redact_response(raw, secret_keys=('token',)):
+    """Preserve response evidence without serializing credentials or stored values."""
     try:
         value = json.loads(raw)
     except (TypeError, ValueError):
         return raw
-
-    def visit(item):
-        if isinstance(item, dict):
-            return {key: redact(value) if key == 'token' and isinstance(value, str) else visit(value)
-                    for key, value in item.items()}
-        if isinstance(item, list):
-            return [visit(value) for value in item]
-        return item
-
-    return json.dumps(visit(value), ensure_ascii=False)
+    return json.dumps(_scrub(value, set(secret_keys)), ensure_ascii=False)
 
 
-def http(run, state, method, route, body=None, session=None, bearer=None):
-    """Call the gateway. A protected App read/subscribe carries `bearer`."""
-    headers = {'Content-Type': 'application/json'}
+def http(run, state, method, route, body=None, session=None, bearer=None, operation_id=None,
+         expect_status=None):
+    """Call the gateway. A protected App read/subscribe carries `bearer`.
+
+    `operation_id` is the transport operation identity and travels only as the
+    `Idempotency-Key` header; it is never merged into the JSON body. `expect_status`
+    records an intended refusal instead of raising on any status >= 300: the default
+    stays "non-2xx is a failure". Vault routes fingerprint both `value` and `token`
+    in the request and the response, because a stored secret must never reach the
+    evidence directory.
+    """
+    secret_keys = {'token'}
+    if '/vault' in route:
+        secret_keys.add('value')
+    request_headers = {'Content-Type': 'application/json'}
     if session:
-        headers['X-AMG-Session-ID'] = session
+        request_headers['X-AMG-Session-ID'] = session
     if bearer:
-        headers['Authorization'] = f'Bearer {bearer}'
+        request_headers['Authorization'] = f'Bearer {bearer}'
+    if operation_id:
+        request_headers['Idempotency-Key'] = operation_id
+
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(state['url'] + route, data=data, headers=headers, method=method)
+    req = urllib.request.Request(state['url'] + route, data=data, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
             raw = response.read().decode()
             status = response.status
     except urllib.error.HTTPError as exc:
         raw, status = exc.read().decode(), exc.code
-    record(run, {'kind': 'http', 'method': method, 'route': route, 'session': session, 'bearer': redact(bearer), 'body': body, 'status': status, 'response': redact_response(raw)})
-    if status >= 300:
+    record(run, {'kind': 'http', 'method': method, 'route': route, 'session': session,
+                 'bearer': redact(bearer), 'operation_id': operation_id,
+                 'body': _scrub(body, secret_keys) if body is not None else None,
+                 'expected_status': expect_status, 'status': status,
+                 'response': redact_response(raw, secret_keys)})
+    if expect_status is not None:
+        if status != expect_status:
+            raise RuntimeError(f'HTTP {status} {route}, expected {expect_status}: {raw}')
+    elif status >= 300:
         raise RuntimeError(f'HTTP {status} {route}: {raw}')
-    return json.loads(raw)
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {'raw': redact(raw)}
 
 
 def token_file(run, name, token):
@@ -100,15 +126,44 @@ def token_file(run, name, token):
     return str(path)
 
 
-def cli(run, state, args, token_path=None):
-    cmd = [state['binary'], *args, '--url', state['url']]
+def cli(run, state, args, token_path=None, expect_exit=None, add_url=True):
+    """Run the recorded binary and record one transcript entry.
+
+    `add_url` is off for the commands that define no `--url` flag (outbox status and
+    prune), so forwarding never invents a flag the CLI would reject. `expect_exit`
+    declares a refusal the recipe intends to prove: the observed exit code must equal
+    it exactly, and the transcript keeps the real stdout/stderr. Without it any
+    non-zero exit is a failure. Vault reveal stdout is always fingerprinted, even
+    when the credential happens to be valid JSON. Other non-JSON stdout is also
+    recorded only as a fingerprint.
+    """
+    cmd = [state['binary'], *args]
+    if add_url:
+        cmd += ['--url', state['url']]
     if token_path:
         cmd += ['--token-file', token_path]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    record(run, {'kind': 'cli', 'command': cmd, 'token_file': token_path, 'exit_code': result.returncode, 'stdout': redact_response(result.stdout), 'stderr': result.stderr})
-    if result.returncode:
-        raise RuntimeError(result.stderr or result.stdout)
-    return json.loads(result.stdout)
+    parsed = None
+    parsed_json = False
+    if args[:2] == ['vault', 'reveal']:
+        stdout = redact(result.stdout.removesuffix('\n'))
+    else:
+        try:
+            parsed = json.loads(result.stdout)
+            parsed_json = True
+            stdout = redact_response(result.stdout)
+        except ValueError:
+            stdout = redact(result.stdout.strip())
+    record(run, {'kind': 'cli', 'command': cmd, 'token_file': token_path,
+                 'expected_exit': expect_exit, 'exit_code': result.returncode,
+                 'stdout': stdout, 'stderr': result.stderr})
+    if expect_exit is not None:
+        if result.returncode != expect_exit:
+            raise RuntimeError(f'{args[0]} exited {result.returncode}, expected {expect_exit}: {result.stderr or stdout}')
+    elif result.returncode:
+        raise RuntimeError(result.stderr or str(stdout))
+    return parsed if parsed_json else {'stdout_fingerprint': stdout}
+
 
 
 def tool(run, state, session, name, body, bearer=None, token_path=None, operation_id=None):
@@ -216,8 +271,15 @@ def seed(run, state):
     save(fixture_path, fixture)
     return inspect(run, state, False)
 
-def subscribe(run, state, session, app, filters, channel, enable_notify, setup):
-    """Create one subscription through the real session tool."""
+def subscribe(run, state, session, app, filters, channel, enable_notify, setup, token_path=None):
+    """Create one subscription through the real session tool.
+
+    A named Inbox is a protected App, so its `data.inbox_id eq` filter and the
+    receiver credential both belong to this call: the filter locates the instance
+    and `token_path` is the request authentication the receiver proves possession
+    of. The credential is never a tool argument, only the standard request
+    authentication the CLI reads from its private token file.
+    """
     body = {'app': app, 'enable-notify': enable_notify}
     if setup:
         body['mode'] = 'new-session'
@@ -226,8 +288,8 @@ def subscribe(run, state, session, app, filters, channel, enable_notify, setup):
         body['filters'] = filters
     if channel:
         body['channel'] = channel
-    result = tool(run, state, session, 'amg_subscribe', body)
-    save(run / 'subscription.json', {'request': body, 'response': result})
+    result = tool(run, state, session, 'amg_subscribe', body, token_path=token_path)
+    save(run / 'subscription.json', {'request': body, 'token_file': token_path, 'response': result})
     return result
 
 
@@ -294,16 +356,20 @@ def inbox_create(run, state, session, name):
 
 
 def inbox_credential(run, state, inbox_id):
-    """Reveal an Inbox receiver token through the trusted-network management surface."""
+    """Reveal an Inbox receiver token through the trusted-network management surface.
+
+    `GET /api/v1/apps/inbox/resources/{id}/credential` is the only route the gateway
+    serves; there is no `instances/` alias, so a failed reveal is reported as itself
+    instead of being retried against a route that never existed.
+    """
     route = f'/api/v1/apps/inbox/resources/{inbox_id}/credential'
-    try:
-        res = http(run, state, 'GET', route)
-    except RuntimeError:
-        route = f'/api/v1/apps/inbox/instances/{inbox_id}/credential'
-        res = http(run, state, 'GET', route)
+    res = http(run, state, 'GET', route)
+    token = res.get('token', '')
+    if not token:
+        raise RuntimeError(f'management credential route returned no token: {res}')
     result = {
-        'inbox_id': res.get('inbox_id') or res.get('id'),
-        'token_fingerprint': redact(res.get('token', '')),
+        'inbox_id': res.get('inbox_id') or res.get('id') or inbox_id,
+        'token_fingerprint': redact(token),
         'route_used': route,
     }
     save(run / 'inbox-credential.json', result)
@@ -356,27 +422,65 @@ def runtimes(run, state, session=None):
     return result
 
 
-def clear_target(run, state, session, target, app_id=None, event_id=None):
-    """Clear badges or notifications with verified semantics."""
+def clear_target(run, state, session, target, app_id=None, event_id=None, token_path=None):
+    """Clear badges or notifications and record the resulting read state.
+
+    Clearing badges marks the selected authorized events seen, so the effect check
+    reads the production detail route for the *same* event and identity the clear
+    targeted: `detail_before_seen`/`detail_after_seen` are the independent
+    observation, not the clear call's own answer. The seeded fixture event is used
+    only when the scope genuinely covers it - same receiver session, no event
+    filter, and no other App named - so a clear of some other event never borrows
+    the fixture's state. Without a concrete event the fields stay absent; a
+    refused detail read fails the drive rather than borrowing another identity.
+    """
     body = {'target': target}
     if app_id:
         body['app_id'] = app_id
     if event_id:
         body['event_id'] = event_id
-    res = tool(run, state, session, 'amg_clear', body)
-    badges = tool(run, state, session, 'amg_apps', {})
-    notifications = tool(run, state, session, 'amg_notifications', {})
+    watched = event_id
+    fixture_path = run / 'fixture.json'
+    if not watched and fixture_path.exists():
+        fixture = json.loads(fixture_path.read_text())
+        if fixture.get('receiver') == session and app_id in (None, '', 'inbox'):
+            watched = fixture.get('event_id')
+    bearer = Path(token_path).read_text().strip() if token_path else None
+
+    def seen():
+        if not watched:
+            return None
+        detail = http(run, state, 'GET', f'/api/v1/subscribers/{session}/events/{watched}',
+                      session=session, bearer=bearer)
+        return (detail.get('state') or {}).get('seen')
+
+    before = seen()
+    res = tool(run, state, session, 'amg_clear', body, token_path=token_path)
+    badges = tool(run, state, session, 'amg_apps', {}, token_path=token_path)
+    notifications = tool(run, state, session, 'amg_notifications', {}, token_path=token_path)
     result = {
         'target': target,
+        'scope': {'session': session, 'app_id': app_id, 'event_id': event_id},
+        'watched_event_id': watched,
         'clear_result': res,
         'badges_after': badges,
         'notifications_after': notifications,
     }
+    if watched:
+        result['detail_before_seen'] = before
+        result['detail_after_seen'] = seen()
     save(run / f'clear-{target}.json', result)
     return result
 
-def connect(run, state, harness, session, workspace, output, token_file=None):
-    """Run amg connect to verify external harness integration and generate MCP config."""
+def connect(run, state, harness, session, workspace, output, token_path=None):
+    """Run amg connect and require the facts its own report must carry.
+
+    `setup-prepared` is not a stage field: it is the caveat text inside `missing`
+    that says the host session has not loaded the configuration yet. The assertions
+    below read the real report - schema discovery, the read-only `amg_apps` probe,
+    the prepared-configuration caveat and the generated file - so a process that
+    exits 0 without doing the work does not pass.
+    """
     cmd = [
         state['binary'], 'connect',
         '--harness', harness,
@@ -385,23 +489,39 @@ def connect(run, state, harness, session, workspace, output, token_file=None):
         '--url', state['url'],
         '--output', output,
     ]
-    if token_file:
-        cmd.extend(['--token-file', token_file])
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if token_path:
+        cmd.extend(['--token-file', token_path])
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     record(run, {
         'kind': 'cli',
         'command': cmd,
+        'token_file': token_path,
         'exit_code': result.returncode,
         'stdout': redact_response(result.stdout),
         'stderr': result.stderr,
     })
-    if result.returncode != 0:
-        raise RuntimeError(f'amg connect failed (exit {result.returncode}): {result.stderr or result.stdout}')
     try:
         report = json.loads(result.stdout)
-    except Exception:
+    except ValueError:
         report = {'raw': result.stdout}
     save(run / 'connect.json', report)
+    if result.returncode != 0:
+        raise RuntimeError(f'amg connect failed (exit {result.returncode}): {result.stderr or result.stdout}')
+    problems = []
+    tools = report.get('tools') or []
+    if 'amg_apps' not in tools:
+        problems.append('tool schemas were not discovered (amg_apps absent from tools)')
+    if not str(report.get('query_probe', '')).startswith('ok'):
+        problems.append(f'read-only probe is not ok: {report.get("query_probe")!r}')
+    if not any('(setup-prepared)' in str(entry) for entry in (report.get('missing') or [])):
+        problems.append('report does not state the (setup-prepared) end-to-end caveat')
+    if not any('--mcp-config' in str(entry) for entry in (report.get('next_steps') or [])):
+        problems.append('report carries no host-session next step for the generated configuration')
+    config = Path(output)
+    if not config.is_file() or config.stat().st_size == 0:
+        problems.append(f'generated MCP configuration is missing or empty: {output}')
+    if problems:
+        raise RuntimeError('amg connect report does not prove the setup: ' + '; '.join(problems))
     return report
 
 
@@ -439,24 +559,54 @@ def tern_probe(executable, ssh=None, timeout=10):
     return info
 
 
+def resolve_binary(env_key, name, candidates):
+    """Resolve one CLI the way the Runtime provider does: explicit, then PATH, then known installs.
+
+    A provider that finds the binary here would work, so a preflight that only
+    looked at one hardcoded install would report a false blocked prerequisite.
+    """
+    explicit = os.environ.get(env_key, '').strip()
+    if explicit:
+        return explicit, f'env {env_key}'
+    found = shutil.which(name)
+    if found:
+        return found, 'PATH'
+    for candidate in candidates:
+        if Path(candidate).exists():
+            return candidate, 'known install'
+    return None, 'not found'
+
+
 def journey_preflight(run):
     """Inspect local, host-c1 and box-c1 Tern and OMP capabilities."""
     machines = []
-    local_tern = '/Applications/Tern.app/Contents/MacOS/tern'
-    local_omp = '/Users/arcadia/Library/Application Support/Tern/omp/bin/omp'
+    home = os.environ.get('HOME', '')
+    local_tern, tern_source = resolve_binary('AMG_TERN_BIN_LOCAL', 'tern', [
+        f'{home}/.local/bin/tern',
+        '/Applications/Tern.app/Contents/MacOS/tern',
+    ])
+    local_omp, omp_source = resolve_binary('AMG_TERN_OMP_BIN_LOCAL', 'omp', [
+        f'{home}/Library/Application Support/Tern/omp/bin/omp',
+    ])
     local_info = {'id': 'local', 'role': 'AMG gateway, OMP coordinator, local Runtime',
-                  'runtime': local_tern, 'omp': local_omp,
-                  'reachable': Path(local_tern).exists(), 'omp_present': Path(local_omp).exists()}
-    if local_info['reachable']:
+                  'runtime': local_tern, 'runtime_source': tern_source,
+                  'omp': local_omp, 'omp_source': omp_source,
+                  'reachable': False, 'omp_present': bool(local_omp)}
+    if local_tern:
         local_info.update(tern_probe(local_tern))
+        local_info['reachable'] = local_info.get('version_exit') == 0
     machines.append(local_info)
-    for machine_id, ssh_host, tern_path, omp_path in (
-        ('host-c1', 'host-c1', '/root/.local/bin/tern', '/usr/local/bin/omp'),
-        ('box-c1', 'box-c1', '/opt/homebrew/bin/tern', '/opt/homebrew/bin/omp'),
+    for machine_id, ssh_host, tern_env, omp_env, tern_path, omp_path in (
+        ('host-c1', 'host-c1', 'AMG_TERN_BIN_HOST_C1', 'AMG_TERN_OMP_BIN_HOST_C1',
+         '/root/.local/bin/tern', '/usr/local/bin/omp'),
+        ('box-c1', 'box-c1', 'AMG_TERN_BIN_BOX_C1', 'AMG_TERN_OMP_BIN_BOX_C1',
+         '/opt/homebrew/bin/tern', '/opt/homebrew/bin/omp'),
     ):
+        remote_tern = os.environ.get(tern_env, '').strip() or tern_path
         info = {'id': machine_id, 'role': f'Remote Runtime {machine_id}',
-                'runtime': tern_path, 'omp': omp_path}
-        info.update(tern_probe(tern_path, ssh=ssh_host))
+                'runtime': remote_tern, 'runtime_source': f'env {tern_env}' if os.environ.get(tern_env) else 'provider default',
+                'omp': os.environ.get(omp_env, '').strip() or omp_path}
+        info.update(tern_probe(remote_tern, ssh=ssh_host))
         info['reachable'] = info.get('version_exit') == 0
         machines.append(info)
     result = {'captured_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
@@ -523,7 +673,10 @@ def main():
     parser.add_argument('--content', default='', help='content for program-send')
     parser.add_argument('--from-sender', default='program', help='sender name for program-send')
     parser.add_argument('--cursor', help='cursor for retained-history')
-    parser.add_argument('--token-file', help='path to private token file')
+    parser.add_argument('--token-file', help='path to private token file (request authentication for subscribe/cli/http/retained-history/connect)')
+    parser.add_argument('--operation-id', help='transport operation identity; http sends it only as the Idempotency-Key header')
+    parser.add_argument('--expect-exit', type=int, help='expected non-zero exit code of the forwarded CLI command; the default treats any non-zero exit as a failure')
+    parser.add_argument('--expect-status', type=int, help='expected HTTP status; the default treats any status >= 300 as a failure')
     parser.add_argument('--target', choices=['badges', 'notifications'], default='badges')
     parser.add_argument('--limit', type=int, default=30)
     parser.add_argument('--output', help='output path for generated MCP configuration file')
@@ -556,7 +709,7 @@ def main():
                 if not args.session:
                     parser.error('subscribe requires --session')
                 result = subscribe(run, state, args.session, args.app, json.loads(args.filters),
-                                   args.channel, args.enable_notify == 'yes', None)
+                                   args.channel, args.enable_notify == 'yes', None, args.token_file)
             elif args.action == 'subscribe-new-session':
                 for required in ('id', 'owner', 'workspace', 'instruction'):
                     if not getattr(args, required):
@@ -586,18 +739,26 @@ def main():
             elif args.action == 'clear':
                 if not args.session:
                     parser.error('clear requires --session')
-                result = clear_target(run, state, args.session, args.target, args.app, args.id)
+                result = clear_target(run, state, args.session, args.target, args.app, args.id, args.token_file)
             elif args.action == 'connect':
                 if not args.session or not args.workspace or not args.output:
                     parser.error('connect requires --session, --workspace, and --output')
                 result = connect(run, state, args.harness or 'claude-code', args.session,
                                  args.workspace, args.output, args.token_file)
             elif args.action == 'cli':
-                result = cli(run, state, rest[1:] if rest[:1] == ['--'] else rest)
+                forwarded = rest[1:] if rest[:1] == ['--'] else rest
+                if not forwarded:
+                    parser.error('cli requires the command after --')
+                # outbox status/prune define no --url flag, so forwarding must not add one.
+                add_url = not (forwarded[0] == 'outbox' and len(forwarded) > 1 and forwarded[1] in ('status', 'prune'))
+                result = cli(run, state, forwarded, token_path=args.token_file,
+                             expect_exit=args.expect_exit, add_url=add_url)
             else:
                 if not args.route or not args.route.startswith('/'):
                     parser.error('http requires an absolute --route')
-                result = http(run, state, args.method, args.route, json.loads(args.json), args.session)
+                bearer = Path(args.token_file).read_text().strip() if args.token_file else None
+                result = http(run, state, args.method, args.route, json.loads(args.json), args.session,
+                              bearer=bearer, operation_id=args.operation_id, expect_status=args.expect_status)
 
 
 if __name__ == '__main__':
