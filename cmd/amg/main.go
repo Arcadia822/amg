@@ -60,7 +60,7 @@ func (e exitError) Error() string {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n  outbox status [--outbox-dir DIR] | outbox flush [--outbox-dir DIR] [--url URL] [--token-file PATH] [--limit N] | outbox prune [--outbox-dir DIR]\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n  outbox status [--outbox-dir DIR] | outbox flush [--outbox-dir DIR] [--url URL] [--token-file PATH] [--limit N] | outbox prune [--outbox-dir DIR]\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.")
 		fmt.Println("  tool amg_send --offline [--outbox-dir DIR] queues durably instead of sending; amg outbox flush is the only delivery path")
 		return nil
 	}
@@ -76,6 +76,9 @@ func run(args []string) error {
 	if args[0] == "integrations" {
 		return runIntegrations(args[1:])
 	}
+	if args[0] == "demo" {
+		return runDemo(args[1:])
+	}
 	if args[0] == "doctor" {
 		return runDoctor(args[1:])
 	}
@@ -86,6 +89,7 @@ func run(args []string) error {
 		command := runSetup
 		if args[0] == "unsetup" {
 			command = runUnsetup
+
 		}
 		code, err := command(args[1:])
 		if err != nil || code != 0 {
