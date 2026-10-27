@@ -1,4 +1,4 @@
-.PHONY: build check smoke mac package-server
+.PHONY: build check check-channels smoke mac package-server
 
 build:
 	mkdir -p bin
@@ -8,6 +8,14 @@ check: build
 	go vet ./...
 	go test -timeout 180s ./...
 	go build -o bin/amg-mac ./cmd/amg-mac
+	$(MAKE) check-channels
+
+# The channel Apps are their own module (examples/plugins/channels), so the root
+# `go test ./...` above never sees them. That split is what keeps the Feishu SDK
+# out of the gateway's dependency graph; this target is what keeps the nested
+# module inside `make check` anyway.
+check-channels:
+	cd examples/plugins/channels && go vet ./... && go test -timeout 300s ./...
 
 smoke: build
 	go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --runtime-plugin examples/plugins/tern_runtime

@@ -30,11 +30,14 @@ var tokenRejectedCodes = map[int]bool{
 	99991668: true, // token expired
 }
 
-// sendResult is one platform send attempt: the message id the platform returned, the
-// facts the delivery verdict is judged from, and a redacted description for the human
-// reading the failure.
+// sendResult is one platform send attempt: the message id and conversation the
+// platform returned, the facts the delivery verdict is judged from, and a redacted
+// description for the human reading the failure. A thread send names a message, so
+// the conversation it landed in is only knowable from this answer; a card click has
+// to be validated against it like any other.
 type sendResult struct {
 	messageID string
+	chatID    string
 	facts     channel.SendFacts
 	detail    string
 }
@@ -102,7 +105,7 @@ func (b *bridge) deliverQuestion(ctx context.Context, app model.AppContext, call
 	}
 
 	sentAt := time.Now().UTC()
-	if ok, err := book.MarkSent(ctx, req.CorrelationID, result.messageID, sentAt); err != nil || !ok {
+	if ok, err := book.MarkSent(ctx, req.CorrelationID, result.chatID, result.messageID, sentAt); err != nil || !ok {
 		// The question already exists on the platform and Core needs the receipt to
 		// reconcile it. Only this App's own record is incomplete: a card click still
 		// validates by correlation and conversation, a thread reply does not.
@@ -146,7 +149,7 @@ func (b *bridge) sendCard(ctx context.Context, target questionTarget, req model.
 		if resp == nil || resp.ApiResp == nil {
 			return unreadableSend("reply")
 		}
-		return classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg, replyMessageIDOf(resp.Data))
+		return classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg, replyMessageIDOf(resp.Data), replyChatIDOf(resp.Data))
 	}
 
 	receiveIDType := receiveIDTypeChat
@@ -171,7 +174,7 @@ func (b *bridge) sendCard(ctx context.Context, target questionTarget, req model.
 	if resp == nil || resp.ApiResp == nil {
 		return unreadableSend("create")
 	}
-	return classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg, messageIDOf(resp.Data))
+	return classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg, messageIDOf(resp.Data), createdChatIDOf(resp.Data))
 }
 
 func replyMessageIDOf(data *larkim.ReplyMessageRespData) string {
@@ -188,10 +191,24 @@ func messageIDOf(data *larkim.CreateMessageRespData) string {
 	return *data.MessageId
 }
 
+func replyChatIDOf(data *larkim.ReplyMessageRespData) string {
+	if data == nil || data.ChatId == nil {
+		return ""
+	}
+	return *data.ChatId
+}
+
+func createdChatIDOf(data *larkim.CreateMessageRespData) string {
+	if data == nil || data.ChatId == nil {
+		return ""
+	}
+	return *data.ChatId
+}
+
 // classifyAnswer turns one platform answer into the facts the verdict is judged
 // from. The status and the business code are recorded separately on purpose: a 5xx
 // is never treated as proof of non-delivery even when it carries a code.
-func classifyAnswer(status, code int, codeMsg, messageID string) sendResult {
+func classifyAnswer(status, code int, codeMsg, messageID, chatID string) sendResult {
 	facts := channel.SendFacts{
 		StatusCode:     status,
 		RequestWritten: true,
@@ -209,7 +226,7 @@ func classifyAnswer(status, code int, codeMsg, messageID string) sendResult {
 	case messageID == "":
 		detail = "the platform accepted the message without returning an id"
 	}
-	return sendResult{messageID: messageID, facts: facts, detail: detail}
+	return sendResult{messageID: messageID, chatID: chatID, facts: facts, detail: detail}
 }
 
 func unreadableSend(kind string) sendResult {

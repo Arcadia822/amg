@@ -31,8 +31,12 @@ const cardDedupSeparator = "|"
 // subscribable fields come first; the rest is what amg_open reads back and what an
 // agent quotes when it answers with lark-cli.
 type larkData struct {
-	ChatID      string          `json:"chat_id"`
-	ChatType    string          `json:"chat_type"`
+	ChatID string `json:"chat_id"`
+	// ChatType is omitted when the platform did not name a kind this schema admits:
+	// a card callback carries a conversation but no chat type, and claiming one
+	// would be a fact the event cannot support. The gateway compiles chat_type as an
+	// enum of the two real kinds, so an empty claim would fail admission.
+	ChatType    string          `json:"chat_type,omitempty"`
 	ThreadID    string          `json:"thread_id"`
 	Sender      string          `json:"sender"`
 	SenderType  string          `json:"sender_type"`
@@ -167,7 +171,7 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		ThreadID:    threadRoot,
 		Sender:      sender,
 		SenderType:  senderType,
-		MentionsBot: chatType == channel.ChatTypeP2P || mentionsBot(msg.Mentions),
+		MentionsBot: chatType == channel.ChatTypeP2P || b.mentionsThisBot(ctx, msg.Mentions),
 		MessageID:   messageID,
 		RootID:      rootID,
 		ParentID:    parentID,
@@ -385,6 +389,11 @@ func value(s *string) string {
 	return *s
 }
 
+// normChatType maps the platform's conversation kind onto the two the event schema
+// declares. A value this App does not recognize is reported as unknown (empty)
+// instead of being forwarded verbatim: the gateway compiles chat_type as an enum, so
+// an unrecognized kind would fail the whole event's admission over a descriptive
+// field, and a claim the platform did not make is worse than an absent one.
 func normChatType(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case channel.ChatTypeP2P, "direct", "im":
@@ -392,7 +401,7 @@ func normChatType(raw string) string {
 	case channel.ChatTypeGroup, "topic", "chat":
 		return channel.ChatTypeGroup
 	default:
-		return strings.ToLower(strings.TrimSpace(raw))
+		return ""
 	}
 }
 
@@ -437,19 +446,40 @@ func mentionsOf(mentions []*larkim.MentionEvent) []larkMention {
 	return out
 }
 
-// mentionsBot reports whether this message addresses this App's bot. A direct
-// message always does; a shared one only when a bot is mentioned.
+// mentionsThisBot reports whether one message addresses this App's bot. A direct
+// message does: the platform only delivers it because the bot is the other party. A
+// shared message does only when one of its mentions carries this App's own bot open
+// id, which is what the platform's event actually provides.
 //
-// The platform marks a mentioned bot by kind, not by which bot it is, so a group
-// holding a second bot would make this true for a mention of that other bot too.
-// A Feishu channel App runs as one dedicated self-built application; README
-// records that several bots in one group is outside the supported shape.
-func mentionsBot(mentions []*larkim.MentionEvent) bool {
+// The platform marks a mentioned bot by kind and never says "this is you", so the
+// identity has to come from somewhere else. When it cannot be resolved the answer is
+// false rather than "any bot was mentioned": waking a session on another bot's
+// mention is a wrong launch, while a missed wake stays visible as an unresolved
+// identity in the log and is fixed by declaring lark/bot_open_id.
+func (b *bridge) mentionsThisBot(ctx context.Context, mentions []*larkim.MentionEvent) bool {
+	if len(mentions) == 0 {
+		return false
+	}
+	openID, err := b.identity.resolve(ctx)
+	if err != nil {
+		b.logger.Warnf("cannot attribute a mention: %v; this App's bot open id is unresolved", err)
+		return false
+	}
+	return mentionsBot(mentions, openID)
+}
+
+// mentionsBot reports whether one of the mentions names the given bot open id. The
+// open id is the platform's own evidence: it identifies one user or bot across the
+// whole tenant, so a mention of any other bot can never match.
+func mentionsBot(mentions []*larkim.MentionEvent, botOpenID string) bool {
+	if botOpenID == "" {
+		return false
+	}
 	for _, mention := range mentions {
-		if mention == nil {
+		if mention == nil || mention.Id == nil {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(value(mention.MentionedType)), channel.SenderTypeBot) {
+		if value(mention.Id.OpenId) == botOpenID {
 			return true
 		}
 	}

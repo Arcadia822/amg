@@ -32,6 +32,19 @@ func (b *bridge) activate(ctx context.Context, app model.AppContext) {
 	b.bindScope(app)
 	defer b.unbindScope()
 
+	// Resolve this App's own bot identity before messages arrive. A group mention
+	// names a bot by kind, not by which bot it is, so the only evidence that a
+	// message addresses this App is the mentioned open id matching this App's own.
+	// The lookup is bounded and its failure is reported rather than fatal: the
+	// connection must start either way, and a later message retries the lookup.
+	identityCtx, cancelIdentity := context.WithTimeout(ctx, identityResolveBudget)
+	if openID, err := b.identity.resolve(identityCtx); err != nil {
+		b.logger.Warnf("feishu bot identity unresolved: %v; a group mention is not attributed to this App until it resolves", err)
+	} else {
+		b.logger.Infof("feishu bot identity %s", openID)
+	}
+	cancelIdentity()
+
 	client := larkws.NewClient(b.cfg.appID, b.cfg.appSecret,
 		larkws.WithEventHandler(b.dispatcher),
 		larkws.WithLogger(b.logger),

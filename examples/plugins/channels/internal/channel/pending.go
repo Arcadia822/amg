@@ -113,13 +113,21 @@ func (b *PendingBook) Add(ctx context.Context, entry Pending) error {
 	})
 }
 
-// MarkSent backfills the platform message id the card reported. It is called once
-// after a successful send; a failure here is reported to the caller but never
-// undoes the receipt, because the question already exists on the platform.
-func (b *PendingBook) MarkSent(ctx context.Context, correlationID, messageID string, at time.Time) (bool, error) {
+// MarkSent backfills the platform message id the card reported, and - when the
+// question was sent into a thread rather than to a conversation - the conversation
+// the platform answered with. It is called once after a successful send; a failure
+// here is reported to the caller but never undoes the receipt, because the question
+// already exists on the platform.
+//
+// The conversation is only filled when the record has none: a chat or user target
+// already knows it, and the platform's answer never rewrites what was chosen.
+func (b *PendingBook) MarkSent(ctx context.Context, correlationID, chatID, messageID string, at time.Time) (bool, error) {
 	return b.update(ctx, correlationID, func(entry *Pending) error {
 		entry.Status = PendingSent
 		entry.MessageID = messageID
+		if entry.ChatID == "" {
+			entry.ChatID = strings.TrimSpace(chatID)
+		}
 		stamp := at.UTC()
 		entry.SentAt = &stamp
 		return nil

@@ -83,11 +83,14 @@ type Server struct {
 	sends    []Send
 	acks     []Ack
 	tokens   int
+	botCalls int
 	seq      int
 
 	tokenMode    SendMode
 	sendMode     SendMode
 	businessCode int
+
+	botOpenID string
 }
 
 // New starts the fake platform and stops it when the test ends.
@@ -100,6 +103,9 @@ func New(t testing.TB) *Server {
 		},
 		connCh:       make(chan struct{}, 16),
 		businessCode: 99991672,
+		// A channel App has to know which bot it runs as; the fake platform reports
+		// one fixed bot unless a test names another.
+		botOpenID: "ou_fake_bot",
 	}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() {
@@ -122,6 +128,28 @@ func (s *Server) TokenCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.tokens
+}
+
+// BotOpenID is the open id this fake platform reports for the App's own bot.
+func (s *Server) BotOpenID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.botOpenID
+}
+
+// SetBotOpenID changes the bot identity the platform reports, which is how a
+// message mentioning a different bot is driven.
+func (s *Server) SetBotOpenID(openID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.botOpenID = openID
+}
+
+// BotInfoCalls reports how many times the bot identity endpoint was called.
+func (s *Server) BotInfoCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.botCalls
 }
 
 // SetTokenMode makes the credential endpoint behave the way a broken credential
@@ -182,6 +210,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveWebsocket(w, r)
 	case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
 		s.serveToken(w, r)
+	case r.URL.Path == "/open-apis/bot/v3/info":
+		s.serveBotInfo(w, r)
 	case r.URL.Path == "/open-apis/im/v1/messages":
 		s.serveCreate(w, r)
 	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
@@ -229,6 +259,25 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 			"expire":              7200,
 		})
 	}
+}
+
+// serveBotInfo answers the "which bot is this App" lookup. Only a request carrying
+// a bearer credential is answered, because that is what the real endpoint requires.
+func (s *Server) serveBotInfo(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.botCalls++
+	openID := s.botOpenID
+	s.mu.Unlock()
+
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 99991663, "msg": "tenant_access_token invalid"})
+		return
+	}
+	bot := map[string]any{"app_name": "AMG Fake Bot", "activate_status": 2}
+	if openID != "" {
+		bot["open_id"] = openID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "bot": bot})
 }
 
 func (s *Server) serveCreate(w http.ResponseWriter, r *http.Request) {

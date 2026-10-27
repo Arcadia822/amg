@@ -30,6 +30,7 @@ import (
 const (
 	appSecretEnv = "LARK_APP_SECRET"
 	appIDEnv     = "LARK_APP_ID"
+	botOpenIDEnv = "LARK_BOT_OPEN_ID"
 	domainEnv    = "LARK_DOMAIN"
 
 	defaultDomain = "https://open.feishu.cn"
@@ -50,6 +51,7 @@ type config struct {
 	appID     string
 	appSecret string
 	domain    string
+	botOpenID string
 }
 
 func loadConfig() (config, error) {
@@ -57,6 +59,7 @@ func loadConfig() (config, error) {
 		appID:     os.Getenv(appIDEnv),
 		appSecret: os.Getenv(appSecretEnv),
 		domain:    os.Getenv(domainEnv),
+		botOpenID: os.Getenv(botOpenIDEnv),
 	}
 	if cfg.domain == "" {
 		cfg.domain = defaultDomain
@@ -85,6 +88,7 @@ type bridge struct {
 	api        *lark.Client
 	dispatcher *larkdispatcher.EventDispatcher
 	tokens     *tokenSource
+	identity   *botIdentity
 
 	mu    sync.Mutex
 	scope model.AppContext
@@ -123,7 +127,9 @@ func run(logger *channel.Logger) error {
 	)
 	// The credential is fetched explicitly before every send, so a token failure is
 	// a provable non-send instead of an ambiguous transport error.
-	b.tokens = newTokenSource(&http.Client{Timeout: askBudget}, cfg.domain, cfg.appID, cfg.appSecret)
+	client := &http.Client{Timeout: askBudget}
+	b.tokens = newTokenSource(client, cfg.domain, cfg.appID, cfg.appSecret)
+	b.identity = newBotIdentity(cfg, b.tokens, client, logger)
 	b.dispatcher = newEventDispatcher(logger)
 	b.dispatcher.OnP2MessageReceiveV1(b.onMessage)
 	b.dispatcher.OnP2CardActionTrigger(b.onCardAction)

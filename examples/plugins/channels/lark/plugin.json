@@ -41,6 +41,11 @@
           "env": "LARK_DOMAIN",
           "default": "https://open.feishu.cn",
           "help": "开放平台域名；假平台验收时指向本地假服务"
+        },
+        {
+          "name": "bot_open_id",
+          "env": "LARK_BOT_OPEN_ID",
+          "help": "本应用机器人的 open_id（ou_ 开头）。留空时插件用 tenant_access_token 调 bot/v3/info 解析；解析不出来时群里的 @ 不算作对本机器人说话，单聊不受影响"
         }
       ],
       "schema": {
@@ -74,7 +79,7 @@
               "chat_type": {
                 "type": "string",
                 "enum": ["p2p", "group"],
-                "description": "单聊还是群聊；单聊视为对本机器人说话"
+                "description": "单聊还是群聊；单聊视为对本机器人说话。卡片点击回调只带会话 ID、不带会话类型，也不带未识别的平台取值，所以该字段可能缺席"
               },
               "thread_id": {
                 "type": "string",

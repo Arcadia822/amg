@@ -56,10 +56,13 @@ func newBridge(t *testing.T, app *fakeApp) *bridge {
 	if app == nil {
 		app = newFakeApp()
 	}
+	logger := channel.NewLogger(&testWriter{t: t})
+	cfg := config{appID: "cli_test", appSecret: "unused", domain: "http://127.0.0.1:1", botOpenID: "ou_bot"}
 	b := &bridge{
-		logger: channel.NewLogger(&testWriter{t: t}),
-		cfg:    config{appID: "cli_test", appSecret: "unused", domain: "http://127.0.0.1:1"},
-		app:    mustLoadApp(t),
+		logger:   logger,
+		cfg:      cfg,
+		app:      mustLoadApp(t),
+		identity: newBotIdentity(cfg, nil, nil, logger),
 	}
 	b.bindScope(app)
 	t.Cleanup(b.unbindScope)
@@ -284,7 +287,7 @@ func seedPending(t *testing.T, app *fakeApp, correlation, chatID, messageID stri
 	}); err != nil {
 		t.Fatalf("seed pending question: %v", err)
 	}
-	if _, err := book.MarkSent(context.Background(), correlation, messageID, time.Now().UTC()); err != nil {
+	if _, err := book.MarkSent(context.Background(), correlation, chatID, messageID, time.Now().UTC()); err != nil {
 		t.Fatalf("seed sent question: %v", err)
 	}
 }

@@ -42,7 +42,7 @@ func TestPendingBookAddGetAndCAS(t *testing.T) {
 		t.Fatal("a duplicate correlation must be refused: two questions may never share one identity")
 	}
 
-	ok, err = book.MarkSent(ctx, "cor_1", "om_card_1", time.Now().UTC())
+	ok, err = book.MarkSent(ctx, "cor_1", "oc_1", "om_card_1", time.Now().UTC())
 	if err != nil || !ok {
 		t.Fatalf("mark sent: %v %v", ok, err)
 	}
@@ -69,6 +69,47 @@ func TestPendingBookAddGetAndCAS(t *testing.T) {
 	}
 }
 
+// TestMarkSentFillsTheConversationOnlyWhenAbsent pins the thread question shape: a
+// reply to a message knows its conversation only from the platform's answer, so
+// MarkSent fills it - but it never rewrites the conversation a chat or user target
+// already named.
+func TestMarkSentFillsTheConversationOnlyWhenAbsent(t *testing.T) {
+	ctx := context.Background()
+	book := NewPendingBook(newMemStore())
+
+	threadQuestion := testPending("cor_thread")
+	threadQuestion.Target = "thread:om_root"
+	threadQuestion.ChatID = ""
+	if err := book.Add(ctx, threadQuestion); err != nil {
+		t.Fatalf("add thread question: %v", err)
+	}
+	if ok, err := book.MarkSent(ctx, "cor_thread", "oc_from_platform", "om_reply", time.Now().UTC()); err != nil || !ok {
+		t.Fatalf("mark sent: %v %v", ok, err)
+	}
+	entry, ok, err := book.Get(ctx, "cor_thread")
+	if err != nil || !ok {
+		t.Fatalf("get thread question: %v %v", ok, err)
+	}
+	if entry.ChatID != "oc_from_platform" {
+		t.Fatalf("a thread question must record the conversation the platform answered with, got %+v", entry)
+	}
+
+	chatQuestion := testPending("cor_chat")
+	if err := book.Add(ctx, chatQuestion); err != nil {
+		t.Fatalf("add chat question: %v", err)
+	}
+	if ok, err := book.MarkSent(ctx, "cor_chat", "oc_other", "om_card_2", time.Now().UTC()); err != nil || !ok {
+		t.Fatalf("mark sent: %v %v", ok, err)
+	}
+	entry, _, err = book.Get(ctx, "cor_chat")
+	if err != nil {
+		t.Fatalf("get chat question: %v", err)
+	}
+	if entry.ChatID != "oc_1" {
+		t.Fatalf("a chat target's conversation must never be rewritten by the platform answer, got %+v", entry)
+	}
+}
+
 // TestPendingBookOutstandingMatchesReplyRoot proves a thread reply is only an answer
 // when it replies to the card this App sent.
 func TestPendingBookOutstandingMatchesReplyRoot(t *testing.T) {
@@ -85,7 +126,7 @@ func TestPendingBookOutstandingMatchesReplyRoot(t *testing.T) {
 		t.Fatalf("an absent reply root must not match, got %v %v", ok, err)
 	}
 
-	if _, err := book.MarkSent(ctx, "cor_1", "om_card_1", time.Now().UTC()); err != nil {
+	if _, err := book.MarkSent(ctx, "cor_1", "oc_1", "om_card_1", time.Now().UTC()); err != nil {
 		t.Fatalf("mark sent: %v", err)
 	}
 	pending, ok, err := book.Outstanding(ctx, []string{"om_card_1"})
@@ -124,7 +165,7 @@ func TestPendingBookRemoveDropsAnUnsentQuestion(t *testing.T) {
 	if err := book2.Add(ctx, testPending("cor_2")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if _, err := book2.MarkSent(ctx, "cor_2", "om_1", time.Now().UTC()); err != nil {
+	if _, err := book2.MarkSent(ctx, "cor_2", "oc_1", "om_1", time.Now().UTC()); err != nil {
 		t.Fatalf("mark sent: %v", err)
 	}
 	if err := book2.Remove(ctx, "cor_2"); err != nil {
