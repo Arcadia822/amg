@@ -126,9 +126,10 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 - **超时**：deadline 回调产生 `expired`，不隐式杀死 Runtime。迟到结果按终态规则返回冲突，不改写原终态。调度回调按至多一次投递，不建立独立的可靠重投队列；Task 在启动、读取与生命周期时机核对未终结任务的持久 deadline，并按需周期核对，漏掉的回调可据此补齐 `expired`。不为此新增独立 monitor 引擎，也不借此改动 FAC-31 调度器的投递队列范围。Core 调度器由 FAC-31 提供，面向 Agent 的 Timer App 不参与。
 - **启动限额**：FAC-54 适用于 Task。超额只限制模型唤醒或新会话创建，不丢事件、不伪造已读，明确记录启动受限事实。Task 保持真实业务状态，未启动不等于接受或失败；无额外授权不在限额解除后重放旧派活。
 
-### Runtime 适配依赖（FAC-33 前置）
+### Runtime 适配依赖（规划依赖与当前事实）
 
-- **Codex 启动适配**：当前 Tern 与 Herdr 都只声明 `Harnesses: ["omp"]`。FAC-55 须为至少一个已注册 Runtime 增加真实 Codex 启动、权威 AMG Session 登记与用户可交互入口，作为 FAC-33 前置。可扩展现有提供方，不强制新增第二套提供方或使用固定 Runtime ID。
+- **规划时的依赖**：撰写本契约时 Tern 与 Herdr 都只声明 `Harnesses: ["omp"]`，因此把「为至少一个已注册 Runtime 增加真实 Codex 启动、权威 AMG Session 登记与用户可交互入口」列为 FAC-33 的前置，并要求可扩展现有提供方、不强制新增第二套提供方或固定 Runtime ID。
+- **当前事实**：该前置已由 FAC-55 交付（`ed3693f`，Linear Done），`tern-local` 在 `examples/plugins/tern_runtime/plugin.json` 中声明 `["omp", "codex"]`，具备真实 Codex 启动、权威登记与交互入口。远端 `tern-host-c1` 与 `tern-box-c1` 仍只声明 `["omp"]`，Herdr 的三个目标也仍是 `["omp"]`；FAC-33 的实机旅程只在 Tern + OMP 边界取得 13/13，Codex 接收方的端到端结论以 FAC-55 的验收记录为准，不用该次旅程代替。
 - **发起端接入**：Claude Code 作为发起方时，仅作为标准客户端调用 AMG 工具接口（in-session 模式），不依赖 Claude Code Runtime 提供方。禁止强行引入不必要的 Claude Runtime 启动实现。
 
 ## 8. 已确认决策与 Issue 分工
