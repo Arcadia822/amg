@@ -39,20 +39,17 @@ const PendingRetention = 24 * time.Hour
 // this process and Core before the correlation stops validating.
 const PendingExpiryGrace = time.Hour
 
-// PendingStale is how long an unanswered question without a deadline is kept.
-// Core expires a question only at its own deadline, and the App scope exposes no
-// Session lifecycle, so a question whose asking Session ended cannot be observed
-// from here: as far as Core is concerned it is still answerable. Age is therefore
-// the only bound this store can promise - a card older than this is no longer
-// accepted as an answer, and its record leaves the document - because the
-// alternative is a document that eventually refuses every question (see
-// PendingMax).
-const PendingStale = 30 * 24 * time.Hour
-
 // PendingMax bounds the document. Core allows one outstanding question per
 // Session, but Sessions come and go, so unanswered records do accumulate: the cap
 // trims settled entries first, and once unanswered questions alone fill it, Add
-// refuses instead of letting the document grow past the store's byte limit.
+// refuses - before the card is sent - instead of letting the document grow past the
+// store's byte limit and then fail every question at commit time.
+//
+// There is deliberately no age bound on an unanswered record. Core keeps a
+// deadline-less question unresolved until it is answered, however old it is, and
+// still resolves an answer to it; a record dropped by age would turn that answer
+// into an unrelated event and lose it for good. The cap is therefore the bound, and
+// it fails loudly at the front door rather than silently at the back.
 const PendingMax = 64
 
 // ErrPendingFull reports that the document holds as many unanswered questions as
@@ -84,31 +81,23 @@ type Pending struct {
 // Settled reports whether this question can no longer move.
 func (p Pending) Settled() bool { return p.Status == PendingAnswered }
 
-// Reclaimed reports whether this question's record has outlived its own answer:
-// past its deadline (Core refuses an answer then) or past the age bound that stands
-// in for the Session lifecycle this process cannot see. A reclaimed record still
-// exists only until the next write prunes it; it never validates an answer.
+// Reclaimed reports whether this question's record has outlived its own answer.
+// The only such moment the channel can prove is the question's deadline: Core
+// refuses an answer at or after it, so the record cannot settle anything anymore.
+//
+// A record without a deadline is never reclaimed. Core keeps that question
+// unresolved until it is answered - however old the card is - and still resolves an
+// answer to it, so dropping the record by age would make a question the user can
+// still answer permanently unanswerable. Such a record leaves only when it is
+// settled (then PendingRetention applies) or when it is proved never sent (Remove).
 func (p Pending) Reclaimed(now time.Time) bool {
 	if p.Settled() {
 		return false
 	}
-	if p.Deadline != nil && !p.Deadline.IsZero() {
-		return p.Deadline.Add(PendingExpiryGrace).Before(now)
+	if p.Deadline == nil || p.Deadline.IsZero() {
+		return false
 	}
-	// Without a deadline the question stays open in Core, so the record is kept
-	// for the full bounded lifetime. The sent time is when the platform could first
-	// have delivered the card; an unsent record has only its creation time.
-	since := p.CreatedAt
-	if p.SentAt != nil {
-		since = *p.SentAt
-	}
-	if since.IsZero() {
-		// The record carries no date, so it has no usable lifetime either: keeping
-		// it forever would eventually fill the document. Every record this store
-		// writes has one.
-		return true
-	}
-	return since.Add(PendingStale).Before(now)
+	return p.Deadline.Add(PendingExpiryGrace).Before(now)
 }
 
 // Live reports whether this question can still be answered from the platform: an
@@ -398,10 +387,11 @@ func decodePending(payload json.RawMessage) ([]Pending, error) {
 // prunePending drops the records that can no longer validate anything and trims
 // the oldest settled ones so the document stays bounded. An unanswered question
 // that is still live is never dropped: it is the only record that makes a click or
-// a thread reply an answer instead of an unrelated event. It leaves the document
-// only when its own deadline or the age bound that stands in for the Session
-// lifecycle is reached - see Pending.Reclaimed - and Add refuses new questions
-// while unanswered records fill the cap.
+// a thread reply an answer instead of an unrelated event, and Core keeps answering
+// it for as long as it is unresolved. It leaves only when its own deadline passes
+// (see Pending.Reclaimed); a deadline-less record leaves when it is settled or
+// explicitly removed, and Add refuses new questions while unanswered records fill
+// the cap.
 func prunePending(entries []Pending, now time.Time) []Pending {
 	kept := make([]Pending, 0, len(entries))
 	settled := make([]int, 0, len(entries))
@@ -436,10 +426,10 @@ func prunePending(entries []Pending, now time.Time) []Pending {
 	}
 	if len(drop) < overflow {
 		// Unanswered records alone exceed the cap, which only a document written
-		// before Add enforced it can do. Keeping them is the safe answer - a dropped
-		// record would silently stop validating an answer - and the excess shrinks
-		// by itself as each record reaches its deadline or its age bound, which is
-		// when Add starts accepting questions again.
+		// before Add enforced it can hold. Keeping them is the safe answer - a
+		// dropped record would silently stop validating an answer - and each one
+		// leaves as its question is answered or its deadline passes, which is what
+		// lets Add accept questions again.
 		return kept
 	}
 	trimmed := make([]Pending, 0, len(kept)-len(drop))

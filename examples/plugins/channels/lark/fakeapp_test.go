@@ -107,6 +107,26 @@ func (a *fakeApp) CancelSchedule(context.Context, string) error {
 	return fmt.Errorf("a plugin scope has no schedule authority: %w", model.ErrForbidden)
 }
 
+// The M7 query surface is answered by Core's own tables, and the stdio transport
+// carries no method for any of it (see pkg/plugin/scope.go). A channel App never
+// calls these, so the fake refuses them exactly as the real plugin scope does
+// instead of answering an empty fact that would read as "nothing happened".
+func (a *fakeApp) SessionFacts(context.Context, []string) ([]model.SessionFact, error) {
+	return nil, fmt.Errorf("a plugin scope has no session fact authority: %w", model.ErrForbidden)
+}
+
+func (a *fakeApp) MatchReceiverRules(context.Context, model.ReceiverTarget, model.Event) ([]model.ReceiverRuleFact, error) {
+	return nil, fmt.Errorf("a plugin scope has no receiver rule authority: %w", model.ErrForbidden)
+}
+
+func (a *fakeApp) Deliveries(context.Context, string, model.ReceiverTarget) (model.DeliveryFacts, error) {
+	return model.DeliveryFacts{}, fmt.Errorf("a plugin scope has no delivery fact authority: %w", model.ErrForbidden)
+}
+
+func (a *fakeApp) Cleanup(context.Context, model.CleanupRef) error {
+	return fmt.Errorf("a plugin scope has no cleanup authority: %w", model.ErrForbidden)
+}
+
 func (a *fakeApp) setPublishErr(err error) {
 	a.mu.Lock()
 	a.publishErr = err

@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -361,11 +362,63 @@ func TestPendingBookReclaimsRecordsPastTheirDeadline(t *testing.T) {
 	}
 }
 
-// TestPrunePendingReclaimsOnlyWhatOutlivedItsAnswer pins the retention contract:
-// records past their deadline or past the age bound leave the document, while an
-// unanswered question Core still holds - deadline ahead, or no deadline at all and
-// young - is kept, because dropping it would silently stop validating an answer.
-func TestPrunePendingReclaimsOnlyWhatOutlivedItsAnswer(t *testing.T) {
+// TestPendingBookKeepsAnOldDeadlineLessQuestionAnswerable proves age alone never
+// invalidates a record: Core leaves a deadline-less question unresolved however old
+// it is, so an answer that arrives months later must still resolve it. Reclaiming by
+// age would turn that answer into an unrelated event, permanently.
+func TestPendingBookKeepsAnOldDeadlineLessQuestionAnswerable(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	old := testPending("cor_old")
+	old.CreatedAt = now.Add(-90 * 24 * time.Hour)
+	sent := now.Add(-90*24*time.Hour + time.Minute)
+	old.SentAt = &sent
+	old.Status = PendingSent
+	old.MessageID = "om_card_old"
+	// A record written without any date has no known lifetime either; it may still
+	// be answerable, so it must not be treated as reclaimed.
+	undated := testPending("cor_undated")
+	undated.CreatedAt = time.Time{}
+	undated.Status = PendingSent
+	undated.MessageID = "om_card_undated"
+
+	store := newMemStore()
+	payload, err := json.Marshal(pendingDoc{Version: pendingDocVersion, Entries: []Pending{old, undated}})
+	if err != nil {
+		t.Fatalf("encode the seeded record: %v", err)
+	}
+	if _, err := store.Commit(ctx, PendingDoc, model.RevisionAbsent, payload); err != nil {
+		t.Fatalf("seed the pending record: %v", err)
+	}
+	book := NewPendingBook(store)
+
+	if _, ok, err := book.Get(ctx, "cor_old"); err != nil || !ok {
+		t.Fatalf("an old deadline-less question must stay recorded, got %v %v", ok, err)
+	}
+	pending, ok, err := book.Outstanding(ctx, []string{"om_card_old"})
+	if err != nil || !ok || pending.CorrelationID != "cor_old" {
+		t.Fatalf("a reply must still answer an old question, got %+v %v %v", pending, ok, err)
+	}
+	if _, ok, err := book.Outstanding(ctx, []string{"om_card_undated"}); err != nil || !ok {
+		t.Fatalf("an undated record must stay answerable, got %v %v", ok, err)
+	}
+
+	// A write must not drop them either: the answer can arrive long after the
+	// question, across restarts.
+	if _, _, err := book.MarkAnswered(ctx, "cor_old", AnswerRecord{OptionID: "yes", Responder: "ou_bob", Via: AnswerViaThreadReply}); err != nil {
+		t.Fatalf("mark answered: %v", err)
+	}
+	if _, ok, _ := book.Get(ctx, "cor_undated"); !ok {
+		t.Fatal("a write must not drop an unanswered question")
+	}
+}
+
+// TestPrunePendingReclaimsOnlyPastTheDeadline pins the retention contract: a record
+// past its deadline leaves the document because Core refuses an answer from then on,
+// while every unanswered question Core still holds is kept - including one that is
+// months old and one that carries no date at all - because dropping it would
+// silently stop validating an answer.
+func TestPrunePendingReclaimsOnlyPastTheDeadline(t *testing.T) {
 	now := time.Now().UTC()
 	pastDeadline := now.Add(-PendingExpiryGrace - time.Minute)
 	aheadDeadline := now.Add(time.Hour)
@@ -376,25 +429,30 @@ func TestPrunePendingReclaimsOnlyWhatOutlivedItsAnswer(t *testing.T) {
 	open.Deadline = &aheadDeadline
 	unknown := testPending("cor_unknown")
 	unknown.CreatedAt = now.Add(-time.Hour)
-	stale := testPending("cor_stale")
-	stale.CreatedAt = now.Add(-PendingStale - time.Hour)
+	old := testPending("cor_old")
+	old.CreatedAt = now.Add(-365 * 24 * time.Hour)
+	undated := testPending("cor_undated")
+	undated.CreatedAt = time.Time{}
 
-	kept := prunePending([]Pending{expired, open, unknown, stale}, now)
+	kept := prunePending([]Pending{expired, open, unknown, old, undated}, now)
 	got := map[string]bool{}
 	for _, entry := range kept {
 		got[entry.CorrelationID] = true
 	}
-	if got["cor_expired"] || got["cor_stale"] {
-		t.Fatalf("records that outlived their answer must be reclaimed, got %+v", kept)
+	if got["cor_expired"] {
+		t.Fatalf("a question past its deadline must be reclaimed, got %+v", kept)
 	}
-	if !got["cor_open"] || !got["cor_unknown"] {
-		t.Fatalf("a question that can still be answered must be kept, got %+v", kept)
+	for _, want := range []string{"cor_open", "cor_unknown", "cor_old", "cor_undated"} {
+		if !got[want] {
+			t.Fatalf("a question that can still be answered must be kept (%s missing), got %+v", want, kept)
+		}
 	}
 }
 
 // TestPendingBookRefusesWhenFull proves the bound is enforced before a question is
 // sent: unanswered records that fill the cap refuse the next question instead of
-// growing the document until every send fails, and settling one frees a slot.
+// growing the document until every send fails. The refusal writes nothing, so the
+// same correlation can be asked again as soon as a slot frees.
 func TestPendingBookRefusesWhenFull(t *testing.T) {
 	ctx := context.Background()
 	book := NewPendingBook(newMemStore())
@@ -403,7 +461,8 @@ func TestPendingBookRefusesWhenFull(t *testing.T) {
 			t.Fatalf("add %d: %v", i, err)
 		}
 	}
-	if err := book.Add(ctx, testPending("cor_over")); !errors.Is(err, ErrPendingFull) {
+	refused := testPending("cor_over")
+	if err := book.Add(ctx, refused); !errors.Is(err, ErrPendingFull) {
 		t.Fatalf("a full record must refuse the question, got %v", err)
 	}
 	entries, err := book.load(ctx)
@@ -413,11 +472,24 @@ func TestPendingBookRefusesWhenFull(t *testing.T) {
 	if len(entries) != PendingMax {
 		t.Fatalf("a refused question must not be written, got %d entries", len(entries))
 	}
+	for _, entry := range entries {
+		if entry.CorrelationID == "cor_over" {
+			t.Fatal("a refused question must not leave a record behind")
+		}
+	}
 
 	if _, _, err := book.MarkAnswered(ctx, "cor_0", AnswerRecord{OptionID: "yes", Via: AnswerViaCard}); err != nil {
 		t.Fatalf("mark answered: %v", err)
 	}
 	if err := book.Add(ctx, testPending("cor_after")); err != nil {
 		t.Fatalf("a settled question must free a slot, got %v", err)
+	}
+	// The refused correlation was never recorded, so asking it again is not a
+	// duplicate: the refusal must not burn the question.
+	if _, _, err := book.MarkAnswered(ctx, "cor_1", AnswerRecord{OptionID: "no", Via: AnswerViaThreadReply}); err != nil {
+		t.Fatalf("mark answered: %v", err)
+	}
+	if err := book.Add(ctx, refused); err != nil {
+		t.Fatalf("the refused question must be askable once there is room, got %v", err)
 	}
 }

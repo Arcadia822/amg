@@ -638,10 +638,10 @@ func TestCardClickWithoutCallbackIdentityIsNotAnAnswer(t *testing.T) {
 }
 
 // TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed drives one thread with
-// two questions from two Sessions plus a record that outlived its deadline: the
-// reply settles the card it replies to, the expired record never answers anything,
-// and the next write reclaims it while the question that can still be answered
-// stays.
+// two questions from two Sessions, an unanswered record with no deadline that is
+// months old, and a record that outlived its deadline: the reply settles the card it
+// replies to, the old question is still answerable, the expired record answers
+// nothing and leaves on the next write.
 func TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed(t *testing.T) {
 	ctx := context.Background()
 	app := newFakeApp()
@@ -681,6 +681,17 @@ func TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed(t *testing.T) {
 			MessageID:     "om_card_unknown",
 			CreatedAt:     now.Add(-time.Hour),
 		},
+		{
+			// No deadline and old: Core still resolves an answer to it, so age must
+			// not have removed the record.
+			CorrelationID: "cor_old",
+			ChatID:        "oc_group",
+			Options:       []model.AskOption{{ID: "yes", Label: "Yes"}},
+			Status:        channel.PendingSent,
+			MessageID:     "om_card_old",
+			CreatedAt:     now.Add(-90 * 24 * time.Hour),
+			SentAt:        new(now.Add(-90 * 24 * time.Hour)),
+		},
 	}
 	payload, err := json.Marshal(map[string]any{"version": 1, "entries": seed})
 	if err != nil {
@@ -719,6 +730,16 @@ func TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed(t *testing.T) {
 	if event := app.last(); event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_open" {
 		t.Fatalf("the open question must be answered, got %+v", event)
 	}
+
+	// A question with no deadline and a card three months old is still answered:
+	// Core never expired it, so the record must never have been dropped for age.
+	if err := reply("om_402", "om_card_old", "om_card_old"); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if event := app.last(); event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_old" {
+		t.Fatalf("an old question without a deadline must still be answered, got %+v", event)
+	}
+
 	book := channel.NewPendingBook(app.Store())
 	if _, ok, err := book.Get(ctx, "cor_expired"); err != nil || ok {
 		t.Fatalf("the expired record must be reclaimed, got %v %v", ok, err)
@@ -726,8 +747,11 @@ func TestThreadReplyPairIsAnsweredAndExpiredRecordIsReclaimed(t *testing.T) {
 	if _, ok, err := book.Get(ctx, "cor_unknown"); err != nil || !ok {
 		t.Fatalf("an unanswered question without a deadline must be kept, got %v %v", ok, err)
 	}
-	if pending, ok, err := book.Get(ctx, "cor_open"); err != nil || !ok || !pending.Settled() {
-		t.Fatalf("the answered question must stay recorded as settled, got %+v %v %v", pending, ok, err)
+	for _, correlation := range []string{"cor_open", "cor_old"} {
+		pending, ok, err := book.Get(ctx, correlation)
+		if err != nil || !ok || !pending.Settled() {
+			t.Fatalf("the answered question %s must stay recorded as settled, got %+v %v %v", correlation, pending, ok, err)
+		}
 	}
 }
 
