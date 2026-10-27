@@ -12,17 +12,37 @@ title: 数据模型与 Schema 边界
 | 应用 | 事件的归属，分内置应用和三方应用 | 三方应用由插件定义解析规则、可订阅字段、通知模板、合并键与去重键 |
 | Event | 带业务内容的 JSON 事件信封，归属且只归属一个应用 | `data` 可含结构化内容或文本，大型产物携带链接引用；全局每条事件唯一存储，不因多会话接收或触发新 Session 而复制 |
 | Agent 设定 | Agent 执行设定对象，由人在该订阅者 Pad 中配置 | 仅 Agent 级订阅者的 Pad 提供该入口，Session 级订阅者不显示；仅包含执行目标 `runtime` 与 `harness`、`workspace`、`args` 共四个字段；展示名称沿用订阅者标题，无独立名称或就绪状态字段；只在订阅创建时提供默认值，匹配时读取的是订阅快照而不是实时设置，因此修改不改变已创建订阅的启动配置，也不迁移会话事件状态 |
-| 订阅（Subscription，统一模型） | 由 Agent 用 `amg_subscribe` 创建的接收配置，`mode` 为 `in-session`（默认）或 `new-session` | 字段为 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`，以及既有的 `channel` / `behaviors`（仅 `in-session`）；`enable-notify` 只控制通知，不控制是否启动新会话；`new-session` 归属稳定 `owner_id`（不是会话行），生命周期独立于创建它的会话；`in-session` 归属创建它的会话，会话结束时失效；非法组合（`new-session` 带 `channel`/`behaviors`、`in-session` 带 `new-session-setup`、setup 中给 `args`）被拒绝；两种模式共用同一记录形状、发现与取消入口，在管理界面以只读列表展示，持久配置经 JSON 配置文件与 CLI 写入 |
+| 订阅（Subscription，统一模型） | 由 Agent 用 `amg_subscribe` 创建的接收配置，`mode` 为 `in-session`（默认）或 `new-session` | 字段为 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`once`、`deadline`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`，既有的 `channel` / `behaviors`（仅 `in-session`），以及服务端持有的 `status`（`active` / `consumed` / `expired` / `cancelled`）、`expired_at`、`terminated_at`、`terminal_event_id`；`enable-notify` 只控制通知，不控制是否启动新会话；`once` 在首个匹配事件被选中后终止，`deadline` 到期即终止（事件只在到达时间早于截止时匹配），一次终止只有一个结果且不会因修改配置复活；`new-session` 归属稳定 `owner_id`（不是会话行），生命周期独立于创建它的会话；`in-session` 归属创建它的会话，会话结束时失效；非法组合（`new-session` 带 `channel`/`behaviors`、`in-session` 带 `new-session-setup`、setup 中给 `args`）被拒绝；两种模式共用同一记录形状、发现与取消入口，在管理界面以只读列表展示（含状态与截止/到期时间），持久配置经 JSON 配置文件与 CLI 写入 |
 | 事件触发记录（Trigger） | `new-session` 订阅匹配事件并向 Runtime 请求创建 Session 的记录 | 保存稳定 request ID、Runtime、事件和订阅引用、冻结启动配置、概要与指令、真实会话引用和入口；状态取值分别为 `pending`（索引恢复时保留触发意图、不执行交付）、`launching`、`started`、`failed` 与 `unknown`，交付尝试、创建回执与 Harness 已开始是不同事实；同一事件对同一订阅不重复创建 |
 | 会话（Session） | Agent 在 Harness 中的一次工作上下文 | 人可直接启动；订阅触发的新会话由指定 Runtime 托管。Core 不运行 Harness；会话结束时仅使其自身的 `in-session` 订阅失效 |
 | 会话事件状态 | 某条事件对某个会话的独立关注和通知状态 | `seen`、通知已清除、通知已替换分别保存；红点由未看状态派生，运行期不再维护独立 `badge_cleared`。新 Session 关联事件时初始未看，Agent 打开或清红点后已看 |
 | Channel | Agent 消息应用里的逻辑地址 | 无需显式创建，支持精确名称与层级通配 |
 | App 资源（AppResource） | App 拥有的公开资源元数据 | 包含稳定 ID、名称、channel、状态、创建时间和投递信息；Inbox 是首个使用方，token 留在 App 私有存储，公开发现不含凭据，Core 不增加 Inbox 绑定表 |
 | Runtime | 插件声明的执行目标 | 声明 ID、支持的 Harness 与环境约束；仅所属插件报告状态和创建结果。最后成功心跳、真实创建回执和 Harness 开始执行是不同事实 |
+| 调度条目（app_schedules） | App 经上下文 API 登记、持久化在 SQLite 的定时 | 单次（`at`/`in`）、固定周期（`interval`）与标准 cron 三种形态；停机期间错过的触发在恢复后只补发一次并标 `late: true`；每个 owner 有条目数与最小间隔上限；cron 按标准 crontab 语义在该表达式时区（`CRON_TZ=<zone>` 前缀，缺省为本地时区）的墙钟上求值，其下限不只按表达式字段集算出的墙钟间隔，还按真实 `Next` 走一遍未来两年的触发序列得到实测相邻间隔：注册据此拒绝低于下限的表达式并报出实测间隔（退钟重复的墙钟时间会把一天一次的间隔缩到退钟时长，进钟跳过的时刻会拉长），派发每次推进再按与上一次触发的实际间隔复核、跳过退钟重复的那次，因此时区数据后来变化也不会产生低于下限的相邻触发；工具调用 scope 只能登记单次，长期调度仅限后台 App scope，App 上下文已取消时拒绝开始登记；取消把条目留作 tombstone：停止未来触发、释放活跃配额，但保留 id 与 operation 身份，旧请求重放只返回原回执、不重新装定时；operation 幂等按请求身份判定（同 owner、同 operation 的 kind、提交时的时间字段与 payload 原始字节必须一致，payload 按提交字节取哈希，空白不同的同一份 JSON 属于不同请求；相对 `in` 不因重试时刻重算而失配），同键不同请求返回冲突，身份匹配先于时间校验，已过期的绝对 deadline 重试仍恢复原回执，身份随条目保留到数据保留期；触发历史保留最近若干次与迟到标记。到期回调是 at-most-once 的 claim：调度器在回调前持久推进状态，claim 只证明该 occurrence 已交付，不证明 App 已提交任何业务结果；回调内崩溃即丢这一次投递，漏掉的到期事实由 App/Task 按自身持久 deadline 与未终结状态对账补齐 |
 
-Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
+内置 Timer App（`timer`）的状态只有一个根文档 `timers`，放在 App 私有文档存储里（格式 `amg.timer.store.v1`）；上限为 timers ≤ 128、operation 记录 ≤ 512、单条 note ≤ 4 KiB、单条 data ≤ 64 KiB，且整文档不超过存储层的文档上限。达到任一上限（含单条 note/data 超限）都报 `timer_store_full`，不删除 armed/pending 条目；满额时先按 30 天保留期清理已终结条目，只清理到刚好腾出位置为止，armed 条目永不因容量被删。每个 timer 保存 caller（session、稳定 owner、operation 身份，全部来自传输而不是工具参数）、原样提交的 schedule、`due_at`、准备步骤、最近一次 `fire` 事实（`pending` 在发布前落盘，`confirmed` 表示已准入）以及 operation 回执。同一 operation、同一请求字节的重放先于任何输入与时间校验返回已提交的回执，因此已过期的绝对 `at` 不会把重试变成错误；请求字节不同报 `timer_conflict`。到期事件使用 `dedup_key = timer.fired:<timer_id>:<due RFC3339Nano>`；重启对账只在调度器已经越过持久 `due_at` 时补发一次并标 `late`，停机错过多次也只补一次。
+
+取消只停止未来触发。Core 目前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此带 `subscription_retained=true`：`timer.sub.<timer_id>` 订阅行仍会出现在 `amg_subscriptions` 中，只是不会再收到该 timer 的事件，创建会话结束后才随 `in-session` 订阅一起失效。不新增退订 API，也不把该行伪装成已退订。
+
+Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `correlation_id`（由拥有请求-回答关系的工具填写）/ `reply_to`（Core 按已登记发送会话填成 `session.<sender_id>`）/ `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
 
 Event 是应用归属和内容的唯一全局记录，会话事件状态与事件触发记录是接收与触发视角。实现方式是：事件正文唯一保存在内嵌 JetStream 流中，SQLite 的 `events` 表只保存信封索引（含 `js_seq` 与概要/来源元数据），不为每个接收会话或新启动的 Session 复制全局事件；`event_states`、`triggers`、`behavior_results`、`notifications` 分别保存各会话的消费状态、触发关联与失败原因、行为执行结果与通知列表。订阅、迁移前的持久订阅规则及其修订在迁移时按事务与幂等要求合并为一张统一订阅表，保留 ID、启用与创建（含生效）时间、owner 归属与 `trigger.rule_id` 引用及唯一性；迁移代码可以解析旧列，但不保留旧的导出运行期类型或长期兼容层。
+
+## 提问（ask_requests）
+
+`amg_ask` 的每次提问是 Core 自己的一行状态（`ask_requests`），不是 App 的事件或订阅；它只由 Core 写入，提问会话可只读自己的行。行的可回答字段是 `app`、`target`、`question`、`options_json`、`deadline_at` 与 Core 铸造的 `correlation_id`；`operation_id` 与 `request_hash` 是操作身份，`subscription_id` 与 `schedule_id` 是这次提问自己创建的强制订阅与到期调度。
+
+| 状态 | 如何产生 | 影响 |
+| --- | --- | --- |
+| `sending` | `amg_ask` 已持久化问题并建好强制 `in-session` 订阅与到期调度，正等渠道确认平台发送 | 问题尚未有平台回执；该状态在一次发送期间存在 |
+| `sent` | 渠道 App 返回真实平台 `message_id` | 回答、到期或提问会话结束三者之一才让它离开该状态；`message_id` 是回执丢失时唯一可对账的凭据 |
+| `unknown` | 发送结果不明：协议超时、写入后失联、渠道进程退出，或回执没有 `message_id` | 可能已经送达，绝不重发；仍可被答案事件、到期或会话结束收束 |
+| `answered` | 该 App 声明的答案类型事件、带同一 `correlation_id`、仍属同一 App 且行仍未解决 | 记 `answer_event_id` 与 `resolved_at`，删除强制订阅并取消到期调度；答案本身仍是渠道 App 的事件 |
+| `expired` | 到期调度触发，或任一次读取发现 `deadline_at` 已过 | 记 `resolved_at`，删除强制订阅并取消调度；之后到达的答案只作为渠道事件保存 |
+| `ended` | 提问会话被显式结束 | 记 `resolved_at` 并取消调度；之后到达的答案只作为渠道事件保存，不新建会话 |
+
+发送前的确定性失败（渠道明确拒绝且 `Dispatched=false`，或 Core 自己建不出订阅/调度）不产生终态行：本次提问创建的问题行、订阅与调度一起删除，错误返回调用方。崩溃遗留的 `sending` 行在启动回补时改为 `unknown`，因为通道可能已经送达。
 
 ## 会话事件状态与事件触发关联
 
@@ -67,15 +87,15 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 任务等待时长不影响保存期，因为结果到达前事件尚未进入网关。事件发生时间和 AMG 接收时间语义不同，不能用补读或转发时间重置保留期限。
 
-订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。
+订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。Inbox 的同 owner 会话地址按 owner 关系这一登记事实授权（Core 在会话表上以通用事实查询判定，不物化、也不截断 sibling 列表），因此已知旧事件与保存期内的同 owner 历史都可补取。
 
-`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。
+`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。默认地址规则的登记属于 Session 初始化：会话行先提交，规则随后逐条经 App 授权写入，完成时在会话行留下持久完成标记；写入失败返回错误并在下次登记时补齐，已完成的初始化不再重跑，重连不复活已取消的规则。
 
 ## 来源与授权
 
-Webhook 入口收到的请求先交给已安装插件识别：识别成功的归入对应三方应用，识别失败的留在内置 Webhook 应用。来源状态为未验证。事件已有的 owner、触发者与 installation 按原值提取，缺失保持未知，不等于授权账户，不自动选择操作凭据。
+`POST /webhook` 是 server 自带的入站 endpoint，没有账户凭据门禁。请求先交给已安装插件识别：识别成功的归入对应三方应用；无认领、或认领后被 App 规范化拒绝（类型/字段/内容不合法）时，请求以 `unrecognized.received` 事件暂存在内置 Unrecognized App：信封为 `{format: "amg.unrecognized.v1", reason, detail?, content_type?, payload_encoding, payload}`（`reason` 为 `no_plugin_claimed` / `schema_invalid`，预留 `signature_invalid`）。原始字节无损保存（JSON 原样、文本 JSON 字符串、其余 base64），凭据类头部不落库；该 App 只声明 in-session 且默认不通知，所以暂存永不唤醒会话；只有真实 provider 投递身份（如 `X-GitHub-Delivery`）才作为去重键，无身份的同内容请求各自独立。来源状态一律 `verified=false`；信任判定留给后续入站签名环节。
 
-Agent 消息应用声明 `type` 为 `direct` / `channel`，`direct` 只投递给目标会话，`channel` 支持层级通配；`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在 `message.data` 内保留。
+退役 App 的历史（`agent_message` 的 `direct`/`channel` 事件与旧 `webhook` 事件）由一次性迁移重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、`summary`、`source` 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息，索引行与流检查点在同一事务内切换；`event_states`、triggers 与更早的检查点进度不变。归档没有 catalog 条目，只授予读权限（未看徽标、按原 ID `amg_open`、`scope=retained` 分页），拒绝发布、订阅与规范化。`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在原载荷内保留。
 
 Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
 

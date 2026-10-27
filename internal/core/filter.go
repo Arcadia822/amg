@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/arcadia/amg/pkg/model"
@@ -105,21 +104,28 @@ func numbersEqual(a, b json.Number) bool {
 			return ai == bi
 		}
 	}
-
-	ar, aOK := new(big.Rat).SetString(a.String())
-	br, bOK := new(big.Rat).SetString(b.String())
-	if aOK && bOK {
-		return ar.Cmp(br) == 0
+	if cmp, ok := model.CompareJSONNumbers(a, b); ok {
+		return cmp == 0
 	}
 	return a.String() == b.String()
 }
 
+// The matcher accepts exactly the operators model.ConditionOperators declares,
+// so the runtime allowlist and the published tool schema cannot drift apart.
+
 // matchCondition tests a single condition against an event object.
+//
+// eq/in keep strict JSON type semantics. exists reports field presence, so a
+// present null counts as present and only an absent path is missing. gte/lte
+// compare numbers exactly, reject a non-numeric bound, and never match a
+// non-numeric field. prefix is string-only on both sides.
 func matchCondition(eventMap map[string]any, cond model.Condition) (bool, error) {
-	val, ok := resolvePath(eventMap, cond.Path)
-	if !ok {
-		return false, nil // missing field never matches, and is distinct from JSON null
+	op := strings.ToLower(cond.Op)
+	if _, supported := model.SupportedConditionOp(op); !supported {
+		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, model.ConditionOperatorList())
 	}
+
+	val, present := resolvePath(eventMap, cond.Path)
 
 	var expected any
 	dec := json.NewDecoder(strings.NewReader(string(cond.Value)))
@@ -128,7 +134,20 @@ func matchCondition(eventMap map[string]any, cond model.Condition) (bool, error)
 		return false, fmt.Errorf("invalid condition value JSON: %w", err)
 	}
 
-	switch strings.ToLower(cond.Op) {
+	// exists is the only operator that can match an absent field, so it runs
+	// before the presence guard.
+	if op == "exists" {
+		want, ok := expected.(bool)
+		if !ok {
+			return false, fmt.Errorf("condition op 'exists' requires boolean value, got %T", expected)
+		}
+		return present == want, nil
+	}
+	if !present {
+		return false, nil // missing field never matches, and is distinct from JSON null
+	}
+
+	switch op {
 	case "eq":
 		return jsonEqual(val, expected), nil
 	case "in":
@@ -142,8 +161,35 @@ func matchCondition(eventMap map[string]any, cond model.Condition) (bool, error)
 			}
 		}
 		return false, nil
+	case "gte", "lte":
+		bound, ok := expected.(json.Number)
+		if !ok {
+			return false, fmt.Errorf("condition op %q requires numeric value, got %T", op, expected)
+		}
+		actual, ok := val.(json.Number)
+		if !ok {
+			return false, nil // a non-numeric field never satisfies an order comparison
+		}
+		cmp, ok := model.CompareJSONNumbers(actual, bound)
+		if !ok {
+			return false, fmt.Errorf("condition op %q cannot compare %s with %s", op, actual, bound)
+		}
+		if op == "gte" {
+			return cmp >= 0, nil
+		}
+		return cmp <= 0, nil
+	case "prefix":
+		prefix, ok := expected.(string)
+		if !ok {
+			return false, fmt.Errorf("condition op 'prefix' requires string value, got %T", expected)
+		}
+		text, ok := val.(string)
+		if !ok {
+			return false, nil // prefix is string-only on both sides
+		}
+		return strings.HasPrefix(text, prefix), nil
 	default:
-		return false, fmt.Errorf("unsupported condition op %q (only eq/in allowed)", cond.Op)
+		return false, fmt.Errorf("unsupported condition op %q (supported: %s)", cond.Op, model.ConditionOperatorList())
 	}
 }
 

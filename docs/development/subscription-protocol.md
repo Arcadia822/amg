@@ -23,10 +23,10 @@ Agent 通过统一 amg_subscribe 创建 in-session 或 new-session 订阅。使�
 
 - mode 可选，省略时取 App 交付声明的 default_mode（内置 App 当前为 in-session）；枚举 in-session/new-session，实际可选值受 App 声明的 modes 与 by_event_type 约束。
 - app 必填，值为 App 的稳定 ID。
-- filters 可选，空数组表示该 App 全部事件。复用 path/op/value 与严格 eq/in，全条件 AND。
+- filters 可选，空数组表示该 App 全部事件。复用 path/op/value 与严格 `eq`/`in`/`exists`/`gte`/`lte`/`prefix`（全条件 AND）；运行时校验与对外发布的 `amg_subscribe` 输入 schema 共用同一份操作符表，字段按声明类型与枚举求交后只提供可满足的操作符与 value 形状，交集为空不发布。
 - new-session-setup 仅用于 new-session，最终解析出 harness/workspace/instruction，instruction 非空。in-session 带 setup 拒绝。（演进：当前契约还要求快照固定 `runtime`，见[接口语义](../interfaces.md)「Runtime 执行目标」。）
 - enable-notify 可选，省略或显式 null 时取 App 交付声明的 default_notify，显式 false 保持关闭。它控制通知，mode 控制新会话创建。
-- channel 和 behaviors 既有行为保留。
+- channel 与 behaviors 仅 in-session 可用。channel 是 App 声明的 canonical 作用域地址（Inbox 为 `session.<id>` / `agent.<owner>` / `inbox.<id>`）；FAC-23 删除了 `agent_message` 的频道通配订阅，不再有 `channel:<name>` 或通配模式。
 - 对外统一 Subscription 定义，包含 id、owner_id、created_by_session_id、mode、app、filters、enable-notify、启动快照与现有扩展行为。
 - 稳定 owner 优先来自登记上下文，托管会话沿用触发订阅的 owner。未绑定的 CLI/MCP 调用方没有可用启动上下文时，网关可从显式 setup 的 harness 与规范化 workspace 派生稳定身份并持久保存；模型不能任意指定 owner。后续同一身份会话可发现并取消持久订阅。
 - 现有 Agent 订阅者作为持久订阅归属。Agent 设定提供创建时默认值。已配置 args 保留，但不新增自由填写 args 的模型参数。

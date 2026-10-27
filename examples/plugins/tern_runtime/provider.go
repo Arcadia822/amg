@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Provider implements the Runtime side of the AMG plugin protocol for Tern.
@@ -78,7 +80,7 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 		{
 			ID:          RuntimeIDLocal,
 			Name:        "Local Tern",
-			Harnesses:   []string{"omp"},
+			Harnesses:   []string{"omp", "codex"}, // codex runs as its real TUI in a Tern pane
 			Description: "Local Tern runtime target",
 			Enabled:     true,
 		},
@@ -174,7 +176,6 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	}
 
 	// From here this request owns its record: read-only queries for the same
-	// request id answer unknown until this handler's outcome is written.
 	endCreate := p.beginCreate(req.RequestID)
 	defer endCreate()
 
@@ -183,8 +184,8 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(err.Error())
 	}
 
-	if req.Harness != "omp" {
-		return rejected(fmt.Sprintf("unsupported harness %q: the tern provider supports 'omp'", req.Harness))
+	if req.Harness != "omp" && req.Harness != "codex" {
+		return rejected(fmt.Sprintf("unsupported harness %q: the tern provider supports 'omp' and 'codex'", req.Harness))
 	}
 
 	sessionName, err := TernSessionName(req.RequestID)
@@ -283,15 +284,6 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(msg)
 	}
 
-	// Load the real OMP extension. There is no partial fallback: a missing
-	// extension is an explicit failure, not a silently degraded session.
-	extensionBundle, err := loadExtensionContent()
-	if err != nil {
-		msg := fmt.Sprintf("omp extension unavailable: %v", err)
-		_ = p.journal.RecordRejection(req.RequestID, msg)
-		return rejected(msg)
-	}
-
 	// Write-ahead journal entry. No native mutation is dispatched until this
 	// attempt is durably recorded.
 	if _, attemptErr := p.journal.RecordAttempt(req, sessionName); attemptErr != nil {
@@ -302,47 +294,63 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// them is the session: a failure here is therefore a rejection, and a session
 	// that already carries this request's name belongs to somebody else and is
 	// never adopted.
-	extensionPath, err := p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
-	}
+	var extensionPath, overlayPath, inputPath, launchScriptPath string
+	hooksDir := ""
+	if req.Harness == "codex" {
+		// The Codex TUI refuses a redirected stdin ("stdin is not a terminal"), so
+		// this run's instruction travels through the pane's own composer after the
+		// session is live; a payload the pane could not carry is refused here,
+		// before any native mutation, rather than reported as delivered.
+		if len(input) > maxCodexInputBytes {
+			msg := fmt.Sprintf("the composed initial input is %d bytes, above the %d-byte bound for typing it into the Codex pane; no session was created", len(input), maxCodexInputBytes)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
+		material, materialErr := loadCodexMaterial(req, reachableGateway)
+		if materialErr != nil {
+			msg := fmt.Sprintf("codex material unavailable: %v", materialErr)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
+		hooksDir, err = p.client.DeployCodexMaterial(ctx, target, sessionName, material)
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "codex material deployment", err)
+		}
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
+			codexLaunchScript(envPairs, target.CodexPath, req.Args, hooksDir, workspace))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		}
+	} else {
+		// Load the real OMP extension. There is no partial fallback: a missing
+		// extension is an explicit failure, not a silently degraded session.
+		extensionBundle, err := loadExtensionContent()
+		if err != nil {
+			msg := fmt.Sprintf("omp extension unavailable: %v", err)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
 
-	// Owned per-run session freshness. The Harness otherwise resumes its
-	// persistent history whatever the command line carries, so this run gets its
-	// own overlay: it is the only configuration the provider writes, it sits
-	// beside the extension it just deployed, and it is named by this run's launch
-	// script. No global or project configuration is read or written.
-	//
-	// The overlay is exactly the root document the Harness reads for a session:
-	// one key, no wrapper, newline terminated.
-	overlayPath, err := p.client.DeployConfigOverlay(ctx, target, sessionName, []byte("autoResume: false\n"))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "session overlay deployment", err)
-	}
+		extensionPath, err = p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
+		}
 
-	// This run's initial input, as one private file in the same owned directory.
-	// The Harness reads file arguments itself, so the instruction never has to
-	// survive a shell command line.
-	inputPath, err := p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
-	}
+		overlayPath, err = p.client.DeployConfigOverlay(ctx, target, sessionName, []byte("autoResume: false\n"))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "session overlay deployment", err)
+		}
 
-	// This run's environment and its launch command live in one private script,
-	// deployed over stdin like every other material of this run and handed to the
-	// native CLI by path only. No credential and no environment assignment
-	// travels in a command line, so nothing this run carries can be read back out
-	// of a process listing or a pane listing.
-	//
-	// The script exports exactly this run's environment, then execs the Harness
-	// with, in order: the extension, the arguments the frozen snapshot requires,
-	// this run's overlay — which must win over any global or project
-	// configuration — and last this run's initial input as a single file
-	// argument.
-	launchScriptPath, err := p.client.DeployLaunchScript(ctx, target, sessionName,
-		launchScript(envPairs, target.OMPPath, req.Args, extensionPath, overlayPath, inputPath))
-	if err != nil {
-		return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
+		}
+
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
+			launchScript(envPairs, target.OMPPath, req.Args, extensionPath, overlayPath, inputPath))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		}
 	}
 
 	// Point of no return. The dispatch is recorded durably before it happens, so a
@@ -382,8 +390,20 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return p.unresolvedAfterDispatch(req.RequestID,
 			fmt.Sprintf("session create reported success but the native session could not be confirmed: %v", verifyErr))
 	}
-
-	return p.persistCreated(req.RequestID, target, verified, ""), nil
+	// The session is live at the exact identity this request dispatched. A Codex
+	// session still has to receive its instruction: the TUI cannot read it from a
+	// redirected stdin, so it is typed into the pane this provider just created,
+	// after the pane's own composer is observable as ready. A delivery failure is
+	// recorded beside the created outcome -- the session exists, so it is never
+	// reported as a rejection and never settled from a guess about what the model
+	// saw.
+	deliveryNote := ""
+	if req.Harness == "codex" {
+		if deliveryErr := p.deliverCodexInitialInput(ctx, target, sessionName, verified.BlockID, input); deliveryErr != nil {
+			deliveryNote = fmt.Sprintf("the session is live but its initial input was not confirmed as delivered: %v", deliveryErr)
+		}
+	}
+	return p.persistCreated(req.RequestID, target, verified, deliveryNote), nil
 }
 
 // sessionIdentity is the native identity a request already knows about its
@@ -829,6 +849,117 @@ func launchScript(envPairs [][2]string, ompPath string, args []string, extension
 	return []byte(b.String())
 }
 
+// codexLaunchScript builds the launch script for the Codex harness.
+//
+// Codex runs as this script's own child, never as its replacement: the script
+// is the provider's own material around a process the provider owns, and when
+// that process exits the script reports the end to the gateway. Codex 0.163.0
+// detaches the thread on a TUI quit and its embedded app-server teardown can
+// abort before the thread's SessionEnd hook runs, so the process this provider
+// launched and waited for -- not a hook Codex may never invoke -- is the end
+// authority here. The report is bounded and reported at most once per run; a
+// hard kill of the pane's whole process group is the one path with no report,
+// which leaves the session active rather than inventing an end.
+//
+// The SessionStart hook and the MCP bridge reach Codex as command-scope
+// configuration overrides on this invocation only. Nothing is written to the
+// operator's ~/.codex configuration and nothing to a project .codex directory:
+// hook trust stays whatever the operator had, the update check never blocks the
+// composer, and a new session starts without resuming older history.
+//
+// No stdin is redirected here. The Codex TUI refuses a non-terminal stdin
+// outright, so this run's instruction is typed into the pane's composer by
+// deliverCodexInitialInput after the session is verified, and travels in this
+// run's private material only -- never as an argument of a native command.
+func codexLaunchScript(envPairs [][2]string, codexPath string, args []string, hooksDir, workspace string) []byte {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("# AMG runtime launch for one request. This run's environment travels inside\n")
+	b.WriteString("# this file, which is private (0600) and deployed over stdin, never in a\n")
+	b.WriteString("# native command line: a command line is readable from a process listing\n")
+	b.WriteString("# and from the pane listing.\n")
+	for _, pair := range envPairs {
+		fmt.Fprintf(&b, "export %s=%s\n", pair[0], shellQuote(pair[1]))
+	}
+
+	tail := make([]string, 0, len(args)+10)
+	tail = append(tail, codexPath, "--dangerously-bypass-hook-trust", "-C", workspace)
+	tail = append(tail, codexConfigOverrides(hooksDir)...)
+	tail = append(tail, args...)
+
+	quoted := make([]string, 0, len(tail))
+	for _, element := range tail {
+		quoted = append(quoted, shellQuote(element))
+	}
+	b.WriteString(strings.Join(quoted, " "))
+	b.WriteString("\n")
+	// The wait status is observed here, at the moment this provider's own child
+	// exits; the reporter is told it so the reported end carries its source.
+	b.WriteString("amg_codex_status=$?\n")
+	b.WriteString("/bin/bash " + shellQuote(hooksDir+"/session_end.sh") + " \"$amg_codex_status\"\n")
+	b.WriteString("exit \"$amg_codex_status\"\n")
+	return []byte(b.String())
+}
+
+// codexConfigOverrides is the command-scope Codex configuration for one run: the
+// SessionStart hook and the AMG MCP bridge, all pointing at this run's own
+// private material.
+//
+// SessionEnd is deliberately absent. Codex runs that hook when it tears a
+// thread down, and a TUI quit detaches the thread instead: the pane's process
+// then exits without ever dispatching it, so registering it would only describe
+// an end that never arrives. The launch script reports the end from that
+// process's own exit (see codexLaunchScript).
+//
+// The bridge is named by path only. It answers Codex's initialize/tools/list
+// immediately, because Codex snapshots the tool catalog at turn start, and it
+// binds each tool call from the authoritative session id Codex itself puts in
+// the call metadata. `check_for_update_on_startup=false` keeps an update dialog
+// from taking the keystrokes this provider types into the composer.
+func codexConfigOverrides(hooksDir string) []string {
+	start := "/bin/bash " + shellQuote(hooksDir+"/session_start.sh")
+	bridge := hooksDir + "/amg_mcp_bridge.py"
+	hooks := fmt.Sprintf(
+		"hooks={SessionStart=[{hooks=[{type=\"command\",command=%s,timeout=30}]}]}",
+		tomlQuote(start),
+	)
+	mcp := fmt.Sprintf(
+		"mcp_servers.amg={command=\"python3\",args=[%s],startup_timeout_sec=120,startup_readiness=\"catalog\"}",
+		tomlQuote(bridge),
+	)
+	return []string{
+		"-c", "check_for_update_on_startup=false",
+		"-c", hooks,
+		"-c", mcp,
+	}
+}
+
+// tomlQuote renders one value as a TOML basic string, so a path or command
+// holding a quote, a backslash or a control character still parses as exactly
+// that value.
+func tomlQuote(value string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range value {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 // composeOperatorMessage builds the single operator message exactly once:
 // event identifier, event summary and the resolved instruction. The original
 // event body is never duplicated here, and no credential ever enters the text.
@@ -903,4 +1034,212 @@ func loadExtensionContent() (ExtensionBundle, error) {
 		IndexContent:  indexData,
 		SharedContent: sharedData,
 	}, nil
+}
+
+// maxCodexInputBytes bounds one composed instruction for the Codex harness.
+//
+// The instruction is delivered by typing it into the pane, so it travels through
+// the Tern CLI's own single argument rather than as a private file. The bound is
+// what one such argument can carry on a stock target, and it is far above any
+// event summary plus instruction this gateway composes; a larger payload is
+// refused before any native mutation instead of being reported as delivered.
+const maxCodexInputBytes = 128 * 1024
+
+// The Codex TUI has no machine-readable readiness signal, so readiness is read
+// off the pane it drew: the empty composer, or its own shortcut hint. A blocking
+// dialog is named instead of typed into.
+const (
+	codexComposerPlaceholder = "Ask Codex to do anything"
+	codexComposerHint        = "for shortcuts"
+	codexComposerPollDelay   = 250 * time.Millisecond
+)
+
+// These bounds are variables so a test can shorten them; production keeps the
+// generous values a real Codex boot needs.
+var (
+	codexComposerTimeout  = 90 * time.Second
+	codexInputEchoTimeout = 20 * time.Second
+)
+
+// codexBlockingDialogMarkers name screens that would swallow whatever is typed
+// next, so this provider refuses to type into them rather than guessing.
+var codexBlockingDialogMarkers = []string{
+	"Update available",
+	"enter continue",
+	"esc skip",
+}
+
+// loadCodexMaterial renders this run's private Codex material from the shipped
+// scripts: the SessionStart hook, the end report the launch script runs after
+// the Codex process exits, and the MCP bridge, with this run's gateway address
+// and frozen launch facts baked in.
+//
+// There is no embedded fallback. The shipped files under extensions/codex are the
+// single source, and an operator-chosen directory replaces them only explicitly.
+func loadCodexMaterial(req RuntimeCreateRequest, gatewayURL string) (map[string][]byte, error) {
+	dir := strings.TrimSpace(os.Getenv("AMG_CODEX_MATERIAL_PATH"))
+	if dir == "" {
+		dir = "../../../extensions/codex"
+	}
+
+	read := func(name string) ([]byte, error) {
+		path := filepath.Join(dir, name)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			absolute, _ := filepath.Abs(path)
+			return nil, fmt.Errorf("codex material %s could not be read (%v); set AMG_CODEX_MATERIAL_PATH", absolute, err)
+		}
+		if len(content) == 0 {
+			return nil, fmt.Errorf("codex material %s is empty", path)
+		}
+		return content, nil
+	}
+
+	start, err := read("session_start.sh")
+	if err != nil {
+		return nil, err
+	}
+	end, err := read("session_end.sh")
+	if err != nil {
+		return nil, err
+	}
+	bridge, err := read("amg_mcp_bridge.py")
+	if err != nil {
+		return nil, err
+	}
+
+	renderShell := func(template string) []byte {
+		rendered := strings.NewReplacer(
+			"@AMG_URL@", shellQuote(gatewayURL),
+			"@AMG_TRIGGER_ID@", shellQuote(req.TriggerID),
+			"@AMG_RUNTIME_ID@", shellQuote(req.Runtime),
+			"@AMG_WORKSPACE@", shellQuote(req.Workspace),
+		).Replace(template)
+		return []byte(rendered)
+	}
+
+	renderedBridge := strings.ReplaceAll(string(bridge), `"@AMG_URL@"`, strconv.Quote(gatewayURL))
+
+	return map[string][]byte{
+		"session_start.sh":  renderShell(string(start)),
+		"session_end.sh":    renderShell(string(end)),
+		"amg_mcp_bridge.py": []byte(renderedBridge),
+	}, nil
+}
+
+// deliverCodexInitialInput delivers this run's instruction to a live Codex pane.
+//
+// Order matters and is all observable: the composer is awaited, the text is
+// pasted, the paste is confirmed to be in the composer, and only then is it
+// submitted. A pane showing a dialog is refused rather than typed into, and a
+// paste that never becomes visible is reported instead of being submitted blank.
+func (p *Provider) deliverCodexInitialInput(ctx context.Context, target TargetConfig, sessionName string, blockID int64, input string) error {
+	if strings.TrimSpace(input) == "" {
+		return nil
+	}
+	if err := p.awaitCodexComposer(ctx, target, sessionName, blockID); err != nil {
+		return err
+	}
+	if err := p.client.SendPaneText(ctx, target, sessionName, blockID, input); err != nil {
+		return fmt.Errorf("typing the instruction into the pane failed: %w", err)
+	}
+	if err := p.awaitCodexInputEcho(ctx, target, sessionName, blockID, input); err != nil {
+		return err
+	}
+	if err := p.client.SendPaneEnter(ctx, target, sessionName, blockID); err != nil {
+		return fmt.Errorf("submitting the instruction in the pane failed: %w", err)
+	}
+	return nil
+}
+
+// awaitCodexComposer waits for the pane to show Codex's own composer.
+func (p *Provider) awaitCodexComposer(ctx context.Context, target TargetConfig, sessionName string, blockID int64) error {
+	deadline := time.Now().Add(codexComposerTimeout)
+	for {
+		capture, err := p.client.CapturePane(ctx, target, sessionName, blockID)
+		if err != nil {
+			return fmt.Errorf("reading the pane before typing into it failed: %w", err)
+		}
+		for _, marker := range codexBlockingDialogMarkers {
+			if strings.Contains(capture, marker) {
+				return fmt.Errorf("the pane shows a blocking dialog (%q) instead of the Codex composer; nothing was typed", marker)
+			}
+		}
+		if strings.Contains(capture, codexComposerPlaceholder) || strings.Contains(capture, codexComposerHint) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the Codex composer did not appear within %s", codexComposerTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(codexComposerPollDelay):
+		}
+	}
+}
+
+// awaitCodexInputEcho waits until the pasted instruction is visible in the pane,
+// so a paste that never reached the composer is never submitted as an empty turn.
+func (p *Provider) awaitCodexInputEcho(ctx context.Context, target TargetConfig, sessionName string, blockID int64, input string) error {
+	probe := codexInputProbe(input)
+	if probe == "" {
+		return nil
+	}
+	deadline := time.Now().Add(codexInputEchoTimeout)
+	for {
+		capture, err := p.client.CapturePane(ctx, target, sessionName, blockID)
+		if err != nil {
+			return fmt.Errorf("reading the pane after typing into it failed: %w", err)
+		}
+		// A paste above Codex's own collapse threshold is rendered as its paste
+		// placeholder ("[Pasted Content N chars]") instead of the literal body. That
+		// placeholder is the composer's own statement that a payload of exactly this
+		// length is staged, so it confirms this one paste as precisely as the visible
+		// fragment does; an empty composer never shows it.
+		if strings.Contains(foldWhitespace(capture), foldWhitespace(probe)) ||
+			strings.Contains(capture, codexPastePlaceholder(input)) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the typed instruction was not visible in the pane within %s", codexInputEchoTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(codexComposerPollDelay):
+		}
+	}
+}
+
+// codexInputProbe is the shortest distinguishing fragment of the instruction
+// that a wrapped composer still shows: the first non-empty line, bounded to a
+// length that cannot be split across a line break of its own.
+func codexInputProbe(input string) string {
+	for _, line := range strings.Split(input, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		runes := []rune(trimmed)
+		if len(runes) > 24 {
+			runes = runes[:24]
+		}
+		return string(runes)
+	}
+	return ""
+}
+
+// codexPastePlaceholder is the composer text Codex shows in place of a collapsed
+// paste. The count is the payload's character length, and Codex renders no
+// placeholder at all for a paste it keeps literal, so a match only ever confirms
+// this exact input.
+func codexPastePlaceholder(input string) string {
+	return fmt.Sprintf("[Pasted Content %d chars]", utf8.RuneCountInString(input))
+}
+
+// foldWhitespace collapses every run of whitespace to one space, so a composer
+// that re-wrapped a line still compares equal to the text that was typed.
+func foldWhitespace(value string) string {
+	return strings.Join(strings.Fields(value), " ")
 }

@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -532,6 +533,40 @@ func (c *TernClient) DeployInitialInput(ctx context.Context, target TargetConfig
 	return c.deployOwnedFile(ctx, target, sessionName, "initial-input.md", 0o600, input)
 }
 
+// DeployCodexMaterial writes this run's private Codex material into the
+// provider-owned, session-scoped directory on the target: the SessionStart hook,
+// the end report the launch script runs when the Codex process exits, and the MCP
+// bridge, each rendered for this run. It returns the absolute path of the
+// directory holding them.
+//
+// None of these is a Codex configuration file: the launch script names them in
+// command-scope Codex config overrides, so neither the operator's ~/.codex
+// configuration nor any project .codex directory is read, written or trusted
+// differently.
+func (c *TernClient) DeployCodexMaterial(ctx context.Context, target TargetConfig, sessionName string, files map[string][]byte) (string, error) {
+	if len(files) == 0 {
+		return "", errors.New("codex material is empty")
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	dir := ""
+	for _, name := range names {
+		content := files[name]
+		if len(content) == 0 {
+			return "", fmt.Errorf("codex material %s is empty", name)
+		}
+		deployed, err := c.deployOwnedFile(ctx, target, sessionName, "codex-hooks/"+name, 0o600, content)
+		if err != nil {
+			return "", fmt.Errorf("failed to deploy codex %s: %w", name, err)
+		}
+		dir = path.Dir(deployed)
+	}
+	return dir, nil
+}
+
 // DeployLaunchScript writes this run's private (0600) launch script — the only
 // place its environment exists — and returns its absolute path.
 //
@@ -541,6 +576,45 @@ func (c *TernClient) DeployInitialInput(ctx context.Context, target TargetConfig
 // explicitly on the command line that runs it.
 func (c *TernClient) DeployLaunchScript(ctx context.Context, target TargetConfig, sessionName string, script []byte) (string, error) {
 	return c.deployOwnedFile(ctx, target, sessionName, "launch.sh", 0o600, script)
+}
+
+// SendPaneText types text into one live pane of this provider's session, exactly
+// as an operator would. `paste` inserts the text as one bracketed paste, so a
+// multi-line body arrives as a single composer entry instead of being submitted
+// line by line.
+//
+// This is the only way to hand an interactive Harness its first instruction: the
+// Codex TUI rejects a non-terminal stdin outright ("stdin is not a terminal"), so
+// the instruction cannot travel as a redirect; it is typed into the pane this
+// provider itself only just created.
+func (c *TernClient) SendPaneText(ctx context.Context, target TargetConfig, sessionName string, blockID int64, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("pane input is empty")
+	}
+	_, err := c.runTern(ctx, target, []string{"send", paneSpec(sessionName, blockID), "paste", text})
+	return err
+}
+
+// SendPaneEnter submits whatever the pane's composer currently holds.
+func (c *TernClient) SendPaneEnter(ctx context.Context, target TargetConfig, sessionName string, blockID int64) error {
+	_, err := c.runTern(ctx, target, []string{"send", paneSpec(sessionName, blockID), "keys", "Enter"})
+	return err
+}
+
+// CapturePane reads what one live pane currently shows.
+//
+// The read is how readiness is observed rather than guessed: a caller waits for
+// the Harness's own composer to appear before typing into it, so an update dialog
+// or a still-starting TUI can never swallow the instruction.
+func (c *TernClient) CapturePane(ctx context.Context, target TargetConfig, sessionName string, blockID int64) (string, error) {
+	out, err := c.runTern(ctx, target, []string{"capture", paneSpec(sessionName, blockID), "--surfaces"})
+	return string(out), err
+}
+
+// paneSpec names one block inside one session, so a pane lookup can never reach a
+// block of another session on the same target.
+func paneSpec(sessionName string, blockID int64) string {
+	return fmt.Sprintf("%s/%d", sessionName, blockID)
 }
 
 // deployOwnedFile writes one file into the provider-owned, session-scoped

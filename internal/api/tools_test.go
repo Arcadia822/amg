@@ -14,8 +14,9 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -33,8 +34,8 @@ func (c *stubCatalog) Validate(string, []model.Condition) error {
 func (c *stubCatalog) Normalize(_ string, event model.Event) (model.Event, error) {
 	return event, nil
 }
-func (c *stubCatalog) Recognize(context.Context, map[string]string, json.RawMessage) (model.Event, error) {
-	return model.Event{}, nil
+func (c *stubCatalog) RecognizeInbound(context.Context, map[string]string, []byte) (*model.Event, model.InboundFailure) {
+	return nil, model.InboundFailure{Reason: "no_plugin_claimed"}
 }
 func (c *stubCatalog) Dispatch(context.Context, model.BehaviorEvent) error { return nil }
 
@@ -336,8 +337,17 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":["bug","feature"]}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":[["bug"],["feature"]]}]}`,
 		`{"app":"linear","filters":[{"path":"data.state","op":"eq","value":"todo"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":10.5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"exists","value":false}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"exists","value":true}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.payload","op":"prefix","value":"x"}]}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"watch it","harness":"omp","workspace":"/tmp/ws"}}`,
+		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","enable-notify":null}`,
 		`{"app":"github","enable-notify":false}`,
 	} {
@@ -361,6 +371,7 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"in-session","new-session-setup":{"instruction":"x"}}`,
 		`{"app":"github","mode":"new-session"}`,
+		`{"app":"github","launch-budget":{"limit":5,"window":"30m"}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":""}}`,
 		`{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"channel":"ci"}`,
@@ -375,10 +386,119 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 		`{"app":"github","filters":[{"path":"data.labels","op":"eq","value":"bug"}]}`,
 		`{"app":"github","filters":[{"path":"data.labels","op":"in","value":["bug"]}]}`,
 		`{"app":"github","filters":[{"path":"data.payload","op":"in","value":"opened"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"gte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"lte","value":2}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"prefix","value":"4"}]}`,
+		`{"app":"github","filters":[{"path":"data.labels","op":"gte","value":1}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"exists","value":"yes"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"gte","value":"2"}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":5}]}`,
+		`{"app":"github","filters":[{"path":"data.action","op":"prefix","value":"op"}]}`,
+		`{"app":"github","filters":[{"path":"data.number","op":"lte","value":[1]}]}`,
 		`{"app":"github","enable-notify":"sometimes"}`,
 	} {
 		schema.rejects(t, request)
 	}
+}
+
+// TestSubscribeSchemaPublishesRuntimeOperators holds the published filter schema
+// to model.ConditionOperators: every registry operator is expressible with the
+// value shape the runtime validator requires, a field only offers the operators
+// its declared type can satisfy, and an app that declares no fields still offers
+// the complete set.
+func TestSubscribeSchemaPublishesRuntimeOperators(t *testing.T) {
+	catalog := &stubCatalog{apps: []model.App{
+		{
+			ID: "github", Name: "GitHub", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+			Fields: []model.Field{
+				{Path: "data.action", Type: "string"},
+				{Path: "data.number", Type: "number"},
+				{Path: "data.payload"},
+				{Path: "data.actor", Type: "string", Types: []string{"string", "integer"}},
+				{Path: "data.state", Type: "string", Enum: []json.RawMessage{json.RawMessage(`"open"`), json.RawMessage(`"closed"`)}},
+			},
+		},
+		{
+			ID: "webhook", Name: "Webhook", Enabled: true,
+			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
+		},
+	}}
+	schema := compileTool(t, Definitions(catalog), "amg_subscribe")
+
+	// fieldValue renders a value the operator accepts for the field, so a
+	// rejection can only come from the operator itself.
+	fieldValue := func(path, op string) string {
+		switch op {
+		case "eq":
+			switch path {
+			case "data.number":
+				return `2`
+			case "data.payload":
+				return `{"custom":true}`
+			case "data.state":
+				return `"open"`
+			}
+			return `"x"`
+		case "in":
+			switch path {
+			case "data.number":
+				return `[2]`
+			case "data.state":
+				return `["open"]`
+			}
+			return `["x"]`
+		case "exists":
+			return `true`
+		case "prefix":
+			if path == "data.state" {
+				return `"open"`
+			}
+			return `"x"`
+		default: // gte, lte
+			return `2`
+		}
+	}
+
+	allowed := map[string]map[string]bool{
+		"data.action":  {"eq": true, "in": true, "exists": true, "prefix": true},
+		"data.number":  {"eq": true, "in": true, "exists": true, "gte": true, "lte": true},
+		"data.payload": {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.actor":   {"eq": true, "in": true, "exists": true, "gte": true, "lte": true, "prefix": true},
+		"data.state":   {"eq": true, "in": true, "exists": true, "prefix": true},
+	}
+	for path, operators := range allowed {
+		for _, op := range model.ConditionOperatorNames() {
+			request := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, path, op, fieldValue(path, op))
+			if operators[op] {
+				schema.accepts(t, request)
+			} else {
+				schema.rejects(t, request)
+			}
+		}
+	}
+
+	// The published value schema is the intersection with the field's own schema,
+	// never the bare operator shape: the runtime refuses a fractional bound on the
+	// string|integer actor id and a prefix outside the declared enum, so the served
+	// schema must refuse them too while keeping the valid forms available.
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"gte","value":42.5}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.actor","op":"lte","value":"42"}]}`)
+	schema.accepts(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"open"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"prefix","value":"op"}]}`)
+	schema.rejects(t, `{"app":"github","filters":[{"path":"data.state","op":"gte","value":1}]}`)
+
+	// An app without declared fields publishes the whole registry.
+	for _, op := range model.ConditionOperatorNames() {
+		request := fmt.Sprintf(`{"app":"webhook","filters":[{"path":"data.anything","op":%q,"value":%s}]}`, op, fieldValue("data.anything", op))
+		schema.accepts(t, request)
+	}
+	// The value shape follows the operator even when the path is untyped.
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"gte","value":"2"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"prefix","value":2}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"exists","value":"yes"}]}`)
+	schema.rejects(t, `{"app":"webhook","filters":[{"path":"data.anything","op":"unknown","value":1}]}`)
 }
 
 // TestToolSchemasValidateArguments keeps every other tool's arguments honest in
@@ -801,6 +921,9 @@ func TestCallSubscribeRejectsInvalidArguments(t *testing.T) {
 		{"new-session with behaviors", `{"app":"github","mode":"new-session","behaviors":["b"],"new-session-setup":{"instruction":"x"}}`, "behaviors are only valid"},
 		{"setup args", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x","args":["--flag"]}}`, "unknown argument \"new-session-setup.args\""},
 		{"empty instruction", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"  "}}`, "instruction is required"},
+		{"in-session with budget", `{"app":"github","launch-budget":{"limit":2,"window":"1h"}}`, "only valid with mode=new-session"},
+		{"null budget", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":null}`, "must be a JSON object"},
+		{"negative budget limit", `{"app":"github","mode":"new-session","new-session-setup":{"instruction":"x"},"launch-budget":{"limit":-1,"window":"1h"}}`, "limit must be at least 1"},
 	}
 	for _, tc := range cases {
 		_, err := tools.Call(ctx, session.ID, "amg_subscribe", json.RawMessage(tc.args))
@@ -1014,7 +1137,7 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	}
 	t.Cleanup(func() { reg.Close() })
 
-	svc, err := core.New(ctx, core.Options{DataDir: tmpDir, Catalog: reg, MessageComposer: reg})
+	svc, err := core.New(ctx, core.Options{DataDir: tmpDir, Catalog: reg, AppAuthorizer: reg, MessageComposer: reg})
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
@@ -1035,26 +1158,29 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 
 	tools := &Tools{Core: svc, Catalog: reg}
 
-	// 1. Strict rejection of deprecated parameters: app, channel, dedup_key, mentions, from
+	// 1. Strict rejection: unknown arguments, invalid shapes, and the removed
+	// agent_message targets (a bare session id and a channel broadcast) are all
+	// refused instead of being reinterpreted.
 	for _, rejected := range []struct {
 		name string
 		body string
 	}{
-		{"reject app", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","app":"inbox"}`},
-		{"reject channel", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","channel":"ops"}`},
-		{"reject dedup_key", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","dedup_key":"k1"}`},
-		{"reject mentions", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","mentions":["sess_2"]}`},
-		{"reject from", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","from":"spoofed"}`},
-		{"reject wrong format", `{"format":"unknown","target":"sess_receiver","content":"hi"}`},
+		{"reject app", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","app":"inbox"}`},
+		{"reject channel", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","channel":"ops"}`},
+		{"reject dedup_key", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","dedup_key":"k1"}`},
+		{"reject mentions", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","mentions":["sess_2"]}`},
+		{"reject from", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","from":"spoofed"}`},
+		{"reject wrong format", `{"format":"unknown","target":"session.sess_receiver","content":"hi"}`},
 		{"reject missing target", `{"format":"amg.message.v1","content":"hi"}`},
-		{"reject null data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":null}`},
-		{"reject array data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":[1,2]}`},
-		{"reject scalar data", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi","data":"string"}`},
-		{"reject empty channel", `{"format":"amg.message.v1","target":"channel:","content":"hi"}`},
-		{"reject whitespace channel", `{"format":"amg.message.v1","target":"channel:   ","content":"hi"}`},
-		{"reject unknown target session", `{"format":"amg.message.v1","target":"sess_nonexistent","content":"hi"}`},
-		{"reject null content", `{"format":"amg.message.v1","target":"sess_receiver","content":null}`},
-		{"reject non-string title", `{"format":"amg.message.v1","target":"sess_receiver","title":123,"content":"hi"}`},
+		{"reject null data", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","data":null}`},
+		{"reject array data", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","data":[1,2]}`},
+		{"reject scalar data", `{"format":"amg.message.v1","target":"session.sess_receiver","content":"hi","data":"string"}`},
+		{"reject bare session target", `{"format":"amg.message.v1","target":"sess_receiver","content":"hi"}`},
+		{"reject channel broadcast", `{"format":"amg.message.v1","target":"channel:ops","content":"hi"}`},
+		{"reject empty channel broadcast", `{"format":"amg.message.v1","target":"channel:","content":"hi"}`},
+		{"reject unknown default address", `{"format":"amg.message.v1","target":"session.sess_nonexistent","content":"hi"}`},
+		{"reject null content", `{"format":"amg.message.v1","target":"session.sess_receiver","content":null}`},
+		{"reject non-string title", `{"format":"amg.message.v1","target":"session.sess_receiver","title":123,"content":"hi"}`},
 	} {
 		_, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(rejected.body))
 		if err == nil {
@@ -1062,35 +1188,47 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 		}
 	}
 
-	// 2. Successful send with 5 params and arbitrary data (including large integer > 2^53 and nested values)
+	// 2. Successful send through the receiver's default Inbox address with the
+	// five parameters and arbitrary business data (large integer > 2^53 kept).
 	largeID := "9007199254740993"
-	payload := `{"format":"amg.message.v1","target":"sess_receiver","title":"Review Architecture","content":"Please review","data":{"order_id":` + largeID + `,"from":"biz_label","target":"biz_target","nested":{"flag":true,"value":null}}}`
+	payload := `{"format":"amg.message.v1","target":"session.sess_receiver","title":"Review Architecture","content":"Please review","data":{"order_id":` + largeID + `,"from":"biz_label","target":"biz_target","nested":{"flag":true,"value":null}}}`
 	res, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(payload))
 	if err != nil {
 		t.Fatalf("expected amg_send to succeed: %v", err)
 	}
-	ev, ok := res.(model.Event)
+	// The Inbox is a protected App, so a sender without its credential learns
+	// only the admission facts of the stored event, never its summary or data.
+	admission, ok := res.(map[string]any)
 	if !ok {
-		t.Fatalf("expected model.Event returned, got %#v", res)
+		t.Fatalf("expected admission facts for a protected App, got %#v", res)
 	}
-	// Explicit null title is accepted (defaults to empty string title -> summary defaults to Agent Message)
-	nullTitlePayload := `{"format":"amg.message.v1","target":"sess_receiver","title":null,"content":"Null title test"}`
-	resNullTitle, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(nullTitlePayload))
+	eventID, _ := admission["id"].(string)
+	if admission["app_id"] != "inbox" || admission["type"] != "inbox.message" || admission["channel"] != "session.sess_receiver" {
+		t.Errorf("unexpected admission facts: %+v", admission)
+	}
+	if admission["reply_to"] != "session.sess_sender" {
+		t.Errorf("expected reply_to session.sess_sender, got %v", admission["reply_to"])
+	}
+
+	// The receiver reads the stored event through the ordinary Inbox read path.
+	readerCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_receiver"})
+	detail, err := svc.Detail(readerCtx, "sess_receiver", eventID, false)
 	if err != nil {
-		t.Fatalf("expected amg_send with title:null to succeed: %v", err)
+		t.Fatalf("read stored event as receiver: %v", err)
 	}
-	if resNullTitle.(model.Event).Summary.Title != "Agent Message" {
-		t.Errorf("expected default title 'Agent Message', got %q", resNullTitle.(model.Event).Summary.Title)
-	}
-	if ev.AppID != "agent_message" || ev.Type != "direct" || ev.Channel != "direct" {
+	ev := detail.Event
+	if ev.AppID != "inbox" || ev.Type != "inbox.message" || ev.Channel != "session.sess_receiver" {
 		t.Errorf("unexpected event headers: %+v", ev)
+	}
+	if ev.ReplyTo != "session.sess_sender" {
+		t.Errorf("expected reply_to session.sess_sender, got %q", ev.ReplyTo)
 	}
 	if ev.Summary.Title != "Review Architecture" || ev.Summary.Body != "Please review" {
 		t.Errorf("unexpected summary: %+v", ev.Summary)
 	}
-	var env plugin.AgentMessageEnvelope
+	var env plugin.InboxMessageEnvelope
 	if err := json.Unmarshal(ev.Data, &env); err != nil {
-		t.Fatalf("unmarshal AgentMessageEnvelope: %v", err)
+		t.Fatalf("unmarshal InboxMessageEnvelope: %v", err)
 	}
 	if env.Format != "amg.message.v1" {
 		t.Errorf("expected format amg.message.v1, got %s", env.Format)
@@ -1098,50 +1236,56 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if env.From != session.ID {
 		t.Errorf("expected immutable from %q, got %q", session.ID, env.From)
 	}
-	if env.Target != "sess_receiver" {
-		t.Errorf("expected target %q, got %q", "sess_receiver", env.Target)
+	if env.InboxID != "session.sess_receiver" {
+		t.Errorf("expected inbox_id %q, got %q", "session.sess_receiver", env.InboxID)
 	}
 	if !strings.Contains(string(env.Message.Data), largeID) {
 		t.Errorf("expected large integer %s preserved in message data: %s", largeID, string(env.Message.Data))
 	}
 
-	// 2b. Huge number (exceeding float64) in data must route cleanly without dropping targetSession (F3 regression)
-	hugeNumPayload := `{"format":"amg.message.v1","target":"sess_receiver","content":"Huge num test","data":{"huge":1e400}}`
-	resHuge, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(hugeNumPayload))
+	// 2b. Explicit null title is accepted and defaults to the address label.
+	nullTitlePayload := `{"format":"amg.message.v1","target":"session.sess_receiver","title":null,"content":"Null title test"}`
+	resNullTitle, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(nullTitlePayload))
 	if err != nil {
+		t.Fatalf("expected amg_send with title:null to succeed: %v", err)
+	}
+	nullTitleID, _ := resNullTitle.(map[string]any)["id"].(string)
+	nullTitleDetail, err := svc.Detail(readerCtx, "sess_receiver", nullTitleID, false)
+	if err != nil {
+		t.Fatalf("read null-title event as receiver: %v", err)
+	}
+	if nullTitleDetail.Event.Summary.Title != "session.sess_receiver" {
+		t.Errorf("expected default title session.sess_receiver, got %q", nullTitleDetail.Event.Summary.Title)
+	}
+
+	// 2c. Huge number (exceeding float64) in data must still route cleanly.
+	hugeNumPayload := `{"format":"amg.message.v1","target":"session.sess_receiver","content":"Huge num test","data":{"huge":1e400}}`
+	if _, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(hugeNumPayload)); err != nil {
 		t.Fatalf("expected amg_send with huge number in data to succeed: %v", err)
 	}
-	evHuge := resHuge.(model.Event)
-	// Verify receiver has unread count 1 (routing succeeded)
-	apps, err := svc.Apps(ctx, "sess_receiver")
+	apps, err := svc.Apps(readerCtx, "sess_receiver")
 	if err != nil {
 		t.Fatalf("apps badges: %v", err)
 	}
 	foundUnread := false
 	for _, b := range apps {
-		if b.App.ID == "agent_message" && b.UnreadCount > 0 {
+		if b.App.ID == "inbox" && b.UnreadCount > 0 {
 			foundUnread = true
 			break
 		}
 	}
 	if !foundUnread {
-		t.Errorf("expected sess_receiver to have unread agent_message, routing failed for event: %+v", evHuge)
+		t.Errorf("expected sess_receiver to have unread inbox events, routing failed: %+v", apps)
 	}
 
-	// 3. Channel target routing: target = "channel:ops"
-	channelPayload := `{"format":"amg.message.v1","target":"channel:ops","content":"Ops update"}`
-	chanRes, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(channelPayload))
-	if err != nil {
-		t.Fatalf("channel send failed: %v", err)
-	}
-	chanEv := chanRes.(model.Event)
-	if chanEv.Channel != "ops" || chanEv.Type != "channel" {
-		t.Errorf("expected channel ops, got %+v", chanEv)
-	}
-
-	// 4. OperationID Deduplication
+	// 4. OperationID Deduplication.
 	opCtx := model.WithOperationID(ctx, "req-123")
-	dupMsg := `{"format":"amg.message.v1","target":"sess_receiver","content":"Deduplicated"}`
+	dupMsg := `{"format":"amg.message.v1","target":"session.sess_receiver","content":"Deduplicated"}`
+	admittedID := func(res any) string {
+		facts, _ := res.(map[string]any)
+		id, _ := facts["id"].(string)
+		return id
+	}
 	ev1, err := tools.Call(opCtx, session.ID, "amg_send", json.RawMessage(dupMsg))
 	if err != nil {
 		t.Fatalf("first send with opID: %v", err)
@@ -1150,8 +1294,8 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second send with opID: %v", err)
 	}
-	if ev1.(model.Event).ID != ev2.(model.Event).ID {
-		t.Errorf("expected deduplication to return identical event ID, got %s vs %s", ev1.(model.Event).ID, ev2.(model.Event).ID)
+	if admittedID(ev1) == "" || admittedID(ev1) != admittedID(ev2) {
+		t.Errorf("expected deduplication to return identical event ID, got %q vs %q", admittedID(ev1), admittedID(ev2))
 	}
 
 	// Non-deduplicated (without operation ID): two sends create distinct events
@@ -1163,8 +1307,8 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("noOp2 send: %v", err)
 	}
-	if noOp1.(model.Event).ID == noOp2.(model.Event).ID {
-		t.Errorf("expected non-opID sends to produce distinct events, got same ID %s", noOp1.(model.Event).ID)
+	if admittedID(noOp1) == admittedID(noOp2) {
+		t.Errorf("expected non-opID sends to produce distinct events, got same ID %s", admittedID(noOp1))
 	}
 }
 
@@ -1193,25 +1337,38 @@ func newRegistry(t *testing.T) *plugin.Registry {
 	return reg
 }
 
-func TestRawAgentMessageExternalSpoofedFromRejected(t *testing.T) {
+// TestRetiredAppsAreReadOnlyArchive pins the retired-App boundary: the removed
+// agent_message and webhook ids accept no normalization, publication or
+// subscription any more, while their stored facts stay readable.
+func TestRetiredAppsAreReadOnlyArchive(t *testing.T) {
 	reg := newRegistry(t)
-	// External publication (Verified = false) with a spoofed "from" in data must be rejected
+	ctx := context.Background()
+
 	rawEv := model.Event{
 		AppID:   "agent_message",
 		Type:    "direct",
 		Channel: "direct",
 		Data:    json.RawMessage(`{"format":"amg.message.v1","from":"spoofed_agent","message":{"content":"hello","data":{}}}`),
-		Source: model.Source{
-			Platform: "external",
-			Verified: false,
-		},
+		Source:  model.Source{Platform: "external", Verified: false},
 	}
-	_, err := reg.Normalize("agent_message", rawEv)
-	if err == nil {
-		t.Fatal("expected external publication with spoofed from to be rejected")
+	if _, err := reg.Normalize("agent_message", rawEv); err == nil {
+		t.Fatal("expected normalization of a retired App to be refused")
 	}
-	if !strings.Contains(err.Error(), "system from cannot be provided") {
-		t.Fatalf("unexpected error message: %v", err)
+	for _, appID := range []string{"agent_message", "webhook"} {
+		for _, op := range []string{"publish", "subscribe"} {
+			if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: op}); err == nil {
+				t.Errorf("expected %s on retired app %s to be refused", op, appID)
+			}
+		}
+		if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: "read"}); err != nil {
+			t.Errorf("expected read on retired app %s to be authorized: %v", appID, err)
+		}
+	}
+	if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: model.HistoricalAppID, Operation: "read"}); err != nil {
+		t.Errorf("expected read on the historical archive to be authorized: %v", err)
+	}
+	if _, err := reg.AuthorizeApp(ctx, model.AppAccessRequest{App: model.HistoricalAppID, Operation: "publish"}); err == nil {
+		t.Error("expected publication into the historical archive to be refused")
 	}
 }
 
@@ -1250,64 +1407,8 @@ func TestRawInboxExternalNullArrayDataRejected(t *testing.T) {
 func TestRawMessageContentNullRejectedEmptyAllowed(t *testing.T) {
 	reg := newRegistry(t)
 
-	// A. agent_message
-	// 1. null content must be rejected
-	nullContentAgent := model.Event{
-		AppID:   "agent_message",
-		Type:    "direct",
-		Channel: "direct",
-		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"content":null,"data":{}}}`),
-		Source:  model.Source{Platform: "agent", Verified: true},
-	}
-	if _, err := reg.Normalize("agent_message", nullContentAgent); err == nil || !strings.Contains(err.Error(), "content must be a string") {
-		t.Fatalf("expected agent_message with content:null to be rejected with string error, got: %v", err)
-	}
-
-	// 2. empty string content must be legal and accepted
-	emptyContentAgent := model.Event{
-		AppID:   "agent_message",
-		Type:    "direct",
-		Channel: "direct",
-		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"content":"","data":{}}}`),
-		Source:  model.Source{Platform: "agent", Verified: true},
-	}
-	normAgent, err := reg.Normalize("agent_message", emptyContentAgent)
-	if err != nil {
-		t.Fatalf("expected agent_message with content:\"\" to be accepted, got error: %v", err)
-	}
-	if normAgent.Summary.Body != "" {
-		t.Errorf("expected empty body summary, got: %q", normAgent.Summary.Body)
-	}
-
-	// 3. explicit null title must be accepted (defaults to Agent Message)
-	nullTitleAgent := model.Event{
-		AppID:   "agent_message",
-		Type:    "direct",
-		Channel: "direct",
-		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"title":null,"content":"valid content","data":{}}}`),
-		Source:  model.Source{Platform: "agent", Verified: true},
-	}
-	normTitleAgent, err := reg.Normalize("agent_message", nullTitleAgent)
-	if err != nil {
-		t.Fatalf("expected agent_message with title:null to be accepted, got error: %v", err)
-	}
-	if normTitleAgent.Summary.Title != "Agent Message" {
-		t.Errorf("expected title to default to 'Agent Message', got %q", normTitleAgent.Summary.Title)
-	}
-
-	// 4. non-string non-null title must be rejected
-	invalidTitleAgent := model.Event{
-		AppID:   "agent_message",
-		Type:    "direct",
-		Channel: "direct",
-		Data:    json.RawMessage(`{"format":"amg.message.v1","message":{"title":123,"content":"valid content","data":{}}}`),
-		Source:  model.Source{Platform: "agent", Verified: true},
-	}
-	if _, err := reg.Normalize("agent_message", invalidTitleAgent); err == nil || !strings.Contains(err.Error(), "title must be a string") {
-		t.Fatalf("expected agent_message with title:123 to be rejected, got: %v", err)
-	}
-
-	// B. inbox
+	// The message-shape validations below belong to the Inbox App; the removed
+	// agent_message App no longer normalizes anything.
 	inst, _, err := reg.Inbox().CreateInbox("Testing Inbox", "sess_creator")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
@@ -1369,16 +1470,12 @@ func TestRawMessageContentNullRejectedEmptyAllowed(t *testing.T) {
 		t.Fatalf("expected inbox with title:123 to be rejected, got: %v", err)
 	}
 
-	// 5. case-variant alias keys in agent_message and inbox must be rejected (F1/F2 regression)
+	// 5. case-variant alias keys in inbox must be rejected (F1/F2 regression)
 	for _, testCase := range []struct {
 		name  string
 		appID string
 		data  string
 	}{
-		{"agent_message case-variant Message", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","data":{}},"Message":null}`},
-		{"agent_message case-variant From", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","data":{}},"From":"spoofed"}`},
-		{"agent_message case-variant Format", "agent_message", `{"Format":"amg.message.v1","message":{"content":"ok","data":{}}}`},
-		{"agent_message case-variant Content", "agent_message", `{"format":"amg.message.v1","message":{"content":"ok","Content":"other","data":{}}}`},
 		{"inbox case-variant Message nil panic trigger", "inbox", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}},"Message":null}`},
 		{"inbox case-variant From", "inbox", `{"format":"amg.message.v1","inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}},"From":"spoofed"}`},
 		{"inbox case-variant Inbox_id", "inbox", `{"format":"amg.message.v1","Inbox_id":"` + inst.ID + `","message":{"content":"ok","data":{}}}`},
@@ -1408,12 +1505,19 @@ func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	reg.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         reg,
 		AppAuthorizer:   reg,
 		MessageComposer: reg,
-		Runtimes:        reg,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)

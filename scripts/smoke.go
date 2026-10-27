@@ -19,13 +19,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,7 +44,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -56,6 +62,7 @@ const (
 var canonicalTools = []string{
 	"amg_app",
 	"amg_apps",
+	"amg_ask",
 	"amg_send",
 	"amg_subscribe",
 	"amg_subscriptions",
@@ -196,12 +203,15 @@ var knownScenarioGroups = []string{
 	"mcp.transport",
 	"plugin.external",
 	"inbox.protected_app",
+	"inbox.default_addresses",
 	"subscription.unified",
 	"trigger.failure",
 	"trigger.rules",
 	"subscription.tool",
 	"config.subscriptions",
 	"retention.window",
+	"channel.ask",
+	"historical.archive",
 }
 
 func validateScenario(scenarioList string) error {
@@ -232,6 +242,9 @@ func scenarioDependenciesFor(s string) []string {
 		return []string{"session.register", "subscription.setup"}
 	}
 	if s == "inbox" || s == "inbox.protected_app" || strings.HasPrefix(s, "inbox") {
+		return nil
+	}
+	if s == "ask" || s == "channel.ask" {
 		return nil
 	}
 	if s == "transport" {
@@ -386,8 +399,12 @@ type env struct {
 	evidenceDir string
 	sink        *captureSink
 	sinkURL     string
-	gw          *gateway
-	runtime     runtimeTarget
+	// signedWebhookSecret is this run's owned signing secret, stored in the gateway
+	// vault before any scenario posts a GitHub or Linear webhook, so every signed
+	// request this run sends is verified against material nobody else holds.
+	signedWebhookSecret string
+	gw                  *gateway
+	runtime             runtimeTarget
 	// retainedRuntimeSessions records Runtime-created sessions this run did not
 	// end, so the operator can attach to them through their own Runtime entry.
 	retainedRuntimeSessions []map[string]any
@@ -869,6 +886,7 @@ type wireEvent struct {
 	Summary    wireSummary     `json:"summary"`
 	Data       json.RawMessage `json:"data"`
 	Source     wireSource      `json:"source"`
+	ReplyTo    string          `json:"reply_to"`
 	ReceivedAt time.Time       `json:"received_at"`
 }
 
@@ -885,6 +903,7 @@ type wireEventRow struct {
 	ID         string      `json:"id"`
 	AppID      string      `json:"app_id"`
 	Type       string      `json:"type"`
+	Channel    string      `json:"channel"`
 	Summary    wireSummary `json:"summary"`
 	ReceivedAt time.Time   `json:"received_at"`
 	State      wireState   `json:"state"`
@@ -955,6 +974,11 @@ type wireApp struct {
 	EventTypes []string        `json:"event_types"`
 	Fields     []wireField     `json:"fields"`
 	Templates  []wireTemplate  `json:"templates"`
+	Delivery   struct {
+		Modes         []string `json:"modes"`
+		DefaultMode   string   `json:"default_mode"`
+		DefaultNotify bool     `json:"default_notify"`
+	} `json:"delivery"`
 }
 
 type wireField struct {
@@ -1015,10 +1039,16 @@ type wireSubscription struct {
 	Channel            string          `json:"channel"`
 	Filters            []wireCondition `json:"filters"`
 	EnableNotify       bool            `json:"enable-notify"`
+	Once               bool            `json:"once"`
+	Deadline           string          `json:"deadline"`
 	NewSessionSetup    *wireSetup      `json:"new-session-setup"`
 	Enabled            bool            `json:"enabled"`
 	Behaviors          []string        `json:"behaviors"`
 	CreatedAt          time.Time       `json:"created_at"`
+	Status             string          `json:"status"`
+	ExpiredAt          string          `json:"expired_at"`
+	TerminatedAt       string          `json:"terminated_at"`
+	TerminalEventID    string          `json:"terminal_event_id"`
 }
 
 type wireValidate struct {
@@ -1093,6 +1123,58 @@ func (e *env) uiEventsAuthorized(session, appID string, limit int, bearer string
 		return wireEventPage{}, fmt.Errorf("decode ui events: %w (%s)", err, string(body))
 	}
 	return page, nil
+}
+
+// appEvents reads one App's delivered events as the calling session through the
+// agent tool path, which is the read that resolves Inbox default addresses and
+// the staging App (the UI route carries no session identity).
+func (e *env) appEvents(session, appID, scope string) (wireEventPage, error) {
+	args := map[string]any{"app_id": appID, "limit": 50}
+	if scope != "" {
+		args["scope"] = scope
+	}
+	raw, err := e.tool(session, "amg_app", args)
+	if err != nil {
+		return wireEventPage{}, err
+	}
+	var page wireEventPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return wireEventPage{}, fmt.Errorf("decode app events: %w (%s)", err, string(raw))
+	}
+	return page, nil
+}
+
+// openEvent reads one event through the agent amg_open path and returns the
+// event JSON it discloses, exactly as a model would see it.
+func (e *env) openEvent(session, eventID string) (wireEvent, error) {
+	raw, err := e.tool(session, "amg_open", map[string]any{"event_id": eventID})
+	if err != nil {
+		return wireEvent{}, err
+	}
+	var open wireOpen
+	if err := json.Unmarshal(raw, &open); err != nil {
+		return wireEvent{}, fmt.Errorf("decode amg_open: %w (%s)", err, string(raw))
+	}
+	var event wireEvent
+	if err := json.Unmarshal([]byte(open.Content), &event); err != nil {
+		return wireEvent{}, fmt.Errorf("decode opened event: %w (%s)", err, open.Content)
+	}
+	return event, nil
+}
+
+// appBadges reads the per-App unread counts as the calling session through the
+// agent tool path, so Inbox default addresses are authorized by the caller's
+// own registered rules instead of a UI-route credential.
+func (e *env) appBadges(session string) ([]wireAppBadge, error) {
+	raw, err := e.tool(session, "amg_apps", nil)
+	if err != nil {
+		return nil, err
+	}
+	var badges []wireAppBadge
+	if err := json.Unmarshal(raw, &badges); err != nil {
+		return nil, fmt.Errorf("decode app badges: %w (%s)", err, string(raw))
+	}
+	return badges, nil
 }
 
 // uiBadgesAuthorized reads the per-App unread counts one request may actually
@@ -1275,11 +1357,15 @@ func triggerFor(list []wireTrigger, eventID, subscriptionID string) (wireTrigger
 	return wireTrigger{}, false
 }
 
+// postWebhook posts one payload to the inbound boundary. A payload that identifies
+// itself as GitHub or Linear is signed with this run's owned secret over the exact
+// bytes sent, because the gateway verifies those declarations before ingestion.
 func (e *env) postWebhook(body map[string]any, headers map[string]string) (wireEvent, int, []byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return wireEvent{}, 0, nil, err
 	}
+	headers = e.signWebhookHeaders(headers, raw)
 	status, respBody, err := e.do(http.MethodPost, "/webhook", raw, headers)
 	if err != nil {
 		return wireEvent{}, status, respBody, err
@@ -1292,6 +1378,55 @@ func (e *env) postWebhook(body map[string]any, headers map[string]string) (wireE
 		return wireEvent{}, status, respBody, fmt.Errorf("decode webhook response: %w (%s)", err, string(respBody))
 	}
 	return ev, status, respBody, nil
+}
+
+// signWebhookHeaders adds the signature a declared rule requires to a payload that
+// claims a signed source. The signature is computed over the exact bytes posted, so
+// a re-encoded body can never be credited with an earlier signature.
+func (e *env) signWebhookHeaders(headers map[string]string, body []byte) map[string]string {
+	signed := make(map[string]string, len(headers)+1)
+	for k, v := range headers {
+		signed[k] = v
+	}
+	if _, github := headerValue(signed, "X-GitHub-Event"); github {
+		mac := hmac.New(sha256.New, []byte(e.signedWebhookSecret))
+		mac.Write(body)
+		signed["X-Hub-Signature-256"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+	if _, linear := headerValue(signed, "Linear-Event"); linear {
+		mac := hmac.New(sha256.New, []byte(e.signedWebhookSecret))
+		mac.Write(body)
+		signed["Linear-Signature"] = hex.EncodeToString(mac.Sum(nil))
+	}
+	return signed
+}
+
+// storeWebhookSecrets puts this run's owned signing secret into the gateway vault for
+// the two built-in Apps that declare inbound signatures. It runs before any scenario
+// posts a webhook and reports a gateway that cannot store it as a failed prerequisite,
+// so a later signed post never fails for a reason that belongs here.
+func (r *runner) storeWebhookSecrets(e *env) {
+	secret := fmt.Sprintf("smoke-webhook-secret-%d", time.Now().UnixNano())
+	e.signedWebhookSecret = secret
+	evidence := map[string]any{"apps": []string{"github", "linear"}, "secret_source": "run-owned"}
+	for _, app := range []string{"github", "linear"} {
+		body, err := json.Marshal(map[string]any{"value": secret, "rev": 0})
+		if err != nil {
+			r.fail("webhook.signing_secret", "encode vault body: "+err.Error(), evidence)
+			return
+		}
+		status, raw, err := e.do(http.MethodPut, "/api/v1/apps/"+app+"/vault/webhook_secret", body, nil)
+		if err != nil || status != http.StatusOK {
+			r.failPrereq("webhook.signing_secret", fmt.Sprintf("storing the %s webhook secret returned HTTP %d: %v %s", app, status, err, errorText(raw)),
+				"a gateway whose App vault accepts a management write", evidence)
+			return
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			r.fail("webhook.signing_secret", "the vault write echoed the stored secret", evidence)
+			return
+		}
+	}
+	r.pass("webhook.signing_secret", "the run-owned signing secret is stored for the declared GitHub and Linear Apps", evidence)
 }
 
 // registration builds a session registration body. launch_settings carries the
@@ -1541,6 +1676,12 @@ func eqCondition(path string, value any) map[string]any {
 	return map[string]any{"path": path, "op": "eq", "value": value}
 }
 
+// opCondition builds a filter with an explicit operator; the value is encoded as
+// JSON exactly as given, so exists keeps a boolean and gte/lte keep a number.
+func opCondition(path, op string, value any) map[string]any {
+	return map[string]any{"path": path, "op": op, "value": value}
+}
+
 // conditionsToFilters rewrites declared or expanded conditions into the unified
 // filter input shape, preserving path, operator and value exactly. It returns
 // nil when any value cannot be re-encoded, so a partial rewrite is never sent.
@@ -1612,11 +1753,6 @@ func inSessionArgs(app string, enableNotify bool, filters []any) map[string]any 
 		args[subscribeFiltersArg] = filters
 	}
 	return args
-}
-
-// channelArgs builds an in-session channel subscription request.
-func channelArgs(app, channel string, enableNotify bool) map[string]any {
-	return map[string]any{subscribeAppArg: app, subscribeChannelArg: channel, subscribeNotifyArg: enableNotify}
 }
 
 // newSessionArgs builds a new-session subscription request with an explicit
@@ -2368,7 +2504,6 @@ func (e *env) writeTokenFile(name, token string) (string, error) {
 	return path, nil
 }
 
-
 // inboxSubtreeContains reports whether a secret appears inside the create
 // response's public instance object.
 func inboxSubtreeContains(raw []byte, secret string) bool {
@@ -2770,6 +2905,10 @@ func (r *runner) checkInbox(e *env) {
 	// walked forward through next_cursor. There is no unpaged legacy response.
 	const historyCheck = "inbox.history_cursor_pages_with_key"
 	retainedIDs, firstPage := []string{}, []string{}
+	// The only event this named Inbox received before the walk is the externally
+	// published message; the walk's own scope also covers the reader's default
+	// addresses, so the id below is what must never leave this resource.
+	namedInboxIDs := []string{event.ID}
 	readerSeen, found, first := false, false, true
 	pages, cursor, primaryCursor := 0, "", ""
 	historyErr, historyDecodeErr := error(nil), error(nil)
@@ -2808,7 +2947,25 @@ func (r *runner) checkInbox(e *env) {
 			break
 		}
 	}
-	noKeyStatus, noKeyBody, noKeyErr := e.toolAuthorized(ctx.reader, "amg_app", map[string]any{"app_id": "inbox", "scope": "retained"}, "")
+	// A retained read is authorized per request. The direct route without any
+	// caller credential holds no scope at all and must be refused...
+	noKeyStatus, noKeyBody, noKeyErr := e.getJSON("/api/v1/subscribers/"+ctx.reader+"/apps/inbox/events?scope=retained", nil)
+	// ...while a registered session reads without a token only the implicit
+	// addresses its own rules cover and its owner relation. That scope never
+	// includes a named Inbox's events, which stay behind that Inbox's token.
+	readerNoKeyStatus, readerNoKeyBody, readerNoKeyErr := e.toolAuthorized(ctx.reader, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
+	readerNoKeyPage := wireEventPage{}
+	readerNoKeyDecodeErr := error(nil)
+	if readerNoKeyErr == nil {
+		readerNoKeyDecodeErr = json.Unmarshal(readerNoKeyBody, &readerNoKeyPage)
+	}
+	readerNoKeyLeak := []string{}
+	for _, row := range readerNoKeyPage.Events {
+		if containsString(namedInboxIDs, row.ID) {
+			readerNoKeyLeak = append(readerNoKeyLeak, row.ID)
+		}
+	}
 	// A retained read is authorized per request. Another Inbox's credential reads
 	// its own resource's history, so its generic query cannot disclose this
 	// resource's events, and continuing this walk's own cursor under it must be an
@@ -2822,7 +2979,7 @@ func (r *runner) checkInbox(e *env) {
 	}
 	foreignLeak := []string{}
 	for _, row := range foreignPage.Events {
-		if containsString(retainedIDs, row.ID) {
+		if containsString(namedInboxIDs, row.ID) {
 			foreignLeak = append(foreignLeak, row.ID)
 		}
 	}
@@ -2859,6 +3016,11 @@ func (r *runner) checkInbox(e *env) {
 		"reader_seen":           readerSeen,
 		"no_key_status":         noKeyStatus,
 		"no_key_error":          errorText(noKeyBody),
+		"reader_no_key_status":  readerNoKeyStatus,
+		"reader_no_key_rows":    len(readerNoKeyPage.Events),
+		"reader_no_key_leak":    readerNoKeyLeak,
+		"named_inbox_ids":       namedInboxIDs,
+		"reader_no_key_error":   errorText(readerNoKeyBody),
 		"foreign_status":        foreignStatus,
 		"foreign_error":         errorText(foreignBody),
 		"foreign_rows":          len(foreignPage.Events),
@@ -2868,8 +3030,9 @@ func (r *runner) checkInbox(e *env) {
 		"walk_issued_cursor":    primaryCursor != "",
 		"cli_ids":               cliIDs,
 		"token_file":            filepath.Base(tokenPath),
-		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(foreignErr) +
-			errText(foreignDecodeErr) + errText(foreignCursorErr) + errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
+		"probe_errors": errText(historyErr) + errText(historyDecodeErr) + errText(noKeyErr) + errText(readerNoKeyErr) +
+			errText(readerNoKeyDecodeErr) + errText(foreignErr) + errText(foreignDecodeErr) + errText(foreignCursorErr) +
+			errText(tokenFileErr) + errText(cliErr) + errText(cliDecodeErr),
 		"token": tokenFingerprint(ctx.primary.Token),
 	}
 	switch {
@@ -2880,7 +3043,14 @@ func (r *runner) checkInbox(e *env) {
 	case readerSeen:
 		r.fail(historyCheck, "an unsubscribed reader was reported as having seen the message", historyEvidence)
 	case noKeyStatus != http.StatusUnauthorized:
-		r.fail(historyCheck, fmt.Sprintf("a retained read without a token must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+		r.fail(historyCheck, fmt.Sprintf("a retained read without any caller credential must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
+	case readerNoKeyErr != nil || readerNoKeyDecodeErr != nil:
+		r.fail(historyCheck, "the registered no-token retained read failed: "+errText(readerNoKeyErr)+errText(readerNoKeyDecodeErr), historyEvidence)
+	case readerNoKeyStatus != http.StatusOK:
+		r.fail(historyCheck, fmt.Sprintf("a registered session's no-token retained read must serve only its default-address scope (200), got %d %s",
+			readerNoKeyStatus, errorText(readerNoKeyBody)), historyEvidence)
+	case len(readerNoKeyLeak) > 0:
+		r.fail(historyCheck, fmt.Sprintf("a registered session read this named Inbox's retained events without its token: %v", readerNoKeyLeak), historyEvidence)
 	case foreignStatus != http.StatusOK:
 		r.fail(historyCheck, fmt.Sprintf("another Inbox's credential must read its own resource's retained view (200), got %d %s",
 			foreignStatus, errorText(foreignBody)), historyEvidence)
@@ -2894,8 +3064,8 @@ func (r *runner) checkInbox(e *env) {
 	case !reflect.DeepEqual(cliIDs, firstPage):
 		r.fail(historyCheck, fmt.Sprintf("the CLI token-file read returned %v, the tool route's first page was %v", cliIDs, firstPage), historyEvidence)
 	default:
-		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, and the CLI token-file path agreed",
-			len(retainedIDs), pages), historyEvidence)
+		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read served only default-address events and none of the named Inbox's %d events",
+			len(retainedIDs), pages, len(namedInboxIDs)), historyEvidence)
 	}
 
 	// ---- full original body through amg_open -------------------------------
@@ -3149,6 +3319,666 @@ func (r *runner) checkInbox(e *env) {
 	}
 }
 
+// checkDefaultInboxAddresses proves the implicit Inbox identities one
+// registration establishes against the isolated gateway: session.<id> and
+// agent.<owner> need no token, a message addressed to session.<receiver> is
+// admitted with the sender's own address as reply_to, the receiver reads the
+// 64-bit integer back verbatim, and a reply to session.<sender> reaches the
+// sender the same way. The rules behind those addresses are visible to the
+// session and never become new-session rules.
+func (r *runner) checkDefaultInboxAddresses(e *env) {
+	if !r.group("inbox.default_addresses") {
+		return
+	}
+	const replyCheck = "inbox.default_addresses_and_reply"
+	const ruleCheck = "inbox.default_address_rejects_new_session"
+
+	sender, receiver := "smoke-sess-default-sender", "smoke-sess-default-receiver"
+	senderOwner, receiverOwner := "smoke-owner-default-sender", "smoke-owner-default-receiver"
+	senderAddress, receiverAddress := "session."+sender, "session."+receiver
+	receiverAgentAddress := "agent." + receiverOwner
+	evidence := map[string]any{
+		"sender":           sender,
+		"receiver":         receiver,
+		"sender_owner":     senderOwner,
+		"receiver_owner":   receiverOwner,
+		"sender_address":   senderAddress,
+		"receiver_address": receiverAddress,
+	}
+
+	// ---- two registrations with distinct owners ----------------------------
+	senderSub, senderErr := e.registerOwnedSession(sender, "Smoke default address sender", senderOwner, "", "", false)
+	receiverSub, receiverErr := e.registerOwnedSession(receiver, "Smoke default address receiver", receiverOwner, "", "", false)
+	evidence["sender_owner_id"] = senderSub.OwnerID
+	evidence["receiver_owner_id"] = receiverSub.OwnerID
+	evidence["register_errors"] = errText(senderErr) + errText(receiverErr)
+
+	// ---- a message to the receiver's default address -----------------------
+	//
+	// The 64-bit integer travels inside data, so every hop has to keep it exact:
+	// a float64 decode anywhere would answer 9007199254740992 instead.
+	const bigOrder = int64(9007199254740993)
+	bigOrderText := strconv.FormatInt(bigOrder, 10)
+	sendRaw, sendErr := e.tool(sender, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  receiverAddress,
+		"title":   "Smoke default address ping",
+		"content": "ping through the default address",
+		"data":    map[string]any{"order_id": bigOrder},
+	})
+	var admission struct {
+		ID      string `json:"id"`
+		AppID   string `json:"app_id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	sendDecodeErr := error(nil)
+	if sendErr == nil {
+		sendDecodeErr = json.Unmarshal(sendRaw, &admission)
+	}
+	evidence["sent_admission"] = admission
+	evidence["send_errors"] = errText(sendErr) + errText(sendDecodeErr)
+
+	delivered, deliveryProbe := false, "no listing"
+	if admission.ID != "" {
+		delivered, deliveryProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(receiver, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			row, ok := findEvent(page, admission.ID)
+			if !ok {
+				return false, "the receiver's Inbox does not list the message yet"
+			}
+			return true, fmt.Sprintf("listed with seen=%v notify=%v", row.State.Seen, row.State.Notify)
+		})
+	}
+
+	var opened wireOpen
+	openErr := error(nil)
+	if admission.ID != "" {
+		openRaw, err := e.tool(receiver, "amg_open", map[string]any{"event_id": admission.ID})
+		if err != nil {
+			openErr = err
+		} else if err := json.Unmarshal(openRaw, &opened); err != nil {
+			openErr = err
+		}
+	}
+	var openData map[string]any
+	openDecodeErr := error(nil)
+	if openErr == nil {
+		decoder := json.NewDecoder(strings.NewReader(opened.Content))
+		decoder.UseNumber()
+		openDecodeErr = decoder.Decode(&openData)
+	}
+	// The reply address and channel are top-level envelope fields; the payload the
+	// sender wrote travels under data.message.data.
+	openReplyTo, _ := openData["reply_to"].(string)
+	openChannel, _ := openData["channel"].(string)
+	openOrder := ""
+	if envelope, ok := openData["data"].(map[string]any); ok {
+		if message, ok := envelope["message"].(map[string]any); ok {
+			if inner, ok := message["data"].(map[string]any); ok {
+				if number, ok := inner["order_id"].(json.Number); ok {
+					openOrder = number.String()
+				}
+			}
+		}
+	}
+
+	// ---- the receiver answers the sender's own address ---------------------
+	replyRaw, replyErr := e.tool(receiver, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  senderAddress,
+		"title":   "Smoke default address pong",
+		"content": "pong through the default address",
+	})
+	var replyAdmission struct {
+		ID      string `json:"id"`
+		Channel string `json:"channel"`
+		ReplyTo string `json:"reply_to"`
+	}
+	replyDecodeErr := error(nil)
+	if replyErr == nil {
+		replyDecodeErr = json.Unmarshal(replyRaw, &replyAdmission)
+	}
+	replyDelivered, replyProbe := false, "no listing"
+	if replyAdmission.ID != "" {
+		replyDelivered, replyProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			raw, err := e.tool(sender, "amg_app", map[string]any{"app_id": "inbox"})
+			if err != nil {
+				return false, "amg_app: " + err.Error()
+			}
+			var page wireEventPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return false, "decode amg_app: " + err.Error()
+			}
+			if _, ok := findEvent(page, replyAdmission.ID); !ok {
+				return false, "the sender's Inbox does not list the reply yet"
+			}
+			return true, "listed"
+		})
+	}
+
+	// ---- no model-supplied address or correlation is accepted --------------
+	replyToStatus, replyToBody, replyToErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":   "amg.message.v1",
+		"target":   receiverAddress,
+		"content":  "must not be admitted",
+		"reply_to": receiverAddress,
+	}, "")
+	correlationStatus, correlationBody, correlationErr := e.toolAuthorized(sender, "amg_send", map[string]any{
+		"format":         "amg.message.v1",
+		"target":         receiverAddress,
+		"content":        "must not be admitted",
+		"correlation_id": "smoke-correlation",
+	}, "")
+
+	evidence["delivered_to_receiver"] = delivered
+	evidence["delivery_probe"] = deliveryProbe
+	evidence["opened_event"] = opened.EventID
+	evidence["opened_content"] = tail(opened.Content, 600)
+	evidence["open_reply_to"] = openReplyTo
+	evidence["open_channel"] = openChannel
+	evidence["open_order_id"] = openOrder
+	evidence["expected_order_id"] = bigOrderText
+	evidence["open_errors"] = errText(openErr) + errText(openDecodeErr)
+	evidence["reply_admission"] = replyAdmission
+	evidence["reply_errors"] = errText(replyErr) + errText(replyDecodeErr)
+	evidence["reply_delivered_to_sender"] = replyDelivered
+	evidence["reply_probe"] = replyProbe
+	evidence["reply_to_parameter_status"] = replyToStatus
+	evidence["reply_to_parameter_error"] = errorText(replyToBody)
+	evidence["correlation_id_parameter_status"] = correlationStatus
+	evidence["correlation_id_parameter_error"] = errorText(correlationBody)
+	evidence["parameter_probe_errors"] = errText(replyToErr) + errText(correlationErr)
+
+	switch {
+	case evidence["register_errors"].(string) != "":
+		r.fail(replyCheck, "registering the sender and receiver failed: "+evidence["register_errors"].(string), evidence)
+	case sendErr != nil || sendDecodeErr != nil || admission.ID == "":
+		r.fail(replyCheck, "amg_send to the receiver's default address failed: "+evidence["send_errors"].(string), evidence)
+	case admission.ReplyTo != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission carries reply_to=%q, not the sender's own address %q", admission.ReplyTo, senderAddress), evidence)
+	case admission.Channel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("the admission channel is %q, not the addressed default address %q", admission.Channel, receiverAddress), evidence)
+	case !delivered:
+		r.fail(replyCheck, "the receiver's Inbox never listed the message: "+deliveryProbe, evidence)
+	case openErr != nil || openDecodeErr != nil:
+		r.fail(replyCheck, "amg_open on the default-address message failed: "+evidence["open_errors"].(string), evidence)
+	case openReplyTo != senderAddress || openChannel != receiverAddress:
+		r.fail(replyCheck, fmt.Sprintf("amg_open returned reply_to=%q channel=%q, not %q / %q", openReplyTo, openChannel, senderAddress, receiverAddress), evidence)
+	case openOrder != bigOrderText:
+		r.fail(replyCheck, fmt.Sprintf("the opened 64-bit integer is %q, not %q", openOrder, bigOrderText), evidence)
+	case replyErr != nil || replyDecodeErr != nil || replyAdmission.ID == "":
+		r.fail(replyCheck, "the reply to the sender's default address failed: "+evidence["reply_errors"].(string), evidence)
+	case replyAdmission.ReplyTo != receiverAddress || replyAdmission.Channel != senderAddress:
+		r.fail(replyCheck, fmt.Sprintf("the reply admission is channel=%q reply_to=%q, not %q / %q",
+			replyAdmission.Channel, replyAdmission.ReplyTo, senderAddress, receiverAddress), evidence)
+	case !replyDelivered:
+		r.fail(replyCheck, "the sender's Inbox never listed the reply: "+replyProbe, evidence)
+	case evidence["parameter_probe_errors"].(string) != "":
+		r.fail(replyCheck, "an address-parameter probe failed at the transport: "+evidence["parameter_probe_errors"].(string), evidence)
+	case replyToStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a reply_to argument (HTTP %d)", replyToStatus), evidence)
+	case correlationStatus < 400:
+		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a correlation_id argument (HTTP %d)", correlationStatus), evidence)
+	default:
+		r.pass(replyCheck, fmt.Sprintf("session.%s and session.%s exchanged messages without a token: the admission stamped reply_to=%s, amg_open returned the same reply address and the exact 64-bit integer %s, and the reply reached the sender while reply_to/correlation_id arguments were refused",
+			sender, receiver, senderAddress, bigOrderText), evidence)
+	}
+
+	// ---- the rules behind the addresses, and the refused lifecycle ---------
+	subs, subsErr := e.toolSubscriptions(receiver)
+	addresses := []string{}
+	for _, sub := range subs {
+		if sub.App == "inbox" && sub.Mode == modeInSession && sub.Enabled {
+			addresses = append(addresses, sub.Channel)
+		}
+	}
+	newSessionStatus, newSessionBody, newSessionErr := e.toolAuthorized(receiver, "amg_subscribe", map[string]any{
+		subscribeAppArg:     "inbox",
+		subscribeModeArg:    modeNewSession,
+		subscribeFiltersArg: []any{eqCondition("data.inbox_id", receiverAddress)},
+		subscribeNotifyArg:  false,
+		subscribeSetupArg:   setupArg("smoke-default-address-runtime", "omp", e.workspace, "smoke default address probe"),
+	}, "")
+	ruleEvidence := map[string]any{
+		"receiver":               receiver,
+		"receiver_address":       receiverAddress,
+		"receiver_agent_address": receiverAgentAddress,
+		"addresses":              addresses,
+		"subscriptions_error":    errText(subsErr),
+		"new_session_status":     newSessionStatus,
+		"new_session_error":      errorText(newSessionBody),
+		"probe_error":            errText(newSessionErr),
+	}
+	switch {
+	case subsErr != nil:
+		r.fail(ruleCheck, "reading the receiver's subscriptions failed: "+subsErr.Error(), ruleEvidence)
+	case !containsString(addresses, receiverAddress) || !containsString(addresses, receiverAgentAddress):
+		r.fail(ruleCheck, fmt.Sprintf("registration did not create both default rules (%v)", addresses), ruleEvidence)
+	case newSessionErr != nil:
+		r.fail(ruleCheck, "the new-session probe failed at the transport: "+newSessionErr.Error(), ruleEvidence)
+	case newSessionStatus < 400:
+		r.fail(ruleCheck, fmt.Sprintf("amg_subscribe accepted a new-session rule on the default address (HTTP %d)", newSessionStatus), ruleEvidence)
+	case !strings.Contains(errorText(newSessionBody), modeNewSession):
+		r.fail(ruleCheck, "the new-session attempt was refused without naming the unsupported mode: "+errorText(newSessionBody), ruleEvidence)
+	default:
+		r.pass(ruleCheck, fmt.Sprintf("registration created the visible rules %s and %s, and a new-session rule on the default address was refused (HTTP %d)",
+			receiverAddress, receiverAgentAddress, newSessionStatus), ruleEvidence)
+	}
+}
+
+// smokeAskChannelSchema is the event schema of the local ask channel used by
+// the ask scenario. The App declares ask capability on its own answer type, so
+// the gateway compiles exactly one answer event shape for it.
+const smokeAskChannelSchema = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AskChannelEvent",
+  "type": "object",
+  "properties": {
+    "type": {"type": "string", "enum": ["askchannel.answer"]},
+    "correlation_id": {"type": "string"},
+    "data": {
+      "type": "object",
+      "properties": {
+        "answer": {"type": "string"},
+        "sequence": {"type": "integer"},
+        "foreign": {"type": "boolean"}
+      }
+    }
+  }
+}`
+
+// wireAskState mirrors the read-only question state amg_ask returns.
+type wireAskState struct {
+	ID             string     `json:"id"`
+	CorrelationID  string     `json:"correlation_id"`
+	App            string     `json:"app"`
+	Target         string     `json:"target"`
+	Question       string     `json:"question"`
+	Status         string     `json:"status"`
+	MessageID      string     `json:"message_id"`
+	SentAt         *time.Time `json:"sent_at"`
+	SubscriptionID string     `json:"subscription_id"`
+	AnswerEventID  string     `json:"answer_event_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ResolvedAt     *time.Time `json:"resolved_at"`
+}
+
+// askedFiles counts the questions the channel process recorded on disk, which
+// is how this run proves a question was or was not sent again.
+func (e *env) askedFiles(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "asked_") && strings.HasSuffix(name, ".json") {
+			count++
+		}
+	}
+	return count
+}
+
+// installAskChannel builds the local channel App, installs it, and returns the
+// control directory its fake platform transport records into.
+func (e *env) installAskChannel(r *runner) (string, error) {
+	bin := filepath.Join(e.root, "askchannel")
+	build := exec.Command("go", "build", "-o", bin, "./internal/plugin/testdata/askchannel")
+	build.Dir = e.repo
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build the ask channel: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	ctl := filepath.Join(e.root, "ask-control")
+	if err := os.MkdirAll(ctl, 0o755); err != nil {
+		return "", fmt.Errorf("create the ask control dir: %w", err)
+	}
+	pluginDir := filepath.Join(e.root, "ask-plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		return "", fmt.Errorf("create the ask plugin dir: %w", err)
+	}
+	manifest := fmt.Sprintf(`{
+  "id": "askchannel",
+  "name": "Ask Channel",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": %q,
+  "env": {"ASKCHANNEL_DIR": %q},
+  "apps": [{
+    "id": "askchannel",
+    "name": "Ask Channel",
+    "schema": %s,
+    "delivery": {"modes": ["in-session"], "default_mode": "in-session"},
+    "ask": {"answer_type": "askchannel.answer"}
+  }]
+}`, bin, ctl, smokeAskChannelSchema)
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		return "", fmt.Errorf("write the ask plugin manifest: %w", err)
+	}
+	if err := e.pluginInstall(pluginDir); err != nil {
+		return "", fmt.Errorf("install the ask channel plugin: %w", err)
+	}
+	return ctl, nil
+}
+
+// checkChannelAsk drives the channel App question path through the public
+// gateway: a real child process receives the question, answers through its own
+// event, and every refusal and unknown outcome is observed from outside.
+func (r *runner) checkChannelAsk(e *env) {
+	if !r.group("channel.ask") {
+		return
+	}
+	const (
+		chainCheck   = "ask.answer_chain_wait_open"
+		replayCheck  = "ask.operation_replay_and_conflict"
+		refusalCheck = "ask.refusal_cleans_up"
+		expiredCheck = "ask.expired_readable_fact"
+		unknownCheck = "ask.unknown_outcome_never_resent"
+	)
+	if _, err := exec.LookPath("go"); err != nil {
+		for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+			r.failPrereq(name, "the go toolchain is required to build the local ask channel", "go must be on PATH", nil)
+		}
+		return
+	}
+	ctl, err := e.installAskChannel(r)
+	if err != nil {
+		for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+			r.failPrereq(name, err.Error(), "the repository must ship internal/plugin/testdata/askchannel", nil)
+		}
+		return
+	}
+	callerA, callerB, callerD, callerC := "smoke-sess-ask-a", "smoke-sess-ask-b", "smoke-sess-ask-d", "smoke-sess-ask-c"
+	evidence := map[string]any{
+		"channel":        "askchannel",
+		"control_dir":    ctl,
+		"caller_session": callerA,
+	}
+	for _, id := range []string{callerA, callerB, callerD, callerC} {
+		if _, err := e.registerSession(id, "Smoke ask caller "+id); err != nil {
+			for _, name := range []string{chainCheck, replayCheck, refusalCheck, expiredCheck, unknownCheck} {
+				r.failPrereq(name, fmt.Sprintf("register %s: %v", id, err), "the gateway must accept session registrations", nil)
+			}
+			return
+		}
+	}
+
+	ask := func(session, op string, args map[string]any) (wireAskState, int, string, error) {
+		status, raw, err := e.toolWithHeaders(session, "amg_ask", args, opHeader(op))
+		var state wireAskState
+		if err == nil {
+			if decErr := json.Unmarshal(raw, &state); decErr != nil {
+				return state, status, "", fmt.Errorf("decode amg_ask result: %w (%s)", decErr, string(raw))
+			}
+		}
+		return state, status, string(raw), err
+	}
+
+	// ---- the happy chain: ask, wait, open, read back -----------------------
+	state, _, rawState, chainErr := ask(callerA, "", map[string]any{
+		"app":      "askchannel",
+		"target":   "answer",
+		"question": "Smoke: should the release ship?",
+		"options": []map[string]string{
+			{"id": "yes", "label": "Yes"},
+			{"id": "no", "label": "No"},
+		},
+	})
+	evidence["ask_result"] = tail(rawState, 800)
+	evidence["ask_state"] = state
+	evidence["asked_after_link"] = e.askedFiles(ctl)
+
+	waitCh := make(chan struct {
+		notif wireNotification
+		err   error
+	}, 1)
+	go func() {
+		raw, err := e.tool(callerA, "amg_wait", map[string]any{"timeout_ms": 15000})
+		var notif wireNotification
+		if err == nil {
+			err = json.Unmarshal(raw, &notif)
+		}
+		waitCh <- struct {
+			notif wireNotification
+			err   error
+		}{notif: notif, err: err}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	answerSignal := filepath.Join(ctl, "go_1")
+	signalErr := os.WriteFile(answerSignal, []byte("go"), 0o644)
+	var waited wireNotification
+	var waitErr error
+	select {
+	case out := <-waitCh:
+		waited, waitErr = out.notif, out.err
+	case <-time.After(25 * time.Second):
+		waitErr = errors.New("amg_wait did not return within 25s")
+	}
+	var opened wireOpen
+	var openErr error
+	if waitErr == nil && waited.EventID != "" {
+		if raw, err := e.tool(callerA, "amg_open", map[string]any{"event_id": waited.EventID}); err != nil {
+			openErr = err
+		} else if err := json.Unmarshal(raw, &opened); err != nil {
+			openErr = fmt.Errorf("decode amg_open: %w", err)
+		}
+	}
+	answered, _, rawAnswered, answeredErr := ask(callerA, "", map[string]any{"ask_id": state.ID})
+	evidence["wait_notification"] = waited
+	evidence["wait_error"] = errText(waitErr)
+	evidence["answered_state"] = rawAnswered
+	evidence["answered_status"] = answered.Status
+	evidence["answered_event"] = answered.AnswerEventID
+	evidence["answer_signal_error"] = errText(signalErr)
+	evidence["open_error"] = errText(openErr)
+	evidence["open_mentions_correlation"] = opened.Content != "" && strings.Contains(opened.Content, state.CorrelationID)
+
+	switch {
+	case chainErr != nil:
+		r.fail(chainCheck, "amg_ask failed: "+chainErr.Error(), evidence)
+	case state.Status != "sent" || state.MessageID == "":
+		r.fail(chainCheck, fmt.Sprintf("expected a sent question with a platform message id, got status=%q message_id=%q", state.Status, state.MessageID), evidence)
+	case state.CorrelationID == "" || state.SubscriptionID == "":
+		r.fail(chainCheck, "the question is missing its correlation id or forced subscription", evidence)
+	case e.askedFiles(ctl) != 1:
+		r.fail(chainCheck, fmt.Sprintf("the channel process recorded %d questions, expected exactly 1", e.askedFiles(ctl)), evidence)
+	case waitErr != nil:
+		r.fail(chainCheck, "amg_wait never returned the answer notification: "+waitErr.Error(), evidence)
+	case waited.AppID != "askchannel":
+		r.fail(chainCheck, fmt.Sprintf("the notification belongs to %q, not the asking channel", waited.AppID), evidence)
+	case openErr != nil:
+		r.fail(chainCheck, "amg_open on the answer event failed: "+openErr.Error(), evidence)
+	case !strings.Contains(opened.Content, state.CorrelationID):
+		r.fail(chainCheck, "the opened answer event does not carry the question correlation id", evidence)
+	case answeredErr != nil || answered.Status != "answered" || answered.AnswerEventID != waited.EventID:
+		r.fail(chainCheck, fmt.Sprintf("the question did not settle as answered to the notification event: status=%q answer_event=%q (err %v)", answered.Status, answered.AnswerEventID, answeredErr), evidence)
+	default:
+		r.pass(chainCheck, fmt.Sprintf("the child channel process received the question, returned platform message %s, and its own answer event %s reached amg_wait and amg_open before the question settled to answered", state.MessageID, waited.EventID), evidence)
+	}
+
+	// ---- operation identity: replay returns the original, a different body conflicts
+	const replayOp = "smoke-ask-replay"
+	replayArgs := map[string]any{"app": "askchannel", "target": "silent", "question": "Smoke replay question"}
+	first, _, rawFirst, firstErr := ask(callerA, replayOp, replayArgs)
+	afterFirst := e.askedFiles(ctl)
+	second, _, _, secondErr := ask(callerA, replayOp, replayArgs)
+	afterReplay := e.askedFiles(ctl)
+	conflictStatus, conflictRaw, conflictErr := e.toolWithHeaders(callerA, "amg_ask", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "A different question body",
+	}, opHeader(replayOp))
+	pendingStatus, pendingRaw, pendingErr := e.toolWithHeaders(callerA, "amg_ask", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "A second outstanding question",
+	}, nil)
+	replayEvidence := map[string]any{
+		"first_state":        rawFirst,
+		"first_error":        errText(firstErr),
+		"second_state":       second,
+		"second_error":       errText(secondErr),
+		"asked_after_first":  afterFirst,
+		"asked_after_replay": afterReplay,
+		"conflict_status":    conflictStatus,
+		"conflict_body":      string(conflictRaw),
+		"conflict_error":     errText(conflictErr),
+		"pending_status":     pendingStatus,
+		"pending_body":       string(pendingRaw),
+		"pending_error":      errText(pendingErr),
+	}
+	switch {
+	case firstErr != nil:
+		r.fail(replayCheck, "the first operation-identified ask failed: "+firstErr.Error(), replayEvidence)
+	case secondErr != nil:
+		r.fail(replayCheck, "the replay of the same operation failed: "+secondErr.Error(), replayEvidence)
+	case second.ID != first.ID || second.CorrelationID != first.CorrelationID:
+		r.fail(replayCheck, "the replay created a different question", replayEvidence)
+	case afterFirst != 2 || afterReplay != 2:
+		r.fail(replayCheck, fmt.Sprintf("the replay reached the channel again (%d then %d questions)", afterFirst, afterReplay), replayEvidence)
+	case conflictErr == nil && conflictStatus < 400:
+		r.fail(replayCheck, fmt.Sprintf("the same operation with a different question was accepted (HTTP %d)", conflictStatus), replayEvidence)
+	case !strings.Contains(errText(conflictErr), "conflict"):
+		r.fail(replayCheck, "the conflicting replay was refused without naming the conflict: "+errText(conflictErr), replayEvidence)
+	case pendingErr == nil && pendingStatus < 400:
+		r.fail(replayCheck, fmt.Sprintf("a second outstanding question was accepted (HTTP %d)", pendingStatus), replayEvidence)
+	default:
+		r.pass(replayCheck, fmt.Sprintf("the same operation returned the original question %s without a second send, a different body on that operation was refused as a conflict, and a second outstanding question was refused", first.ID), replayEvidence)
+	}
+
+	// ---- definitive refusal: the channel answered, nothing may be left behind
+	refuseCountBefore := e.askedFiles(ctl)
+	_, refuseStatus, refuseRaw, refuseErr := ask(callerB, "", map[string]any{
+		"app": "askchannel", "target": "refuse", "question": "Smoke refuse question",
+	})
+	afterRefuse := e.askedFiles(ctl)
+	cleanupState, cleanupStatus, cleanupRaw, cleanupErr := ask(callerB, "", map[string]any{
+		"app": "askchannel", "target": "silent", "question": "Smoke cleanup probe",
+	})
+	refusalEvidence := map[string]any{
+		"refusal_status":      refuseStatus,
+		"refusal_body":        refuseRaw,
+		"refusal_error":       errText(refuseErr),
+		"asked_before":        refuseCountBefore,
+		"asked_after_refusal": afterRefuse,
+		"cleanup_state":       cleanupState,
+		"cleanup_status":      cleanupStatus,
+		"cleanup_body":        cleanupRaw,
+		"cleanup_error":       errText(cleanupErr),
+	}
+	switch {
+	case refuseErr == nil || refuseStatus < 400:
+		r.fail(refusalCheck, "a definitive channel refusal was reported as success", refusalEvidence)
+	case !strings.Contains(errText(refuseErr), "refused"):
+		r.fail(refusalCheck, "the refusal did not carry the channel's own error text: "+errText(refuseErr), refusalEvidence)
+	case afterRefuse != refuseCountBefore+1:
+		r.fail(refusalCheck, fmt.Sprintf("the refused question was sent %d times", afterRefuse-refuseCountBefore), refusalEvidence)
+	case cleanupErr != nil || cleanupState.Status != "sent":
+		r.fail(refusalCheck, "a question after the refusal was blocked or failed: "+errText(cleanupErr), refusalEvidence)
+	default:
+		r.pass(refusalCheck, fmt.Sprintf("the channel's definitive refusal surfaced as HTTP %d with its own text and removed the question, its subscription and its schedule: the next question went out as %s", refuseStatus, cleanupState.ID), refusalEvidence)
+	}
+
+	// ---- deadline: the question expires into a readable fact ----------------
+	deadline := time.Now().UTC().Add(3 * time.Second)
+	expiring, _, rawExpiring, expiringErr := ask(callerD, "", map[string]any{
+		"app":      "askchannel",
+		"target":   "silent",
+		"question": "Smoke deadline question",
+		"deadline": deadline.Format(time.RFC3339Nano),
+	})
+	var expiredState wireAskState
+	expiredProbe := "no read"
+	if expiringErr == nil {
+		pollUntilDeadline := time.Now().Add(25 * time.Second)
+		for time.Now().Before(pollUntilDeadline) {
+			raw, err := e.tool(callerD, "amg_ask", map[string]any{"ask_id": expiring.ID})
+			if err != nil {
+				expiredProbe = "read: " + err.Error()
+				break
+			}
+			if err := json.Unmarshal(raw, &expiredState); err != nil {
+				expiredProbe = "decode: " + err.Error()
+				break
+			}
+			if expiredState.Status == "expired" {
+				expiredProbe = "expired"
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	expiredEvidence := map[string]any{
+		"scheduled_state":  rawExpiring,
+		"schedule_error":   errText(expiringErr),
+		"scheduled_status": expiring.Status,
+		"expired_state":    expiredState,
+		"expired_probe":    expiredProbe,
+	}
+	switch {
+	case expiringErr != nil:
+		r.fail(expiredCheck, "amg_ask with a deadline failed: "+expiringErr.Error(), expiredEvidence)
+	case expiring.Status != "sent":
+		r.fail(expiredCheck, fmt.Sprintf("expected the question to be sent before its deadline, got %q", expiring.Status), expiredEvidence)
+	case expiredState.Status != "expired":
+		r.fail(expiredCheck, "the question never became readable as expired: "+expiredProbe, expiredEvidence)
+	case expiredState.ResolvedAt == nil:
+		r.fail(expiredCheck, "the expired question carries no resolved_at", expiredEvidence)
+	default:
+		r.pass(expiredCheck, fmt.Sprintf("the question sent at %s expired into a readable fact at its deadline (%s)", expiring.ID, expiredState.ResolvedAt.Format(time.RFC3339)), expiredEvidence)
+	}
+
+	// ---- unknown outcome: read-then-silent channel, never re-sent -----------
+	unknownCountBefore := e.askedFiles(ctl)
+	const dieOp = "smoke-ask-die"
+	unknownState, unknownStatus, unknownRaw, unknownErr := ask(callerC, dieOp, map[string]any{
+		"app": "askchannel", "target": "die", "question": "Smoke unknown question",
+	})
+	afterDie := e.askedFiles(ctl)
+	replayUnknown, _, _, replayUnknownErr := ask(callerC, dieOp, map[string]any{
+		"app": "askchannel", "target": "die", "question": "Smoke unknown question",
+	})
+	afterUnknownReplay := e.askedFiles(ctl)
+	unknownEvidence := map[string]any{
+		"status":             unknownStatus,
+		"body":               unknownRaw,
+		"error":              errText(unknownErr),
+		"asked_before":       unknownCountBefore,
+		"asked_after_die":    afterDie,
+		"replay_state":       replayUnknown,
+		"replay_error":       errText(replayUnknownErr),
+		"asked_after_replay": afterUnknownReplay,
+	}
+	switch {
+	case unknownErr != nil:
+		r.fail(unknownCheck, "a channel that died mid-request did not produce a state: "+unknownErr.Error(), unknownEvidence)
+	case unknownState.Status != "unknown":
+		r.fail(unknownCheck, fmt.Sprintf("expected unknown after the channel died mid-send, got %q", unknownState.Status), unknownEvidence)
+	case unknownState.MessageID != "":
+		r.fail(unknownCheck, fmt.Sprintf("an unknown outcome claimed platform message id %q", unknownState.MessageID), unknownEvidence)
+	case afterDie != unknownCountBefore+1:
+		r.fail(unknownCheck, fmt.Sprintf("the unknown question was sent %d times", afterDie-unknownCountBefore), unknownEvidence)
+	case replayUnknownErr != nil || replayUnknown.ID != unknownState.ID:
+		r.fail(unknownCheck, "replaying the unknown operation did not return the original question: "+errText(replayUnknownErr), unknownEvidence)
+	case afterUnknownReplay != afterDie:
+		r.fail(unknownCheck, "the unknown question was re-sent on replay", unknownEvidence)
+	default:
+		r.pass(unknownCheck, fmt.Sprintf("a channel that died mid-send produced the durable unknown question %s with no message id, and the replay returned it without a second send", unknownState.ID), unknownEvidence)
+	}
+}
+
+// opHeader spells the transport operation identity one tool call carries.
+func opHeader(op string) map[string]string {
+	if op == "" {
+		return nil
+	}
+	return map[string]string{"Idempotency-Key": op}
+}
+
 // ---------------------------------------------------------------------------
 // driver
 // ---------------------------------------------------------------------------
@@ -3318,6 +4148,7 @@ func (r *runner) run(cfg config) (report, error) {
 	}
 	r.checkEnvironment(e)
 	r.checkRuntimeTarget(e)
+	r.storeWebhookSecrets(e)
 
 	f := &fixture{}
 	r.checkCLI(e, f)
@@ -3338,10 +4169,13 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkPlugins(e, f)
 	r.checkCatalogRefresh(e, f)
 	r.checkInbox(e)
+	r.checkDefaultInboxAddresses(e)
+	r.checkChannelAsk(e)
 	r.checkUnifiedSubscriptions(e, f)
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)
 	r.checkToolNewSessionLifecycle(e, f)
+	r.checkHistoricalArchive(e)
 	r.checkConfigSubscriptions(e, f)
 	r.checkRetention(e)
 
@@ -3681,12 +4515,21 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	}
 	github, hasGitHub := byID["github"]
 	linear, hasLinear := byID["linear"]
-	_, hasWebhook := byID["webhook"]
-	_, hasAgentMessage := byID["agent_message"]
+	_, hasInbox := byID["inbox"]
+	unrecognized, hasUnrecognized := byID["unrecognized"]
+	_, hasRetiredAgentMessage := byID["agent_message"]
+	_, hasRetiredWebhook := byID["webhook"]
 	evidence["apps"] = len(apps)
-	if !hasGitHub || !hasLinear || !hasWebhook || !hasAgentMessage {
+	if !hasGitHub || !hasLinear || !hasInbox || !hasUnrecognized {
 		r.fail("catalog.declared_apps_and_schemas",
-			fmt.Sprintf("catalog is missing declared apps: github=%v linear=%v webhook=%v agent_message=%v", hasGitHub, hasLinear, hasWebhook, hasAgentMessage), evidence)
+			fmt.Sprintf("catalog is missing declared apps: github=%v linear=%v inbox=%v unrecognized=%v", hasGitHub, hasLinear, hasInbox, hasUnrecognized), evidence)
+		return
+	}
+	// The FAC-23 cutover removed the agent_message and webhook Apps: they must not
+	// reappear as living catalog entries.
+	if hasRetiredAgentMessage || hasRetiredWebhook {
+		r.fail("catalog.declared_apps_and_schemas",
+			fmt.Sprintf("retired Apps must not be declared: agent_message=%v webhook=%v", hasRetiredAgentMessage, hasRetiredWebhook), evidence)
 		return
 	}
 	var schema map[string]any
@@ -3703,6 +4546,7 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	evidence["github_field_paths"] = fieldPaths
 	evidence["schema_dialect"] = dialect
 	evidence["linear_templates"] = len(linear.Templates)
+	evidence["unrecognized_delivery"] = unrecognized.Delivery
 	if !strings.Contains(dialect, "2020-12") {
 		r.fail("catalog.declared_apps_and_schemas", "github schema does not declare JSON Schema 2020-12: "+dialect, evidence)
 		return
@@ -3711,8 +4555,12 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 		r.fail("catalog.declared_apps_and_schemas", "catalog views derived from the schema are empty", evidence)
 		return
 	}
+	if len(unrecognized.Delivery.Modes) != 1 || unrecognized.Delivery.Modes[0] != "in-session" || unrecognized.Delivery.DefaultNotify {
+		r.fail("catalog.declared_apps_and_schemas", fmt.Sprintf("the unrecognized App must declare in-session-only, silent delivery, got %+v", unrecognized.Delivery), evidence)
+		return
+	}
 	r.pass("catalog.declared_apps_and_schemas",
-		fmt.Sprintf("github/linear/agent_message/webhook declare JSON Schema 2020-12 with %d github event types and %d fields", len(github.EventTypes), len(github.Fields)), evidence)
+		fmt.Sprintf("github/linear/inbox/unrecognized declare JSON Schema 2020-12 with %d github event types and %d fields; the retired Apps are gone", len(github.EventTypes), len(github.Fields)), evidence)
 
 	// The gateway schema is the single tool-definition source. The subscribe
 	// input must declare the unified parameters (including catalog-derived
@@ -3818,6 +4666,14 @@ func (r *runner) checkCatalogAndSchema(e *env, f *fixture) {
 	default:
 		r.pass("schema.subscribe_input_contract",
 			fmt.Sprintf("the subscribe schema declares %s with a catalog-derived enum value and no legacy parameters", strings.Join(declared, ", ")), schemaEvidence)
+	}
+	// The published filter schema must keep up with the runtime operator
+	// registry: a schema that lags the matcher makes a valid subscription
+	// inexpressible for an Agent that follows the published contract.
+	if schemaErr != nil {
+		r.unconfirmed("schema.filter_operator_contract", "amg_subscribe is not served: "+errText(schemaErr))
+	} else {
+		r.checkSubscribeFilterOperators(schemaEntry, github.Fields)
 	}
 	// amg_send input schema contract
 	sendEntry, sendText, sendErr := e.toolSchema("amg_send")
@@ -4144,12 +5000,14 @@ func githubIssuePayload(action string, number int64, repo string, title string) 
 	}
 }
 
+// githubHeaders names the source metadata of one GitHub delivery. The signature is
+// added by postWebhook over the exact bytes it sends, so a header builder can never
+// carry a signature that does not belong to the body.
 func githubHeaders(event, delivery string) map[string]string {
 	return map[string]string{
-		"X-GitHub-Event":      event,
-		"X-GitHub-Delivery":   delivery,
-		"X-GitHub-Hook-ID":    "4242",
-		"X-Hub-Signature-256": "sha256=smoke",
+		"X-GitHub-Event":    event,
+		"X-GitHub-Delivery": delivery,
+		"X-GitHub-Hook-ID":  "4242",
 	}
 }
 
@@ -4211,6 +5069,8 @@ func (r *runner) checkWebhookIngest(e *env, f *fixture) {
 			ok, detail = false, "data does not preserve the original body byte-for-byte semantics"
 		case event.Source.Platform != "github":
 			ok, detail = false, "source platform is "+event.Source.Platform
+		case !event.Source.Verified:
+			ok, detail = false, "a signature that matched the raw body must mark the source verified"
 		case !hasEventHeader || eventHeader != "pull_request":
 			ok, detail = false, fmt.Sprintf("x-github-event header not preserved (present=%v value=%q)", hasEventHeader, eventHeader)
 		case !hasDelivery || delivery != "smoke-gh-opened":
@@ -4241,35 +5101,129 @@ func (r *runner) checkWebhookIngest(e *env, f *fixture) {
 		_ = json.Unmarshal(wantRaw, &want)
 		evidence := map[string]any{"id": linearEvent.ID, "app_id": linearEvent.AppID, "type": linearEvent.Type, "merge_key": linearEvent.MergeKey}
 		ok := linearEvent.AppID == "linear" && linearEvent.Type == "Issue.create" && sameJSON(got, want)
+		detail := ""
+		switch {
+		case !ok:
+			detail = fmt.Sprintf("app_id=%q type=%q data preserved=%v", linearEvent.AppID, linearEvent.Type, sameJSON(got, want))
+		case !linearEvent.Source.Verified:
+			ok, detail = false, "the Linear declaration must verify Linear-Signature"
+		}
 		if ok {
 			f.linearKeep = linearEvent.ID
 			r.pass("webhook.linear_original_body_headers", "linear webhook normalized to Issue.create with the original body preserved", evidence)
 		} else {
-			r.fail("webhook.linear_original_body_headers",
-				fmt.Sprintf("app_id=%q type=%q data preserved=%v", linearEvent.AppID, linearEvent.Type, sameJSON(got, want)), evidence)
+			r.fail("webhook.linear_original_body_headers", detail, evidence)
+		}
+	}
+	// The signature boundary itself. A request that claims GitHub without a valid
+	// signature is refused with a readable class, never echoes the secret or the
+	// body, and leaves nothing behind - a correctly signed redelivery of the same
+	// delivery id therefore produces a fresh, verified event instead of deduplicating
+	// onto a rejected one.
+	rejectedPayload := githubPullRequestPayload("opened", 99, "arcadia/amg", "Rejected signature payload")
+	rejectedRaw, _ := json.Marshal(rejectedPayload)
+	badSignature := githubHeaders("pull_request", "smoke-gh-bad-signature")
+	badSignature["X-Hub-Signature-256"] = "sha256=" + strings.Repeat("0", 64)
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, badSignature)
+	signatureEvidence := map[string]any{"status": status, "response": string(rawBody)}
+	switch {
+	case err != nil:
+		r.fail("webhook.signature_rejected", "request failed: "+err.Error(), signatureEvidence)
+	case status != http.StatusUnauthorized:
+		r.fail("webhook.signature_rejected", fmt.Sprintf("a mismatched digest answered HTTP %d, want 401", status), signatureEvidence)
+	case !strings.Contains(string(rawBody), "bad signature"):
+		r.fail("webhook.signature_rejected", "the rejection does not name the failure class: "+errorText(rawBody), signatureEvidence)
+	case strings.Contains(string(rawBody), e.signedWebhookSecret):
+		r.fail("webhook.signature_rejected", "the rejection echoed the signing secret", signatureEvidence)
+	case strings.Contains(string(rawBody), "Rejected signature payload"):
+		r.fail("webhook.signature_rejected", "the rejection echoed the request body", signatureEvidence)
+	default:
+		signedAgain, _, _, againErr := e.postWebhook(rejectedPayload, githubHeaders("pull_request", "smoke-gh-bad-signature"))
+		switch {
+		case againErr != nil:
+			r.fail("webhook.signature_rejected", "the correctly signed redelivery failed: "+againErr.Error(), signatureEvidence)
+		case !signedAgain.Source.Verified:
+			r.fail("webhook.signature_rejected", "the signed redelivery was not verified", signatureEvidence)
+		default:
+			r.pass("webhook.signature_rejected", fmt.Sprintf("HTTP %d: %s; the signed redelivery is a fresh verified event", status, errorText(rawBody)), signatureEvidence)
 		}
 	}
 
+	unsignedHeaders := githubHeaders("pull_request", "smoke-gh-unsigned")
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, unsignedHeaders)
+	if err != nil {
+		r.fail("webhook.signature_missing", "request failed: "+err.Error(), nil)
+	} else if status != http.StatusUnauthorized || !strings.Contains(string(rawBody), "missing signature") {
+		r.fail("webhook.signature_missing", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), map[string]any{"response": string(rawBody)})
+	} else {
+		r.pass("webhook.signature_missing", "a request that claims GitHub without its signature header is refused", map[string]any{"status": status})
+	}
+
+	swappedScheme := githubHeaders("pull_request", "smoke-gh-scheme")
+	swappedScheme["X-Hub-Signature-256"] = "sha1=deadbeef"
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", rejectedRaw, swappedScheme)
+	if err != nil {
+		r.fail("webhook.signature_scheme", "request failed: "+err.Error(), nil)
+	} else if status != http.StatusUnauthorized || !strings.Contains(string(rawBody), "unsupported scheme") {
+		r.fail("webhook.signature_scheme", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), map[string]any{"response": string(rawBody)})
+	} else {
+		r.pass("webhook.signature_scheme", "a scheme outside the declaration is refused as unsupported", map[string]any{"status": status})
+	}
+
+	// The unclaimed payload is no longer delivered as a fallback webhook event:
+	// it is staged under the Unrecognized App with its failure reason, its bytes
+	// and an unverified source, and it wakes nothing.
 	unmatched := map[string]any{"hello": "world", "count": 3}
 	event, status, rawBody, err = e.postWebhook(unmatched, map[string]string{"X-Custom-Source": "smoke"})
 	if err != nil {
-		r.fail("webhook.unverified_fallback", fmt.Sprintf("generic webhook rejected (HTTP %d): %v", status, err), map[string]any{"response": string(rawBody)})
+		r.fail("unrecognized.staging_no_claim", fmt.Sprintf("unclaimed webhook rejected (HTTP %d): %v", status, err), map[string]any{"response": string(rawBody)})
 	} else {
-		evidence := map[string]any{"id": event.ID, "app_id": event.AppID, "type": event.Type, "source": event.Source}
-		if event.AppID == "webhook" && !event.Source.Verified {
-			r.pass("webhook.unverified_fallback", "unmatched payload fell back to the webhook app and is marked unverified", evidence)
-		} else {
-			r.fail("webhook.unverified_fallback", fmt.Sprintf("app_id=%q verified=%v", event.AppID, event.Source.Verified), evidence)
+		evidence := map[string]any{"id": event.ID, "app_id": event.AppID, "type": event.Type, "source": event.Source, "data": string(event.Data)}
+		var staged struct {
+			Reason          string          `json:"reason"`
+			ContentType     string          `json:"content_type"`
+			PayloadEncoding string          `json:"payload_encoding"`
+			Payload         json.RawMessage `json:"payload"`
+		}
+		decodeErr := json.Unmarshal(event.Data, &staged)
+		switch {
+		case staged.Reason != "no_plugin_claimed":
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("expected reason no_plugin_claimed, got %q (decode %v)", staged.Reason, decodeErr), evidence)
+		case event.AppID != "unrecognized" || event.Source.Verified:
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("app_id=%q verified=%v", event.AppID, event.Source.Verified), evidence)
+		case staged.PayloadEncoding != "json" || !bytes.Equal(staged.Payload, mustJSON(unmatched)):
+			r.fail("unrecognized.staging_no_claim", fmt.Sprintf("expected the JSON payload preserved, got %q %s", staged.PayloadEncoding, staged.Payload), evidence)
+		default:
+			r.pass("unrecognized.staging_no_claim", "an unclaimed inbound request is staged under the Unrecognized App with its reason, bytes and an unverified source", evidence)
 		}
 	}
 
-	status, rawBody, err = e.do(http.MethodPost, "/webhook", []byte("this is not json"), nil)
+	// A non-JSON body is preserved for debugging instead of being rejected.
+	status, rawBody, err = e.do(http.MethodPost, "/webhook", []byte("this is not json"), map[string]string{"Content-Type": "text/plain"})
 	if err != nil {
-		r.fail("webhook.reject_non_json", "request failed: "+err.Error(), nil)
-	} else if status < 300 {
-		r.fail("webhook.reject_non_json", fmt.Sprintf("non-JSON webhook body accepted with HTTP %d", status), map[string]any{"response": string(rawBody)})
+		r.fail("unrecognized.staging_non_json", "request failed: "+err.Error(), nil)
+	} else if status >= 300 {
+		r.fail("unrecognized.staging_non_json", fmt.Sprintf("non-JSON webhook body rejected with HTTP %d", status), map[string]any{"response": string(rawBody)})
 	} else {
-		r.pass("webhook.reject_non_json", fmt.Sprintf("HTTP %d: %s", status, errorText(rawBody)), nil)
+		var stagedEvent wireEvent
+		if decodeErr := json.Unmarshal(rawBody, &stagedEvent); decodeErr != nil {
+			r.fail("unrecognized.staging_non_json", "decode staged event: "+decodeErr.Error(), nil)
+		} else {
+			var staged struct {
+				Reason          string          `json:"reason"`
+				PayloadEncoding string          `json:"payload_encoding"`
+				Payload         json.RawMessage `json:"payload"`
+			}
+			decodeErr = json.Unmarshal(stagedEvent.Data, &staged)
+			switch {
+			case stagedEvent.AppID != "unrecognized" || stagedEvent.Source.Verified:
+				r.fail("unrecognized.staging_non_json", fmt.Sprintf("app_id=%q verified=%v", stagedEvent.AppID, stagedEvent.Source.Verified), map[string]any{"event": stagedEvent})
+			case staged.PayloadEncoding != "text" || string(staged.Payload) != `"this is not json"`:
+				r.fail("unrecognized.staging_non_json", fmt.Sprintf("expected the text body preserved, got %q %s (decode %v)", staged.PayloadEncoding, staged.Payload, decodeErr), map[string]any{"encoding": staged.PayloadEncoding})
+			default:
+				r.pass("unrecognized.staging_non_json", "a non-JSON inbound body is staged losslessly as text instead of being rejected", map[string]any{"event_id": stagedEvent.ID, "encoding": staged.PayloadEncoding})
+			}
+		}
 	}
 }
 
@@ -4891,7 +5845,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	}
 	if f.sessA == "" || f.sessB == "" {
 		r.unconfirmed("message.direct_cross_session", "sessions are missing")
-		r.unconfirmed("message.channel_cross_session", "sessions are missing")
+		r.unconfirmed("message.removed_targets_refused", "sessions are missing")
 		r.unconfirmed("message.schema_strict_refusal", "sessions are missing")
 		r.unconfirmed("message.business_kv_and_large_int_lossless", "sessions are missing")
 		r.unconfirmed("message.operation_id_dedup_and_repeat", "sessions are missing")
@@ -4899,10 +5853,12 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		return
 	}
 
-	// 1. message.direct_cross_session: standard direct message with 5 parameters
+	// 1. message.direct_cross_session: the five-parameter send reaches exactly the
+	// receiver's default Inbox address, carrying the gateway-stamped sender
+	// identity and reply address, and nothing is delivered to the sender.
 	directReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"title":   "Direct ping",
 		"content": "direct-ping",
 		"data":    map[string]any{"note": "hello"},
@@ -4917,113 +5873,94 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.direct_cross_session", "decode sent message: "+err.Error(), nil)
 		return
 	}
+	if direct.ID == "" {
+		r.fail("message.direct_cross_session", "the send returned no event id: "+string(raw), nil)
+		return
+	}
+	bPage, err := e.appEvents(f.sessB, "inbox", "")
+	if err != nil {
+		r.fail("message.direct_cross_session", "read session B events: "+err.Error(), nil)
+		return
+	}
+	aPage, err := e.appEvents(f.sessA, "inbox", "")
+	if err != nil {
+		r.fail("message.direct_cross_session", "read session A events: "+err.Error(), nil)
+		return
+	}
+	delivered := hasEvent(bPage, direct.ID)
+	leaked := hasEvent(aPage, direct.ID)
+	opened, openErr := e.openEvent(f.sessB, direct.ID)
 	var directData struct {
 		Format  string `json:"format"`
+		InboxID string `json:"inbox_id"`
 		From    string `json:"from"`
-		Target  string `json:"target"`
 		Message struct {
 			Title   string          `json:"title"`
 			Content string          `json:"content"`
 			Data    json.RawMessage `json:"data"`
 		} `json:"message"`
 	}
-	dataErr := json.Unmarshal(direct.Data, &directData)
-
-	bPage, err := e.uiEvents(f.sessB, "agent_message", 50)
-	if err != nil {
-		r.fail("message.direct_cross_session", "read session B messages: "+err.Error(), nil)
-		return
-	}
-	aPage, err := e.uiEvents(f.sessA, "agent_message", 50)
-	if err != nil {
-		r.fail("message.direct_cross_session", "read session A messages: "+err.Error(), nil)
-		return
-	}
-	delivered := hasEvent(bPage, direct.ID)
-	leaked := hasEvent(aPage, direct.ID)
+	dataErr := json.Unmarshal(opened.Data, &directData)
 	evidence := map[string]any{
 		"event_id":            direct.ID,
-		"app_id":              direct.AppID,
-		"channel":             direct.Channel,
+		"app_id":              opened.AppID,
+		"channel":             opened.Channel,
+		"reply_to":            opened.ReplyTo,
 		"delivered_to_b":      delivered,
 		"delivered_to_sender": leaked,
 		"format":              directData.Format,
 		"from":                directData.From,
-		"target":              directData.Target,
+		"inbox_id":            directData.InboxID,
 		"content":             directData.Message.Content,
 		"title":               directData.Message.Title,
+		"open_error":          errText(openErr),
 	}
 	switch {
+	case openErr != nil:
+		r.fail("message.direct_cross_session", "amg_open the delivered event: "+openErr.Error(), evidence)
 	case !delivered || leaked:
 		r.fail("message.direct_cross_session", fmt.Sprintf("delivered=%v leaked_to_sender=%v", delivered, leaked), evidence)
 	case dataErr != nil:
 		r.fail("message.direct_cross_session", "decode event.data envelope: "+dataErr.Error(), evidence)
+	case opened.AppID != "inbox" || opened.Channel != "session."+f.sessB:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event headers must name the default address, got app=%q channel=%q", opened.AppID, opened.Channel), evidence)
+	case opened.ReplyTo != "session."+f.sessA:
+		r.fail("message.direct_cross_session", fmt.Sprintf("reply_to must be the sender's default address, got %q", opened.ReplyTo), evidence)
 	case directData.Format != "amg.message.v1":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.format must be amg.message.v1, got %q", directData.Format), evidence)
 	case directData.From != f.sessA:
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.from must be authenticated sender %q, got %q", f.sessA, directData.From), evidence)
-	case directData.Target != f.sessB:
-		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.target must be %q, got %q", f.sessB, directData.Target), evidence)
+	case directData.InboxID != "session."+f.sessB:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.inbox_id must be %q, got %q", "session."+f.sessB, directData.InboxID), evidence)
 	case directData.Message.Content != "direct-ping":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.message.content mismatch: got %q", directData.Message.Content), evidence)
 	default:
-		r.pass("message.direct_cross_session", "a direct agent message with 5 parameters reached only the target session with immutable system from and target", evidence)
+		r.pass("message.direct_cross_session", "a five-parameter send reached only the receiver's default Inbox address with an immutable system from and reply address", evidence)
 	}
 
-	// 2. message.channel_cross_session: channel broadcast via target "channel:<name>"
-	if _, err := e.subscribe(f.sessA, channelArgs("agent_message", "smoke.>", false)); err != nil {
-		r.fail("message.channel_cross_session", "channel subscription failed: "+err.Error(), nil)
-		return
+	// 2. message.removed_targets_refused: the channel broadcast and the bare
+	// session id were removed with the agent_message App. Both are refused, and
+	// the bare-id refusal names the address that replaces it.
+	channelEvidence := map[string]any{}
+	unrefusedChannel := []string{}
+	for _, probe := range []struct{ tag, target string }{
+		{"channel broadcast", "channel:smoke.team"},
+		{"bare session id", f.sessB},
+	} {
+		if _, err := e.tool(f.sessB, "amg_send", map[string]any{"format": "amg.message.v1", "target": probe.target, "content": "channel-ping"}); err == nil {
+			unrefusedChannel = append(unrefusedChannel, probe.tag)
+			channelEvidence[probe.tag] = "unexpectedly succeeded"
+		} else {
+			channelEvidence[probe.tag] = err.Error()
+		}
 	}
-	channelSend, err := e.tool(f.sessB, "amg_send", map[string]any{
-		"format":  "amg.message.v1",
-		"target":  "channel:smoke.team",
-		"content": "channel-ping",
-	})
-	if err != nil {
-		r.fail("message.channel_cross_session", "channel send failed: "+err.Error(), nil)
-		return
+	if msg, _ := channelEvidence["bare session id"].(string); !strings.Contains(msg, "session."+f.sessB) {
+		unrefusedChannel = append(unrefusedChannel, "bare session id guidance")
 	}
-	var channelEvent wireEvent
-	if err := json.Unmarshal(channelSend, &channelEvent); err != nil {
-		r.fail("message.channel_cross_session", "decode channel message: "+err.Error(), nil)
-		return
-	}
-
-	otherSend, err := e.tool(f.sessB, "amg_send", map[string]any{
-		"format":  "amg.message.v1",
-		"target":  "channel:other.team",
-		"content": "other-channel-ping",
-	})
-	if err != nil {
-		r.fail("message.channel_cross_session", "other channel send failed: "+err.Error(), nil)
-		return
-	}
-	var otherEvent wireEvent
-	if err := json.Unmarshal(otherSend, &otherEvent); err != nil {
-		r.fail("message.channel_cross_session", "decode other channel message: "+err.Error(), nil)
-		return
-	}
-
-	aPage, err = e.uiEvents(f.sessA, "agent_message", 50)
-	if err != nil {
-		r.fail("message.channel_cross_session", "re-read session A messages: "+err.Error(), nil)
-		return
-	}
-	channelDelivered := hasEvent(aPage, channelEvent.ID)
-	otherDelivered := hasEvent(aPage, otherEvent.ID)
-	evidence = map[string]any{
-		"channel_event":     channelEvent.ID,
-		"channel_delivered": channelDelivered,
-		"other_event":       otherEvent.ID,
-		"other_delivered":   otherDelivered,
-		"subscription":      "smoke.>",
-	}
-	if channelDelivered && !otherDelivered {
-		r.pass("message.channel_cross_session",
-			"a channel subscription received smoke.team and another channel was not delivered", evidence)
+	if len(unrefusedChannel) > 0 {
+		r.fail("message.removed_targets_refused", fmt.Sprintf("the removed agent_message targets were not refused as required: %s", strings.Join(unrefusedChannel, ", ")), channelEvidence)
 	} else {
-		r.fail("message.channel_cross_session", fmt.Sprintf("channel=%v other=%v", channelDelivered, otherDelivered), evidence)
+		r.pass("message.removed_targets_refused", "channel:<name> and a bare session id are refused, and the bare-id refusal names session.<id> instead", channelEvidence)
 	}
 
 	// 3. message.schema_strict_refusal: legacy parameters and invalid data are strictly refused
@@ -5032,18 +5969,18 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		tag  string
 		args map[string]any
 	}{
-		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
-		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "app": "agent_message"}},
-		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "channel": "smoke.team"}},
-		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "dedup_key": "some-key"}},
-		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "from": f.sessA}},
-		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": 123}},
-		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": "not-an-object"}},
-		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": f.sessB, "content": "ping", "data": []any{1, 2}}},
-		{"missing_format", map[string]any{"target": f.sessB, "content": "ping"}},
-		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": f.sessB, "content": "ping"}},
+		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
+		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "app": "agent_message"}},
+		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "channel": "smoke.team"}},
+		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "dedup_key": "some-key"}},
+		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "from": f.sessA}},
+		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": 123}},
+		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": "not-an-object"}},
+		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": []any{1, 2}}},
+		{"missing_format", map[string]any{"target": "session." + f.sessB, "content": "ping"}},
+		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": "session." + f.sessB, "content": "ping"}},
 		{"missing_target", map[string]any{"format": "amg.message.v1", "content": "ping"}},
-		{"missing_content", map[string]any{"format": "amg.message.v1", "target": f.sessB}},
+		{"missing_content", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB}},
 	}
 	unrefused := []string{}
 	for _, p := range refusalProbes {
@@ -5065,7 +6002,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	const bigIntVal = 9007199254740993 // 2^53 + 1
 	bizReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"title":   "Lossless KV",
 		"content": "lossless-content",
 		"data": map[string]any{
@@ -5087,39 +6024,36 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.business_kv_and_large_int_lossless", "decode sent message: "+err.Error(), nil)
 		return
 	}
-	openRaw, openErr := e.tool(f.sessB, "amg_open", map[string]any{"event_id": bizEvent.ID})
-	var openRes wireOpen
-	openDecodeErr := error(nil)
-	if openErr == nil {
-		openDecodeErr = json.Unmarshal(openRaw, &openRes)
-	}
+	bizOpened, bizOpenErr := e.openEvent(f.sessB, bizEvent.ID)
 	var rawDataMap map[string]any
-	_ = json.Unmarshal(bizEvent.Data, &rawDataMap)
+	_ = json.Unmarshal(bizOpened.Data, &rawDataMap)
 	msgMap, _ := rawDataMap["message"].(map[string]any)
 	msgDataMap, _ := msgMap["data"].(map[string]any)
 
 	sysFrom, _ := rawDataMap["from"].(string)
-	sysTarget, _ := rawDataMap["target"].(string)
+	sysInboxID, _ := rawDataMap["inbox_id"].(string)
 	bizFrom, _ := msgDataMap["from"].(string)
 	bizTarget, _ := msgDataMap["target"].(string)
 	bizInboxID, _ := msgDataMap["inbox_id"].(string)
-	hasBigIntString := strings.Contains(string(bizEvent.Data), "9007199254740993")
+	hasBigIntString := strings.Contains(string(bizOpened.Data), "9007199254740993")
 	losslessEvidence := map[string]any{
 		"event_id":           bizEvent.ID,
 		"system_from":        sysFrom,
-		"system_target":      sysTarget,
+		"system_inbox_id":    sysInboxID,
 		"biz_from":           bizFrom,
 		"biz_target":         bizTarget,
 		"biz_inbox_id":       bizInboxID,
-		"raw_data":           string(bizEvent.Data),
+		"raw_data":           string(bizOpened.Data),
 		"has_big_int_string": hasBigIntString,
-		"open_error":         errText(openErr) + errText(openDecodeErr),
+		"open_error":         errText(bizOpenErr),
 	}
 	switch {
+	case bizOpenErr != nil:
+		r.fail("message.business_kv_and_large_int_lossless", "amg_open the business event: "+bizOpenErr.Error(), losslessEvidence)
 	case sysFrom != f.sessA:
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system from was overwritten by business data (got %q, want %q)", sysFrom, f.sessA), losslessEvidence)
-	case sysTarget != f.sessB:
-		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system target was overwritten by business data (got %q, want %q)", sysTarget, f.sessB), losslessEvidence)
+	case sysInboxID != "session."+f.sessB:
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system inbox_id was overwritten by business data (got %q, want %q)", sysInboxID, "session."+f.sessB), losslessEvidence)
 	case bizFrom != "biz-from-custom":
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business from was lost or mangled: got %q", bizFrom), losslessEvidence)
 	case bizTarget != "biz-target-custom":
@@ -5132,11 +6066,12 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.pass("message.business_kv_and_large_int_lossless", "business same-name KV fields are preserved under message.data without overwriting system fields, and >2^53 integers remain lossless", losslessEvidence)
 	}
 
-	// 5. message.operation_id_dedup_and_repeat: same content with diff op ID creates distinct events; same op ID deduplicates
+	// 5. message.operation_id_dedup_and_repeat: same content with a different
+	// operation ID creates distinct events; the same operation ID deduplicates.
 	opContent := "op-dedup-probe-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	opReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  f.sessB,
+		"target":  "session." + f.sessB,
 		"content": opContent,
 	}
 	evOp1, errOp1 := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-1")
@@ -5672,22 +6607,58 @@ func (e *env) pluginByID(id string) (wirePlugin, error) {
 	return wirePlugin{}, fmt.Errorf("plugin %q is not installed", id)
 }
 
-func sentryPayload(id, title, level string) map[string]any {
+// sentryIssuePayload builds the documented Sentry issue webhook body
+// (Sentry-Hook-Resource: issue): action, data.issue and installation, with the
+// issue fields the app declares.
+func sentryIssuePayload(issueID, action, substatus, lastSeen, title, level string, userCount int) map[string]any {
+	status := "unresolved"
+	if action == "resolved" {
+		status = "resolved"
+	}
 	return map[string]any{
-		"action": "created",
-		"issue": map[string]any{
-			"id":      id,
-			"title":   title,
-			"level":   level,
-			"project": map[string]any{"slug": "amg-smoke"},
+		"action": action,
+		"data": map[string]any{
+			"issue": map[string]any{
+				"id":            issueID,
+				"shortId":       "AMG-SMOKE-1",
+				"title":         title,
+				"culprit":       "?(smoke)",
+				"level":         level,
+				"status":        status,
+				"substatus":     substatus,
+				"url":           "https://sentry.io/api/0/organizations/amg-smoke/issues/" + issueID + "/",
+				"web_url":       "https://amg-smoke.sentry.io/issues/" + issueID + "/",
+				"project_url":   "https://amg-smoke.sentry.io/issues/?project=1",
+				"platform":      "go",
+				"type":          "error",
+				"issueType":     "error",
+				"issueCategory": "error",
+				"count":         "3",
+				"userCount":     userCount,
+				"firstSeen":     "2026-10-25T09:00:00Z",
+				"lastSeen":      lastSeen,
+				"metadata":      map[string]any{"title": title, "type": "error", "value": title},
+				"project":       map[string]any{"id": "1", "name": "amg-smoke", "slug": "amg-smoke", "platform": "go"},
+			},
 		},
+		"installation": map[string]any{"uuid": "smoke-installation"},
 	}
 }
 
-func sentryHeaders() map[string]string {
+func sentryPayload(id, title, level string) map[string]any {
+	return sentryIssuePayload(id, "created", "new", "2026-10-25T09:00:00Z", title, level, 3)
+}
+
+// sentryHeaders builds the documented generic webhook headers for one Sentry
+// delivery. The delivery id is the identity the plugin deduplicates on: a retry
+// of the same delivery repeats it, while a new state transition is a new
+// delivery with its own id.
+func sentryHeaders(delivery string) map[string]string {
 	return map[string]string{
 		"Sentry-Hook-Resource":  "issue",
 		"Sentry-Hook-Timestamp": "1700000000",
+		"Sentry-Delivery":       delivery,
+		"Request-ID":            "request-" + delivery,
 	}
 }
 
@@ -5704,7 +6675,7 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			"the repository must ship examples/plugins/sentry_app", nil)
 	} else if _, err := e.cli("plugin", "install", e.sentryDir, "--url", e.gw.url); err != nil {
 		r.failPrereq("plugin.sentry_install_and_recognize", "amg plugin install failed: "+err.Error(),
-			"the example plugin must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
+			"the plugin package must start over stdio JSON-RPC (`go run main.go` needs the go toolchain)", nil)
 	} else {
 		plugin, err := e.pluginByID("sentry")
 		if err != nil {
@@ -5718,26 +6689,41 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", false, nil)); err != nil {
 				r.fail("plugin.sentry_install_and_recognize", "subscribe session B to the sentry app: "+err.Error(), nil)
 			} else {
-				event, _, _, err := e.postWebhook(sentryPayload("sentry-issue-1", "Smoke: unhandled panic in checkout", "fatal"), sentryHeaders())
+				event, _, _, err := e.postWebhook(sentryPayload("sentry-issue-1", "Smoke: unhandled panic in checkout", "fatal"), sentryHeaders("smoke-sentry-created"))
 				if err != nil {
 					r.fail("plugin.sentry_install_and_recognize", "sentry webhook failed: "+err.Error(), nil)
 				} else {
 					f.sentryEvent = event.ID
 					evidence := map[string]any{
-						"plugin_id": plugin.ID,
-						"apps":      len(plugin.Apps),
-						"event_id":  event.ID,
-						"app_id":    event.AppID,
-						"type":      event.Type,
-						"summary":   event.Summary,
-						"merge_key": event.MergeKey,
+						"plugin_id":         plugin.ID,
+						"apps":              len(plugin.Apps),
+						"event_id":          event.ID,
+						"app_id":            event.AppID,
+						"type":              event.Type,
+						"summary":           event.Summary,
+						"merge_key":         event.MergeKey,
+						"source_verified":   event.Source.Verified,
+						"source_platform":   event.Source.Platform,
+						"source_request_id": event.Source.Headers["Request-ID"],
 					}
-					if event.AppID == "sentry" && event.Type != "" && event.Summary.Title != "" {
-						r.pass("plugin.sentry_install_and_recognize",
-							"the sentry plugin was installed through the CLI and recognized a real webhook through its declared app", evidence)
-					} else {
+					switch {
+					case event.AppID != "sentry":
 						r.fail("plugin.sentry_install_and_recognize",
-							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q type=%q", event.AppID, event.Type), evidence)
+							fmt.Sprintf("sentry webhook was not attributed to the plugin app: app_id=%q", event.AppID), evidence)
+					case event.Type != "issue.created":
+						r.fail("plugin.sentry_install_and_recognize",
+							fmt.Sprintf("the documented created action mapped to %q, want issue.created", event.Type), evidence)
+					case event.MergeKey != "sentry:issue:sentry-issue-1":
+						r.fail("plugin.sentry_install_and_recognize",
+							"the merge key is not anchored on the Sentry issue identity: "+event.MergeKey, evidence)
+					case event.Source.Verified:
+						r.fail("plugin.sentry_install_and_recognize",
+							"the event claims source verification although no signature was verified (FAC-35 is not implemented)", evidence)
+					case event.Summary.Title == "" || event.Summary.Body == "":
+						r.fail("plugin.sentry_install_and_recognize", "the normalized summary is empty", evidence)
+					default:
+						r.pass("plugin.sentry_install_and_recognize",
+							"the sentry plugin was installed through the CLI and translated a documented issue webhook through its declared app", evidence)
 					}
 				}
 			}
@@ -5745,19 +6731,40 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 	}
 
 	if sentryInstalled && f.sessB != "" {
-		valid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "fatal")},
-		})
-		invalid := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.level", "bogus")},
-		})
-		unknown := e.toolErrorText(f.sessB, "amg_validate", map[string]any{
-			"app_id":     "sentry",
-			"conditions": []any{eqCondition("data.issue.missing", "x")},
-		})
-		evidence := map[string]any{"valid_error": valid, "invalid_enum_error": invalid, "unknown_field_error": unknown}
+		validate := func(conditions []any) string {
+			return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+				"app_id":     "sentry",
+				"conditions": conditions,
+			})
+		}
+		valid := validate([]any{eqCondition("data.data.issue.level", "fatal")})
+		invalid := validate([]any{eqCondition("data.data.issue.level", "bogus")})
+		unknown := validate([]any{eqCondition("data.data.issue.missing", "x")})
+		existsValid := validate([]any{opCondition("data.data.issue.id", "exists", true)})
+		existsInvalid := validate([]any{opCondition("data.data.issue.id", "exists", "yes")})
+		gteValid := validate([]any{opCondition("data.data.issue.userCount", "gte", 2)})
+		lteValid := validate([]any{opCondition("data.data.issue.userCount", "lte", 10)})
+		gteStringBound := validate([]any{opCondition("data.data.issue.userCount", "gte", "2")})
+		prefixValid := validate([]any{opCondition("data.data.issue.title", "prefix", "Smoke")})
+		prefixNumber := validate([]any{opCondition("data.data.issue.title", "prefix", 5)})
+		actorNumeric := validate([]any{opCondition("data.actor.id", "eq", 42)})
+		actorString := validate([]any{opCondition("data.actor.id", "eq", "app-42")})
+		actorBoolean := validate([]any{opCondition("data.actor.id", "eq", true)})
+		evidence := map[string]any{
+			"valid_error":         valid,
+			"invalid_enum_error":  invalid,
+			"unknown_field_error": unknown,
+			"exists_error":        existsValid,
+			"exists_type_error":   existsInvalid,
+			"gte_error":           gteValid,
+			"lte_error":           lteValid,
+			"gte_type_error":      gteStringBound,
+			"prefix_error":        prefixValid,
+			"prefix_type_error":   prefixNumber,
+			"actor_numeric_error": actorNumeric,
+			"actor_string_error":  actorString,
+			"actor_boolean_error": actorBoolean,
+		}
 		switch {
 		case valid != "":
 			r.fail("plugin.sentry_schema_governs_conditions", "a declared sentry enum value was rejected: "+valid, evidence)
@@ -5765,12 +6772,40 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.fail("plugin.sentry_schema_governs_conditions", "an out-of-enum sentry condition was accepted", evidence)
 		case unknown == "":
 			r.fail("plugin.sentry_schema_governs_conditions", "an undeclared sentry field path was accepted", evidence)
+		case existsValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a boolean exists condition was rejected: "+existsValid, evidence)
+		case existsInvalid == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a non-boolean exists value was accepted", evidence)
+		case gteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric gte bound was rejected: "+gteValid, evidence)
+		case lteValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric lte bound was rejected: "+lteValid, evidence)
+		case gteStringBound == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string gte bound was accepted", evidence)
+		case prefixValid != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string prefix condition was rejected: "+prefixValid, evidence)
+		case prefixNumber == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric prefix was accepted", evidence)
+		case actorNumeric != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a numeric Sentry user actor id was rejected: "+actorNumeric, evidence)
+		case actorString != "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a string Sentry application actor id was rejected: "+actorString, evidence)
+		case actorBoolean == "":
+			r.fail("plugin.sentry_schema_governs_conditions", "a boolean actor id was accepted by the string/integer union", evidence)
 		default:
 			r.pass("plugin.sentry_schema_governs_conditions",
-				"external app declarations govern condition validation exactly like built-in apps", evidence)
+				"external app declarations govern eq, exists, gte, lte and prefix validation exactly like built-in apps, and the actor id union accepts both the numeric user and string application identity", evidence)
 		}
 	} else {
 		r.unconfirmed("plugin.sentry_schema_governs_conditions", "the sentry plugin is not available")
+	}
+
+	if sentryInstalled && f.sessB != "" {
+		r.checkSentryIssueLifecycle(e, f)
+		r.checkSentryActorFilter(e, f)
+	} else {
+		r.unconfirmed("plugin.sentry_issue_lifecycle", "the sentry plugin is not available")
+		r.unconfirmed("plugin.sentry_actor_identity_filter", "the sentry plugin is not available")
 	}
 
 	// ---- downstream forwarder plugin ---------------------------------------
@@ -5934,19 +6969,19 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 		if err := e.pluginEnabled("sentry", false); err != nil {
 			r.fail("plugin.lifecycle_disable_history_preserved", "disable the sentry plugin: "+err.Error(), nil)
 		} else {
-			fallback, _, _, err := e.postWebhook(sentryPayload("sentry-issue-2", "Disabled sentry plugin", "error"), sentryHeaders())
+			fallback, _, _, err := e.postWebhook(sentryPayload("sentry-issue-2", "Disabled sentry plugin", "error"), sentryHeaders("smoke-sentry-disabled"))
 			history, _ := e.uiEvents(f.sessB, "sentry", 100)
 			evidence := map[string]any{
 				"fallback_app_id":    fallback.AppID,
 				"fallback_verified":  fallback.Source.Verified,
 				"kept_sentry_events": len(history.Events),
 			}
-			if err != nil || fallback.AppID != "webhook" || len(history.Events) == 0 {
+			if err != nil || fallback.AppID != "unrecognized" || len(history.Events) == 0 {
 				r.fail("plugin.lifecycle_disable_history_preserved",
 					fmt.Sprintf("a disabled app must stop recognitions and keep history (app=%q err=%v history=%d)", fallback.AppID, err, len(history.Events)), evidence)
 			} else {
 				r.pass("plugin.lifecycle_disable_history_preserved",
-					"a disabled external app stopped recognizing events, kept its historical events and fell back to the unverified webhook app", evidence)
+					"a disabled external app stopped recognizing events, kept its historical events, and its unclaimed delivery was staged as unrecognized", evidence)
 			}
 		}
 	}
@@ -5990,6 +7025,258 @@ func (r *runner) checkPlugins(e *env, f *fixture) {
 			r.pass("plugin.lifecycle_uninstall_history_preserved",
 				"uninstall removed both external plugins while every historical event stayed readable, and a re-install (upgrade) succeeded", evidence)
 		}
+	}
+}
+
+// checkSentryIssueLifecycle drives one Sentry issue through its real lifecycle
+// over the gateway. The subscription's exists/gte/prefix filters must gate
+// delivery, a regression must be a distinct event under the same merge identity,
+// a replayed delivery must dedup to the same event, and the resolution must
+// replace the raised notification while both events stay readable.
+func (r *runner) checkSentryIssueLifecycle(e *env, f *fixture) {
+	const issueID = "sentry-issue-1"
+	const mergeKey = "sentry:issue:" + issueID
+
+	filters := []any{
+		opCondition("type", "in", []string{"issue.created", "issue.regressed", "issue.resolved"}),
+		opCondition("data.data.issue.title", "prefix", "Smoke"),
+		opCondition("data.data.issue.userCount", "gte", 2),
+	}
+	if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", true, filters)); err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "subscribe with exists/gte/prefix filters: "+err.Error(), nil)
+		return
+	}
+
+	filtered, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "created", "new", "2026-10-25T13:00:00Z", "Smoke: excluded by userCount", "info", 1),
+		sentryHeaders("smoke-sentry-filtered"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the filter-excluded sentry event: "+err.Error(), nil)
+		return
+	}
+	regressionBody := sentryIssuePayload(issueID, "unresolved", "regressed", "2026-10-25T14:00:00Z", "Smoke: checkout panic regressed", "fatal", 4)
+	regressed, _, _, err := e.postWebhook(regressionBody, sentryHeaders("smoke-sentry-regressed"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry regression: "+err.Error(), nil)
+		return
+	}
+	replay, _, _, err := e.postWebhook(regressionBody, sentryHeaders("smoke-sentry-regressed"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "replay the sentry regression: "+err.Error(), nil)
+		return
+	}
+	resolved, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "resolved", "ongoing", "2026-10-25T15:00:00Z", "Smoke: checkout panic resolved", "fatal", 4),
+		sentryHeaders("smoke-sentry-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry resolution: "+err.Error(), nil)
+		return
+	}
+
+	// Reopen and resolve again with no new error: the second resolution repeats
+	// the first resolution's payload exactly (same action, substatus and
+	// lastSeen), so only the delivery identity separates them. A state-derived
+	// dedup key would return the first resolution here and silently drop the
+	// second one, leaving the reopened issue's notification unreplaced.
+	reopened, _, _, err := e.postWebhook(
+		sentryIssuePayload(issueID, "unresolved", "regressed", "2026-10-25T15:00:00Z", "Smoke: checkout panic regressed again", "fatal", 4),
+		sentryHeaders("smoke-sentry-reopened"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the sentry reopen: "+err.Error(), nil)
+		return
+	}
+	resolvedAgainBody := sentryIssuePayload(issueID, "resolved", "ongoing", "2026-10-25T15:00:00Z", "Smoke: checkout panic resolved", "fatal", 4)
+	resolvedAgain, _, _, err := e.postWebhook(resolvedAgainBody, sentryHeaders("smoke-sentry-reopened-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "ingest the second sentry resolution: "+err.Error(), nil)
+		return
+	}
+	resolvedAgainReplay, _, _, err := e.postWebhook(resolvedAgainBody, sentryHeaders("smoke-sentry-reopened-resolved"))
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "replay the second sentry resolution: "+err.Error(), nil)
+		return
+	}
+
+	page, err := e.uiEvents(f.sessB, "sentry", 100)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read sentry events: "+err.Error(), nil)
+		return
+	}
+	notifications, err := e.uiNotifications(f.sessB)
+	if err != nil {
+		r.fail("plugin.sentry_issue_lifecycle", "read notifications: "+err.Error(), nil)
+		return
+	}
+
+	regressedRow, regressedListed := findEvent(page, regressed.ID)
+	_, resolvedListed := findEvent(page, resolved.ID)
+	_, reopenedListed := findEvent(page, reopened.ID)
+	_, resolvedAgainListed := findEvent(page, resolvedAgain.ID)
+	reopenedRow, _ := findEvent(page, reopened.ID)
+	_, filteredNotified := notificationFor(notifications, filtered.ID)
+	_, regressedNotified := notificationFor(notifications, regressed.ID)
+	_, resolvedNotified := notificationFor(notifications, resolved.ID)
+	_, reopenedNotified := notificationFor(notifications, reopened.ID)
+	_, resolvedAgainNotified := notificationFor(notifications, resolvedAgain.ID)
+
+	evidence := map[string]any{
+		"filtered_event":             filtered.ID,
+		"filtered_type":              filtered.Type,
+		"regression_event":           regressed.ID,
+		"regression_type":            regressed.Type,
+		"replay_event":               replay.ID,
+		"resolution_event":           resolved.ID,
+		"resolution_type":            resolved.Type,
+		"reopened_event":             reopened.ID,
+		"reopened_type":              reopened.Type,
+		"second_resolution_event":    resolvedAgain.ID,
+		"second_resolution_type":     resolvedAgain.Type,
+		"second_resolution_replay":   resolvedAgainReplay.ID,
+		"merge_keys":                 []string{filtered.MergeKey, regressed.MergeKey, resolved.MergeKey, reopened.MergeKey, resolvedAgain.MergeKey},
+		"expected_merge_key":         mergeKey,
+		"filtered_notified":          filteredNotified,
+		"regression_notified":        regressedNotified,
+		"resolution_notified":        resolvedNotified,
+		"reopened_notified":          reopenedNotified,
+		"second_resolution_notified": resolvedAgainNotified,
+		"regression_state_replaced":  regressedRow.State.NotificationReplaced,
+		"reopened_state_replaced":    reopenedRow.State.NotificationReplaced,
+		"events_readable":            []bool{regressedListed, resolvedListed, reopenedListed, resolvedAgainListed},
+		"verified_flags":             []bool{filtered.Source.Verified, regressed.Source.Verified, resolved.Source.Verified},
+	}
+
+	switch {
+	case filtered.Type != "issue.created" || regressed.Type != "issue.regressed" || resolved.Type != "issue.resolved" ||
+		reopened.Type != "issue.regressed" || resolvedAgain.Type != "issue.resolved":
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("actions mapped to %q/%q/%q/%q/%q, want issue.created/issue.regressed/issue.resolved/issue.regressed/issue.resolved",
+				filtered.Type, regressed.Type, resolved.Type, reopened.Type, resolvedAgain.Type), evidence)
+	case replay.ID != regressed.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("a replayed delivery produced %s instead of the original %s", replay.ID, regressed.ID), evidence)
+	case resolvedAgainReplay.ID != resolvedAgain.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			fmt.Sprintf("replaying the second resolution's delivery produced %s instead of %s", resolvedAgainReplay.ID, resolvedAgain.ID), evidence)
+	case resolvedAgain.ID == resolved.ID:
+		r.fail("plugin.sentry_issue_lifecycle",
+			"the second resolution returned the first resolution's event, so the transition was swallowed by dedup", evidence)
+	case reopened.ID == resolved.ID || reopened.ID == resolvedAgain.ID:
+		r.fail("plugin.sentry_issue_lifecycle", "the reopened issue shared an event with a resolution", evidence)
+	case filtered.MergeKey != mergeKey || regressed.MergeKey != mergeKey || resolved.MergeKey != mergeKey ||
+		reopened.MergeKey != mergeKey || resolvedAgain.MergeKey != mergeKey:
+		r.fail("plugin.sentry_issue_lifecycle", "the issue lifecycle did not share one merge identity", evidence)
+	case filtered.Source.Verified || regressed.Source.Verified || resolved.Source.Verified:
+		r.fail("plugin.sentry_issue_lifecycle", "a sentry event claimed verification although no signature was verified (FAC-35)", evidence)
+	case !regressedListed || !resolvedListed || !reopenedListed || !resolvedAgainListed:
+		r.fail("plugin.sentry_issue_lifecycle", "not every sentry lifecycle event stayed readable", evidence)
+	case filteredNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "a filter-excluded sentry event raised a notification", evidence)
+	case regressedNotified || reopenedNotified || resolvedNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "a replaced sentry notification is still raised beside a newer transition", evidence)
+	case !regressedRow.State.NotificationReplaced || !reopenedRow.State.NotificationReplaced:
+		r.fail("plugin.sentry_issue_lifecycle", "a replaced transition is not marked notification_replaced", evidence)
+	case !resolvedAgainNotified:
+		r.fail("plugin.sentry_issue_lifecycle", "the second resolution did not raise the surviving notification", evidence)
+	default:
+		r.pass("plugin.sentry_issue_lifecycle",
+			"filters gated delivery, a regression and a second resolution were distinct events under one issue identity, each replay deduplicated on its delivery identity, and every new transition replaced the previous notification", evidence)
+	}
+}
+
+// checkSentryActorFilter proves the actor identity contract end to end over the
+// gateway: the official payload carries a numeric id for a user actor and a
+// string id for an application actor, so the app declares the union and a strict
+// eq condition on the numeric id matches only the numeric event. Matching is
+// observed through notifications, because the install check's unfiltered
+// subscription still delivers every sentry event to the same session.
+func (r *runner) checkSentryActorFilter(e *env, f *fixture) {
+	const (
+		check   = "plugin.sentry_actor_identity_filter"
+		issueID = "sentry-actor-issue"
+	)
+	if _, err := e.subscribe(f.sessB, inSessionArgs("sentry", true, []any{opCondition("data.actor.id", "eq", 42)})); err != nil {
+		r.fail(check, "subscribe with a numeric actor id filter: "+err.Error(), nil)
+		return
+	}
+	numericBody := sentryIssuePayload(issueID, "created", "new", "2026-10-25T16:00:00Z", "Actor: numeric user", "error", 1)
+	numericBody["actor"] = map[string]any{"type": "user", "id": 42, "name": "Smoke User"}
+	stringBody := sentryIssuePayload(issueID, "created", "new", "2026-10-25T16:05:00Z", "Actor: string application", "error", 1)
+	stringBody["actor"] = map[string]any{"type": "application", "id": "42", "name": "Smoke App"}
+	numeric, _, _, err := e.postWebhook(numericBody, sentryHeaders("smoke-sentry-actor-numeric"))
+	if err != nil {
+		r.fail(check, "ingest the numeric actor webhook: "+err.Error(), nil)
+		return
+	}
+	stringActor, _, _, err := e.postWebhook(stringBody, sentryHeaders("smoke-sentry-actor-string"))
+	if err != nil {
+		r.fail(check, "ingest the string actor webhook: "+err.Error(), nil)
+		return
+	}
+	notifications, err := e.uiNotifications(f.sessB)
+	if err != nil {
+		r.fail(check, "read notifications: "+err.Error(), nil)
+		return
+	}
+	_, numericNotified := notificationFor(notifications, numeric.ID)
+	_, stringNotified := notificationFor(notifications, stringActor.ID)
+	// The published schema must agree with the runtime on the value shape the
+	// field still allows: a fractional gte bound is refused by both surfaces, and
+	// an integral one is accepted by both. A schema that published the bare
+	// number shape would accept 42.5 while the runtime rejects it.
+	publishedAccepts := func(request string) bool {
+		entry, _, err := e.toolSchema("amg_subscribe")
+		if err != nil {
+			return false
+		}
+		input, ok := toolInputSchema(entry)
+		if !ok {
+			return false
+		}
+		compiled, err := compileInputSchema(input)
+		if err != nil {
+			return false
+		}
+		arguments, err := jsonschema.UnmarshalJSON(strings.NewReader(request))
+		if err != nil {
+			return false
+		}
+		return compiled.Validate(arguments) == nil
+	}
+	runtimeError := func(value any) string {
+		return e.toolErrorText(f.sessB, "amg_validate", map[string]any{
+			"app_id":     "sentry",
+			"conditions": []any{opCondition("data.actor.id", "gte", value)},
+		})
+	}
+	publishedInteger := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42}]}`)
+	publishedFraction := publishedAccepts(`{"app":"sentry","filters":[{"path":"data.actor.id","op":"gte","value":42.5}]}`)
+	runtimeInteger := runtimeError(42)
+	runtimeFraction := runtimeError(42.5)
+	evidence := map[string]any{
+		"numeric_event":            numeric.ID,
+		"string_event":             stringActor.ID,
+		"numeric_notified":         numericNotified,
+		"string_notified":          stringNotified,
+		"numeric_dedup_key":        numeric.DedupKey,
+		"string_dedup_key":         stringActor.DedupKey,
+		"published_actor_gte_int":  publishedInteger,
+		"published_actor_gte_frac": publishedFraction,
+		"runtime_actor_gte_int":    runtimeInteger,
+		"runtime_actor_gte_frac":   runtimeFraction,
+	}
+	switch {
+	case !numericNotified:
+		r.fail(check, "the numeric Sentry user actor id 42 did not reach the subscription that filters on it", evidence)
+	case stringNotified:
+		r.fail(check, "the string actor id \"42\" matched a numeric eq 42 condition", evidence)
+	case numeric.DedupKey == stringActor.DedupKey:
+		r.fail(check, "two different deliveries shared one dedup key", evidence)
+	case !publishedInteger || runtimeInteger != "":
+		r.fail(check, "an integral gte bound on the string|integer actor id is not accepted by both the published schema and the runtime", evidence)
+	case publishedFraction || runtimeFraction == "":
+		r.fail(check, "a fractional gte bound on the actor id is not refused by both the published schema and the runtime", evidence)
+	default:
+		r.pass(check, "a numeric Sentry user actor id is filterable and matches exact numeric eq while a string application actor id does not, different deliveries carry distinct dedup identities, and the published actor-id bound schema agrees with the runtime", evidence)
 	}
 }
 
@@ -6089,7 +7376,7 @@ func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
 			errText(installedErr)+errText(removedErr)+errText(reinstalledErr), evidence)
 	case uninstallErr != nil:
 		r.fail(name, "uninstalling the sentry plugin failed: "+uninstallErr.Error(), evidence)
-	case !installedApp || !installedPaths["data.issue.level"]:
+	case !installedApp || !installedPaths["data.data.issue.level"]:
 		r.fail(name, "the installed app's discriminator or declared filter path is missing from the live MCP subscribe schema", evidence)
 	case !installedValues["fatal"] || !installedValues["error"]:
 		r.fail(name, "the installed app's declared filter values are missing from the live MCP subscribe schema", evidence)
@@ -6097,7 +7384,7 @@ func (r *runner) checkCatalogRefresh(e *env, f *fixture) {
 		r.fail(name, "the uninstalled app is still offered as a subscribe discriminator by the live MCP schema", evidence)
 	case reinstallErr != nil:
 		r.fail(name, "re-installing the sentry plugin failed: "+reinstallErr.Error(), evidence)
-	case !reinstalledApp || !reinstalledPaths["data.issue.level"]:
+	case !reinstalledApp || !reinstalledPaths["data.data.issue.level"]:
 		r.fail(name, "the freshly installed app was not published to the live MCP subscribe schema", evidence)
 	default:
 		r.pass(name,
@@ -6663,10 +7950,13 @@ func (r *runner) checkUnifiedSubscriptions(e *env, f *fixture) {
 }
 
 // checkUnifiedDefaults proves the documented defaults: app plus channel alone
-// is a silent in-session subscription owned by the calling session.
+// is a silent in-session subscription owned by the calling session. After the
+// agent_message cutover the channel is the caller's Inbox default address, and
+// the probe is a send from another session to that address.
 func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	const name = "subscription.defaults_in_session_silent"
-	sub, err := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.def.>"})
+	address := "session." + ctx.sessOne
+	sub, err := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: address})
 	if err != nil {
 		r.fail(name, "amg_subscribe with only app and channel failed: "+err.Error(), nil)
 		return
@@ -6684,18 +7974,18 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 		r.fail(name, fmt.Sprintf("an in-session subscription must belong to the caller (owner=%q created_by=%q caller=%q)",
 			sub.OwnerID, sub.CreatedBySessionID, ctx.sessOne), evidence)
 		return
-	case sub.App != "agent_message" || sub.Channel != "uni.def.>":
+	case sub.App != "inbox" || sub.Channel != address:
 		r.fail(name, fmt.Sprintf("the record did not keep app=%q channel=%q", sub.App, sub.Channel), evidence)
 		return
 	}
-	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified default probe"})
+	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": address, "content": "unified default probe"})
 	if err != nil {
-		r.fail(name, "publish the channel probe: "+err.Error(), evidence)
+		r.fail(name, "publish the default-address probe: "+err.Error(), evidence)
 		return
 	}
-	page, err := e.uiEvents(ctx.sessOne, "agent_message", 50)
-	badges, badgeErr := e.uiBadges(ctx.sessOne)
-	unread, _ := badgeFor(badges, "agent_message")
+	page, err := e.appEvents(ctx.sessOne, "inbox", "")
+	badges, badgeErr := e.appBadges(ctx.sessOne)
+	unread, _ := badgeFor(badges, "inbox")
 	notifications, notifErr := e.uiNotifications(ctx.sessOne)
 	_, notified := notificationFor(notifications, event.ID)
 	evidence["event_id"] = event.ID
@@ -6706,7 +7996,7 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	case err != nil || badgeErr != nil || notifErr != nil:
 		r.fail(name, "read the receiving session state: "+evidence["probe_errors"].(string), evidence)
 	case !hasEvent(page, event.ID):
-		r.fail(name, "the default in-session channel subscription did not receive the channel event", evidence)
+		r.fail(name, "the default in-session subscription did not receive the address event", evidence)
 	case unread != 1:
 		r.fail(name, fmt.Sprintf("a silent subscription must accumulate exactly one unread event, got %d", unread), evidence)
 	case notified:
@@ -6954,8 +8244,10 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 		r.fail(name, "a cancelled subscription is still listed by the management route", evidence)
 		return
 	}
-	// A cancelled persistent subscription must not launch, and a cancelled
-	// in-session subscription must not deliver.
+	// A cancelled persistent subscription must not launch. The in-session probe
+	// watches the staging App: registration already auto-subscribes the session's
+	// Inbox address, so only the staging App proves a cancelled rule stops
+	// delivering, and a staged inbound request wakes nothing.
 	probe, probeErr := e.subscribe(ctx.boundSession,
 		newSessionArgs("linear", []any{eqCondition("data.action", "remove")}, e.runtime.id, e.runtime.harness, e.workspace, "smoke: cancelled probe", false))
 	if probeErr != nil {
@@ -6963,28 +8255,34 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 		return
 	}
 	probeCancel := e.unsubscribe(ctx.sessTwo, probe.ID)
+	stagingSub, stagingSubErr := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "unrecognized"})
+	stagingCancel := e.unsubscribe(ctx.sessOne, stagingSub.ID)
 	event, _, _, ingestErr := e.postWebhook(
 		linearPayload("remove", "Issue", "lin-uuid-uni", "TACO-UNI", "Unified cancellation probe", "TACO", "started"),
 		linearHeaders("smoke-lin-uni-cancel"))
-	channel, channelErr := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": "channel:uni.def.team", "content": "unified cancellation probe"})
+	staged, _, _, stagedErr := e.postWebhook(map[string]any{"cancelled-probe": true}, nil)
 	time.Sleep(2 * time.Second)
 	triggers, triggersErr := e.uiTriggers(ctx.ownerAgent)
 	_, launched := triggerFor(triggers, event.ID, ctx.newSessionID)
 	_, probeLaunched := triggerFor(triggers, event.ID, probe.ID)
-	page, pageErr := e.uiEvents(ctx.sessOne, "agent_message", 50)
-	delivered := hasEvent(page, channel.ID)
+	page, pageErr := e.appEvents(ctx.sessOne, "unrecognized", "")
+	delivered := hasEvent(page, staged.ID)
 	evidence["probe_cancel_error"] = errText(probeCancel)
+	evidence["staging_sub_error"] = errText(stagingSubErr)
+	evidence["staging_cancel_error"] = errText(stagingCancel)
 	evidence["event_id"] = event.ID
 	evidence["cancelled_launch"] = launched
 	evidence["probe_launch"] = probeLaunched
-	evidence["channel_event"] = channel.ID
-	evidence["channel_delivered"] = delivered
-	evidence["probe_errors"] = errText(ingestErr) + errText(channelErr) + errText(triggersErr) + errText(pageErr)
+	evidence["staged_event"] = staged.ID
+	evidence["staged_delivered"] = delivered
+	evidence["probe_errors"] = errText(ingestErr) + errText(stagedErr) + errText(triggersErr) + errText(pageErr)
 	switch {
 	case probeCancel != nil:
 		r.fail(name, "cancelling the probe subscription failed: "+probeCancel.Error(), evidence)
-	case ingestErr != nil || channelErr != nil || triggersErr != nil || pageErr != nil:
+	case ingestErr != nil || stagedErr != nil || triggersErr != nil || pageErr != nil:
 		r.fail(name, "the cancellation probes could not be read: "+evidence["probe_errors"].(string), evidence)
+	case stagingSubErr != nil || stagingCancel != nil:
+		r.fail(name, "the staging cancellation probe failed: "+errText(stagingSubErr)+errText(stagingCancel), evidence)
 	case launched || probeLaunched:
 		r.fail(name, "a cancelled new-session subscription still dispatched a trigger", evidence)
 	case delivered:
@@ -7004,14 +8302,14 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		r.fail(name, "register the session to end: "+err.Error(), nil)
 		return
 	}
-	created, err := e.subscribe(endedID, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.ended.>"})
+	created, err := e.subscribe(endedID, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
 	if err != nil {
 		r.fail(name, "subscribe before the end: "+err.Error(), nil)
 		return
 	}
 	// A control subscription owned by an active sibling session proves that the
 	// id used against the ended caller was valid and cancellable.
-	control, controlErr := e.subscribe(ctx.sessTwo, map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.control.>"})
+	control, controlErr := e.subscribe(ctx.sessTwo, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + ctx.sessTwo})
 	if controlErr != nil {
 		r.fail(name, "create the control subscription: "+controlErr.Error(), nil)
 		return
@@ -7021,7 +8319,7 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		return
 	}
 	status := e.sessionStatus(endedID)
-	createText := e.toolErrorText(endedID, "amg_subscribe", map[string]any{subscribeAppArg: "agent_message", subscribeChannelArg: "uni.ended.>"})
+	createText := e.toolErrorText(endedID, "amg_subscribe", map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
 	cancelText := e.toolErrorText(endedID, "amg_unsubscribe", map[string]any{subscribeIDArg: control.ID})
 	_, readErr := e.tool(endedID, "amg_apps", nil)
 	_, survivorFound, survivorErr := e.subscriptionByID(created.ID)
@@ -7438,7 +8736,7 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	// The release file this fixture's launched session waits for, in the very
 	// workspace that session runs in.
 	gate := notifyGatePath(e.ompWS)
-	instruction := ompInstruction(f.sessA, gate)
+	instruction := ompInstruction("session."+f.sessA, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke OMP Agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS, "args": []string{}},
@@ -7689,12 +8987,12 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	replied, replyDetail := false, "no launch"
 	if launched {
 		replied, replyDetail = pollUntil(time.Now().Add(30*time.Second), 2*time.Second, func() (bool, string) {
-			messages, err := e.uiEvents(f.sessA, "agent_message", 100)
+			messages, err := e.appEvents(f.sessA, "inbox", "")
 			if err != nil {
 				return false, "read acknowledgement messages: " + err.Error()
 			}
 			for _, row := range messages.Events {
-				if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-omp-ack") {
+				if row.AppID == "inbox" && strings.Contains(row.Summary.Body, "amg-omp-ack") {
 					return true, "acknowledged by " + row.ID
 				}
 			}
@@ -7704,7 +9002,7 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 	if replied {
 		r.pass("trigger.runtime_agent_reply",
 			"the Runtime-hosted session also sent its controlled amg_send acknowledgement",
-			map[string]any{"target": f.sessA, "probe": replyDetail})
+			map[string]any{"target": "session." + f.sessA, "probe": replyDetail})
 	} else {
 		r.unconfirmed("trigger.runtime_agent_reply",
 			"observed no amg-omp-ack message in the bounded window; the required amg_open receipt is reported separately")
@@ -7835,7 +9133,7 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 	// The release file this fixture's launched session waits for, in the very
 	// workspace that session runs in.
 	gate := notifyGatePath(e.ompWS2)
-	instruction := toolNewSessionInstruction(f.sessA, gate)
+	instruction := toolNewSessionInstruction("session."+f.sessA, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke tool-created new-session agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS2, "args": []string{}},
@@ -8003,12 +9301,12 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 	}
 	// Optional side evidence: the launched session's own acknowledgement.
 	replied, replyDetail := pollUntil(time.Now().Add(20*time.Second), 2*time.Second, func() (bool, string) {
-		messages, err := e.uiEvents(f.sessA, "agent_message", 100)
+		messages, err := e.appEvents(f.sessA, "inbox", "")
 		if err != nil {
 			return false, "read acknowledgement messages: " + err.Error()
 		}
 		for _, row := range messages.Events {
-			if (row.Type == "message" || row.Type == "direct" || row.AppID == "agent_message") && strings.Contains(row.Summary.Body, "amg-tool-ack") {
+			if row.AppID == "inbox" && strings.Contains(row.Summary.Body, "amg-tool-ack") {
 				return true, "acknowledged by " + row.ID
 			}
 		}
@@ -9089,6 +10387,316 @@ func (r *runner) checkRetention(e *env) {
 	}
 }
 
+// checkHistoricalArchive proves the FAC-23 fact move end to end on its own
+// isolated gateway pair: the first run ingests one real Inbox message (so the
+// stored row indexes a real stream message, exactly like a pre-cutover
+// database), its row is then relabelled to the removed agent_message identity
+// while the gateway is stopped, and the second run's startup migration has to
+// move that fact into the read-only "historical" archive. The archive is then
+// read by its ORIGINAL event id over HTTP (scope=retained and the detail route)
+// and over the CLI, and a third run must move nothing again.
+func (r *runner) checkHistoricalArchive(e *env) {
+	if !r.group("historical.archive") {
+		return
+	}
+	const httpCheck = "historical.archive_retained_reads"
+	const envelopeCheck = "historical.archive_original_envelope"
+	const cliCheck = "historical.archive_cli_retained"
+	const restartCheck = "historical.archive_badge_and_restart"
+	const session = "smoke-sess-archive"
+
+	dataDir := filepath.Join(e.root, "archive-data")
+	start := func() (*gateway, error) {
+		return startGateway(r, gwParams{
+			bin:       e.bin,
+			dir:       e.repo,
+			dataDir:   dataDir,
+			listen:    "127.0.0.1:0",
+			retention: 30 * 24 * time.Hour,
+			webDir:    e.webDir,
+			env:       append([]string{}, os.Environ()...),
+		})
+	}
+	stop := func(gw *gateway) {
+		if gw != nil {
+			gw.stop()
+		}
+	}
+
+	gw, err := start()
+	if err != nil {
+		r.fail(httpCheck, "the archive gateway did not start: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive gateway")
+		r.unconfirmed(cliCheck, "no archive gateway")
+		r.unconfirmed(restartCheck, "no archive gateway")
+		return
+	}
+	original := e.gw
+	e.gw = gw
+	defer func() {
+		stop(gw)
+		e.gw = original
+	}()
+
+	if _, err := e.registerOwnedSession(session, "Smoke archive session", "", "", "", false); err != nil {
+		r.fail(httpCheck, "register the archive session: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive session")
+		r.unconfirmed(cliCheck, "no archive session")
+		r.unconfirmed(restartCheck, "no archive session")
+		return
+	}
+	// The event is a real Inbox admission: its row indexes the stream message the
+	// gateway published, which is what the migration republishes.
+	sendRaw, err := e.tool(session, "amg_send", map[string]any{
+		"format":  "amg.message.v1",
+		"target":  "session." + session,
+		"title":   "Legacy archive proof",
+		"content": "legacy-archive-payload",
+		"data":    map[string]any{"order_id": int64(9007199254740993)},
+	})
+	if err != nil {
+		r.fail(httpCheck, "ingest the event to archive: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	var sent wireEvent
+	if err := json.Unmarshal(sendRaw, &sent); err != nil {
+		r.fail(httpCheck, "decode the ingested event: "+err.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no event to archive")
+		r.unconfirmed(cliCheck, "no event to archive")
+		r.unconfirmed(restartCheck, "no event to archive")
+		return
+	}
+	stop(gw)
+
+	// Relabel the stored row to the pre-cutover identity: the same row shape an
+	// old database holds, with its original stream message still in place.
+	relabelled := -1
+	db, dbErr := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "amg.db")+"?_pragma=busy_timeout(5000)")
+	if dbErr == nil {
+		res, execErr := db.Exec(`UPDATE events SET app_id = 'agent_message', type = 'direct', channel = 'direct' WHERE id = ?`, sent.ID)
+		if execErr != nil {
+			dbErr = execErr
+		} else if n, rowsErr := res.RowsAffected(); rowsErr != nil {
+			dbErr = rowsErr
+		} else {
+			relabelled = int(n)
+		}
+		_ = db.Close()
+	}
+	if dbErr != nil || relabelled != 1 {
+		detail := fmt.Sprintf("relabel %d stored rows: err=%v", relabelled, dbErr)
+		r.fail(httpCheck, "the pre-cutover row could not be prepared: "+detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+
+	// The second run migrates on startup.
+	gw, err = start()
+	if err != nil {
+		detail := "the cutover gateway did not start: " + err.Error()
+		r.fail(httpCheck, detail, nil)
+		r.unconfirmed(envelopeCheck, detail)
+		r.unconfirmed(cliCheck, detail)
+		r.unconfirmed(restartCheck, detail)
+		return
+	}
+	e.gw = gw
+	migrationLine := ""
+	for _, line := range strings.Split(gw.logAll(), "\n") {
+		if strings.Contains(line, "FAC-23 migration:") {
+			migrationLine = strings.TrimSpace(line)
+		}
+	}
+
+	status, body, readErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+	retained := wireEventPage{}
+	decodeErr := error(nil)
+	if readErr == nil && status < 300 {
+		decodeErr = json.Unmarshal(body, &retained)
+	}
+	evidence := map[string]any{
+		"event_id":       sent.ID,
+		"relabelled":     relabelled,
+		"migration_line": migrationLine,
+		"http_status":    status,
+		"retained_ids":   pageIDs(retained),
+		"read_error":     errText(readErr) + errText(decodeErr),
+	}
+	if readErr != nil || status >= 300 || decodeErr != nil {
+		r.fail(httpCheck, fmt.Sprintf("the HTTP retained read failed (status %d): %s", status, evidence["read_error"]), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	if migrationLine == "" {
+		r.fail(httpCheck, "the startup migration reported nothing; expected one archived event", evidence)
+		r.unconfirmed(envelopeCheck, "no migration receipt")
+		r.unconfirmed(cliCheck, "no migration receipt")
+		r.unconfirmed(restartCheck, "no migration receipt")
+		return
+	}
+	if !hasEvent(retained, sent.ID) {
+		r.fail(httpCheck, fmt.Sprintf("the original event id %s is missing from the retained archive: %v", sent.ID, pageIDs(retained)), evidence)
+		r.unconfirmed(envelopeCheck, "the archived event was not listed")
+		r.unconfirmed(cliCheck, "the archived event was not listed")
+		r.unconfirmed(restartCheck, "the archived event was not listed")
+		return
+	}
+	r.pass(httpCheck, fmt.Sprintf("the startup migration archived the fact and the original id %s is readable through the HTTP retained read", sent.ID), evidence)
+
+	// The detail route by the original event id discloses the archive envelope.
+	detail, detailErr := e.uiDetail(session, sent.ID)
+	evidence = map[string]any{"event_id": sent.ID, "detail_error": errText(detailErr)}
+	if detailErr != nil {
+		r.fail(envelopeCheck, "reading the archived event by its original id failed: "+detailErr.Error(), evidence)
+	} else {
+		var envelope struct {
+			Format   string `json:"format"`
+			Original struct {
+				AppID   string `json:"app_id"`
+				Type    string `json:"type"`
+				Channel string `json:"channel"`
+			} `json:"original"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(detail.Event.Data))
+		decoder.UseNumber()
+		var payloadErr error
+		if err := json.Unmarshal(detail.Event.Data, &envelope); err != nil {
+			payloadErr = err
+		}
+		var payload map[string]any
+		if err := decoder.Decode(&payload); err != nil && payloadErr == nil {
+			payloadErr = err
+		}
+		evidence["app_id"] = detail.Event.AppID
+		evidence["format"] = envelope.Format
+		evidence["original"] = envelope.Original
+		evidence["payload_error"] = errText(payloadErr)
+		content := ""
+		order := ""
+		if message, ok := payload["payload"].(map[string]any); ok {
+			if body, ok := message["message"].(map[string]any); ok {
+				content, _ = body["content"].(string)
+				if data, ok := body["data"].(map[string]any); ok {
+					if number, ok := data["order_id"].(json.Number); ok {
+						order = number.String()
+					}
+				}
+			}
+		}
+		evidence["payload_content"] = content
+		evidence["payload_order_id"] = order
+		switch {
+		case payloadErr != nil:
+			r.fail(envelopeCheck, "the archived envelope could not be decoded: "+payloadErr.Error(), evidence)
+		case detail.Event.AppID != "historical":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived event reports app_id=%q, expected historical", detail.Event.AppID), evidence)
+		case envelope.Format != "amg.historical.v1":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope format is %q", envelope.Format), evidence)
+		case envelope.Original.AppID != "agent_message" || envelope.Original.Type != "direct" || envelope.Original.Channel != "direct":
+			r.fail(envelopeCheck, fmt.Sprintf("the archived envelope lost the original identity: %+v", envelope.Original), evidence)
+		case content != "legacy-archive-payload" || order != "9007199254740993":
+			r.fail(envelopeCheck, fmt.Sprintf("the original payload was not preserved verbatim: content=%q order=%q", content, order), evidence)
+		default:
+			r.pass(envelopeCheck, "the original event id now reads as the historical archive with its original identity and payload bytes preserved", evidence)
+		}
+	}
+
+	// The CLI reaches the same archive with the original event id.
+	cliOut, cliErr := e.cli("tool", "amg_app", "--session", session, "--json",
+		`{"app_id":"historical","scope":"retained","limit":10}`, "--url", e.gw.url)
+	cliPage := wireEventPage{}
+	cliDecodeErr := error(nil)
+	if cliErr == nil {
+		cliDecodeErr = json.Unmarshal(cliOut, &cliPage)
+	}
+	evidence = map[string]any{
+		"event_id":   sent.ID,
+		"cli_ids":    pageIDs(cliPage),
+		"cli_error":  errText(cliErr) + errText(cliDecodeErr),
+		"cli_output": tail(string(cliOut), 300),
+	}
+	switch {
+	case cliErr != nil || cliDecodeErr != nil:
+		r.fail(cliCheck, "the CLI retained read failed: "+evidence["cli_error"].(string), evidence)
+	case !hasEvent(cliPage, sent.ID):
+		r.fail(cliCheck, fmt.Sprintf("the CLI retained read does not list the original event id %s", sent.ID), evidence)
+	default:
+		r.pass(cliCheck, "the CLI reads the archive by the original event id with scope=retained", evidence)
+	}
+
+	// The unread fact follows its event, no retired App badge survives, the
+	// retired id no longer enumerates anything, and a third run moves nothing.
+	badges, badgeErr := e.uiBadges(session)
+	archiveUnread, archiveFound := badgeFor(badges, "historical")
+	_, retiredBadge := badgeFor(badges, "agent_message")
+	retiredStatus, retiredBody, retiredErr := e.getJSON("/api/v1/subscribers/"+session+"/apps/agent_message/events?scope=retained&limit=10", nil)
+	retiredPage := wireEventPage{}
+	if retiredErr == nil && retiredStatus < 300 {
+		_ = json.Unmarshal(retiredBody, &retiredPage)
+	}
+	stop(gw)
+	gw, err = start()
+	restartIDs := []string{}
+	restartErr := err
+	if err == nil {
+		e.gw = gw
+		status, body, err := e.getJSON("/api/v1/subscribers/"+session+"/apps/historical/events?scope=retained&limit=10", nil)
+		if err != nil || status >= 300 {
+			restartErr = fmt.Errorf("HTTP %d: %v", status, err)
+		} else {
+			var page wireEventPage
+			if err := json.Unmarshal(body, &page); err != nil {
+				restartErr = err
+			} else {
+				restartIDs = pageIDs(page)
+			}
+		}
+	}
+	evidence = map[string]any{
+		"event_id":       sent.ID,
+		"archive_unread": archiveUnread,
+		"retired_badge":  retiredBadge,
+		"retired_status": retiredStatus,
+		"retired_ids":    pageIDs(retiredPage),
+		"restart_ids":    restartIDs,
+		"restart_error":  errText(restartErr) + errText(badgeErr),
+		"badge_error":    errText(badgeErr),
+		"first_page_ids": pageIDs(retained),
+	}
+	switch {
+	case restartErr != nil || badgeErr != nil:
+		r.fail(restartCheck, "the post-migration reads failed: "+evidence["restart_error"].(string), evidence)
+	case !archiveFound || archiveUnread != 1:
+		r.fail(restartCheck, fmt.Sprintf("expected the pre-existing unread fact to follow its event (found=%v unread=%d)", archiveFound, archiveUnread), evidence)
+	case retiredBadge:
+		r.fail(restartCheck, "a retired App badge survived the move", evidence)
+	case retiredErr != nil || retiredStatus >= 300 || len(retiredPage.Events) != 0:
+		r.fail(restartCheck, fmt.Sprintf("the retired id must keep a read grant that enumerates nothing, got status %d with %d events (%v)",
+			retiredStatus, len(retiredPage.Events), errText(retiredErr)), evidence)
+	case strings.Join(restartIDs, ",") != strings.Join(pageIDs(retained), ","):
+		r.fail(restartCheck, fmt.Sprintf("a third run changed the archive: %v -> %v", pageIDs(retained), restartIDs), evidence)
+	default:
+		r.pass(restartCheck, "the unread fact followed its event into the archive, no retired App badge or row survived, and a third run moved nothing", evidence)
+	}
+}
+
+// pageIDs lists one event page's ids for evidence and comparison.
+func pageIDs(page wireEventPage) []string {
+	ids := make([]string, 0, len(page.Events))
+	for _, row := range page.Events {
+		ids = append(ids, row.ID)
+	}
+	return ids
+}
+
 func readErr2(err error) bool {
 	return err != nil
 }
@@ -9315,21 +10923,35 @@ func eventFieldValue(envelopeType string, payload map[string]any, path string) (
 	return current, true
 }
 
-// conditionsSatisfied evaluates eq/in conditions locally, so the exact-match
-// check only runs when the payload really satisfies the expanded declaration.
+// conditionsSatisfied evaluates the documented condition operators locally, so
+// the exact-match check only runs when the payload really satisfies the expanded
+// declaration. It mirrors Core semantics: exists reports presence, gte/lte
+// compare numbers exactly, and prefix is string-only.
 func conditionsSatisfied(conditions []wireCondition, envelopeType string, payload map[string]any) bool {
 	for _, cond := range conditions {
-		actual, ok := eventFieldValue(envelopeType, payload, cond.Path)
-		if !ok {
-			return false
-		}
+		actual, present := eventFieldValue(envelopeType, payload, cond.Path)
+
+		dec := json.NewDecoder(bytes.NewReader(cond.Value))
+		dec.UseNumber()
 		var expected any
-		if err := json.Unmarshal(cond.Value, &expected); err != nil {
+		if err := dec.Decode(&expected); err != nil {
 			return false
 		}
+
+		if cond.Op == "exists" {
+			want, ok := expected.(bool)
+			if !ok || present != want {
+				return false
+			}
+			continue
+		}
+		if !present {
+			return false
+		}
+
 		switch cond.Op {
 		case "eq":
-			if !sameJSON(actual, expected) {
+			if !conditionValuesEqual(actual, expected) {
 				return false
 			}
 		case "in":
@@ -9339,11 +10961,30 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 			}
 			found := false
 			for _, item := range list {
-				if sameJSON(actual, item) {
+				if conditionValuesEqual(actual, item) {
 					found = true
 				}
 			}
 			if !found {
+				return false
+			}
+		case "gte", "lte":
+			actualNumber, actualOK := conditionNumber(actual)
+			boundNumber, boundOK := conditionNumber(expected)
+			if !actualOK || !boundOK {
+				return false
+			}
+			cmp := actualNumber.Cmp(boundNumber)
+			if (cond.Op == "gte" && cmp < 0) || (cond.Op == "lte" && cmp > 0) {
+				return false
+			}
+		case "prefix":
+			prefix, ok := expected.(string)
+			if !ok {
+				return false
+			}
+			text, ok := actual.(string)
+			if !ok || !strings.HasPrefix(text, prefix) {
 				return false
 			}
 		default:
@@ -9351,4 +10992,238 @@ func conditionsSatisfied(conditions []wireCondition, envelopeType string, payloa
 		}
 	}
 	return true
+}
+
+// conditionValuesEqual compares two JSON values, treating numbers numerically and
+// everything else structurally. Numbers go through exact rationals, so a large
+// integer never compares equal to its float64 neighbour.
+func conditionValuesEqual(actual, expected any) bool {
+	actualNumber, actualOK := conditionNumber(actual)
+	expectedNumber, expectedOK := conditionNumber(expected)
+	if actualOK || expectedOK {
+		return actualOK && expectedOK && actualNumber.Cmp(expectedNumber) == 0
+	}
+	return sameJSON(actual, expected)
+}
+
+// conditionNumber renders a decoded JSON number as an exact rational; other JSON
+// types report false.
+func conditionNumber(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(n.String())
+		return r, ok
+	case float64:
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
+		return r, ok
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	}
+	return nil, false
+}
+
+// checkSubscribeFilterOperators holds the served filter schema to the runtime
+// operator registry: a schema-following Agent must be able to express every
+// operator the matcher accepts, on exactly the fields whose declared type can
+// satisfy it, with the value shape the validator requires.
+func (r *runner) checkSubscribeFilterOperators(entry map[string]any, fields []wireField) {
+	const check = "schema.filter_operator_contract"
+	input, ok := toolInputSchema(entry)
+	if !ok {
+		r.fail(check, "the subscribe entry declares no input object with properties", nil)
+		return
+	}
+	compiled, err := compileInputSchema(input)
+	if err != nil {
+		r.fail(check, "compile the served subscribe schema: "+err.Error(), nil)
+		return
+	}
+	validate := func(request string) error {
+		arguments, err := jsonschema.UnmarshalJSON(strings.NewReader(request))
+		if err != nil {
+			return err
+		}
+		return compiled.Validate(arguments)
+	}
+
+	// Pick one numeric and one string field from the live catalog, so the
+	// per-type derivation is checked against the catalog the gateway serves.
+	numericPath, stringPath := "", ""
+	stringEnum := ""
+	for _, field := range fields {
+		hasNumber, hasString := false, false
+		switch field.Type {
+		case "number", "integer":
+			hasNumber = true
+		case "string":
+			hasString = true
+		}
+		if numericPath == "" && hasNumber {
+			numericPath = field.Path
+		}
+		// Prefer a string field whose value stays open; an enum field's eq value
+		// must come from its own enum.
+		if hasString && (stringPath == "" || (stringEnum != "" && len(field.Enum) == 0)) {
+			stringPath = field.Path
+			stringEnum = ""
+			if len(field.Enum) > 0 {
+				stringEnum = string(field.Enum[0])
+			}
+		}
+	}
+	evidence := map[string]any{"numeric_path": numericPath, "string_path": stringPath, "string_enum": stringEnum}
+	if numericPath == "" || stringPath == "" {
+		r.fail(check, fmt.Sprintf("the served github catalog declares no numeric/string filter field (numeric=%q string=%q)", numericPath, stringPath), evidence)
+		return
+	}
+	stringEq, stringIn := `"x"`, `["x"]`
+	if stringEnum != "" {
+		stringEq, stringIn = stringEnum, "["+stringEnum+"]"
+	}
+	values := map[string]string{
+		"eq":     `"x"`,
+		"in":     `["x"]`,
+		"exists": `true`,
+		"gte":    `2`,
+		"lte":    `10`,
+		"prefix": `"x"`,
+	}
+	// A numeric field holds eq/in/exists/gte/lte; a string field holds
+	// eq/in/exists/prefix. Every registry operator is exercised on both.
+	for _, op := range model.ConditionOperatorNames() {
+		numericValue := values[op]
+		switch op {
+		case "eq":
+			numericValue = `2`
+		case "in":
+			numericValue = `[2]`
+		}
+		numericRequest := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, numericPath, op, numericValue)
+		expectNumeric := op != "prefix"
+		if expectNumeric && validate(numericRequest) != nil {
+			r.fail(check, fmt.Sprintf("the served schema does not accept %s on the numeric field %s", op, numericPath), evidence)
+			return
+		}
+		if !expectNumeric && validate(numericRequest) == nil {
+			r.fail(check, fmt.Sprintf("the served schema accepts prefix on the numeric field %s", numericPath), evidence)
+			return
+		}
+		stringValue := values[op]
+		switch op {
+		case "eq":
+			stringValue = stringEq
+		case "in":
+			stringValue = stringIn
+		}
+		stringRequest := fmt.Sprintf(`{"app":"github","filters":[{"path":%q,"op":%q,"value":%s}]}`, stringPath, op, stringValue)
+		expectString := op != "gte" && op != "lte"
+		if expectString && validate(stringRequest) != nil {
+			r.fail(check, fmt.Sprintf("the served schema does not accept %s on the string field %s", op, stringPath), evidence)
+			return
+		}
+		if !expectString && validate(stringRequest) == nil {
+			r.fail(check, fmt.Sprintf("the served schema accepts %s on the string field %s", op, stringPath), evidence)
+			return
+		}
+	}
+	// The app-independent filters property is the base every app branch narrows,
+	// so it must publish the whole registry with each operator's value shape.
+	properties, _ := input["properties"].(map[string]any)
+	genericFilters, ok := properties["filters"]
+	if !ok {
+		r.fail(check, "the served subscribe schema declares no app-independent filters property", evidence)
+		return
+	}
+	genericRaw, err := json.Marshal(genericFilters)
+	if err != nil {
+		r.fail(check, "serialize the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	genericDocument, err := jsonschema.UnmarshalJSON(bytes.NewReader(genericRaw))
+	if err != nil {
+		r.fail(check, "decode the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	genericCompiler := jsonschema.NewCompiler()
+	if err := genericCompiler.AddResource("filters.json", genericDocument); err != nil {
+		r.fail(check, "load the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	generic, err := genericCompiler.Compile("filters.json")
+	if err != nil {
+		r.fail(check, "compile the app-independent filters schema: "+err.Error(), evidence)
+		return
+	}
+	validateFilters := func(filters string) error {
+		value, err := jsonschema.UnmarshalJSON(strings.NewReader(filters))
+		if err != nil {
+			return err
+		}
+		return generic.Validate(value)
+	}
+	for _, op := range model.ConditionOperatorNames() {
+		item := fmt.Sprintf(`[{"path":"data.anything","op":%q,"value":%s}]`, op, values[op])
+		if err := validateFilters(item); err != nil {
+			r.fail(check, fmt.Sprintf("the app-independent filter schema does not accept %s: %v", op, err), evidence)
+			return
+		}
+	}
+	badTypes := map[string]string{
+		"gte with a string bound":  `[{"path":"data.anything","op":"gte","value":"2"}]`,
+		"prefix with a number":     `[{"path":"data.anything","op":"prefix","value":2}]`,
+		"exists with a string":     `[{"path":"data.anything","op":"exists","value":"yes"}]`,
+		"an unregistered operator": `[{"path":"data.anything","op":"contains","value":1}]`,
+	}
+	for description, filters := range badTypes {
+		if validateFilters(filters) == nil {
+			r.fail(check, "the app-independent filter schema accepted "+description, evidence)
+			return
+		}
+	}
+	// A prefix value must also satisfy the field's own enum, exactly as the
+	// runtime validator requires: the github event type is an enum, so a prefix
+	// that is a declared type stays usable while a prefix outside the enum is
+	// refused by both surfaces.
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issues.opened"}]}`) != nil {
+		r.fail(check, "the served schema rejects a prefix that is a declared event type", evidence)
+		return
+	}
+	if validate(`{"app":"github","filters":[{"path":"type","op":"prefix","value":"issue."}]}`) == nil {
+		r.fail(check, "the served schema accepts a prefix outside the declared event type enum, which the runtime refuses", evidence)
+		return
+	}
+	r.pass(check, fmt.Sprintf("the served filter schema accepts every runtime operator on the fields that can satisfy it (gte/lte on %s, prefix on %s) and rejects the operators and value shapes the runtime refuses", numericPath, stringPath), evidence)
+}
+
+// toolInputSchema returns the input object of one served tool definition.
+func toolInputSchema(entry map[string]any) (map[string]any, bool) {
+	for _, key := range []string{"inputSchema", "input_schema", "schema"} {
+		candidate, ok := entry[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := candidate["properties"].(map[string]any); ok {
+			return candidate, true
+		}
+	}
+	return nil, false
+}
+
+// compileInputSchema compiles one served input schema with the real JSON Schema
+// library a consumer host uses, so a check can validate request documents against
+// the contract the gateway publishes.
+func compileInputSchema(input map[string]any) (*jsonschema.Schema, error) {
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("tool.json", document); err != nil {
+		return nil, err
+	}
+	return compiler.Compile("tool.json")
 }

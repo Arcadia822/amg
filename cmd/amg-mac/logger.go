@@ -47,9 +47,11 @@ func (l *Logger) write(level LogLevel, msg string) {
 	}
 }
 
-func (l *Logger) Infof(format string, args ...any)  { l.write(LevelInfo, fmt.Sprintf(format, args...)) }
-func (l *Logger) Warnf(format string, args ...any)  { l.write(LevelWarn, fmt.Sprintf(format, args...)) }
-func (l *Logger) Errorf(format string, args ...any) { l.write(LevelError, fmt.Sprintf(format, args...)) }
+func (l *Logger) Infof(format string, args ...any) { l.write(LevelInfo, fmt.Sprintf(format, args...)) }
+func (l *Logger) Warnf(format string, args ...any) { l.write(LevelWarn, fmt.Sprintf(format, args...)) }
+func (l *Logger) Errorf(format string, args ...any) {
+	l.write(LevelError, fmt.Sprintf(format, args...))
+}
 
 // Gateway logs a line emitted by the child process.
 func (l *Logger) Gateway(line string) {

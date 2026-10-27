@@ -30,9 +30,11 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 |---|---|---|
 | Progressive event reading | Pad app/event rows, notification cards, CLI/HTTP/MCP tools | [Event reading](event-reading.md) |
 | Unified subscriptions, notifications and ownership | Session tools, durable CLI/config rows, read-only Pad rules/notifications | [Subscriptions](subscriptions.md) |
-| Direct and channel messages | Agent send tools, Agent 消息 in Pad | [Messages](messages.md) |
-| Sources, schema, plugin lifecycle and downstream behavior results | 来源 page, CLI/API plugin management, catalog/validate tools, event details and subscriber behavior-results API | [Sources](sources.md) |
+| Direct messages to Inbox default addresses | Agent send tools (`session.<id>` / `agent.<owner>`), Inbox in Pad; bare session ids and `channel:<name>` are refused | [Messages](messages.md) |
+| Sources, unclaimed inbound staging, schema, plugin lifecycle and downstream behavior results | 来源 page, CLI/API plugin management, catalog/validate tools, `/webhook` staging under Unrecognized, read-only `historical` archive, event details and subscriber behavior-results API | [Sources](sources.md) |
 | Named Inbox and coordinator continuation | Program sender, named discovery, idle/busy OMP, manual cursor history pagination, missed notifications not auto-injected, duplicates via dedup_key, and receiver takeover | [Messages](messages.md), [Subscriptions](subscriptions.md) |
 | Runtime-created interactive sessions, external harness onboarding and integration | Runtime registration, heartbeat, frozen runtime target, creation result, amg connect harness verification, and actual Runtime interaction | [Harness and transports](harness-transports.md) |
+| Client offline outbox and operation receipt | `amg tool amg_send --offline`, `amg outbox status/flush`, `GET /api/v1/operations/receipt` | [Offline outbox](offline-outbox.md) |
+| App credentials and settings vault | 来源 app page vault section, `amg vault` CLI, `/api/v1/apps/{app}/vault` routes | [Credentials and settings](vault.md) |
 
 Each required journey needs production actions and independently observed effects. A requested journey is complete only when all relevant local and remote cases pass. A focused baseline proof certifies only its executed feature, not the Inbox journey or Runtime integration.

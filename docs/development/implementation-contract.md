@@ -12,9 +12,9 @@
 
 ## 统一数据形状
 
-Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 仅 eq/in；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
+Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_key/occurred_at/received_at/summary/data/source；data 保留原始 JSON，source 区分来源格式与验证状态，认证与会话凭据不得写入来源元数据。Subscriber 为 agent 或 session；AgentSettings 为 runtime/harness/workspace/args。统一 Subscription 使用 `[]Condition`，每项 path/op/value，op 为 `eq`/`in`/`exists`/`gte`/`lte`/`prefix`；没有独立的持久规则类型，`mode` 与 `new-session-setup` 描述两种生命周期。path 为点分嵌套字段路径，作用于完整 Event JSON，JSON 数值按 number 匹配，缺失不匹配，null 与缺失不同。平台声明字段来自 data 及信封元数据。未知字段/错误类型在入口拒绝。
 
-SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。
+SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。已提交的 `registered` / `ended` 事实另经 App 观察者下发（见“会话生命周期事实与 App 观察者”），重连、断线与重启都不产生结束事实。
 
 EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notification_replaced 分别记录已读和通知展示状态；红点直接由 seen 推导。旧 seen 与 badge_cleared 以 OR 合并迁移后删除旧字段。持久 agent 接收者也有自己的事件引用和只读 Pad；触发新 session 再建立该 session 的独立状态。原始 Event 仅由 JetStream 保存一份，SQLite 保存引用、索引、去重和状态。去重按 (app_id,dedup_key) 在有限保留期内稳定；接收时计时，读取/重投不刷新。重启后从持久分发游标接续，恢复索引不补发通知或重发创建请求。Runtime 已创建回执与 Harness 已启动登记分开；创建结果不确定时保留原 request_id 查询，不自动重试、换目标或回退 Core 启动器。
 
@@ -22,17 +22,17 @@ EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notif
 
 `core.New(ctx, core.Options{DataDir,Retention,Catalog,GatewayURL,AppAuthorizer,MessageComposer,Runtimes}) (*core.Service,error)`；Close() error。Core 不接收 Launcher 或 Inbox 专用存储；App 与执行目标均通过共享接口协作。
 
-Service 方法均使用 context：Ingest(ctx, model.Event)；RegisterSession(ctx, model.Subscriber)（含 `owner_id`、`launch_settings`、`launch_bound`）；EndSession(ctx, id)；PutAgent(ctx, model.Subscriber, model.AgentSettings)；CreateSubscription(ctx, model.Subscription)；Subscriptions(ctx, ownerID)；SubscriptionsForSubscriber(ctx, subscriberID)；Unsubscribe(ctx, sessionID, subscriptionID)；CancelSubscription(ctx, id)；Subscriber(ctx, id)；Subscribers(ctx)；Apps(ctx, subscriberID)；Events(ctx, subscriberID, appID, cursor, limit)；EventsRetained(ctx, subscriberID, appID, cursor, limit)；Detail(ctx, subscriberID, eventID, markSeen)；Notifications(ctx, subscriberID)；Clear(ctx, subscriberID, model.ClearRequest)；Wait(ctx, subscriberID, timeout)；Triggers(ctx, subscriberID)；Send(ctx, sessionID, model.SendRequest)。Runtimes() 返回执行目标快照。统一订阅形状为 `model.Subscription` 与 `model.NewSessionSetup`，模式常量为 `SubscriptionModeInSession` / `SubscriptionModeNewSession`；Trigger 的 JSON 键为 `subscription_id`，数据库 `rule_id` 仅保留历史存储含义。
+Service 方法均使用 context：Ingest(ctx, model.Event)；RegisterSession(ctx, model.Subscriber)（含 `owner_id`、`launch_settings`、`launch_bound`）；EndSession(ctx, id)；PutAgent(ctx, model.Subscriber, model.AgentSettings)；CreateSubscription(ctx, model.Subscription)；Subscriptions(ctx, ownerID)；SubscriptionsForSubscriber(ctx, subscriberID)；Unsubscribe(ctx, sessionID, subscriptionID)；CancelSubscription(ctx, id)；Subscriber(ctx, id)；Subscribers(ctx)；Apps(ctx, subscriberID)；Events(ctx, subscriberID, appID, cursor, limit)；EventsRetained(ctx, subscriberID, appID, cursor, limit)；Detail(ctx, subscriberID, eventID, markSeen)；Notifications(ctx, subscriberID)；Clear(ctx, subscriberID, model.ClearRequest)；Wait(ctx, subscriberID, timeout)；Triggers(ctx, subscriberID)；Send(ctx, sessionID, model.SendRequest)；SessionFact(ctx, id)；SessionFacts(ctx)；SubscribeSessionFacts(appID) (<-chan model.SessionFactUpdate, func())。Runtimes() 返回执行目标快照。统一订阅形状为 `model.Subscription` 与 `model.NewSessionSetup`，模式常量为 `SubscriptionModeInSession` / `SubscriptionModeNewSession`；Trigger 的 JSON 键为 `subscription_id`，数据库 `rule_id` 仅保留历史存储含义。
 
-Detail(false) 纯只读，人类接口只用 false；Agent amg_open 使用 true，并在 API 层进行字段投影与字符分页。Events 默认查询接收记录，按新到旧返回 next_cursor；EventsRetained 经 App 授权后按升序索引游标查询保留原文，游标绑定 app/channel，已到期断点显式返回 HistoryGap。结束会话保留历史状态至事件到期并停止新接收；历史查询不产生红点或通知。每 session 默认接收自己的 direct 消息，频道以 Channel 通配订阅，正文 @ 不作匹配。
+Detail(false) 纯只读，人类接口只用 false；Agent amg_open 使用 true，并在 API 层进行字段投影与字符分页。Events 默认查询接收记录，按新到旧返回 next_cursor；EventsRetained 经 App 授权后按升序索引游标查询保留原文，游标绑定 app/channel，已到期断点显式返回 HistoryGap。结束会话保留历史状态至事件到期并停止新接收；历史查询不产生红点或通知。每 session 注册即由 Inbox 授权建立自己的默认地址与 owner 地址规则；`agent_message` 的 direct/频道通配接收路径已由 FAC-23 删除，旧频道事件只读归档，正文 @ 不作匹配。
 
 应用红点列表按 `App.ID` 升序返回，避免 map 遍历导致 Pad 顺序跳动或 CLI/HTTP 相同状态返回不同顺序。`make smoke` 保持跨传输返回值的严格比较，不在验收脚本内重排结果。
 
 ## 插件接口
 
-`plugin.New(ctx,plugin.Options{DataDir}) (*plugin.Registry,error)`；Registry 实现 model.Catalog：Apps() []model.App；Validate(appID string,conditions []model.Condition) error；Normalize(appID string,event model.Event) (model.Event,error)；Recognize(ctx,headers map[string]string,body json.RawMessage) (model.Event,error)；Dispatch(ctx,model.BehaviorEvent) error。Close() error。另提供 Install(ctx,path string) error；SetEnabled(ctx,id string,enabled bool) error；Uninstall(ctx,id string) error；Plugins() []model.PluginInfo。
+`plugin.New(ctx,plugin.Options{DataDir}) (*plugin.Registry,error)`；Registry 实现 model.Catalog：Apps() []model.App；Validate(appID string,conditions []model.Condition) error；Normalize(appID string,event model.Event) (model.Event,error)；RecognizeInbound(ctx,headers map[string]string,body []byte) (*model.Event,model.InboundFailure)（认领返回未规范化的候选事件，否则返回暂存原因）；Dispatch(ctx,model.BehaviorEvent) error。Close() error。另提供 Install(ctx,path string) error；SetEnabled(ctx,id string,enabled bool) error；Uninstall(ctx,id string) error；Plugins() []model.PluginInfo。退役 App（`agent_message`/`webhook`）只保留只读授权：可读、可 retained 分页，拒绝发布、订阅与规范化。
 
-每个 App 提供标准 JSON Schema 2020-12（`App.Schema`，作用于完整 Event 信封），作为可订阅字段、类型和枚举值的权威声明；`Fields` 和 `EventTypes` 是从 Schema 解析出的目录视图，不维护平行真相。平台 `type`、`data.action`、结论和状态等字段明确声明 enum，nullable 按 Schema 定义。规则解析按该 App Schema 校验 eq 值、in 数组逐项的类型和枚举；未知字段、无效枚举或混合类型拒绝，并返回路径和允许值。不同事件类型的限制按 Schema 分支解释。Schema 用于规则发现与校验，事件原始数据完整保留，不因目录删未知正文。外部 App 同样必须声明 Schema；只提供 App 图标与泛型条件不足以通过验收。参数化规则模板、配置文件解析、amg_catalog/amg_validate 与界面只读目录共用这一 Schema。概要统一 title 40/body 120 Unicode 字符；不调用模型。内置 agent_message/webhook，GitHub/Linear 同时实现。Recognize 无插件匹配时归 webhook，格式识别标未验证。Registry.Normalize 处理统一概要/归属/去重字段，不复制载荷。外部插件 stdio JSON-RPC，显式启用的无 App 下游行为与故障隔离；示例新增 App 与无 App 插件可实际运行。生命周期保持历史 Event 和状态，禁用只影响后续。
+每个 App 提供标准 JSON Schema 2020-12（`App.Schema`，作用于完整 Event 信封），作为可订阅字段、类型和枚举值的权威声明；`Fields` 和 `EventTypes` 是从 Schema 解析出的目录视图，不维护平行真相。平台 `type`、`data.action`、结论和状态等字段明确声明 enum，nullable 按 Schema 定义。规则解析按该 App Schema 校验 eq 值、in 数组逐项的类型和枚举；未知字段、无效枚举或混合类型拒绝，并返回路径和允许值。不同事件类型的限制按 Schema 分支解释。Schema 用于规则发现与校验，事件原始数据完整保留，不因目录删未知正文。外部 App 同样必须声明 Schema；只提供 App 图标与泛型条件不足以通过验收。参数化规则模板、配置文件解析、amg_catalog/amg_validate 与界面只读目录共用这一 Schema。概要统一 title 40/body 120 Unicode 字符；不调用模型。内置 App 现为 Inbox 与 Unrecognized（入站暂存），GitHub/Linear 同时实现。Recognize 无插件匹配、或插件认领后规范化失败时，请求进入 Unrecognized 暂存并附失败原因，源标未验证且不唤醒会话。Registry.Normalize 处理统一概要/归属/去重字段，不复制载荷。外部插件 stdio JSON-RPC，显式启用的无 App 下游行为与故障隔离；示例新增 App 与无 App 插件可实际运行。生命周期保持历史 Event 和状态，禁用只影响后续。
 
 ## Runtime 与 Harness 接口
 
@@ -75,6 +75,16 @@ CLI `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <
 
 **验证状态：2026-10-16 已通过（统一订阅协议）。** 上一轮（2026-10-13）ended 拒绝与重连保留行为已由 check（2.236s）与真实 HTTP 隔离复验确认（对已 ended 的 ID 再次登记返回 400 `session already ended`，原标题与 `status=ended` 保留，进程 SIGTERM 退出码 0）。新增的 `owner_id` / `launch_settings` / `launch_bound` 解析、回读与冲突拒绝已由协调者集成后的新证据确认通过。
 
+## 会话生命周期事实与 App 观察者（FAC-32，2026-10-26）
+
+Core 只把已提交的会话生命周期事实交给 App，不解释任务，也不猜测结束：
+
+- **事实**：`model.SessionFact` 含 `session_id`、`trigger_id`、`owner_id`、`title`、`harness`、`workspace`、`status`、`registered_at` 与 `ended_at`，不含凭据、传输或存储细节。`registered` 只在真实登记事务提交后产生；`ended` 只在显式结束（或权威进程退出据此上报）的事务提交后产生。重连不产生新事实（会话事实已存在），重复结束返回 `ErrAlreadyEnded` 且不重放，断线、单轮空闲与网关重启都不产生任何结束事实。
+- **持久与读取**：事实由 Core 唯一写入 `subscribers`（`status`、`ended_at`，旧库经 `ensureColumn` 补列），重启后 `status=ended` 与 `ended_at` 仍在。`SessionFact(ctx, id)` 单次读、`SessionFacts(ctx)` 批量读（按 `created_at` 升序）供 App 与后续 ctx 接入对账；Agent 行不是会话事实。
+- **观察者**：`SubscribeSessionFacts(appID)` 为每个 App 返回唯一有界事实 channel（容量 64）与幂等 detach 函数；重复订阅替换旧订阅，Core 关闭被替换的 channel（已入队事实仍可排空，之后不再进入新事实），detach 按订阅代际只解除自己创建的那一代，过期 detach 不影响替代者。Core 从不执行 App 代码：事实在事务提交后的提交 goroutine 上非阻塞入队，App 停读只填满自己的 mailbox 并按容量丢弃溢出通知，绝不阻断 `RegisterSession`/`EndSession`，也不回滚已提交状态；每个收到的 update 携带独立的 `ended_at` 副本，一个 App 修改所收指针不影响其他 App 与持久事实。丢弃由事实读取恢复，不提供通用可靠事件队列。channel 只由 Core 关闭；`Close` 关闭全部订阅并停止一切投递，已入队事实仍可排空。新订阅不回放历史，重启后由 `SessionFact`/`SessionFacts` 对账。
+- **边界**：事实不解释任务，也不复制事件接收状态（红点、通知、已读仍在既有事件状态表，由后续 Task 窄查询读取）；`trigger_id` 即新会话触发登记事实，供 Task 对账使用。App 只观察所需事实，不接触传输与数据库。
+- **验证**：`internal/core/sessionfacts_test.go` 以消费者可观察行为覆盖：停读 App 不阻断 `EndSession` 与 `Close`、两个 App 各自的 `ended_at` 副本互不影响、detach/替换后旧 channel 不再收到新事实、mailbox 溢出丢弃后全部事实仍可读、重启订阅不回放历史、重连与重复结束不重放、登记/结束事实词汇与订阅方回读 Core 不死锁；`internal/api/sessionfacts_test.go` 用真实 loopback 监听驱动 HTTP 登记、结束、重复结束（HTTP 400）、订阅观察事实与 Core 持久对账。
+
 ## Inbox 与 Runtime 设计检查点（2026-10-15，已批准实施）
 
 本节记录本会话已批准实施的公开协议、核心模型和迁移。用户在读取修订方案后明确要求“好的，启动推进吧”；实现与真实用户旅程验收已于 2026-10-16 完成并通过，当轮以 Herdr 作为临时适配执行目标（本机 D、`host-c1` V6 与 `box-c1` V8 原生旅程通过自主首轮、返回入口交互、去重与取消，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/final-runtime-matrix.json`）。已确认的需求以 [接口语义](../interfaces.md) 的 Inbox、Runtime 章节为准；创建下发 token、接收统一走 `amg_subscribe`、非创建者外部取得 token 等要求维持既定约束。Runtime 提供方现为独立可选插件：Herdr 保持原状，新增 Tern 按本文同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐。
@@ -94,7 +104,7 @@ CLI `amg serve --data-dir --listen --retention --config --web-dir`、`amg tool <
 - 新增内置 App `inbox`；实例文件放在插件 DataDir，由该 App 原子写入并限制为 0600。记录稳定 ID、展示名、创建事实、状态及可供人查看的 token；不向 Core 添加 Inbox 表或生命周期分支。
 - `amg_inbox_create` 仅接收展示名 `name`，直接返回 `{inbox: AppResource, token: string}`；公开资源包含实例 ID、名称、稳定投递信息与状态。名称允许重复，由稳定 ID 区分；创建不自动订阅、不需要管理审批或 token 交换。token 使用密码学随机数生成，不以 owner、Session、harness 或 workspace 派生。
 - `amg_catalog` 的 App 对象增加公开 `resources` 元数据：实例 ID、名称、状态、投递目标。发现不依赖已订阅或预先知道 ID；公开资源及普通订阅查询均不含 token。工具定义增加 App 提供的工具集合，HTTP、CLI、MCP 和 OMP 复用统一的定义与调用分派，禁止插件覆盖已有工具名。
-- `amg_send` 增加通用 App 目标能力：指定 `app`、`target` 和内容，由 App 构造并校验事件；现有 Agent 消息发送语义保留。Inbox 只提供创建专用工具，不增加专用接收或发送工具。独立程序通过现有事件发布接口投递，无需登记一个活跃的发送模型会话。（注：FAC-12 已将 `amg_send` 正式收敛为 `format`, `target`, `title`, `content`, `data` 五参数，supersedes 历史入参 `app`/`channel`/`dedup_key`/`mentions`；`target` 直接解析为 `inbox.<id>`、`channel:<name>` 或会话 ID，无需客户端显式传 `app`）。
+- `amg_send` 增加通用 App 目标能力：指定 `app`、`target` 和内容，由 App 构造并校验事件；现有 Agent 消息发送语义保留。Inbox 只提供创建专用工具，不增加专用接收或发送工具。独立程序通过现有事件发布接口投递，无需登记一个活跃的发送模型会话。（注：FAC-12 已将 `amg_send` 正式收敛为 `format`, `target`, `title`, `content`, `data` 五参数，supersedes 历史入参 `app`/`channel`/`dedup_key`/`mentions`；FAC-23 起 `target` 解析为 `session.<id>`、`agent.<owner>`、`inbox.<id>` 或注册 App 资源，`channel:<name>` 与裸会话 ID 被拒绝，无需客户端显式传 `app`）。
 - Inbox 的稳定投递目标解析为 App 与实例对应的 channel；App 校验 channel 与 `data.inbox_id` 一致。沿用当前 App 声明的事件类型 `inbox.message`，消息内容可包含结构化业务载荷；业务完成状态由发送方明确表达，读取或清除 AMG 红点不能代替业务完成。
 - 重试使用原有 `dedup_key`，在 Inbox 实例范围内去重；现有未接线实现的重复 `message_id` 机制收敛到此字段。相同键返回原事件，不删除旧事件、不为同一次发布生成多条消息。发送地址和已保存消息均不依赖接收 Session。
 - 管理界面可关闭实例。关闭后拒绝新投递和新订阅，已保存消息仍可由合法 token 按保留期读取；关闭不清空历史。本轮不提供永久删除实例的接口。实例的名称、地址、关闭状态与权限均由 Inbox App 维护。

@@ -27,6 +27,10 @@ type TargetConfig struct {
 	// OMPPath is the Harness the session launches on the target.
 	OMPPath string
 
+	// CodexPath is the local Codex CLI for the local target. It is resolved
+	// from AMG_TERN_CODEX_BIN_LOCAL, PATH, or ~/.local/bin/codex.
+	CodexPath string
+
 	// GatewayURLOverride is the address THIS target can reach the gateway at. It
 	// is what lets a target's own loopback (an SSH reverse mapping) be used
 	// explicitly instead of being guessed.
@@ -136,11 +140,12 @@ func LoadConfig() (ProviderConfig, error) {
 
 	targets := map[string]TargetConfig{
 		RuntimeIDLocal: {
-			ID:       RuntimeIDLocal,
-			Name:     "Local Tern",
-			TernPath: localTern,
-			OMPPath:  defaultLocalOMP(),
-			ExtraEnv: localEnv,
+			ID:        RuntimeIDLocal,
+			Name:      "Local Tern",
+			TernPath:  localTern,
+			OMPPath:   defaultLocalOMP(),
+			CodexPath: defaultLocalCodex(),
+			ExtraEnv:  localEnv,
 		},
 		RuntimeIDHostC1: {
 			ID:                 RuntimeIDHostC1,
@@ -188,6 +193,23 @@ func defaultLocalTern() (string, error) {
 		return "/Applications/Tern.app/Contents/MacOS/tern", nil
 	}
 	return "", fmt.Errorf("the local Tern CLI was not found; set AMG_TERN_BIN_LOCAL")
+}
+
+// defaultLocalCodex resolves the local Codex CLI for the local target.
+func defaultLocalCodex() string {
+	if explicit := strings.TrimSpace(os.Getenv("AMG_TERN_CODEX_BIN_LOCAL")); explicit != "" {
+		return explicit
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		candidate := filepath.Join(home, ".local", "bin", "codex")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	if path, err := exec.LookPath("codex"); err == nil {
+		return path
+	}
+	return "codex"
 }
 
 // defaultLocalOMP resolves the Harness for the local target. Tern's own bundled

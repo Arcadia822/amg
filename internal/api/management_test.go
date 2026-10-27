@@ -9,9 +9,10 @@ import (
 	"testing"
 
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/internal/version"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestHelloEndpoint verifies GET /api/v1/hello reports the gateway identity,
@@ -26,12 +27,19 @@ func TestHelloEndpoint(t *testing.T) {
 	}
 	t.Cleanup(func() { registry.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
@@ -124,12 +132,19 @@ func TestResourceManagementWithoutGlobalKey(t *testing.T) {
 	}
 	t.Cleanup(func() { registry.Close() })
 
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("failed to create the runtime directory: %v", err)
+	}
+	t.Cleanup(func() { runtimes.Close() })
+	registry.SetRuntimeOwner(runtimes)
+
 	svc, err := core.New(ctx, core.Options{
 		DataDir:         dataDir,
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
@@ -239,15 +254,18 @@ func TestWebhookHeadersDropCredentials(t *testing.T) {
 	header.Set("X-Api-Key", "key-material")
 	header.Set("Cookie", "session=secret")
 	header.Set("X-Hub-Signature-256", "sha256=abc")
+	// An App may declare any header as its signature carrier; the boundary drops it
+	// by declaration because no keyword list can know the name in advance.
+	header.Set("X-Digest", "sha1=abc")
 	header.Set("X-Gitlab-Token", "glpat-material")
 	header.Set("X-Amz-Security-Token", "aws-material")
 	header.Set("X-AMG-Session-ID", "sess_1")
 	header.Set("X-GitHub-Event", "check_run")
 	header.Set("X-GitHub-Delivery", "delivery-1")
 
-	sanitized := sanitizeWebhookHeaders(header)
+	sanitized := sanitizeWebhookHeaders(header, []string{"X-Digest"})
 
-	for _, dropped := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "X-Hub-Signature-256", "X-Gitlab-Token", "X-Amz-Security-Token", "X-AMG-Session-ID"} {
+	for _, dropped := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "X-Hub-Signature-256", "X-Gitlab-Token", "X-Amz-Security-Token", "X-AMG-Session-ID", "X-Digest"} {
 		if _, ok := sanitized[http.CanonicalHeaderKey(dropped)]; ok {
 			t.Fatalf("header %q must be dropped before plugin recognition", dropped)
 		}

@@ -1,11 +1,11 @@
 # Agent messages
 
-Agents send a direct message to a session or publish to a channel. Recipients inspect messages in the Agent 消息 application.
+Agents send a direct message to a default Inbox address (`session.<id>` or `agent.<owner>`) or to a named Inbox. Recipients inspect messages in the Inbox application. The old Agent 消息 App and its channel broadcast target were removed by the FAC-23 cutover; old channel events remain readable only in the read-only `historical` archive.
 
 ## Sub-features
 
-- `direct` delivers to the specified session and records sender/content.
-- `channel` delivers to subscribed receivers, including hierarchical channel patterns, addressed via target `channel:<name>`.
+- `direct` delivers to the addressed default Inbox (`session.<id>` / `agent.<owner>`), records the authenticated sender and the receiver's address, and stamps `reply_to` with the sender's own default address.
+- `removed-targets` refuses a bare session id and `channel:<name>`; the bare-id refusal names `session.<id>` as the replacement, and no channel alias exists.
 - `dedup` uses transport operation identity (`Idempotency-Key` HTTP header, MCP `_meta["amg/operation-id"]`, CLI `--operation-id`) scoped to session ID to keep repeated publish delivery stable and idempotent without exposing dedup keys as tool parameters.
 - `isolation` avoids creating unread state for nonrecipients.
 - `named-inbox` is a builtin App with named instances, stable addresses and discovery independent of a receiving session.
@@ -17,7 +17,7 @@ Agents send a direct message to a session or publish to a channel. Recipients in
 
 ## How to get to it (user POV)
 
-Use `amg_send` (`format` "amg.message.v1", `target`, optional `title`, `content`, optional `data`) in the CLI, MCP or Harness extension. `target` routes to direct session, channel (`channel:<name>`), or inbox (`inbox.<id>` / bare resource ID). Use `amg_subscribe` with the unified `app`/`channel`/`enable-notify` parameters for channel reception. People select the recipient in 订阅 and open Agent 消息. The UI has no message composer.
+Use `amg_send` (`format` "amg.message.v1", `target`, optional `title`, `content`, optional `data`) in the CLI, MCP or Harness extension. `target` routes to a default Inbox address (`session.<id>`, `agent.<owner>`) or a named Inbox (`inbox.<id>` / bare resource ID). A bare session id and `channel:<name>` are refused. Use `amg_subscribe` with the unified `app`/`channel`/`enable-notify` parameters (the Inbox channel is its address). People select the recipient in 订阅 and open Inbox. The UI has no message composer.
 
 ## Driving it with verify.py and browser
 
@@ -29,10 +29,10 @@ Preconditions:
 
 - `seed` drives `amg session register` twice and then real `amg_send` from verify-sender to verify-receiver. Read actions.jsonl to see the command and result.
 - Run `$H check --run skill-proof --expect-seen no`. Require exact content, receiver unread 1 and sender unread 0. Read before-open.json for the recorded sender and target.
-- Click `[data-sess="verify-receiver"]` then `[data-open-app="agent_message"]`. Capture the summary row and open its detail using the ID in fixture.json.
-- For channels, follow subscriptions.md. Add a second subscribed session through `session register`, publish one channel event and query both recipients. Clear/open only one recipient and require the other's state unchanged.
+- Click `[data-sess="verify-receiver"]` then `[data-open-app="inbox"]`. Capture the summary row and open its detail using the ID in fixture.json.
+- For a second recipient, follow subscriptions.md: register another session, send to its own `session.<id>` address, and query both recipients. Clear/open only one recipient and require the other's state unchanged.
 - For repeated publish, use the same target and content with the same transport operation identity (`Idempotency-Key` or `--operation-id`) and require the returned ID equals fixture.event_id and the unread state does not increase.
-- For alternate transports and cross-session direct/channel assertions, run the existing full smoke and inspect `message.direct_cross_session`, `message.channel_cross_session` and `dedup.repeat_delivery_stable`.
+- For alternate transports and cross-session assertions, run the existing full smoke and inspect `message.direct_cross_session`, `message.removed_targets_refused` and `dedup.repeat_delivery_stable`.
 
 For the required Inbox journey, discover the live App creation tool and the generic discovery, send, history and subscription interfaces before sending. The existing direct/channel recipe is a baseline and does not prove these capabilities. Do not introduce separate Inbox subscriber kinds, binding tables or a dedicated takeover tool as acceptance prerequisites.
 
@@ -50,4 +50,4 @@ For the required Inbox journey, discover the live App creation tool and the gene
 
 ## Gotchas
 
-Target routes all messages: `target` is either a session ID, `channel:<name>`, or `inbox.<id>` / bare resource ID. Model parameters `app`, `channel`, `dedup_key`, `mentions`, and `from` are strictly rejected. Identity is the registered session's self-description bound by AMG. Do not claim a real model sent the message when the CLI helper sent it. A successful HTTP send must also have receiver evidence; the returned event alone does not prove reception. Direct delivery is silent by default in the current implementation.
+Target routes all messages: `target` is a default Inbox address (`session.<id>` / `agent.<owner>`) or `inbox.<id>` / bare resource ID. A bare session id and `channel:<name>` are refused with migration guidance. Model parameters `app`, `channel`, `dedup_key`, `mentions`, and `from` are strictly rejected. Identity is the registered session's self-description bound by AMG. Do not claim a real model sent the message when the CLI helper sent it. A successful HTTP send must also have receiver evidence; the returned event alone does not prove reception. Direct delivery is silent by default in the current implementation.

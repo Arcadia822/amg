@@ -14,8 +14,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/arcadia/amg/pkg/model"
 	"github.com/arcadia/amg/internal/storage"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/nats-io/nats-server/v2/server"
 	nats "github.com/nats-io/nats.go"
 )
@@ -32,9 +32,27 @@ var (
 	ErrSessionNotFound = errors.New("session not found")
 	ErrAgentNotFound   = errors.New("agent not found")
 	ErrClosed          = errors.New("core service closed")
-	ErrUnauthorized    = model.ErrUnauthorized
-	ErrForbidden       = model.ErrForbidden
-	ErrHistoryGap      = model.ErrHistoryGap
+	// ErrAdmissionRejected marks an event the gateway refused before storing it:
+	// a failed App validation (type, field or payload content) or a refused
+	// publication. A transport that stages rejected inbound requests classifies
+	// on this sentinel instead of parsing error text, so the /webhook admission
+	// path and the later signature gate share one admission-result vocabulary.
+	ErrAdmissionRejected = errors.New("admission rejected")
+	ErrUnauthorized      = model.ErrUnauthorized
+	ErrForbidden         = model.ErrForbidden
+	ErrHistoryGap        = model.ErrHistoryGap
+	// ErrScheduleLimit reports an owner's active schedule quota as reached.
+	ErrScheduleLimit = errors.New("schedule limit reached")
+	// ErrScheduleConflict reports one operation id resubmitted with a different
+	// request: the original registration stands, and the caller must not treat
+	// its changed payload as registered.
+	ErrScheduleConflict = errors.New("schedule operation conflict")
+	// ErrAskPending reports a second outstanding question for one session: the
+	// forced subscription of the first question still owns its notification.
+	ErrAskPending = errors.New("a question is already pending for this session")
+	// ErrAskConflict reports one operation id resubmitted with a different
+	// question: the original question stands and is never sent twice.
+	ErrAskConflict = errors.New("ask operation conflict")
 )
 
 // Behavior execution result states (coordinator-owned vocabulary).
@@ -62,11 +80,29 @@ type Options struct {
 	// MessageComposer composes a message an App owns. A send that names an App
 	// without a composer is rejected rather than re-interpreted locally.
 	MessageComposer model.AppMessageComposer
-	Runtimes        model.RuntimeDirectory
+	// Asker delivers one question to the channel App that declared the ask
+	// capability. Without it the ask tool is closed rather than answering a
+	// question no channel can send.
+	Asker    model.AppAsker
+	Runtimes model.RuntimeDirectory
+	// Vault owns this gateway's credentials and sensitive settings. A caller that
+	// composes the plugin registry first (it needs the vault to resolve a plugin
+	// process environment) opens it once and passes the same value here; Core opens
+	// its own below DataDir when this is nil.
+	Vault model.VaultAccess
 	// DocumentEngine replaces the default App document engine. It must already be
 	// open; ownership passes to New, so a failed New closes it too. A nil engine
 	// opens the file snapshot engine under <DataDir>/appstate.
 	DocumentEngine storage.Engine
+	// ScheduleMaxPerOwner caps one owner's active schedules. Zero uses
+	// DefaultScheduleMaxPerOwner.
+	ScheduleMaxPerOwner int
+	// ScheduleMinInterval floors both the lead time of a one-shot schedule and
+	// the gap of a recurring one. Zero uses DefaultScheduleMinInterval.
+	ScheduleMinInterval time.Duration
+	// DocumentEngine replaces the default App document engine. It must already be
+	// open; ownership passes to New, so a failed New closes it too. A nil engine
+	// opens the file snapshot engine under <DataDir>/appstate.
 }
 
 type Service struct {
@@ -85,8 +121,10 @@ type Service struct {
 	catalog    model.Catalog
 	apps       model.AppAuthorizer
 	composer   model.AppMessageComposer
+	asker      model.AppAsker
 	runtimes   model.RuntimeDirectory
 	engine     storage.Engine
+	vault      model.VaultAccess
 	retention  time.Duration
 	dataDir    string
 	closed     bool
@@ -99,6 +137,32 @@ type Service struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	deliveryWG  sync.WaitGroup
+	// dispatchMu guards the serialized dispatch queue. Every admission registers its
+	// own turn, in stream order, while it still holds pipelineMu; a single worker
+	// drains that queue, so a later event can never overtake an earlier one, and a
+	// publication made from inside a behavior queues after the events already queued
+	// instead of running immediately. dispatchWG holds a credit per registered turn,
+	// and Close drains the pipeline before waiting on it.
+	dispatchMu   sync.Mutex
+	dispatchQ    []*dispatchTurn
+	dispatchWake chan struct{}
+	dispatchStop chan struct{}
+	dispatchWG   sync.WaitGroup
+	// scheduler state: the due-fire loop, the per-owner callback registry, and
+	// the start time a recovered fire is compared against for its late marker.
+	stopScheduler       chan struct{}
+	schedulerWG         sync.WaitGroup
+	schedulerStartedAt  time.Time
+	scheduleHandlers    map[string]ScheduleHandler
+	scheduleMaxPerOwner int
+	scheduleMinInterval time.Duration
+	// factsMu guards the per-App session fact subscriptions. Each App owns one
+	// bounded channel that Core alone creates and closes; Core never executes
+	// App code, so a stalled subscriber can neither delay a registration, an
+	// end, nor Close.
+	factsMu        sync.Mutex
+	factSubs       map[string]*factSubscription
+	factSubsClosed bool
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -136,12 +200,35 @@ func advanceCheckpoint(ctx context.Context, tx *sql.Tx, seq uint64) error {
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
+	// Ownership of a caller-supplied engine transfers with Options: a failed
+	// New must close it, so the cleanup is registered before the first fallible
+	// startup step — not after the data directory exists.
+	stateEngine := opts.DocumentEngine
+	engineOwned := false
+	if stateEngine != nil {
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
+	}
+
+	vault := opts.Vault
+	// A caller-supplied vault transfers with Options the same way the engine does: a
+	// failed New closes it exactly once, so a capability is never left usable by an
+	// unpublished Service.
+	vaultOwned := false
+	defer func() {
+		if vaultOwned {
+			return
+		}
+		if closer, ok := vault.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}()
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = ".amg/data"
-	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create data dir: %w", err)
 	}
 
 	retention := opts.Retention
@@ -149,23 +236,43 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		retention = 30 * 24 * time.Hour
 	}
 
-	// The App document engine is opened before anything else: its exclusive lock
-	// on the engine directory is what refuses a second Core on the same data dir,
-	// and it must refuse before this process writes any state.
-	stateEngine := opts.DocumentEngine
+	// The App document engine is opened before this process creates anything:
+	// its exclusive lock on the engine directory is what refuses a second Core
+	// on the same data dir, and the engine must decide how far its durable
+	// directory chain reaches on the directory tree as it exists now — before
+	// Core's own creation of the data dir could narrow that range. The data dir
+	// is also the boundary for the engine's directory flushes.
 	if stateEngine == nil {
-		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"))
+		opened, err := storage.OpenFileEngine(filepath.Join(dataDir, "appstate"), dataDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open app state engine: %w", err)
 		}
 		stateEngine = opened
+		defer func() {
+			if !engineOwned {
+				_ = stateEngine.Close()
+			}
+		}()
 	}
-	engineOwned := false
-	defer func() {
-		if !engineOwned {
-			_ = stateEngine.Close()
+	// A default engine created the data dir as part of its durable chain; an
+	// injected engine manages its own storage, so Core keeps creating the
+	// working tree for the database and broker it owns.
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create data dir: %w", err)
+	}
+
+	// The vault is opened here, before anything can ask Core for a secret, and it is
+	// refused rather than repaired later: a data directory whose master key cannot be
+	// trusted yields a sealed vault that fails every secret operation loudly, while the
+	// rest of the gateway still starts. Minting a replacement key would silently orphan
+	// every stored credential, so it is never done over existing vault data.
+	if vault == nil {
+		opened, err := OpenVault(dataDir)
+		if err != nil {
+			return nil, err
 		}
-	}()
+		vault = opened
+	}
 	dbPath := filepath.Join(dataDir, "amg.db")
 	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -242,32 +349,83 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 	}
 
+	scheduleMaxPerOwner := opts.ScheduleMaxPerOwner
+	if scheduleMaxPerOwner <= 0 {
+		scheduleMaxPerOwner = DefaultScheduleMaxPerOwner
+	}
+	scheduleMinInterval := opts.ScheduleMinInterval
+	if scheduleMinInterval <= 0 {
+		scheduleMinInterval = DefaultScheduleMinInterval
+	}
+
 	svcCtx, cancel := context.WithCancel(context.Background())
 	svc := &Service{
-		opts:        opts,
-		db:          db,
-		ns:          ns,
-		nc:          nc,
-		js:          js,
-		catalog:     opts.Catalog,
-		apps:        opts.AppAuthorizer,
-		composer:    opts.MessageComposer,
-		runtimes:    opts.Runtimes,
-		retention:   retention,
-		dataDir:     dataDir,
-		gatewayURL:  opts.GatewayURL,
-		waiters:     make(map[string][]chan *model.Notification),
-		stopCleanup: make(chan struct{}),
-		ctx:         svcCtx,
-		cancel:      cancel,
-		engine:      stateEngine,
+		opts:                opts,
+		db:                  db,
+		ns:                  ns,
+		nc:                  nc,
+		js:                  js,
+		catalog:             opts.Catalog,
+		apps:                opts.AppAuthorizer,
+		composer:            opts.MessageComposer,
+		runtimes:            opts.Runtimes,
+		retention:           retention,
+		dataDir:             dataDir,
+		gatewayURL:          opts.GatewayURL,
+		waiters:             make(map[string][]chan *model.Notification),
+		stopCleanup:         make(chan struct{}),
+		stopScheduler:       make(chan struct{}),
+		scheduleHandlers:    make(map[string]ScheduleHandler),
+		scheduleMaxPerOwner: scheduleMaxPerOwner,
+		scheduleMinInterval: scheduleMinInterval,
+		schedulerStartedAt:  time.Now().UTC(),
+		asker:               opts.Asker,
+		engine:              stateEngine,
+		vault:               vault,
+		factSubs:            make(map[string]*factSubscription),
+		ctx:                 svcCtx,
+		cancel:              cancel,
 	}
+	svc.dispatchWake = make(chan struct{}, 1)
+	svc.dispatchStop = make(chan struct{})
+	go svc.dispatchLoop()
+	// The Service now owns the engine and the vault: Close releases both exactly once
+	// on every path below, so the deferred startup cleanup stops touching them.
+	engineOwned = true
+	vaultOwned = true
+
+	// The deadline callback is bound before the scheduler loop starts: a due fire
+	// of any subscription deadline is handed to this service's own lifecycle
+	// handler, under the Core-owned schedule owner, never an App's handler slot.
+	if err := svc.SetScheduleHandler(withCoreScope(svcCtx, subscriptionDeadlineScheduleOwner), svc.handleSubscriptionDeadline); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to bind the subscription deadline handler: %w", err)
+	}
+
+	// Expiry is reconciled from persisted deadlines before any recovered event is
+	// indexed: an event that arrived inside a window which has since closed must
+	// never be delivered retroactively as a new selection.
+	if err := svc.expireDueSubscriptions(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to reconcile subscription deadlines: %w", err)
+	}
+	svc.reconcileTerminalDeadlineSchedules()
 
 	// Completing a previously published-but-unindexed admission must not re-run
 	// historical side effects (no new Session, no downstream behavior execution).
 	if err := svc.recoverUnindexedJetStream(ctx); err != nil {
 		_ = svc.Close()
 		return nil, fmt.Errorf("failed to recover unindexed jetstream messages: %w", err)
+	}
+	// The FAC-23 cutover moves the stored facts of the removed message Apps
+	// (agent_message, webhook) into the read-only historical archive exactly
+	// once per database, after the checkpoint has caught up and before any
+	// request is served. It republishes each event so the stored row and the
+	// stream message stay consistent, keeps event states and triggers as they
+	// are, and never drops subscription configuration silently.
+	if err := svc.migrateRetiredApps(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("failed to archive retired App facts: %w", err)
 	}
 
 	// A trigger left mid-dispatch by a restart is resolved against the original
@@ -276,8 +434,25 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// runtime cannot state remains explicitly unknown instead of being guessed.
 	svc.reconcileInterruptedLaunches(ctx)
 
-	engineOwned = true
+	// A question left mid-send by the previous process is an unknown outcome: the
+	// channel may already have delivered it, so it is recorded as such and never
+	// resent.
+	if err := svc.reconcileStaleAsks(ctx); err != nil {
+		_ = svc.Close()
+		return nil, err
+	}
 
+	// Question deadlines are claimed only while their owner has a bound handler,
+	// so Core binds its own before the scheduler loop starts: a deadline that came
+	// due while the process was down is settled by the first scan instead of
+	// waiting for a handler that never attaches.
+	if err := svc.SetScheduleHandler(withCoreScope(ctx, askScheduleOwner), svc.handleAskDeadline); err != nil {
+		_ = svc.Close()
+		return nil, err
+	}
+
+	svc.schedulerWG.Add(1)
+	go svc.schedulerLoop()
 	go svc.cleanupLoop()
 
 	return svc, nil
@@ -293,16 +468,18 @@ func (s *Service) recoverUnindexedJetStream(ctx context.Context) error {
 	}
 
 	cutoff := time.Now().UTC().Add(-s.retention)
-	return s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	_, err = s.catchUpToSeq(ctx, sInfo.State.LastSeq, cutoff, modeRecovery)
+	return err
 }
 
 // Close stops accepting new work, drains the ingest pipeline, waits for in-flight
-// runtime deliveries, then releases the broker and database.
+// dispatch turns and runtime deliveries, then releases the broker and database.
 //
 // Ordering matters: closed/cancel are set first so no new Ingest can start, then
-// the pipeline is drained (which is the last place a delivery can be registered),
-// and only then is deliveryWG awaited. Waiting on deliveryWG before the drain would
-// race with a concurrent Add and leave the database closing under a live writer.
+// the pipeline is drained (which is the last place the next dispatch turn or
+// delivery can be registered), and only then are the wait groups awaited. Waiting
+// before the drain would race with a concurrent Add and leave the database closing
+// under a live writer.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -314,14 +491,32 @@ func (s *Service) Close() error {
 		s.cancel()
 	}
 	close(s.stopCleanup)
+	close(s.stopScheduler)
 	s.mu.Unlock()
 
+	// The scheduler loop claims due fires and registers their deliveries, so it
+	// must be fully stopped before deliveryWG below is awaited; otherwise a
+	// claim could still add a delivery after that wait began.
+	s.schedulerWG.Wait()
+
+	// Closing the fact subscriptions ends delivery for good: Core closes every
+	// App channel here, so a subscriber observes the close and no fact is
+	// delivered anywhere afterwards. Facts already enqueued stay drainable and
+	// everything remains readable through SessionFact/SessionFacts.
+	s.closeSessionFactSubs()
+
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
-	//    delivery can be registered.
+	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()
 	s.pipelineMu.Unlock()
 
-	// 2. Wait for deliveries that were already registered.
+	// 2. Wait for the registered turns and deliveries, then stop the dispatch worker.
+	//    A behavior may publish again through an App scope; that publication sees a
+	//    closed service instead of the pipeline it would otherwise need. Turns already
+	//    registered are still dispatched by the worker, which is why it stops only
+	//    after dispatchWG drained.
+	s.dispatchWG.Wait()
+	close(s.dispatchStop)
 	s.deliveryWG.Wait()
 	// 3. Wake and release every waiter so a bounded Wait never outlives Close.
 	s.waitersMu.Lock()
@@ -341,6 +536,11 @@ func (s *Service) Close() error {
 		s.ns.WaitForShutdown()
 	}
 	var errs []error
+	if closer, ok := s.vault.(interface{ Close() error }); ok {
+		// Core owns the vault capability: closing the service seals it, so a handle
+		// that outlives the service can no longer read a secret or write one.
+		errs = append(errs, closer.Close())
+	}
 	if s.engine != nil {
 		errs = append(errs, s.engine.Close())
 	}
@@ -452,6 +652,13 @@ func (s *Service) purgeExpiredEvents() {
 
 	_, err = tx.Exec(`
 		DELETE FROM behavior_results WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
+	`, cutoff)
+	if err != nil {
+		return
+	}
+
+	_, err = tx.Exec(`
+		DELETE FROM app_schedules WHERE enabled = 0 AND updated_at < ?;
 	`, cutoff)
 	if err != nil {
 		return

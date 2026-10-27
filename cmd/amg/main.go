@@ -19,28 +19,92 @@ import (
 
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
-	"github.com/arcadia/amg/pkg/model"
+	"github.com/arcadia/amg/internal/outbox"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/internal/runtime"
+	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var exit exitCodeError
+		if errors.As(err, &exit) {
+			os.Exit(exit.Code)
+		}
+		var reported exitError
+		if errors.As(err, &reported) {
+			if reported.err != nil {
+				fmt.Fprintln(os.Stderr, reported.err)
+			}
+			os.Exit(reported.code)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
+// exitError carries the documented process exit code of a command whose
+// outcome is neither plain success nor plain failure, such as a conflict.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e exitError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n  outbox status [--outbox-dir DIR] | outbox flush [--outbox-dir DIR] [--url URL] [--token-file PATH] [--limit N] | outbox prune [--outbox-dir DIR]\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+		fmt.Println("  tool amg_send --offline [--outbox-dir DIR] queues durably instead of sending; amg outbox flush is the only delivery path")
 		return nil
 	}
 	if args[0] == "serve" {
 		return serve(args[1:])
 	}
+	if args[0] == "host" {
+		return runHost(args[1:])
+	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])
+	}
+	if args[0] == "integrations" {
+		return runIntegrations(args[1:])
+	}
+	if args[0] == "demo" {
+		return runDemo(args[1:])
+	}
+	if args[0] == "doctor" {
+		return runDoctor(args[1:])
+	}
+	if args[0] == "status" {
+		return runStatus(args[1:])
+	}
+	if args[0] == "setup" || args[0] == "unsetup" {
+		command := runSetup
+		if args[0] == "unsetup" {
+			command = runUnsetup
+
+		}
+		code, err := command(args[1:])
+		if err != nil || code != 0 {
+			return exitError{code: code, err: err}
+		}
+		return nil
+	}
+	if args[0] == "config" {
+		return runConfig(args[1:])
+	}
+	if args[0] == "outbox" {
+		return runOutbox(args[1:])
+	}
+	if args[0] == "vault" {
+		return runVault(args[1:])
 	}
 	url := os.Getenv("AMG_URL")
 	if url == "" {
@@ -51,6 +115,7 @@ func run(args []string) error {
 	harness := os.Getenv("AMG_HARNESS")
 	workspace := os.Getenv("AMG_WORKSPACE")
 	operationID := os.Getenv("AMG_OPERATION_ID")
+	sessionEnv := ""
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	f.StringVar(&url, "url", url, "Gateway URL")
@@ -59,6 +124,9 @@ func run(args []string) error {
 	f.StringVar(&harness, "harness", harness, "Harness name (e.g. claude-code)")
 	f.StringVar(&workspace, "workspace", workspace, "Workspace directory")
 	f.StringVar(&operationID, "operation-id", operationID, "Transport operation identity for retry deduplication")
+	f.StringVar(&sessionEnv, "session-env", "", "Environment variable the host exports with the authoritative session ID (overrides --session and AMG_SESSION_ID)")
+	offline := f.Bool("offline", false, "Queue an amg_send durably instead of sending it")
+	outboxDir := f.String("outbox-dir", os.Getenv("AMG_OUTBOX_DIR"), "Outbox queue directory (default ~/.amg/outbox)")
 	raw := f.String("json", "{}", "JSON arguments")
 	file := f.String("file", "", "Read JSON arguments from file")
 	pos := []string{}
@@ -73,6 +141,28 @@ func run(args []string) error {
 	if len(f.Args()) > 0 {
 		return errors.New("unexpected arguments")
 	}
+	// Every CLI transport (tool, mcp, session, agent, subscription, plugin) reaches
+	// the gateway through AMG_URL/--url, including one in another machine's Hub.
+	// Resolve it the same way connect does so a host:port copied from the serve log
+	// works instead of failing later with a URL parse error.
+	normalizedURL, urlErr := normalizeGatewayURL(url)
+	if urlErr != nil {
+		return urlErr
+	}
+	url = normalizedURL
+	// The installed MCP configuration can name the variable its host exports
+	// instead of a literal session id: the id is only known once the host starts
+	// this bridge, and a guessed or fabricated id is never used. When
+	// --session-env is passed it is authoritative: an inherited AMG_SESSION_ID
+	// or an explicit --session never overrides the host's own variable, and an
+	// empty variable fails instead of falling back to either.
+	if sessionEnv != "" {
+		resolved := resolveSessionEnv(sessionEnv)
+		if resolved == "" {
+			return fmt.Errorf("--session-env %s is set but that variable is empty: the host did not export an authoritative session ID", sessionEnv)
+		}
+		session = resolved
+	}
 	if *file != "" {
 		b, err := os.ReadFile(*file)
 		if err != nil {
@@ -82,6 +172,25 @@ func run(args []string) error {
 	}
 	if !json.Valid([]byte(*raw)) {
 		return errors.New("--json/--file must contain valid JSON")
+	}
+	if !*offline {
+		explicitDir := false
+		f.Visit(func(fl *flag.Flag) {
+			if fl.Name == "outbox-dir" {
+				explicitDir = true
+			}
+		})
+		if explicitDir {
+			return errors.New("--outbox-dir applies to --offline enqueue or `amg outbox`; the outbox is opt-in")
+		}
+	}
+	if *offline {
+		// Only the top-level `tool` command may queue: a flag placed on another
+		// command must never turn that command's arguments into a queued send.
+		if args[0] != "tool" {
+			return fmt.Errorf("--offline is supported for `tool %s` only, not %q", outbox.SendTool, args[0])
+		}
+		return enqueueOffline(pos, *raw, session, operationID, *outboxDir)
 	}
 	var token string
 	if tokenFile != "" {
@@ -449,36 +558,104 @@ func serve(args []string) error {
 	if !isLoopbackAddr {
 		fmt.Fprintf(os.Stderr, "WARNING: AMG listening on non-loopback address (%s) without authentication. Ensure this gateway is exposed only on a trusted private network.\n", listener.Addr().String())
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
+	if deployMode == "hub" && isLoopbackAddr {
+		fmt.Fprintf(os.Stderr, "WARNING: mode=hub but AMG is listening on loopback (%s); remote clients cannot reach this Hub. Bind a concrete address those machines can reach, e.g. --listen <tailnet-ip>:17890.\n", listener.Addr().String())
+	}
+	wildcard := host == "" || host == "0.0.0.0" || host == "::"
+	if wildcard {
 		host = "127.0.0.1"
 	}
 	gatewayURL := "http://" + net.JoinHostPort(host, port)
-	registry, err := plugin.New(ctx, plugin.Options{DataDir: *data})
+	// The runtime directory owns every runtime id on this Hub, local and remote.
+	// It is built first so its persisted ownership snapshot is loaded before any
+	// plugin claims an id.
+	runtimes, err := runtime.NewDirectory(runtime.Options{DataDir: *data})
 	if err != nil {
 		return err
 	}
+	defer runtimes.Close()
+	// The listening line is what a client copies into AMG_URL or --url. On a
+	// wildcard bind the reachable address cannot be derived here, so print the
+	// bind itself and say so instead of advertising a loopback URL no remote
+	// client can use.
+	advertisedURL := gatewayURL
+	if wildcard {
+		advertisedURL = "http://" + listener.Addr().String()
+	}
+	// The vault is opened once, before either side that needs it: the registry resolves
+	// plugin environments from it and Core owns it. A vault that cannot be trusted is
+	// reported here and stays unusable, instead of being repaired into a store that
+	// either forgets every credential or starts without them silently.
+	vault, err := core.OpenVault(*data)
+	if err != nil {
+		return err
+	}
+	// The vault capability is closed on every exit path below, so a failed startup
+	// never leaves a usable store or its key material behind. Close is idempotent;
+	// Service.Close seals it again on the orderly path.
+	defer func() { _ = vault.Close() }()
+	if status := vault.Status(); status != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: App vault unavailable (%v). Credentials and settings are not served until the master key in the data directory is restored.\n", status)
+	}
+	registry, err := plugin.New(ctx, plugin.Options{
+		DataDir:           *data,
+		Vault:             vault,
+		ReservedToolNames: api.BuiltinToolNames(),
+	})
+	if err != nil {
+		// A plugins.json this build cannot read or parse is a startup refusal with its
+		// own message. The nil registry must never reach Core, the App authorizer
+		// wiring or the deferred Close: that path is a nil-receiver panic that hides
+		// the configuration error an operator has to fix.
+		return fmt.Errorf("init plugin registry: %w", err)
+	}
 	defer registry.Close()
+	registry.SetRuntimeOwner(runtimes)
 	service, err := core.New(ctx, core.Options{
 		DataDir:    *data,
 		Retention:  *retention,
 		Catalog:    registry,
 		GatewayURL: gatewayURL,
+		// The same vault the registry resolves plugin environments from is the one Core
+		// owns, so a value written through the management surface is the value the next
+		// spawn receives.
+		Vault: vault,
 		// The plugin registry is also the generic App capability provider: it
-		// authorizes App access and composes App-owned messages. Both are wired
-		// explicitly rather than derived, so a protected App stays closed and an
-		// App-targeted send is never silently re-interpreted locally.
+		// authorizes App access, composes App-owned messages and relays questions to
+		// channel Apps that declared the ask capability. All are wired explicitly
+		// rather than derived, so a protected App stays closed, an App-targeted send
+		// is never silently re-interpreted locally, and the ask tool has no channel
+		// unless a plugin actually provides one.
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Runtimes:        registry,
+		Asker:           registry,
+		Runtimes:        runtimes,
 	})
 	if err != nil {
 		return err
 	}
+	// App scopes are bound to the App that declared them, and only Core can
+	// mint them: the registry stays a metadata-only server until this binding,
+	// so no plugin handshake ever grants business write authority on its own.
+	registry.Activate(service)
 	defer service.Close()
+	// In-process Apps that own durable scheduled work bind their long-lived scope
+	// and due handler once, then reconcile what they stored before the restart.
+	// The handler is bound first so no occurrence is claimed by an App that is
+	// not yet ready to act on it.
+	if err = bindBackgroundApps(ctx, service, registry); err != nil {
+		return err
+	}
+	// A host becoming ready again is the only moment a lost outcome may be
+	// settled: Core queries the original request ids of the runtimes that came
+	// back and never re-issues a creation.
+	runtimes.SetReadyHook(func(hostID string, runtimeIDs []string) {
+		service.ReconcileRuntimes(context.Background(), runtimeIDs)
+	})
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err
 	}
-	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr))
+	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr), api.WithHostDirectory(runtimes))
 	if err != nil {
 		return err
 	}
@@ -491,7 +668,10 @@ func serve(args []string) error {
 	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpServer.Serve(listener) }()
-	fmt.Fprintf(os.Stderr, "AMG listening %s\n", gatewayURL)
+	fmt.Fprintf(os.Stderr, "AMG listening %s\n", advertisedURL)
+	if wildcard {
+		fmt.Fprintf(os.Stderr, "WARNING: AMG is bound to all interfaces; point clients at a concrete address of this host (AMG_URL or --url), never at 0.0.0.0.\n")
+	}
 	select {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -518,4 +698,33 @@ func isLoopback(addr string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// backgroundAppCatalog is the catalog slice of the registry the binding loop
+// needs; the loop itself names no App.
+type backgroundAppCatalog interface {
+	BackgroundApps() []model.BackgroundApp
+}
+
+// bindBackgroundApps attaches every in-process App that owns durable scheduled
+// work: the App binds its long-lived scope, the host binds the App's due handler
+// for that scope, and only then does the App reconcile the records it stored
+// before the restart.
+func bindBackgroundApps(ctx context.Context, service *core.Service, catalog backgroundAppCatalog) error {
+	for _, app := range catalog.BackgroundApps() {
+		handler, err := app.Attach(ctx, service)
+		if err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+		if handler != nil {
+			bound := core.WithAppScope(ctx, app.AppID())
+			if err := service.SetScheduleHandler(bound, core.ModelScheduleHandler(handler)); err != nil {
+				return fmt.Errorf("app %s: %w", app.AppID(), err)
+			}
+		}
+		if err := app.Recover(ctx); err != nil {
+			return fmt.Errorf("app %s: %w", app.AppID(), err)
+		}
+	}
+	return nil
 }

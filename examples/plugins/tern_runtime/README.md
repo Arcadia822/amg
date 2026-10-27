@@ -21,8 +21,74 @@ deliberately *not* the ids any other provider uses.
 | `tern-host-c1` | `host-c1` | `/root/.local/bin/tern` | `ssh host-c1` (existing SSH config alias) |
 | `tern-box-c1` | `box-c1` | `/opt/homebrew/bin/tern` | `ssh box-c1` (existing SSH config alias) |
 
-Supported Harness: `omp`. Every new-session snapshot must name a registered Runtime id
-explicitly, including the local one.
+Supported harnesses: `omp` on every target, and `codex` on `tern-local`. Every
+new-session snapshot must name a registered Runtime id explicitly, including the
+local one.
+
+## Codex harness (`tern-local`)
+
+A Codex session is a real interactive TUI in a Tern pane. Codex reads no
+redirected stdin (`stdin is not a terminal`), so the provider does not launch it
+with one:
+
+- The launch script runs `codex -C <workspace> --dangerously-bypass-hook-trust`
+  as its own child with three **command-scope** config overrides and nothing else:
+  - `hooks={SessionStart=[…session_start.sh]}`, pointing at this run's own 0600
+    script;
+  - `mcp_servers.amg={command="python3",args=["…/amg_mcp_bridge.py"],…}`;
+  - `check_for_update_on_startup=false`, so an update dialog can never take typed
+    keystrokes.
+  Nothing is written to `~/.codex`, to a project `.codex/`, or to hook trust
+  state: `--dangerously-bypass-hook-trust` is the CLI's own per-invocation flag
+  for automation that already vets its hook sources.
+- Session end is reported from the process this provider owns, not from a Codex
+  hook. Codex 0.163.0 accepts a `SessionEnd` handler but never dispatches it on
+  a TUI quit (the quit detaches the thread and teardown reaches its hooks only
+  on archive/delete, never on that path), which a controlled hook probe confirmed
+  for the same launch material. The launch script therefore stays the parent of
+  `codex`, and when that child exits it runs `session_end.sh` with the observed
+  wait status. The report carries `reason=process-exited` and the exit status,
+  names only the session the `SessionStart` hook registered, retries a transient
+  failure within a small bound, writes a 0600 marker so the same run reports
+  once, and treats the gateway's "already ended" as the same settled fact.
+- Two exits leave the session `active` on purpose, never `ended`: a hard kill of
+  the pane's whole process group produces no report at all, and a gateway that
+  stays unreachable (connection refused, or a 5xx repeated) across every retry
+  exhausts the report without a success marker. In both cases the launch still
+  exits with the Codex process's own status, and a later query finds the session
+  `active` instead of a fabricated end.
+- `ended` is this managed AMG session's terminal state, not a statement about
+  Codex's own history. The Codex thread stays on disk and `codex resume <id>`
+  can reopen it outside AMG, exactly as OMP and pi keep their transcripts; an
+  AMG session that ended is never revived, so resuming the harness thread does
+  not bring the AMG session back, and a new managed run registers a fresh
+  authoritative session id.
+- The initial instruction is typed into the pane this provider just created:
+  the provider waits for Codex's composer to be visible (or refuses to type into
+  a blocking dialog), pastes, confirms the paste is in the composer, then presses
+  Enter. A paste Codex collapses above its own threshold is confirmed by the
+  composer's `[Pasted Content N chars]` placeholder for exactly this payload's
+  length; a literal paste is confirmed by its visible text. The bound for that
+  one argument is `maxCodexInputBytes` (128 KiB).
+- `extensions/codex/session_start.sh` registers the **authoritative** Codex
+  session id from the SessionStart payload with `/api/v1/sessions`, carrying the
+  frozen trigger id and launch settings, and writes the same id to a 0600 file
+  beside itself. `session_end.sh` is the end report the launch script runs after
+  the Codex process exits; it reads that file, so it can only ever end a session
+  the gateway accepted. The per-turn `Stop` hook is never used for a session
+  end.
+- `extensions/codex/amg_mcp_bridge.py` is a small stdio MCP server. It answers
+  `initialize`/`tools/list` immediately from the gateway's own tool schemas
+  (Codex snapshots its tool catalog at turn start, so a late bridge would be
+  invisible to the first turn), and it binds every `tools/call` to the session id
+  Codex itself puts in `_meta["x-codex-turn-metadata"]["session_id"]` (falling
+  back to the hook's 0600 id file, bounded). It never invents or remembers an id.
+  Because Codex exposes MCP tools lazily, an instruction that wants `amg_open`
+  should ask the model to `tool_search` for it first.
+- Point the plugin at different shipped scripts with `AMG_CODEX_MATERIAL_PATH`
+  (a directory holding `session_start.sh`, `session_end.sh`,
+  `amg_mcp_bridge.py`).
+- The `amg` CLI is not needed on the target for the Codex harness.
 
 ## Prerequisites
 
@@ -214,6 +280,11 @@ Creation, per target (exactly one argv; remote targets run the same command line
   `@<initial-input.md>`, this run's instruction. The file argument is last and carries no
   separator of its own: the Harness reads its file arguments itself, and a `--` in that tail
   would push it through as literal message text.
+- The Codex launch script differs in one respect: it runs `codex` as its own child rather than
+  `exec`ing it, so that after that child exits it runs this run's `session_end.sh` with the
+  observed wait status and then exits with that same status. The child's exit is the end
+  authority for a Codex session, because Codex 0.163.0 never dispatches `SessionEnd` on a TUI
+  quit (see [Codex harness](#codex-harness-tern-local)).
 - Files live in this run's owned directory on the target,
   `<home>/.amg/extensions/tern_runtime/<session name>/`: `omp/index.ts` (the deployed extension),
   `shared/hints.ts` (the shared hints dependency), `amg-session.yaml` (the overlay),
