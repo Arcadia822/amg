@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // remoteStatusTimeout bounds one status or request-status round trip over the

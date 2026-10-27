@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // eventFormat stamps the fired event's data.

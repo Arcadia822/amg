@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // setSpecs replaces the declared runtime specs of the shared stub, letting a test

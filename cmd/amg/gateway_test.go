@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/plugin"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // withGatewayHello serves the identity probe every real gateway exposes before

@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // ErrWebhookSignature is the inbound signature rejection. A failure message names

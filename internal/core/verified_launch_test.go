@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestUnverifiedEventNeverLaunchesNewSession pins the launch rule: an event that no

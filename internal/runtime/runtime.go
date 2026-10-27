@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // PluginRuntime is the runtime surface one backend exposes to the directory.

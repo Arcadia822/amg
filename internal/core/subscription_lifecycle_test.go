@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // lifecycleOptions keeps the scheduler floor below the deadlines these tests use

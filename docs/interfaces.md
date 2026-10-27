@@ -121,6 +121,7 @@ curl -s "$AMG_URL/api/v1/subscriptions?owner_id=<owner>" | jq '.[] | {id, delive
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
 | `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为 Inbox 默认地址（`session.<id>` / `agent.<owner>`）、具名 Inbox 资源、频道广播或注册会话 ID。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task、`amg_ask` 等工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
+| `amg_ask` | 向人提问 | 创建：`app`、`target`、`question`，可选 `options`（`{id,label}` 数组）与绝对时间 `deadline`（RFC3339）；只有声明了提问能力的渠道 App 可用，`target` 留在该渠道自己的寻址体系里。读取：只给 `ask_id` 或 `correlation_id`，返回该问题只读状态，两者与创建字段互斥。查询参数不出现 `correlation_id` 以外的权威字段，答案地址与身份都由 Core 取得 | 创建一条 `ask_requests` 行、一条强制 `in-session` 通知订阅（过滤 `type`=该 App 声明的答案类型且 `correlation_id`=本问题）与到期调度；答案、到期或提问会话结束时该行成为终态并清理订阅与调度 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
 CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示（含状态、截止/到期时间与投递窗口摘要），Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `once` / `deadline` / `new-session-setup` / `delivery-policy` / `launch-budget`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，`once` / `deadline` 的显式 `null` 在配置、管理 API 与工具入口一律拒绝，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
@@ -229,7 +230,7 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 
 管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭在受信任网络边界下直接执行，无独立管理鉴权门禁。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
 
-字段与接口的权威定义就是实现本身：Go 类型（`internal/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
+字段与接口的权威定义就是实现本身：Go 类型（`pkg/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
 ## 传输操作身份、操作回执与离线发件箱（FAC-50）
 
 传输层操作身份是唯一的重试幂等来源（HTTP `Idempotency-Key`、MCP `_meta["amg/operation-id"]`、CLI `--operation-id`）：Core 按 session + operation 派生持久去重键，同一操作稳定返回原事件，同内容不同操作是两次独立合法发送。

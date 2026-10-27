@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // sessionFactSubscriptionSize bounds one App's fact mailbox. It is a

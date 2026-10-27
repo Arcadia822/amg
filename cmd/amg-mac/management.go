@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-
 // nativeRequest is what the injected page bridge sends: a gateway-relative path and
 // method, never a credential.
 type nativeRequest struct {
@@ -171,4 +170,3 @@ func servesManagementRequest(method, path string) bool {
 	}
 	return false
 }
-

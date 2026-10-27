@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // ConnectOptions specifies the inputs for amg connect.

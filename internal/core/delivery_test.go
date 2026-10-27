@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // deliveryPolicy builds a policy with one tumbling window and no quiet period.

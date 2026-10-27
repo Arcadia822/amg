@@ -11,7 +11,7 @@ import (
 
 	nats "github.com/nats-io/nats.go"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // retiredEventApps are the App ids whose stored facts the FAC-23 cutover moves

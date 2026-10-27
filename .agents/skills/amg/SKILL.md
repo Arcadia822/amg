@@ -52,7 +52,7 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 
 ## Send
 
-`amg_send` takes exactly five arguments: `format` (`amg.message.v1`), `target`, `title`, `content`, `data`. Sender identity comes from the session registration. `target` is `inbox.<id>`, `channel:<name>`, or a session ID. Do not pass `from`, `app`, `channel`, `dedup_key` or `mentions`; the gateway rejects them.
+`amg_send` takes exactly five arguments: `format` (`amg.message.v1`), `target`, `title`, `content`, `data`. Sender identity comes from the session registration. `target` is `session.<id>`, `agent.<owner>`, `inbox.<id>`, or a bare resource ID for a named Inbox; a bare session ID and `channel:<name>` are refused. Do not pass `from`, `app`, `channel`, `dedup_key` or `mentions`; the gateway rejects them.
 
 ## Anti-patterns
 

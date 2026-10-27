@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/storage"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // The vault is Core's dedicated credential store. It is deliberately not a

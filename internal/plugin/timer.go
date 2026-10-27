@@ -3,8 +3,8 @@ package plugin
 import (
 	"encoding/json"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/timerapp"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // timerSchema is the admitted envelope of one due occurrence. data.data is the

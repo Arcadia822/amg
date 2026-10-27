@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // The launch budget a new-session subscription gets when it states none: at most

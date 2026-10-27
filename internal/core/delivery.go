@@ -11,7 +11,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Delivery protection constants. Core owns the sweep as one ordinary interval

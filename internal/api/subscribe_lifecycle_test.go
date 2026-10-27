@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // TestCallSubscribeLifecycleBoundary pins the tool boundary of the optional

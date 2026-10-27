@@ -11,14 +11,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arcadia/amg/internal/model"
 	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/internal/timerapp"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // Options configuration for Plugin Registry.
 type Options struct {
 	DataDir string
+	// ReservedToolNames are the built-in tool names no external App may take.
+	// They come from the single catalog definition the API serves, so a plugin
+	// can never shadow a tool the gateway already answers itself.
+	ReservedToolNames []string
 	// Vault is Core's credential store. It is optional so a registry can be composed
 	// without one, but a plugin that declares credentials then refuses to start
 	// instead of running without its secrets.
@@ -62,6 +66,24 @@ type Registry struct {
 	// disabled.
 	unrestored *StateFile
 
+	// provider is the authoritative App scope provider, bound by Activate once
+	// Core exists. Before it is bound no external tool routes and no background
+	// scope is activated: a metadata handshake alone never grants write
+	// authority.
+	provider model.AppScopeProvider
+
+	// externalTools holds the tools external Apps declared, keyed by App id. It
+	// is replaced whenever a host activates, so a re-install never serves a
+	// stale definition.
+	externalTools map[string][]model.AppToolDefinition
+
+	// reservedTools are the built-in tool names external Apps may not claim.
+	reservedTools map[string]bool
+
+	pollCtx    context.Context
+	pollCancel context.CancelFunc
+	pollWg     sync.WaitGroup
+
 	// runtimeOwner is the single ownership authority once a Hub runtime
 	// directory is wired. Without one the registry keeps its local-only
 	// collision check for the host-side export view.
@@ -82,11 +104,13 @@ type StateFile struct {
 // New creates and initializes a Registry, compiling and caching all app schemas once.
 func New(ctx context.Context, opts Options) (*Registry, error) {
 	reg := &Registry{
-		dataDir:     opts.DataDir,
-		vault:       opts.Vault,
-		compiled:    make(map[string]*CompiledApp),
-		hosts:       make(map[string]*ExternalPluginHost),
-		unavailable: make(map[string]bool),
+		dataDir:       opts.DataDir,
+		vault:         opts.Vault,
+		compiled:      make(map[string]*CompiledApp),
+		hosts:         make(map[string]*ExternalPluginHost),
+		unavailable:   make(map[string]bool),
+		externalTools: make(map[string][]model.AppToolDefinition),
+		reservedTools: reservedToolSet(opts.ReservedToolNames),
 	}
 	// A vault that leaves the ready state must stop every child that still holds
 	// values resolved from it. Registering here covers the restore path below,
@@ -207,28 +231,46 @@ func (r *Registry) restoreLocked(ctx context.Context, state StateFile) error {
 			continue
 		}
 
-		if err := r.commitHostLocked(host, pending, p); err != nil {
+		// The child is started before the catalog is published: the initialize
+		// handshake replaces the manifest declarations, and only the final
+		// declarations may become the catalog entry. This is the same
+		// convergence point an install uses.
+		var startErr error
+		var demoteCause error
+		if host.isEnabled() {
+			if err := host.Start(ctx); err != nil {
+				host.recordErr(err)
+				startErr = err
+			} else if err := r.revalidateRuntimeOwnership(host); err != nil {
+				// The runtime claim is refused, but the App directory is still
+				// this plugin's history: it must be published (disabled) so
+				// retained events stay readable, and the host must not stay
+				// routable. Stopping the child is the demotion.
+				_ = host.Stop()
+				host.setEnabled(false)
+				demoteCause = err
+			}
+		}
+
+		// A demoted host publishes its App directory without re-claiming the
+		// refused runtime id; the demotion below marks it unavailable.
+		if err := r.commitHostLockedWith(host, pending, p, demoteCause != nil); err != nil {
 			// A manifest that was read but could not be published is still an
 			// installed plugin, so its path is recorded too; dropping it here would
-			// lose the plugin on the next start.
+			// lose the plugin on the next start. The child, if it was started, is
+			// released so a failed restore leaves no orphan process behind.
+			_ = host.Stop()
 			r.retainUnavailable(host, p, err)
 			continue
 		}
-		if !host.isEnabled() {
+		if demoteCause != nil {
+			r.demoteUnavailable(host, demoteCause)
 			continue
 		}
-		if err := host.Start(ctx); err != nil {
-			host.recordErr(err)
+		if startErr != nil || !host.isEnabled() {
 			continue
 		}
-		// The initialize handshake replaces the declared execution targets, so
-		// ownership is only final after it: a plugin whose manifest declared no
-		// conflict must not become routable by claiming another owner's runtime
-		// id while starting.
-		if err := r.revalidateRuntimeOwnership(host); err != nil {
-			_ = host.Stop()
-			r.demoteUnavailable(host, err)
-		}
+		r.activateHost(host)
 	}
 
 	// One final write keeps the state file truthful about everything that was
@@ -796,7 +838,6 @@ func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
 			channels = append(channels, address)
 		}
 	}
-
 	return channels
 }
 
@@ -829,6 +870,18 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 				"required": []string{"name"},
 			},
 		},
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := make([]string, 0, len(r.externalTools))
+	for appID := range r.externalTools {
+		if c, ok := r.compiled[appID]; ok && c.App.Enabled {
+			ids = append(ids, appID)
+		}
+	}
+	sort.Strings(ids)
+	for _, appID := range ids {
+		definitions = append(definitions, r.externalTools[appID]...)
 	}
 	return append(definitions, timerapp.ToolDefinitions()...)
 }
@@ -881,7 +934,7 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	case "amg_inbox_create":
 		return r.callInboxCreate(call.Scope.Caller(), args)
 	default:
-		return nil, fmt.Errorf("unknown app tool %q", name)
+		return r.callExternalTool(ctx, call, args)
 	}
 }
 
@@ -1011,6 +1064,35 @@ func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req m
 	default:
 		return model.Event{}, fmt.Errorf("app %q does not support message composition", app)
 	}
+}
+
+// Ask delivers one question to the channel App that declared the ask capability.
+// The declaration is the authority: an App without it, or one whose plugin is not
+// running, refuses the question instead of inventing a second delivery path.
+func (r *Registry) Ask(ctx context.Context, app, caller string, req model.AskRequest) (model.AskReceipt, error) {
+	r.mu.RLock()
+	c, known := r.compiled[app]
+	var host *ExternalPluginHost
+	if known {
+		host = r.hosts[c.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !known || !c.App.Enabled {
+		return model.AskReceipt{}, fmt.Errorf("app %q does not accept questions: %w", app, model.ErrForbidden)
+	}
+	if c.App.Ask == nil || strings.TrimSpace(c.App.Ask.AnswerType) == "" {
+		return model.AskReceipt{}, &model.AskError{
+			Code:    "unsupported",
+			Message: fmt.Sprintf("app %q does not accept questions", app),
+		}
+	}
+	if host == nil {
+		return model.AskReceipt{}, &model.AskError{
+			Code:    "channel_unavailable",
+			Message: fmt.Sprintf("app %q has no plugin transport", app),
+		}
+	}
+	return host.Ask(ctx, app, caller, req)
 }
 
 // Normalize processes event summaries, dedup keys, and merge keys for enabled apps only.
@@ -1185,7 +1267,9 @@ func (r *Registry) installHost(ctx context.Context, host *ExternalPluginHost, pa
 		_ = host.Stop()
 		return err
 	}
-	if startErr != nil {
+	if startErr == nil {
+		r.activateHost(host)
+	} else {
 		// The plugin is installed and its declarations are published, which is what lets
 		// an operator store the missing value; the process is not running and the reason
 		// stays on the plugin record. The install still reports the failure, because
@@ -1272,6 +1356,13 @@ func samePluginSource(configuredPath, installedPath string) bool {
 
 // prepareAppsLocked validates ids and compiles schemas without touching children.
 func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*CompiledApp, error) {
+	return r.prepareAppsLockedWith(host, false)
+}
+
+// prepareAppsLockedWith compiles one host's Apps. A host whose runtime claim
+// was already refused still publishes its App directory (allowRuntimeConflict),
+// so its history stays readable even though the runtime id stays unroutable.
+func (r *Registry) prepareAppsLockedWith(host *ExternalPluginHost, allowRuntimeConflict bool) (map[string]*CompiledApp, error) {
 	pending := make(map[string]*CompiledApp)
 	// Every host gets the vault before it can start, whichever path created it
 	// (install, configured apply or restore), so a child environment is always
@@ -1290,7 +1381,7 @@ func (r *Registry) prepareAppsLocked(host *ExternalPluginHost) (map[string]*Comp
 		}
 		pending[app.ID] = compiled
 	}
-	if r.runtimeOwner == nil {
+	if !allowRuntimeConflict {
 		if err := r.runtimeConflictLocked(host); err != nil {
 			return nil, err
 		}
@@ -1370,6 +1461,26 @@ func (r *Registry) commitInstallLocked(host *ExternalPluginHost, pending map[str
 // holds r.mu. Both installation and restoration publish through this path, so a
 // restart can never bypass the ownership checks an install performs.
 func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string]*CompiledApp, path string) error {
+	return r.commitHostLockedWith(host, pending, path, false)
+}
+
+// commitHostLockedWith publishes one host. allowRuntimeConflict publishes the
+// App directory of a host whose runtime claim was already refused, so its
+// historical Apps stay readable while the host itself is demoted: the runtime
+// id must never become routable, but losing the history would be a different,
+// destructive outcome.
+func (r *Registry) commitHostLockedWith(host *ExternalPluginHost, pending map[string]*CompiledApp, path string, allowRuntimeConflict bool) error {
+	// A plugin with a process may have replaced its manifest declarations at
+	// initialize (schema, delivery, ask, resources), so the published catalog is
+	// rebuilt from what the process actually declared. A declaration-only
+	// plugin has no handshake: its manifest is the declaration.
+	if host.manifest.Command != "" {
+		refreshed, err := r.prepareAppsLockedWith(host, allowRuntimeConflict)
+		if err != nil {
+			return err
+		}
+		pending = refreshed
+	}
 	// Close may have run while the child was starting: the registry never publishes
 	// into a shutdown, so the install that started the child stops it instead of
 	// leaving a live process behind a closed registry.
@@ -1384,8 +1495,10 @@ func (r *Registry) commitHostLocked(host *ExternalPluginHost, pending map[string
 			return fmt.Errorf("app id collision: %q was claimed by active plugin %q while starting", id, existing.App.PluginID)
 		}
 	}
-	if err := r.claimRuntimeOwnershipLocked(host); err != nil {
-		return err
+	if !allowRuntimeConflict {
+		if err := r.claimRuntimeOwnershipLocked(host); err != nil {
+			return err
+		}
 	}
 
 	// A published host owns its declarations again, so an earlier rejection of this
@@ -1478,7 +1591,9 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 			r.demoteUnavailable(host, err)
 			return err
 		}
+		r.activateHost(host)
 	} else {
+		host.deactivateApps()
 		_ = host.Stop()
 	}
 
@@ -1526,6 +1641,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string) error {
 		if c, ok := r.compiled[app.ID]; ok {
 			c.App.Enabled = false
 		}
+		delete(r.externalTools, app.ID)
 	}
 
 	kept := r.installedPaths[:0]
@@ -1627,4 +1743,114 @@ func containsPluginID(path, id string) bool {
 		return false
 	}
 	return m.ID == id
+}
+
+// Activate binds the authoritative App scope provider and activates every
+// running external host: tool discovery plus one background App scope per
+// declared App. It runs once Core exists; before that, a metadata handshake
+// alone never grants business write authority.
+func (r *Registry) Activate(provider model.AppScopeProvider) {
+	r.mu.Lock()
+	r.provider = provider
+	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
+	for _, h := range r.hosts {
+		if h.isEnabled() && !r.unavailable[h.manifest.ID] {
+			hosts = append(hosts, h)
+		}
+	}
+	r.mu.Unlock()
+	for _, h := range hosts {
+		r.activateHost(h)
+	}
+}
+
+// activateHost discovers a running host's tools and activates its background
+// App scopes. A tool name has exactly one owner: a colliding declaration is
+// refused instead of overriding the registered one.
+func (r *Registry) activateHost(host *ExternalPluginHost) {
+	r.mu.RLock()
+	provider := r.provider
+	r.mu.RUnlock()
+	if provider == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	tools, err := host.activateApps(ctx, provider)
+	if err != nil {
+		host.recordErr(fmt.Errorf("discover app tools: %w", err))
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Replace this plugin's previous definitions so re-activation never serves
+	// a stale tool.
+	for appID := range r.externalTools {
+		if c, ok := r.compiled[appID]; ok && c.App.PluginID == host.manifest.ID {
+			delete(r.externalTools, appID)
+		}
+	}
+	claimed := make(map[string]string)
+	for appID, defs := range r.externalTools {
+		for _, def := range defs {
+			claimed[def.Name] = appID
+		}
+	}
+	for name := range r.reservedTools {
+		claimed[name] = ""
+	}
+	claimed["amg_inbox_create"] = InboxAppID
+	for appID, defs := range tools {
+		if c, ok := r.compiled[appID]; !ok || c.App.PluginID != host.manifest.ID {
+			host.recordErr(fmt.Errorf("plugin %q declared a tool for unregistered app %q", host.manifest.ID, appID))
+			continue
+		}
+		kept := make([]model.AppToolDefinition, 0, len(defs))
+		for _, def := range defs {
+			if owner, exists := claimed[def.Name]; exists && owner != appID {
+				where := "a built-in tool"
+				if owner != "" {
+					where = fmt.Sprintf("the tool owned by app %q", owner)
+				}
+				host.recordErr(fmt.Errorf("tool %q of app %q collides with %s and was refused", def.Name, appID, where))
+				continue
+			}
+			claimed[def.Name] = appID
+			kept = append(kept, def)
+		}
+		if len(kept) > 0 {
+			r.externalTools[appID] = kept
+		}
+	}
+}
+
+// reservedToolSet indexes the built-in tool names one Registry must protect.
+func reservedToolSet(names []string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			set[name] = true
+		}
+	}
+	return set
+}
+
+// callExternalTool routes one App tool call to the plugin process that owns
+// the App. Ownership comes from the registered catalog, never from a tool
+// argument, a tool name pattern or a plugin id supplied by the caller.
+func (r *Registry) callExternalTool(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	r.mu.RLock()
+	c, known := r.compiled[call.App]
+	var host *ExternalPluginHost
+	if known {
+		host = r.hosts[c.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !known || host == nil {
+		return nil, fmt.Errorf("%w: app tool %q has no provider", model.ErrForbidden, call.Name)
+	}
+	if !host.isEnabled() {
+		return nil, fmt.Errorf("%w: app %q is disabled", model.ErrForbidden, call.App)
+	}
+	return host.callAppTool(ctx, call, args)
 }

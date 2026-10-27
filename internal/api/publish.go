@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 
-	"github.com/arcadia/amg/internal/model"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 // appReadOperation is the App access operation a read asks the authorizer for.

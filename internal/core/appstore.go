@@ -1,6 +1,6 @@
 package core
 
-import "github.com/arcadia/amg/internal/model"
+import "github.com/arcadia/amg/pkg/model"
 
 // AppStore returns the document store bound to one App's storage namespace. The
 // App identity is decided by the host — the plugin registry or the ctx layer —

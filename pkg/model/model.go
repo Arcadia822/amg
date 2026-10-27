@@ -1120,14 +1120,18 @@ const (
 )
 
 type App struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
-	Icon            string      `json:"icon,omitempty"`
-	PluginID        string      `json:"plugin_id"`
-	Enabled         bool        `json:"enabled"`
-	Protected       bool        `json:"protected,omitempty"`
-	RetainedHistory bool        `json:"retained_history,omitempty"`
-	Delivery        AppDelivery `json:"delivery"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Icon            string `json:"icon,omitempty"`
+	PluginID        string `json:"plugin_id"`
+	Enabled         bool   `json:"enabled"`
+	Protected       bool   `json:"protected,omitempty"`
+	RetainedHistory bool   `json:"retained_history,omitempty"`
+	// Ask declares the channel's question capability: the App accepts questions
+	// from Core's ask tool and emits exactly that answer event type back. Only a
+	// channel App declares it; Core refuses every other App.
+	Ask      *AppAsk     `json:"ask,omitempty"`
+	Delivery AppDelivery `json:"delivery"`
 	// Signature declares how the gateway authenticates this App's inbound webhook
 	// requests. The gateway executes it; an App never marks its own source verified.
 	Signature     *AppSignature   `json:"signature,omitempty"`
