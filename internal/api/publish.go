@@ -44,9 +44,8 @@ func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Ev
 }
 
 // appReadable reports whether the request may read an event of one App and
-// channel. Publish admission, the operation receipt and the read path all ask
-// this one question, so no entry point can disclose more about a stored event
-// than the caller may read.
+// channel. Publish admission and the read path ask this one question, so no
+// entry point can disclose more about a stored event than the caller may read.
 func appReadable(catalog model.Catalog, ctx context.Context, appID, channel string) bool {
 	return !appProtected(catalog, appID) || canReadApp(catalog, ctx, model.Event{AppID: appID, Channel: channel})
 }

@@ -310,21 +310,6 @@ func (s *Server) routes() error {
 		}
 		reply(w, publishAdmission(s.Plugins, r.Context(), admitted), nil)
 	})
-	// The operation receipt answers one transport question for a publisher that
-	// lost its response: did Core already admit an event under this session's
-	// operation identity? Core authorizes every matched event itself, with the
-	// same read decision the listing paths use, and reports only the matches the
-	// request may read - so knowing an operation ID is not read authority, one
-	// Inbox's token never reveals another Inbox's admission, and the receipt
-	// never carries the stored payload.
-	s.mux.HandleFunc("GET /api/v1/operations/receipt", func(w http.ResponseWriter, r *http.Request) {
-		receipt, err := s.Core.OperationReceipt(r.Context(), r.Header.Get("X-AMG-Session-ID"), r.Header.Get("Idempotency-Key"))
-		if err != nil {
-			reply(w, nil, err)
-			return
-		}
-		reply(w, receipt, nil)
-	})
 	s.mux.HandleFunc("GET /api/v1/subscribers", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Core.Subscribers(r.Context())
 		reply(w, v, err)

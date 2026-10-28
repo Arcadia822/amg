@@ -4,12 +4,13 @@ People inspect available event sources and manage plugins. Agents discover schem
 
 ## Sub-features
 
-- `source-list` shows built-in and platform applications with current availability. After the FAC-23 cutover the built-in sources are Inbox and the Unrecognized staging App; the removed agent_message/webhook Apps are gone from the catalog, and their stored events are readable only through the read-only `historical` archive.
+- `source-list` shows built-in and platform applications with current availability. After the FAC-23 cutover the compiled-in built-in sources are Inbox, the Unrecognized staging App, Task and Timer (`internal/plugin/registry.go` compiles all four with `plugin_id: builtin`; Timer and Task were added by FAC-51 and FAC-33 and are live Apps, not history). The removed agent_message/webhook Apps are gone from the catalog, and their stored events are readable only through the read-only `historical` archive.
 - `catalog` exposes authoritative fields, enums and templates.
 - `validate` accepts legal rules and rejects invalid field/type/enum combinations.
 - `webhook` recognizes platform events under their own Apps and stages every unclaimed (or claimed-but-invalid) request under the Unrecognized App with its failure reason and original bytes; staging never wakes a session.
 - `plugin-lifecycle` installs, disables, enables and uninstalls external plugins without deleting event history.
 - `behavior-results` dispatches selected downstream behaviors independently for in-session subscriptions and exposes each success/failure in event details and the subscriber's behavior-results API. Failure keeps the event unread and retained.
+- Task and Timer are separate source surfaces with their own tools and docs: see [Task](task.md) and [Timer](timer.md). Neither has a `scripts/smoke.go` scenario group yet — they were verified through their Go tests (`internal/api/task_journey_test.go`, `internal/api/timer_test.go`, `internal/taskapp`, `internal/timerapp`) — so a live source pass for them runs the production tools on the owned instance as those files describe, not a suite.
 
 ## How to get to it (user POV)
 

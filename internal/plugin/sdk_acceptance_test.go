@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,6 +187,22 @@ func (e *sdkEnv) awaitEvent(t *testing.T, appID string, match func(model.EventRo
 	return model.EventRow{}
 }
 
+// wireField returns the JSON text one field of a tool result carries. Tests
+// compare that text instead of the Go type the gateway decoded into, so the
+// assertion pins what the caller receives rather than an incidental float64.
+func wireField(t *testing.T, result map[string]any, field string) string {
+	t.Helper()
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal tool result: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("re-read tool result %s: %v", raw, err)
+	}
+	return string(fields[field])
+}
+
 // TestSDKProbeStateReadCommitConflictAndBound drives ctx.state.read and
 // ctx.state.commit through a real plugin process: absent documents, CAS
 // revisions, typed conflicts, payloads past the old 64KiB scanner bound, and
@@ -196,7 +215,7 @@ func TestSDKProbeStateReadCommitConflictAndBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read absent document: %v", err)
 	}
-	if read["revision"] != float64(0) || read["payload"] != "" {
+	if wireField(t, read, "revision") != "0" || read["payload"] != "" {
 		t.Fatalf("expected an absent document, got %+v", read)
 	}
 
@@ -206,7 +225,7 @@ func TestSDKProbeStateReadCommitConflictAndBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("commit document: %v", err)
 	}
-	if commit["revision"] != float64(1) {
+	if wireField(t, commit, "revision") != "1" {
 		t.Fatalf("expected revision 1, got %+v", commit)
 	}
 
@@ -222,7 +241,7 @@ func TestSDKProbeStateReadCommitConflictAndBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("force conflict: %v", err)
 	}
-	if conflict["expected"] != float64(0) || conflict["actual"] != float64(1) || conflict["doc"] != "cas.json" {
+	if wireField(t, conflict, "expected") != "0" || wireField(t, conflict, "actual") != "1" || conflict["doc"] != "cas.json" {
 		t.Fatalf("expected a typed conflict with its revisions, got %+v", conflict)
 	}
 
@@ -230,7 +249,7 @@ func TestSDKProbeStateReadCommitConflictAndBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("commit 70KiB document: %v", err)
 	}
-	if big["revision"] != float64(1) {
+	if wireField(t, big, "revision") != "1" {
 		t.Fatalf("expected the 70KiB document to commit, got %+v", big)
 	}
 
@@ -322,7 +341,7 @@ func TestSDKProbeBackgroundPublishAndReleasedScope(t *testing.T) {
 	commit, err := env.call(t, ctx, "probe_state", map[string]string{
 		"action": "commit", "doc": "outbox.json", "payload": string(payload),
 	})
-	if err != nil || commit["revision"] != float64(1) {
+	if err != nil || wireField(t, commit, "revision") != "1" {
 		t.Fatalf("queue background work: %+v err=%v", commit, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -435,7 +454,7 @@ func TestSDKProbeRestartKeepsDocuments(t *testing.T) {
 	commit, err := env.call(t, ctx, "probe_state", map[string]string{
 		"action": "commit", "doc": "durable.json", "payload": `{"v":1}`,
 	})
-	if err != nil || commit["revision"] != float64(1) {
+	if err != nil || wireField(t, commit, "revision") != "1" {
 		t.Fatalf("commit before restart: %+v err=%v", commit, err)
 	}
 
@@ -450,7 +469,7 @@ func TestSDKProbeRestartKeepsDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read after restart: %v", err)
 	}
-	if read["revision"] != float64(1) || read["payload"] != `{"v":1}` {
+	if wireField(t, read, "revision") != "1" || read["payload"] != `{"v":1}` {
 		t.Fatalf("expected the document to survive the restart, got %+v", read)
 	}
 }
@@ -941,5 +960,144 @@ func main() {
 	// A success without a platform id also cannot prove delivery.
 	if r := ask(14, "no-id"); r.Error == nil || !r.Error.Data.Detail.Dispatched || r.Error.Data.Detail.Code != "invalid_receipt" {
 		t.Fatalf("expected invalid_receipt as unknown, got %+v", r)
+	}
+}
+
+// probeNumbersExpected is the exact result text the fixture's probe_numbers
+// tool returns. The literals stay json.Number so building the expectation never
+// passes a value through float64 itself.
+func probeNumbersExpected() string {
+	beyond := json.Number("9007199254740993")
+	want, err := json.Marshal(map[string]any{
+		"big": beyond,
+		"nested": map[string]any{
+			"id":   beyond,
+			"list": []any{beyond, json.Number("-9007199254740993")},
+		},
+		"objects": []any{
+			map[string]any{"seq": json.Number("9007199254740995"), "label": "first"},
+			map[string]any{"seq": nil, "label": "second"},
+		},
+		"max_int64": json.Number("9223372036854775807"),
+		"min_int64": json.Number("-9223372036854775808"),
+		"decimal":   json.Number("1.2345678901234567890123456789"),
+		"plain":     "text",
+		"count":     json.Number("2"),
+		"flag":      true,
+		"nothing":   nil,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(want)
+}
+
+// mcpWirePost posts one JSON-RPC frame to the MCP endpoint and returns the
+// response headers and raw body, so a test reads the bytes a host receives.
+func mcpWirePost(t *testing.T, ts *httptest.Server, body, mcpSessionID, amgSessionID string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build MCP request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if mcpSessionID != "" {
+		req.Header.Set("Mcp-Session-Id", mcpSessionID)
+	}
+	if amgSessionID != "" {
+		req.Header.Set("X-AMG-Session-ID", amgSessionID)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("MCP request: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read MCP response: %v", err)
+	}
+	return resp, raw
+}
+
+// TestSDKProbeAppToolResultKeepsWireNumberFidelity asks one real external App
+// tool for numbers past float64's exact range and reads the result exactly
+// where the consumers receive it: the shared tool boundary, the HTTP tool
+// endpoint and the MCP endpoint. A relay that decodes through float64 turns
+// 9007199254740993 into ...92 and rewrites the int64 bounds and the long
+// decimal, all of which this test rejects.
+func TestSDKProbeAppToolResultKeepsWireNumberFidelity(t *testing.T) {
+	env := newSDKEnv(t)
+	ctx := context.Background()
+	want := probeNumbersExpected()
+
+	result, err := env.tools.Call(ctx, env.session.ID, "probe_numbers", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("call probe_numbers: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal the tool result: %v", err)
+	}
+	if string(encoded) != want {
+		t.Fatalf("the tool boundary changed the App's numbers:\n got %s\nwant %s", encoded, want)
+	}
+
+	server, err := api.New(env.svc, env.registry)
+	if err != nil {
+		t.Fatalf("create the API server: %v", err)
+	}
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tools/probe_numbers", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("build the HTTP tool call: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-AMG-Session-ID", env.session.ID)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("HTTP tool call: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read the HTTP tool result: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP tool call returned %d: %s", resp.StatusCode, body)
+	}
+	if got := strings.TrimSpace(string(body)); got != want {
+		t.Fatalf("the HTTP tool result changed the App's numbers:\n got %s\nwant %s", got, want)
+	}
+
+	initResp, _ := mcpWirePost(t, ts, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"sdk-acceptance","version":"1.0"}}}`, "", "")
+	mcpSessionID := initResp.Header.Get("Mcp-Session-Id")
+	if mcpSessionID == "" {
+		t.Fatal("the MCP initialize response carried no session id")
+	}
+	mcpWirePost(t, ts, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, mcpSessionID, "")
+
+	_, mcpBody := mcpWirePost(t, ts, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_numbers","arguments":{}}}`, mcpSessionID, env.session.ID)
+	var reply struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(mcpBody, &reply); err != nil {
+		t.Fatalf("decode the MCP response %s: %v", mcpBody, err)
+	}
+	if len(reply.Error) > 0 && string(reply.Error) != "null" {
+		t.Fatalf("the MCP tool call failed: %s", reply.Error)
+	}
+	if len(reply.Result.Content) != 1 {
+		t.Fatalf("expected one MCP content block, got %s", mcpBody)
+	}
+	if got := reply.Result.Content[0].Text; got != want {
+		t.Fatalf("the MCP tool result changed the App's numbers:\n got %s\nwant %s", got, want)
 	}
 }

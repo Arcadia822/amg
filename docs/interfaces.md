@@ -231,11 +231,9 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 管理订阅路由为 `GET` / `POST /api/v1/subscriptions` 与 `PUT` / `DELETE /api/v1/subscriptions/{id}`，`GET` 可按 `owner_id` 过滤；受保护 App 的订阅写入同样验证本次接收 token，不能借管理路径绕过。资源凭据查看和关闭在受信任网络边界下直接执行，无独立管理鉴权门禁。`GET /api/v1/subscribers/{id}/rules` 返回 `{subscriptions:[...]}`；旧 `/api/v1/persistent-rules*` 已移除。
 
 字段与接口的权威定义就是实现本身：Go 类型（`pkg/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
-## 传输操作身份、操作回执与离线发件箱（FAC-50）
+
+## 传输操作身份（FAC-50）
 
 传输层操作身份是唯一的重试幂等来源（HTTP `Idempotency-Key`、MCP `_meta["amg/operation-id"]`、CLI `--operation-id`）：Core 按 session + operation 派生持久去重键，同一操作稳定返回原事件，同内容不同操作是两次独立合法发送。
 
-- **操作回执（只读通用能力）**：`GET /api/v1/operations/receipt` 携带 `X-AMG-Session-ID` 与 `Idempotency-Key`，返回该操作在 retention 内的持久准入事实：`found`、`event_id`、`app_id`、`type`、`channel`、`received_at`、`matches` 与 `retention_seconds`，**从不返回 payload**。它回答"这次发送是否已被 Core 准入"，用于响应丢失后的核对，且不要求会话仍然 active。Core 对每条匹配事件分别授权（与列表读取同一判定），只聚合本次请求可读的匹配并只披露其中最早一条。知道 operation ID 不等于跨 Inbox 读权：回执沿用发布准入的同一可读判定（受保护 App 需要本次请求的 App 读 token/scope），未授权与未准入不可区分。App 把传输键作为自己去重键末段（如 Inbox 的 `<inbox_id>:` 前缀）时仍可解析；被 App 整体替换的键不构成准入事实，回执如实报未找到。超过 retention 的事实 Core 已不持有，回执报未找到，调用方必须按 unknown 处理，不得盲重发。
-- **离线发件箱（客户端）**：`amg tool amg_send --offline --outbox-dir DIR` 把这个新操作持久入队，返回 `delivery: "local-queued"`，明确不是 Hub 发送成功；未传 `--operation-id` 时客户端为该新操作生成一次并持久化，绝不把"无操作身份的在线结果未知"重试伪装成同一操作。`amg outbox status` 只读队列，`amg outbox flush` 是唯一投递入口（逐条先查回执、再以同一身份重放 `amg_send`；Core 明确拒绝记为可见 failure 且不自动重试，网络失败留在 unknown 并停止本次运行，已尝试且超 retention 记 gap 不重发，从未尝试的旧条目仍可首发）。队列状态为 `pending` / `unknown` / `confirmed` / `failure`，并保存格式版本、`(caller session, operation identity)`、目标、payload 原文文本与覆盖重放字节的 sha256、入队与首次尝试时间；入队为每条目预留 512 字节状态转换头寸，`amg outbox prune` 清理终态条目。排队 payload 与日志不含 bearer token：凭据在 flush 时从 `--token-file` / `AMG_TOKEN_FILE` 现读；已结束会话的条目保持可见错误，不复活会话也不伪造登记。队列使用客户端自有的存储引擎目录（与 Core data-dir 分离、自有跨进程锁、1 MiB 文档上限、损坏与异版本 fail closed），不是第二套事件存储，也没有后台常驻投递进程。
-
-相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[离线发件箱开发说明](development/offline-outbox.md)、[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)。
+相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)。

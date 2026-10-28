@@ -9,6 +9,27 @@ them, the gateway's Core model is unchanged, and removing this directory leaves 
 AMG exactly as it was. `examples/plugins/herdr_runtime/` is a separate, separately
 installed provider.
 
+## Native network integration status
+
+The required integration is a Runtime adapter using Tern's native network service
+with a Tern-side AMG integration. The implementation below still uses local CLI
+execution and SSH for remote targets; it has **not** been migrated to that design.
+
+The [public Plugin SDK](https://github.com/stencil-hq/tern-sdk/blob/main/plugins/tern.d.luau)
+does expose remote host, session, pane and Agent operations to **window plugins**.
+For example, `hosts:terminal` and `layout:split` can create remote processes through
+Tern's native Remote Machine connection without SSH. The language SDKs implement
+the Surface Protocol; they do not provide a daemon/remote control client.
+
+The remaining prerequisite is a supported, parameterized daemon/plugin request
+and result contract for creation, status queries and authoritative Harness session
+identity. Ordinary plugin commands take no arguments and return no value;
+structured `tern.carly.export` calls are confined to the desktop window VM.
+No daemon-facing RPC contract covering those operations has been found in the
+published SDK and documentation. Window automation, Carly tool-state reads,
+file/KV mailboxes and an additional adapter service are not implemented as
+substitutes for the required daemon integration.
+
 ## Registered Runtime Targets
 
 Three runtime ids are declared, with no aliases. They are this plugin's own durable

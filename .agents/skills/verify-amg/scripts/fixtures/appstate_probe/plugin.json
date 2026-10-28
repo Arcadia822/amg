@@ -1,0 +1,39 @@
+{
+  "id": "appstate_probe",
+  "name": "App storage probe fixture",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "command": "python3",
+  "args": ["probe.py"],
+  "apps": [
+    {
+      "id": "appstateprobe",
+      "name": "App storage probe",
+      "delivery": {
+        "modes": ["in-session"],
+        "default_mode": "in-session",
+        "default_notify": false
+      },
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "AppStateProbeEvent",
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["probe.note"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": ["type"]
+      }
+    }
+  ]
+}
