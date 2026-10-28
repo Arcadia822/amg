@@ -7,6 +7,8 @@ title: 同类 Agent Infra 调研：HumanLayer、Magpie、Nowledge Mem 对 AMG �
 
 状态：历史调研与建议。下文保留原始对比与推导，已被后续决定取代的身份方案和旧里程碑不作为实施要求。Taco 收录当前整合规划与实施契约，本文不作为当前评审正本。
 
+> 2026-10-27：客户端离线发件箱已按用户决定移除（连同 `GET /api/v1/operations/receipt` 回执端点与 `amg outbox` 命令），下文涉及该功能的对比、规划与优先级只作历史记录，不代表当前范围。
+
 调研日期 2026-10-25。资料来源：三个项目当日的 `main` 浅克隆（`humanlayer/humanlayer`、`yetone/magpie`、`nowledge-co/community`），以及 `mem.nowledge.co` 的公开文档。AMG 现状依据本仓库 `4a83bea`。
 
 ## 0. 结论先行

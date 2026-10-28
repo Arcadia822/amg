@@ -286,7 +286,7 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 | plugin→host | `ctx.state.commit` | `{scope_id, app_id, input: {doc, expected, payload}}` | `{revision}` | 单文档 CAS；`expected=0` 创建，冲突返回 typed 错误 |
 | host→plugin | `shutdown` | `null` | `{}` | 优雅退出 |
 
-双向请求都用 JSON-RPC `id` 配对，两个方向的 id 空间相互独立，同一数值不会互相串扰。`revision`/`expected` 在线上是十进制字符串，避免 JS 精度损失；文档载荷上限 `MaxDocBytes = 1MiB`，单帧上限 32MiB（与 `runtime.create_session` 的大载荷一致）。响应必须恰有 `result` 或 `error`，缺失 `id` 的 publish/subscribe/commit 不执行也不回成功。提供方须在长时间创建期间保持心跳与原请求状态查询可响应；创建结果不确定时保留原请求，不能用探测超时推断创建失败。
+双向请求都用 JSON-RPC `id` 配对，两个方向的 id 空间相互独立，同一数值不会互相串扰。`revision`/`expected` 在线上是十进制字符串，避免 JS 精度损失；`app.tool.call` 结果保留 JSON 结构与数字字面量（`json.Number`），超过 2^53 的整数、int64 边界与长小数不会被 float64 舍入；HTTP JSON 响应与 MCP 文本内容中的 JSON 数值一致；文档载荷上限 `MaxDocBytes = 1MiB`，单帧上限 32MiB（与 `runtime.create_session` 的大载荷一致）。响应必须恰有 `result` 或 `error`，缺失 `id` 的 publish/subscribe/commit 不执行也不回成功。提供方须在长时间创建期间保持心跳与原请求状态查询可响应；创建结果不确定时保留原请求，不能用探测超时推断创建失败。
 
 ---
 

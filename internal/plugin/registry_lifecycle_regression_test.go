@@ -603,36 +603,59 @@ func TestCloseDoesNotPublishRacingInstall(t *testing.T) {
 	waitForProcessExit(t, pid)
 }
 
-// TestEnableDoesNotResurrectUninstalledPlugin pins that a removal which wins the
-// catalog lock while an enable is in flight is authoritative: the enable must fail
-// and must never write back enabled App entries for a plugin the registry no longer
-// holds. The enable path releases the lock before it starts the child, so parking
-// both mutations behind the lock is exactly that race. Whichever of the two runs
-// first, the end state must be the removal's.
+// TestEnableDoesNotResurrectUninstalledPlugin pins that a removal which wins
+// while an enable is starting its child is authoritative: the enable must fail
+// and must never write back enabled App entries for a plugin the registry no
+// longer holds. SetEnabled releases the catalog lock before it starts the child,
+// so Uninstall commits while that child is still held in its handshake. The
+// fixture's gate and announced pid park the enable in exactly that window,
+// instead of racing the two mutations for the lock.
 func TestEnableDoesNotResurrectUninstalledPlugin(t *testing.T) {
 	ctx := context.Background()
 	reg := newRegistry(t)
-	path := writeDeclarativePlugin(t, "p_removed", "p_removed_app")
+	gate := filepath.Join(t.TempDir(), "gate")
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	// The first install completes its handshake, so the plugin is live before the
+	// uninstall race starts.
+	if err := os.WriteFile(gate, []byte("open"), 0o644); err != nil {
+		t.Fatalf("open the fixture gate: %v", err)
+	}
+	path := writeFixturePlugin(t, "p_removed", "p_removed_app", "", gate, pidFile)
 	if err := reg.Install(ctx, path); err != nil {
 		t.Fatalf("install: %v", err)
 	}
+	firstPID := waitForFixturePID(t, pidFile)
+
 	if err := reg.SetEnabled(ctx, "p_removed", false); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
+	waitForProcessExit(t, firstPID)
+	// Both markers are cleared so the next child announces itself fresh and is
+	// held before its handshake: the enable is parked inside Start.
+	for _, marker := range []string{pidFile, gate} {
+		if err := os.Remove(marker); err != nil {
+			t.Fatalf("remove fixture marker %s: %v", marker, err)
+		}
+	}
 
-	reg.mu.Lock()
 	enableErr := make(chan error, 1)
 	go func() { enableErr <- reg.SetEnabled(ctx, "p_removed", true) }()
-	uninstallErr := make(chan error, 1)
-	go func() { uninstallErr <- reg.Uninstall(ctx, "p_removed") }()
-	time.Sleep(20 * time.Millisecond)
-	reg.mu.Unlock()
 
-	if err := <-uninstallErr; err != nil {
+	// The fresh PID marker proves the enable is mid-handshake: the previous
+	// child has exited and its marker was removed before this start.
+	racingPID := waitForFixturePID(t, pidFile)
+
+	if err := reg.Uninstall(ctx, "p_removed"); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
+	// Release the held child: the teardown already closed its stdin, so it must
+	// exit instead of outliving the plugin.
+	if err := os.WriteFile(gate, []byte("open"), 0o644); err != nil {
+		t.Fatalf("open the fixture gate: %v", err)
+	}
+
 	if err := <-enableErr; err == nil {
-		t.Error("enabling a plugin that is no longer installed must fail")
+		t.Error("enabling a plugin that was uninstalled while it started must fail")
 	}
 	if _, ok := pluginInfoByID(reg, "p_removed"); ok {
 		t.Error("an uninstalled plugin must not return to the listing")
@@ -650,6 +673,7 @@ func TestEnableDoesNotResurrectUninstalledPlugin(t *testing.T) {
 	if compiled.App.Enabled {
 		t.Error("a racing enable must not re-enable the App entries of an uninstalled plugin")
 	}
+	waitForProcessExit(t, racingPID)
 }
 
 // TestRestoreStopsChildWhenHandshakeDeclarationsAreRejected pins two facts of a

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -46,6 +47,7 @@ func main() {
 			OnActivate: onActivate,
 			Tools: []plugin.Tool{
 				stateTool(),
+				numbersTool(),
 				publishTool(),
 				blockTool(),
 				lateUseTool(),
@@ -132,6 +134,39 @@ func stateTool() plugin.Tool {
 			default:
 				return nil, fmt.Errorf("unknown action %q", args.Action)
 			}
+		},
+	}
+}
+
+// numbersTool returns one result whose numbers must reach the caller in their
+// exact JSON text: identifiers past 2^53 (also nested and inside arrays), both
+// int64 bounds, a decimal with more precision than float64 can carry, and the
+// plain non-numeric values around them.
+func numbersTool() plugin.Tool {
+	return plugin.Tool{
+		Name:        "probe_numbers",
+		Description: "Return numbers whose exact JSON text must survive the gateway",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		Handler: func(context.Context, model.ToolCallScope, json.RawMessage) (any, error) {
+			const beyondFloat64 = int64(9007199254740993) // 2^53+1, which float64 rounds to 2^53
+			return map[string]any{
+				"big": beyondFloat64,
+				"nested": map[string]any{
+					"id":   beyondFloat64,
+					"list": []any{beyondFloat64, -beyondFloat64},
+				},
+				"objects": []any{
+					map[string]any{"seq": int64(9007199254740995), "label": "first"},
+					map[string]any{"seq": nil, "label": "second"},
+				},
+				"max_int64": int64(math.MaxInt64),
+				"min_int64": int64(math.MinInt64),
+				"decimal":   json.Number("1.2345678901234567890123456789"),
+				"plain":     "text",
+				"count":     int64(2),
+				"flag":      true,
+				"nothing":   nil,
+			}, nil
 		},
 	}
 }

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,7 +79,13 @@ func (h *ExternalPluginHost) callAppTool(ctx context.Context, call model.AppTool
 		return nil, nil
 	}
 	var decoded any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	// Numbers keep their exact lexical form. Decoding through float64 would
+	// round an identifier past 2^53 and re-marshal a different value than the
+	// App returned. The frame parser already guaranteed exactly one JSON value,
+	// so a single decode is the whole result.
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
 		return nil, fmt.Errorf("plugin %s returned an invalid tool result: %w", h.manifest.ID, err)
 	}
 	return decoded, nil

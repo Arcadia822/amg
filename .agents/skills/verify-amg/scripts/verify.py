@@ -102,16 +102,17 @@ def http(run, state, method, route, body=None, session=None, bearer=None, operat
             status = response.status
     except urllib.error.HTTPError as exc:
         raw, status = exc.read().decode(), exc.code
+    safe_response = redact_response(raw, secret_keys)
     record(run, {'kind': 'http', 'method': method, 'route': route, 'session': session,
                  'bearer': redact(bearer), 'operation_id': operation_id,
                  'body': _scrub(body, secret_keys) if body is not None else None,
                  'expected_status': expect_status, 'status': status,
-                 'response': redact_response(raw, secret_keys)})
+                 'response': safe_response})
     if expect_status is not None:
         if status != expect_status:
-            raise RuntimeError(f'HTTP {status} {route}, expected {expect_status}: {raw}')
+            raise RuntimeError(f'HTTP {status} {route}, expected {expect_status}: {safe_response}')
     elif status >= 300:
-        raise RuntimeError(f'HTTP {status} {route}: {raw}')
+        raise RuntimeError(f'HTTP {status} {route}: {safe_response}')
     try:
         return json.loads(raw)
     except ValueError:
@@ -126,20 +127,17 @@ def token_file(run, name, token):
     return str(path)
 
 
-def cli(run, state, args, token_path=None, expect_exit=None, add_url=True):
+def cli(run, state, args, token_path=None, expect_exit=None):
     """Run the recorded binary and record one transcript entry.
 
-    `add_url` is off for the commands that define no `--url` flag (outbox status and
-    prune), so forwarding never invents a flag the CLI would reject. `expect_exit`
-    declares a refusal the recipe intends to prove: the observed exit code must equal
-    it exactly, and the transcript keeps the real stdout/stderr. Without it any
-    non-zero exit is a failure. Vault reveal stdout is always fingerprinted, even
-    when the credential happens to be valid JSON. Other non-JSON stdout is also
-    recorded only as a fingerprint.
+    `expect_exit` declares a refusal the recipe intends to prove: the observed exit
+    code must equal it exactly, and the transcript keeps the real stdout/stderr.
+    Without it any non-zero exit is a failure. Vault reveal stdout is always
+    fingerprinted, even when the credential happens to be valid JSON. Other non-JSON
+    stdout is also recorded only as a fingerprint.
     """
     cmd = [state['binary'], *args]
-    if add_url:
-        cmd += ['--url', state['url']]
+    cmd += ['--url', state['url']]
     if token_path:
         cmd += ['--token-file', token_path]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -749,10 +747,8 @@ def main():
                 forwarded = rest[1:] if rest[:1] == ['--'] else rest
                 if not forwarded:
                     parser.error('cli requires the command after --')
-                # outbox status/prune define no --url flag, so forwarding must not add one.
-                add_url = not (forwarded[0] == 'outbox' and len(forwarded) > 1 and forwarded[1] in ('status', 'prune'))
                 result = cli(run, state, forwarded, token_path=args.token_file,
-                             expect_exit=args.expect_exit, add_url=add_url)
+                             expect_exit=args.expect_exit)
             else:
                 if not args.route or not args.route.startswith('/'):
                     parser.error('http requires an absolute --route')

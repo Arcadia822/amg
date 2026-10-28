@@ -11,6 +11,8 @@ title: AMG App 体系、缺口、架构改动与里程碑（整合版）
 
 FAC-56 对 FAC-20 / FAC-21 / FAC-33 的阻塞关系已按实施顺序解除：`pkg/model` 与 `internal/storage` 的存储抽象先落地，再接 ctx、SDK 与 Task；文本中「阻塞」保留为当时的实施顺序记录。`source.verified` 只作事实记录（`/webhook` 恒为 `false`，App 不可自升），不作为 `new-session` 的启动前置，本轮也不新增 Origin 字段或接入层门禁（`d8209dc`）；2026-10-27 的撤除后不再存在入站验签环节。Vercel（FAC-48）、Sentry（FAC-44）与飞书（FAC-43）的真实平台凭据与租户链路均未验证，合入与假平台或 SDK 级验收不等同平台通过；FAC-33 的真实 Codex Runtime 端到端以 FAC-55 验收记录为准。FAC-45、FAC-49 与 FAC-52 按用户 2026-10-26 决定暂缓。模型层统一为 `pkg/model`，下文出现的历史路径以该结构为准。下文 §1 至 §7 保留规划原文、依据与决策记录，当前状态以本段为准。
 
+**2026-10-27 补记**：FAC-50 的客户端离线发件箱、操作回执端点（`GET /api/v1/operations/receipt`）与 `amg outbox` 命令按用户决定整体移除，传输操作身份与在线去重保留；下文 §1 至 §7 中「客户端离线发件箱」相关规划项只作历史记录，当前能力与边界以 [产品 Roadmap](../Roadmap.md) 与 [接口语义](../interfaces.md) 为准。
+
 本文取代以下两份文档中的里程碑与建议，那两份只保留作依据和细节参考：
 
 - [同类 infra 调研](2026-10-25-infra-benchmark.md)：部署拓扑、安装旅程、CLI 与插件分发；
