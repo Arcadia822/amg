@@ -53,6 +53,7 @@ func main() {
 				lateUseTool(),
 				shadowTool(),
 				scheduleTool(),
+				factsTool(),
 			},
 		}},
 		Ask: func(_ context.Context, _ model.AppContext, _ string, _ model.AskRequest) (model.AskReceipt, error) {
@@ -221,6 +222,57 @@ func publishTool() plugin.Tool {
 			}, nil
 		},
 	}
+}
+
+// factsTool exercises ctx.session.facts: it returns the facts Core reports for the
+// ids it was given, together with the refusal of a query outside the M7 authority.
+// It is how the stdio transport's one M7 method is proven end to end.
+func factsTool() plugin.Tool {
+	return plugin.Tool{
+		Name:        "probe_facts",
+		Description: "Read session facts through the tool scope",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"ids"},
+		},
+		Handler: func(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
+			var args struct {
+				IDs []string `json:"ids"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return nil, err
+			}
+			facts, err := scope.SessionFacts(ctx, args.IDs)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, nil
+			}
+			reported := make([]map[string]any, 0, len(facts))
+			for _, fact := range facts {
+				reported = append(reported, map[string]any{
+					"session_id":      fact.SessionID,
+					"status":          fact.Status,
+					"endpoint_online": fact.EndpointOnline,
+				})
+			}
+			// The rest of the M7 surface has no transport method; the refused call
+			// is reported as a fact so the test pins that it stays refused.
+			_, rulesErr := scope.MatchReceiverRules(ctx, model.ReceiverTarget{Kind: "session", ID: args.IDs[0]}, model.Event{Type: "probe.event"})
+			return map[string]any{
+				"facts":       reported,
+				"rules_error": errorText(rulesErr),
+			}, nil
+		},
+	}
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // blockTool stays in flight until its context ends. A saturated tool lane is
