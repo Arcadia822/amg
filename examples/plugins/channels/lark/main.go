@@ -1,12 +1,13 @@
 // Command lark is the Feishu channel App for AMG. It receives Feishu events over
 // the official SDK's long connection - outbound only, no public ingress - turns
-// each platform message into exactly one AMG event, and sends the one kind of
-// platform write this App owns: the question card Core asks it to deliver.
+// each platform message into exactly one AMG event, and owns the two platform
+// writes a channel needs: the question card Core asks it to deliver, and the
+// per-session thread lark_thread_open opens in the owner's direct conversation.
 //
-// Everything else a channel could write - replies, direct messages, card updates,
-// reactions - stays outside AMG: an agent performs those through lark-cli or the
-// MCP tools. Declaring no behaviors and no tools is what keeps that boundary
-// visible in the catalog rather than only in this file.
+// Everything else a channel could write - arbitrary replies, reactions, group
+// administration - stays outside AMG: an agent performs those through lark-cli or
+// the MCP tools. Declaring no behaviors and this one tool is what keeps that
+// boundary visible in the catalog rather than only in this file.
 package main
 
 import (
@@ -28,10 +29,11 @@ import (
 )
 
 const (
-	appSecretEnv = "LARK_APP_SECRET"
-	appIDEnv     = "LARK_APP_ID"
-	botOpenIDEnv = "LARK_BOT_OPEN_ID"
-	domainEnv    = "LARK_DOMAIN"
+	appSecretEnv   = "LARK_APP_SECRET"
+	appIDEnv       = "LARK_APP_ID"
+	botOpenIDEnv   = "LARK_BOT_OPEN_ID"
+	domainEnv      = "LARK_DOMAIN"
+	ownerOpenIDEnv = "LARK_OWNER_OPEN_ID"
 
 	defaultDomain = "https://open.feishu.cn"
 
@@ -48,18 +50,20 @@ const (
 // once, here, and afterwards exists only inside the SDK client: it never enters an
 // event, a document, a log line or a JSON-RPC frame.
 type config struct {
-	appID     string
-	appSecret string
-	domain    string
-	botOpenID string
+	appID       string
+	appSecret   string
+	domain      string
+	botOpenID   string
+	ownerOpenID string
 }
 
 func loadConfig() (config, error) {
 	cfg := config{
-		appID:     os.Getenv(appIDEnv),
-		appSecret: os.Getenv(appSecretEnv),
-		domain:    os.Getenv(domainEnv),
-		botOpenID: os.Getenv(botOpenIDEnv),
+		appID:       os.Getenv(appIDEnv),
+		appSecret:   os.Getenv(appSecretEnv),
+		domain:      os.Getenv(domainEnv),
+		botOpenID:   os.Getenv(botOpenIDEnv),
+		ownerOpenID: os.Getenv(ownerOpenIDEnv),
 	}
 	if cfg.domain == "" {
 		cfg.domain = defaultDomain
@@ -147,6 +151,7 @@ func run(logger *channel.Logger) error {
 				TitleTemplate:   b.app.TitleTemplate,
 				BodyTemplate:    b.app.BodyTemplate,
 				Ask:             b.app.Ask,
+				Tools:           []plugin.Tool{b.threadTool()},
 				OnActivate:      b.activate,
 			},
 		},

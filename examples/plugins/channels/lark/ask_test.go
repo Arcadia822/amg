@@ -110,11 +110,15 @@ func TestDeliverQuestionToAUserUsesTheOpenID(t *testing.T) {
 	if len(sends) != 1 || sends[0].ReceiveType != receiveIDTypeOpen || sends[0].ReceiveID != "ou_alice" {
 		t.Fatalf("a user question must be created against the open id, got %+v", sends)
 	}
-	// A user target names no conversation, so the record keeps none: a reply in a
-	// direct conversation is still validated by the message id.
-	entry, _, _ := channel.NewPendingBook(app.Store()).Get(context.Background(), "cor_send_2")
-	if entry.ChatID != "" {
-		t.Fatalf("a user target has no known conversation yet, got %q", entry.ChatID)
+	// A user target names no conversation, so the target itself supplies none; the
+	// platform answers with the direct conversation the card landed in, and that is
+	// what the record keeps so a later answer can be validated against it.
+	entry, ok, err := channel.NewPendingBook(app.Store()).Get(context.Background(), "cor_send_2")
+	if err != nil || !ok {
+		t.Fatalf("read recorded question: %v %v", ok, err)
+	}
+	if entry.ChatID != "oc_fake_chat" {
+		t.Fatalf("the record must keep the conversation the platform reported, got %q", entry.ChatID)
 	}
 }
 

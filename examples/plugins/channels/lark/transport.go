@@ -32,6 +32,12 @@ func (b *bridge) activate(ctx context.Context, app model.AppContext) {
 	b.bindScope(app)
 	defer b.unbindScope()
 
+	// The status cards are reconciled for as long as the App is activated: each
+	// pass reads the lanes that are still open and repaints only the cards whose
+	// session state moved. It stops with the same context the connection uses, so
+	// a deactivated App leaves no goroutine behind.
+	go b.watchLanes(ctx, app)
+
 	// Resolve this App's own bot identity before messages arrive. A group mention
 	// names a bot by kind, not by which bot it is, so the only evidence that a
 	// message addresses this App is the mentioned open id matching this App's own.

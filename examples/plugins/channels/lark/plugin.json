@@ -46,6 +46,11 @@
           "name": "bot_open_id",
           "env": "LARK_BOT_OPEN_ID",
           "help": "本应用机器人的 open_id（ou_ 开头）。留空时插件用 tenant_access_token 调 bot/v3/info 解析；解析不出来时群里的 @ 不算作对本机器人说话，单聊不受影响"
+        },
+        {
+          "name": "owner_open_id",
+          "env": "LARK_OWNER_OPEN_ID",
+          "help": "人类的 open_id（ou_ 开头）：lark_thread_open 在这个人的飞书单聊里开线程。留空时线程工具明确报错，提问能力照常工作"
         }
       ],
       "schema": {

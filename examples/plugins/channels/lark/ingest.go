@@ -212,9 +212,19 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		Threaded:    channel.IsThreadReply(threadRoot, messageID),
 	})
 
+	// A human's message inside a platform thread carries the lane channel, which
+	// is what a per-lane subscription matches. A bot message and a message outside
+	// any thread carry none: neither is the session's own conversation, and an
+	// invented channel would match an unrelated thread.
+	eventChannel := ""
+	if senderType != channel.SenderTypeBot {
+		eventChannel = channel.LaneChannel(value(msg.ThreadId))
+	}
+
 	out.event = model.Event{
 		AppID:         b.app.ID,
 		Type:          eventType,
+		Channel:       eventChannel,
 		DedupKey:      messageID,
 		MergeKey:      channel.MergeKey(threadRoot),
 		CorrelationID: out.correlation,
@@ -255,6 +265,11 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 		Action:     actionEcho(req),
 	}
 
+	// eventChannel routes a validated answer back into the lane the asking session
+	// opened. A question asked outside a lane carries no channel: Core still
+	// resolves it through the correlation, and a guessed channel would deliver the
+	// answer to an unrelated thread.
+	eventChannel := ""
 	out := built{toast: "已收到"}
 	answered := false
 	if correlation != "" {
@@ -281,12 +296,20 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 			out.answer = answer
 			out.settle = true
 			out.toast = "已记录"
+			if lane, found, laneErr := channel.NewLaneBook(app.Store()).OpenFor(ctx, pending.Caller); laneErr != nil {
+				// The answer is already validated; only the lane read failed, so it is
+				// published without a channel and Core resolves it by correlation.
+				b.logger.Warnf("read lane of session %s: %v", pending.Caller, laneErr)
+			} else if found {
+				eventChannel = lane.Channel
+			}
 		}
 	}
 
 	out.event = model.Event{
 		AppID:         b.app.ID,
 		Type:          channel.ClassifyCardAction(answered),
+		Channel:       eventChannel,
 		DedupKey:      cardDedupKey(eventID, correlation, optionID, operator),
 		CorrelationID: out.correlation,
 		OccurredAt:    time.Now().UTC(),
