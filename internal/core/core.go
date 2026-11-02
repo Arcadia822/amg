@@ -660,6 +660,16 @@ func (s *Service) endpointIsCurrent(sessionID string, ep *sessionEndpoint) bool 
 	return s.endpoints[sessionID] == ep
 }
 
+// clearEndpointObservation removes a committed online mark when the attach
+// that wrote it could not complete. It uses its own bounded context because
+// the caller's may already be canceled, and it never publishes a fact: no
+// stream ever existed for the observation it corrects.
+func (s *Service) clearEndpointObservation(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 0 WHERE id = ?`, sessionID)
+}
+
 // removeEndpoint removes exactly the generation it is given and reports whether
 // it was the live one. A stale detach of a replaced endpoint is a no-op, so it
 // can never silence its replacement or own the resulting fact.
@@ -696,6 +706,11 @@ func (s *Service) pushEndpoint(sessionID string, notif *model.Notification) {
 	s.endpointsMu.Unlock()
 	if ep == nil {
 		return
+	}
+	select {
+	case <-ep.done:
+		return
+	default:
 	}
 	select {
 	case ep.notifications <- notif:

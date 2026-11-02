@@ -657,6 +657,13 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("session_switch");
 			currentBadgeAbort = null;
 		}
+		// The departing identity's endpoint must stop even when registering the
+		// incoming session fails or hangs; otherwise its reconnects keep a
+		// switched-away session looking reachable.
+		if (currentEndpointAbort) {
+			currentEndpointAbort.abort("session_switch");
+			currentEndpointAbort = null;
+		}
 		await registerAndListen(ctx, false);
 	});
 

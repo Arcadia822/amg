@@ -2145,22 +2145,23 @@ func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*Endpoi
 		return nil, ErrAlreadyEnded
 	}
 
-	ep := newSessionEndpoint()
-	if !s.addEndpoint(sessionID, ep) {
-		return nil, ErrClosed
-	}
+	// Commit the observation before touching the live registry: the only
+	// fallible operations happen while the previous endpoint is still the live
+	// one, so a cancellation can never leave a replaced stream gone while the
+	// row still claims it is reachable.
 	seenAt := time.Now().UTC()
 	if _, err := s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 1, endpoint_seen_at = ? WHERE id = ?`, seenAt, sessionID); err != nil {
-		s.removeEndpoint(sessionID, ep)
 		return nil, fmt.Errorf("failed to record the endpoint attach of %s: %w", sessionID, err)
 	}
 	fact, err := s.sessionFactLocked(ctx, sessionID)
 	if err != nil {
-		// The stream must not stay reachable when the observation could not be
-		// read back: undo the mark and release the generation.
-		_, _ = s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 0 WHERE id = ?`, sessionID)
-		s.removeEndpoint(sessionID, ep)
+		s.clearEndpointObservation(sessionID)
 		return nil, err
+	}
+	ep := newSessionEndpoint()
+	if !s.addEndpoint(sessionID, ep) {
+		s.clearEndpointObservation(sessionID)
+		return nil, ErrClosed
 	}
 	s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventEndpointOnline, Fact: fact})
 	return &EndpointStream{

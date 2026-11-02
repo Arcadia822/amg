@@ -319,6 +319,28 @@ func TestSessionEndpointStreamsReadyAndNotification(t *testing.T) {
 	}
 }
 
+// TestSessionEndpointDisconnectAfterLongStream proves the detach timeout starts
+// when the handler exits, not when it attaches: a healthy stream can outlive any
+// fixed budget and its disconnect must still be recorded.
+func TestSessionEndpointDisconnectAfterLongStream(t *testing.T) {
+	baseURL, svc, call := newEndpointEnv(t)
+
+	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_api_long","title":"Long"}`, "")
+	if status != http.StatusOK {
+		t.Fatalf("session registration failed: HTTP %d %s", status, payload)
+	}
+	stream := openEndpoint(t, baseURL, "sess_api_long", "sess_api_long")
+	if frame := stream.nextFrame(t); frame.event != "ready" {
+		t.Fatalf("the stream must start ready, got %+v", frame)
+	}
+
+	time.Sleep(6 * time.Second)
+	stream.cancel()
+	waitSessionFact(t, svc, "sess_api_long", func(fact model.SessionFact) bool {
+		return !fact.EndpointOnline && fact.EndpointSeenAt != nil
+	})
+}
+
 // TestSessionEndpointReplacementAndEnd pins the two ways a stream stops: a new
 // attach replaces the previous stream (which ends without ending the session),
 // and an explicit end closes the current stream for good.
