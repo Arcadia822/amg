@@ -50,10 +50,14 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	// The detach must run after this request's own context is canceled, so it
 	// gets an uncancelled context of its own; it is generation-scoped, so a
-	// replacement's detach is a no-op and never clears the newer stream.
-	detachCtx, cancelDetach := context.WithTimeout(context.WithoutCancel(r.Context()), endpointDetachTimeout)
-	defer cancelDetach()
-	defer func() { _ = s.Core.DetachEndpoint(detachCtx, stream) }()
+	// replacement's detach is a no-op and never clears the newer stream. The
+	// timeout is created here, when the handler exits, not when it starts: a
+	// healthy stream may outlive any fixed budget.
+	defer func() {
+		detachCtx, cancelDetach := context.WithTimeout(context.WithoutCancel(r.Context()), endpointDetachTimeout)
+		defer cancelDetach()
+		_ = s.Core.DetachEndpoint(detachCtx, stream)
+	}()
 
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -66,6 +70,13 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 	keepalive := time.NewTicker(endpointKeepaliveInterval)
 	defer keepalive.Stop()
 	for {
+		// Termination wins over a queued frame: a replaced or ended stream must
+		// not write one last notification before it exits.
+		select {
+		case <-stream.Done:
+			return
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			// The caller disconnected: its endpoint is released by the detach
@@ -82,6 +93,11 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 		case notif := <-stream.Notifications:
 			if notif == nil {
 				continue
+			}
+			select {
+			case <-stream.Done:
+				return
+			default:
 			}
 			payload, err := json.Marshal(notif)
 			if err != nil {
