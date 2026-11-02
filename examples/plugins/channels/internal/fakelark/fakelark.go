@@ -66,6 +66,13 @@ type Send struct {
 	InThread    bool   `json:"in_thread"`
 }
 
+// Patch is one recorded card update: the message whose content was replaced and
+// the card JSON it now carries.
+type Patch struct {
+	MessageID string `json:"message_id"`
+	Content   string `json:"content"`
+}
+
 // Ack is one acknowledgement the plugin wrote back for an event frame.
 type Ack struct {
 	Code int    `json:"code"`
@@ -76,15 +83,17 @@ type Ack struct {
 type Server struct {
 	http *httptest.Server
 
-	mu       sync.Mutex
-	upgrader websocket.Upgrader
-	conns    []*websocket.Conn
-	connCh   chan struct{}
-	sends    []Send
-	acks     []Ack
-	tokens   int
-	botCalls int
-	seq      int
+	mu           sync.Mutex
+	upgrader     websocket.Upgrader
+	conns        []*websocket.Conn
+	connCh       chan struct{}
+	sends        []Send
+	patches      []Patch
+	messageChats map[string]string
+	acks         []Ack
+	tokens       int
+	botCalls     int
+	seq          int
 
 	tokenMode    SendMode
 	sendMode     SendMode
@@ -105,7 +114,8 @@ func New(t testing.TB) *Server {
 		businessCode: 99991672,
 		// A channel App has to know which bot it runs as; the fake platform reports
 		// one fixed bot unless a test names another.
-		botOpenID: "ou_fake_bot",
+		botOpenID:    "ou_fake_bot",
+		messageChats: make(map[string]string),
 	}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() {
@@ -174,6 +184,13 @@ func (s *Server) Sends() []Send {
 	return append([]Send(nil), s.sends...)
 }
 
+// Patches returns every recorded card update.
+func (s *Server) Patches() []Patch {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Patch(nil), s.patches...)
+}
+
 // Acks returns every acknowledgement the plugin wrote for an event frame.
 func (s *Server) Acks() []Ack {
 	s.mu.Lock()
@@ -216,6 +233,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveCreate(w, r)
 	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
 		s.serveReply(w, r)
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
+		s.servePatch(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -285,10 +304,12 @@ func (s *Server) serveCreate(w http.ResponseWriter, r *http.Request) {
 	if body == nil {
 		return
 	}
+	receiveID := stringField(body, "receive_id")
+	receiveType := r.URL.Query().Get("receive_id_type")
 	s.recordSend(Send{
 		Kind:        "create",
-		ReceiveID:   stringField(body, "receive_id"),
-		ReceiveType: r.URL.Query().Get("receive_id_type"),
+		ReceiveID:   receiveID,
+		ReceiveType: receiveType,
 		MsgType:     stringField(body, "msg_type"),
 		Content:     stringField(body, "content"),
 		UUID:        stringField(body, "uuid"),
@@ -296,7 +317,11 @@ func (s *Server) serveCreate(w http.ResponseWriter, r *http.Request) {
 	if drop {
 		return
 	}
-	s.answerSend(w, "om_sent_")
+	chatID := fakeChatID
+	if receiveType == "chat_id" && receiveID != "" {
+		chatID = receiveID
+	}
+	s.answerSend(w, "om_sent_", false, chatID)
 }
 
 func (s *Server) serveReply(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +341,10 @@ func (s *Server) serveReply(w http.ResponseWriter, r *http.Request) {
 	if drop {
 		return
 	}
-	s.answerSend(w, "om_reply_")
+	s.mu.Lock()
+	parentChat := s.messageChats[messageID]
+	s.mu.Unlock()
+	s.answerSend(w, "om_reply_", boolField(body, "reply_in_thread"), parentChat)
 }
 
 // readSendBody reads one message request body. A nil body means the request was
@@ -352,7 +380,7 @@ func (s *Server) readSendBody(w http.ResponseWriter, r *http.Request) (body map[
 	return body, true
 }
 
-func (s *Server) answerSend(w http.ResponseWriter, prefix string) {
+func (s *Server) answerSend(w http.ResponseWriter, prefix string, threaded bool, chatID string) {
 	s.mu.Lock()
 	mode := s.sendMode
 	s.seq++
@@ -369,13 +397,62 @@ func (s *Server) answerSend(w http.ResponseWriter, prefix string) {
 	case SendNoMessageID:
 		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{
-			"code": 0,
-			"msg":  "ok",
-			"data": map[string]any{"message_id": fmt.Sprintf("%s%d", prefix, seq)},
-		})
+		// A real send answers with the message, the conversation it landed in and -
+		// for a threaded reply - the thread it joined. The fake reports all three
+		// because a channel's lane record is built from exactly these facts.
+		messageID := fmt.Sprintf("%s%d", prefix, seq)
+		data := map[string]any{"message_id": messageID}
+		if chatID != "" {
+			data["chat_id"] = chatID
+			s.mu.Lock()
+			s.messageChats[messageID] = chatID
+			s.mu.Unlock()
+		}
+		if threaded {
+			data["thread_id"] = fakeThreadID(messageID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": data})
 	}
 }
+
+// servePatch answers one card update. The platform replaces the card content of an
+// interactive message and reports success without a message body.
+func (s *Server) servePatch(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	messageID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+	s.mu.Lock()
+	mode := s.sendMode
+	s.patches = append(s.patches, Patch{MessageID: messageID, Content: stringField(body, "content")})
+	code := s.businessCode
+	s.mu.Unlock()
+
+	switch mode {
+	case SendBusinessRefusal:
+		writeJSON(w, http.StatusOK, map[string]any{"code": code, "msg": "the card cannot be updated"})
+	case SendServerError:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok"})
+	}
+}
+
+// fakeChatID is the direct conversation every fake send lands in. It is fixed so a
+// test can assert the conversation a record kept without decoding a random id.
+const fakeChatID = "oc_fake_chat"
+
+// fakeThreadID is the thread one threaded reply lands in. It is derived from the
+// message id so the value is stable for a test that wants to name the channel.
+func fakeThreadID(messageID string) string { return "omt_test_" + messageID }
 
 func (s *Server) recordSend(send Send) {
 	s.mu.Lock()
@@ -545,6 +622,11 @@ func (s *Server) PushMessage(msg Message) error {
 			"create_time":  fmt.Sprintf("%d", time.Now().UnixMilli()),
 			"mentions":     mentions,
 		},
+	}
+	if msg.MessageID != "" && msg.ChatID != "" {
+		s.mu.Lock()
+		s.messageChats[msg.MessageID] = msg.ChatID
+		s.mu.Unlock()
 	}
 	return s.push(eventTypeMessageReceive, event)
 }
