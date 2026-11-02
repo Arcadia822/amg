@@ -33,10 +33,11 @@ const (
 // Lane rendered states: what the status card currently shows. They are stored so
 // a patch is written only when the state actually changed.
 const (
-	LaneStateOnline  = "online"
-	LaneStateOffline = "offline"
-	LaneStateEnded   = "ended"
-	LaneStateUnknown = "unknown"
+	LaneStateConnecting = "connecting"
+	LaneStateOnline     = "online"
+	LaneStateOffline    = "offline"
+	LaneStateEnded      = "ended"
+	LaneStateUnknown    = "unknown"
 )
 
 // laneEndedSessionStatus is the persisted session status of an ended session. It
@@ -109,7 +110,7 @@ func LaneState(fact *model.SessionFact) string {
 // ValidLaneState reports whether a state is one the card can render.
 func ValidLaneState(state string) bool {
 	switch state {
-	case LaneStateOnline, LaneStateOffline, LaneStateEnded, LaneStateUnknown:
+	case LaneStateConnecting, LaneStateOnline, LaneStateOffline, LaneStateEnded, LaneStateUnknown:
 		return true
 	default:
 		return false

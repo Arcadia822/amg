@@ -732,9 +732,11 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		if (!Array.isArray(fetched) || fetched.length === 0) {
 			throw new Error("the endpoint returned no tool definitions");
 		}
-		toolSpecs = (fetched as ToolSchemaItem[]).map(spec => spec.name === "amg_subscribe"
-			? { ...spec, inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<string, unknown> }
-			: spec);
+		toolSpecs = (fetched as ToolSchemaItem[])
+			.filter(spec => spec.name !== "amg_wait")
+			.map(spec => spec.name === "amg_subscribe"
+				? { ...spec, inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<string, unknown> }
+				: spec);
 	} catch (err) {
 		throw new Error(
 			`[AMG] tool schema discovery failed (${schemaUrl}): ${err instanceof Error ? err.message : String(err)}`,

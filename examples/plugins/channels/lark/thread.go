@@ -102,7 +102,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		return nil, fmt.Errorf("%s: %w", threadToolName, err)
 	}
 	if open {
-		if err := b.appendToLane(ctx, lane, content); err != nil {
+		if err := b.appendToLane(ctx, lane, withAMGPrefix(content)); err != nil {
 			return nil, err
 		}
 		// The subscription is re-stated on every call under the lane's own id: a
@@ -132,8 +132,12 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		return nil, fmt.Errorf("%s: lark/owner_open_id (%s) is not an open id (ou_ ...)", threadToolName, ownerOpenIDEnv)
 	}
 
-	state, seenAt := b.sessionState(ctx, scope, session)
-
+	fact := b.sessionFact(ctx, scope, session)
+	realState := channel.LaneState(fact)
+	initialState := channel.LaneStateConnecting
+	if realState == channel.LaneStateUnknown || realState == channel.LaneStateEnded {
+		initialState = realState
+	}
 	token, err := b.tokens.get(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, err)
@@ -144,6 +148,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	// of opening a second thread.
 	digest := laneRequestDigest(session, args.Title, content)
 
+	content = withAMGPrefix(content)
 	rootID, chatID, err := b.sendLaneRoot(ctx, token, owner, content, "lane-"+digest)
 	if err != nil {
 		return nil, err
@@ -161,10 +166,10 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		ThreadID:        "",
 		Channel:         "",
 		Status:          channel.LaneStatusOpen,
-		Rendered:        state,
+		Rendered:        initialState,
 		CreatedAt:       time.Now().UTC(),
 		UpdatedAt:       time.Now().UTC(),
-	}, state, args.Title, seenAt)
+	}, initialState, fact, args.Title)
 	if err != nil {
 		return nil, err
 	}
@@ -192,8 +197,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		ThreadID:        threadID,
 		Channel:         channel.LaneChannel(threadID),
 		Status:          channel.LaneStatusOpen,
-		Rendered:        state,
-		CreatedAt:       time.Now().UTC(),
+		Rendered:        initialState,
 		UpdatedAt:       time.Now().UTC(),
 	}
 	if err := book.Create(ctx, lane); err != nil {
@@ -205,6 +209,15 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	if err := b.subscribeLane(ctx, scope, lane); err != nil {
 		return nil, fmt.Errorf("%s: the thread %s exists but this session is not subscribed to it yet: %w", threadToolName, lane.Channel, err)
 	}
+	_ = b.catchUpThreadReplies(ctx, scope, lane, rootID, threadMessageID)
+	if realState != initialState {
+		if patchErr := b.patchLaneCard(ctx, token, lane, realState, fact, args.Title); patchErr != nil {
+			b.logger.Warnf("initial lane card patch to %s: %v", realState, patchErr)
+		} else {
+			lane.Rendered = realState
+			_, _ = book.MarkRendered(ctx, lane.ID, realState)
+		}
+	}
 	return laneReceipt(lane, false), nil
 }
 
@@ -212,18 +225,106 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 // rendered. A failed read is unknown, never offline: an unreadable fact is not
 // evidence that the session is gone, and a session that is merely unreachable
 // would then be described as ended.
-func (b *bridge) sessionState(ctx context.Context, scope model.AppContext, session string) (string, *time.Time) {
+func (b *bridge) sessionFact(ctx context.Context, scope model.AppContext, session string) *model.SessionFact {
 	facts, err := scope.SessionFacts(ctx, []string{session})
 	if err != nil {
 		b.logger.Warnf("read session fact for %s: %v", session, err)
-		return channel.LaneStateUnknown, nil
+		return nil
 	}
 	for i := range facts {
 		if facts[i].SessionID == session {
-			return channel.LaneState(&facts[i]), facts[i].EndpointSeenAt
+			return &facts[i]
 		}
 	}
-	return channel.LaneStateUnknown, nil
+	return nil
+}
+
+func withAMGPrefix(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "【AMG】") {
+		return trimmed
+	}
+	return "【AMG】 " + trimmed
+}
+
+func (b *bridge) catchUpThreadReplies(ctx context.Context, scope model.ToolCallScope, lane channel.Lane, rootID, cardID string) error {
+	token, err := b.tokens.get(ctx)
+	if err != nil {
+		return err
+	}
+	resp, err := b.api.Im.Message.List(ctx,
+		larkim.NewListMessageReqBuilder().
+			ContainerIdType("thread").
+			ContainerId(lane.ThreadID).
+			SortType("ByCreateTimeAsc").
+			Build(),
+		tenantTokenOption(token),
+	)
+	if err != nil {
+		b.logger.Warnf("catch-up thread %s messages: %v", lane.ThreadID, err)
+		return nil
+	}
+	if resp == nil || resp.Data == nil {
+		return nil
+	}
+	for _, msg := range resp.Data.Items {
+		if msg == nil || msg.MessageId == nil {
+			continue
+		}
+		msgID := *msg.MessageId
+		if msgID == rootID || msgID == cardID {
+			continue
+		}
+		if msg.Sender != nil && msg.Sender.SenderType != nil && *msg.Sender.SenderType == channel.SenderTypeBot {
+			continue
+		}
+		sender := ""
+		if msg.Sender != nil && msg.Sender.Id != nil {
+			sender = *msg.Sender.Id
+		}
+		text := extractMessageText(msg)
+		data := larkData{
+			ChatID:      lane.ChatID,
+			ChatType:    channel.ChatTypeP2P,
+			ThreadID:    lane.ThreadID,
+			Sender:      sender,
+			SenderType:  channel.SenderTypeUser,
+			MentionsBot: true,
+			MessageID:   msgID,
+			RootID:      rootID,
+			ParentID:    value(msg.ParentId),
+			MessageType: value(msg.MsgType),
+			Text:        text,
+		}
+		event := model.Event{
+			AppID:      b.app.ID,
+			Type:       channel.TypeThreadReply,
+			Channel:    lane.Channel,
+			DedupKey:   "catchup:" + msgID,
+			MergeKey:   channel.MergeKey(lane.ThreadID),
+			OccurredAt: time.Now().UTC(),
+			Summary:    messageSummary(channel.TypeThreadReply, data),
+			Data:       mustJSON(data),
+			Source:     model.Source{Platform: "lark", Verified: true},
+		}
+		if _, pubErr := scope.Publish(ctx, event); pubErr != nil {
+			b.logger.Warnf("catch-up event publish %s: %v", msgID, pubErr)
+		}
+	}
+	return nil
+}
+
+func extractMessageText(msg *larkim.Message) string {
+	if msg == nil || msg.Body == nil || msg.Body.Content == nil {
+		return ""
+	}
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(*msg.Body.Content), &parsed); err == nil && parsed.Text != "" {
+		return parsed.Text
+	}
+	return *msg.Body.Content
 }
 
 // appendToLane writes one message into an existing lane thread. The reply targets
