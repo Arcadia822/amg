@@ -48,7 +48,10 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--url",
-        help="gateway address to probe; outranks AMG_URL and the default",
+        help=(
+            "gateway address to probe; outranks AMG_URL, the persisted client "
+            "address and the default"
+        ),
     )
     parser.add_argument(
         "--expect",
@@ -76,7 +79,10 @@ def normalize_url(raw):
     Mirrors cmd/amg/gateway.go: a missing scheme means http, a trailing slash is
     dropped, and credentials, a query or a fragment are rejected because the only
     supported credential path is the private token file. A reason never quotes the
-    input, so a rejected URL cannot leak into the report.
+    input, so a rejected URL cannot leak into the report. Path parameters survive:
+    Go's url.Parse keeps `;k=v` inside Path while urllib splits the last segment's
+    parameters out, so they are rejoined instead of dropped — a gateway mounted at
+    /amg;tenant=blue must not collapse to /amg.
     """
     trimmed = (raw or "").strip()
     if not trimmed:
@@ -96,9 +102,10 @@ def normalize_url(raw):
         return None, "credentials in a URL are not supported; use --token-file"
     if parsed.query or parsed.fragment:
         return None, "must not carry a query or fragment"
+    path = parsed.path + (";" + parsed.params if parsed.params else "")
     return (
         urllib.parse.urlunparse(
-            (parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", "")
+            (parsed.scheme, parsed.netloc, path.rstrip("/"), "", "", "")
         ),
         None,
     )
@@ -307,6 +314,22 @@ def decide(gateway, signals):
         reasons.append(
             "no strong signal and no answering gateway; default single-machine "
             "local install"
+        )
+    # A persisted address outlives the process that answered it. When that
+    # address is loopback and silent, the fix is to restore the gateway at that
+    # address: setup and doctor resolve the same precedence and would otherwise
+    # be pointed at the default port by anything that starts a second gateway.
+    if (
+        gateway["status"] != "ok"
+        and gateway["loopback"]
+        and gateway["url_source"] == "persisted"
+    ):
+        warnings.append(
+            "persisted_loopback_target_not_answering (status=%r): restore the "
+            "gateway at %s, the address `amg connect` persisted, and keep setup "
+            "and doctor on it; starting a gateway on %s instead would serve a "
+            "different address than the one this flow selected"
+            % (gateway["status"], gateway["url"], DEFAULT_URL)
         )
     return decision, reasons, warnings
 

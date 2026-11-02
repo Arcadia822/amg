@@ -226,6 +226,36 @@ else
   sed -n '1,20p' "$TMP/preflight-cred.json"
 fi
 
+# A persisted address keeps its path parameters. urllib splits the last
+# segment's ";params" out of the path; dropping them would make the preflight
+# probe a different instance than the address the CLI kept.
+PARAMS_URL="$URL/amg;tenant=blue"
+python3 -c "import json,sys;json.dump({'url':sys.argv[1]},open(sys.argv[2],'w'))" \
+  "$PARAMS_URL" "$TMP/client-params.json"
+AMG_CLIENT_CONFIG="$TMP/client-params.json" python3 "$PREFLIGHT" \
+  > "$TMP/preflight-params.json" 2> "$TMP/preflight-params.err" || true
+if is_ok "g=d.get('gateway') or {};print('ok' if g.get('url')=='$PARAMS_URL' else 'no')" "$TMP/preflight-params.json"; then
+  pass "preflight keeps a persisted address's path parameters"
+else
+  fail "preflight keeps a persisted address's path parameters"
+  sed -n '1,20p' "$TMP/preflight-params.json"
+fi
+
+# A persisted loopback address nobody answers is named as the address to
+# restore; substituting the default port would split setup and doctor onto a
+# gateway other than the one this flow selected.
+DEAD_URL="http://127.0.0.1:1/amg;tenant=blue"
+python3 -c "import json,sys;json.dump({'url':sys.argv[1]},open(sys.argv[2],'w'))" \
+  "$DEAD_URL" "$TMP/client-dead.json"
+AMG_CLIENT_CONFIG="$TMP/client-dead.json" python3 "$PREFLIGHT" \
+  > "$TMP/preflight-dead.json" 2> "$TMP/preflight-dead.err" || true
+if is_ok "g=d.get('gateway') or {};w=d.get('warnings') or [];print('ok' if d.get('decision')=='local_default' and g.get('url')=='$DEAD_URL' and any(x.startswith('persisted_loopback_target_not_answering') for x in w) else 'no')" "$TMP/preflight-dead.json"; then
+  pass "preflight names a silent persisted loopback target as the address to restore"
+else
+  fail "preflight names a silent persisted loopback target as the address to restore"
+  sed -n '1,40p' "$TMP/preflight-dead.json"
+fi
+
 python3 "$PREFLIGHT" --url "http://user:$PREFLIGHT_SECRET@127.0.0.1:1" \
   > "$TMP/preflight-flag.json" 2> "$TMP/preflight-flag.err"
 FLAG_RC=$?
