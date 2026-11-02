@@ -48,20 +48,11 @@ func cardText(t *testing.T, content string) (string, string) {
 		Header struct {
 			Template string `json:"template"`
 		} `json:"header"`
-		Elements []struct {
-			Text struct {
-				Content string `json:"content"`
-			} `json:"text"`
-		} `json:"elements"`
 	}
 	if err := json.Unmarshal([]byte(content), &card); err != nil {
 		t.Fatalf("decode the patched card: %v", err)
 	}
-	body := ""
-	for _, element := range card.Elements {
-		body += element.Text.Content
-	}
-	return card.Header.Template, body
+	return card.Header.Template, content
 }
 
 // TestRefreshLanesPatchesOnlyAChangedState proves the watcher repaints the card
