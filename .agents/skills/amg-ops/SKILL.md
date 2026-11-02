@@ -71,8 +71,8 @@ Never probe a guessed port or host.
 
 ## 3. Install and wiring
 
-- `amg connect --harness HARNESS --session <real-session-id> --workspace PATH --url URL --output <config-path> [--token-file PATH]` verifies the gateway and session, then writes a host MCP config. A written file is not proof the host loaded it: prove an actual tool round trip.
-- `amg setup <harness> [--dry-run] [--json]` / `amg unsetup <harness>` write and remove the host's own AMG entry for `claude-code`, `omp` and `pi`, and return the manual command for every other harness; `amg config mcp show --host <harness>` prints the fragment without writing. `amg connect` remains the route for a standalone MCP config file.
+- `amg connect <url> [--token-file PATH] [--json]` verifies the gateway and read-only tool discovery, then persists the client address in `~/.amg/client.json` (or `AMG_CLIENT_CONFIG`). The separate single-session export `amg connect --harness HARNESS --session <real-session-id> --workspace PATH --output <config-path>` writes a host MCP config. Neither is proof the host loaded it: prove an actual tool round trip.
+- `amg setup <harness> [--dry-run] [--json]` / `amg unsetup <harness>` write and remove the host's own AMG entry for `claude-code`, `omp`, `pi` and `codex`, and return the manual command for every other harness; `amg config mcp show --host <harness>` prints the fragment without writing.
 - Install and enable a plugin with `amg plugin install <path>` and `amg plugin enable <id>`; uninstall with `amg plugin uninstall <id>`. Verify through `GET /api/v1/plugins` and the runtime directory; a started process is not a registered capability.
 - Installing or wiring must not run a model or register a business session as a success signal. The first owned demo belongs to FAC-30, not this skill.
 
@@ -87,7 +87,7 @@ authority:
 | Plugin identity/state | `GET /api/v1/plugins`; `plugins.json`; the original install path's `plugin.json` | A path that no longer parses stays visibly unavailable. Do not silently reinstall or re-enable it. |
 | Trigger outcome (`unknown`) | `GET /api/v1/subscribers/<id>/triggers`, take `runtime_request_id`, query that Runtime's own `request_status` | The gateway never retries an unknown launch. Report the original request id; do not resend the event to make the check green. |
 | Task / Core App store outcome | Reopen the original event, trigger and App record before concluding | An `amg_open`, read receipt or cleared badge is not business completion. |
-| Harness wiring | `doctor` `harness` check plus `amg integrations --json` (FAC-26) | Installed on PATH is not wired. `amg setup <harness>` writes the claude-code/omp/pi entry; `amg connect` writes a standalone MCP config. |
+| Harness wiring | `doctor` `harness` check plus `amg integrations --json` (FAC-26) | Installed on PATH is not wired. `amg setup <harness>` writes the claude-code/omp/pi/codex entry; `amg connect --output` writes a standalone MCP config. |
 
 `doctor` exit 2 is a real finding. Fix the cited check or hand the human the exact
 code; do not rerun until the report looks green.
@@ -256,7 +256,7 @@ nobody could establish, and neither is success.
 | `harness.not_selected` | Pass `--harness` or a registered `--session`. |
 | `harness.unknown_id` | Use an id from `amg integrations --json` (FAC-26). |
 | `harness.not_installed` | Run the registry's install command, then rerun doctor. |
-| `harness.not_wired` | Wire with `amg setup <harness>` for claude-code/omp/pi, or `amg connect` for a standalone config; an installed binary alone is not wired. |
+| `harness.not_wired` | Wire with `amg setup <harness>` for claude-code/omp/pi/codex, or `amg connect --output` for a standalone config; an installed binary alone is not wired. |
 | `harness.wiring_unverified`, `harness.issues` | Make the gateway reachable and resolve the reported detection issue, then rerun. |
 | `runtime.not_configured` | No runtime plugin is installed. Install a provider; this is not a failure. |
 | `runtime.disabled` | `amg plugin enable <plugin-id>`. |

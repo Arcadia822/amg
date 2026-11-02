@@ -4,11 +4,18 @@
 Prints one JSON report on stdout and writes nothing anywhere: no config, no
 service, no listener, no package, no temp file. Facts it cannot establish are
 reported as unknown, never guessed. The only outbound request is one
-GET /api/v1/hello against the URL the caller already configured (AMG_URL,
-else the default loopback port).
+GET /api/v1/hello against the address the caller is about to use: --url, else
+AMG_URL, else the persisted client address, else the default loopback port.
+
+The address `amg connect <url>` persisted lives in AMG's client config
+(`AMG_CLIENT_CONFIG`, else `~/.amg/client.json`) whose fixed top-level fields are
+`url` and the optional `token_file`. This script reads only those two: it
+normalizes `url` with the CLI's rules and reports the `token_file` path, never
+that file's contents. A rejected address is reported by reason, without echoing
+the input, because a malformed URL may carry a secret.
 
 Usage:
-    deployment-preflight.py [--expect DECISION]
+    deployment-preflight.py [--url URL] [--expect DECISION]
 
 DECISION is one of local_default, existing_hub_client, ask_user,
 stop_version_boundary. The report is printed either way; a mismatch exits 1.
@@ -30,6 +37,7 @@ import urllib.request
 
 DECISIONS = ("local_default", "existing_hub_client", "ask_user", "stop_version_boundary")
 DEFAULT_URL = "http://127.0.0.1:17890"
+CLIENT_CONFIG_DEFAULT = "~/.amg/client.json"
 REMOTE_VARS = ("AMG_REMOTE_GATEWAY_URL", "AMG_GATEWAY_URL_HOST_C1", "AMG_GATEWAY_URL_BOX_C1")
 ENV_SOURCE_DIR = "~/.config/arcadia-dev-env"
 
@@ -37,6 +45,10 @@ ENV_SOURCE_DIR = "~/.config/arcadia-dev-env"
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Read-only deployment preflight for the amg-install skill.",
+    )
+    parser.add_argument(
+        "--url",
+        help="gateway address to probe; outranks AMG_URL and the default",
     )
     parser.add_argument(
         "--expect",
@@ -56,6 +68,40 @@ def is_loopback(url):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def normalize_url(raw):
+    """Canonicalize a candidate address with the CLI's normalizeGatewayURL rules.
+
+    Mirrors cmd/amg/gateway.go: a missing scheme means http, a trailing slash is
+    dropped, and credentials, a query or a fragment are rejected because the only
+    supported credential path is the private token file. A reason never quotes the
+    input, so a rejected URL cannot leak into the report.
+    """
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return None, "gateway URL is empty"
+    if "://" not in trimmed:
+        trimmed = "http://" + trimmed
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        hostname = parsed.hostname
+    except ValueError:
+        return None, "not a parseable http(s) URL (use http://host:port)"
+    if parsed.scheme not in ("http", "https"):
+        return None, "unsupported scheme (use http://host:port)"
+    if not parsed.netloc or hostname is None:
+        return None, "missing host (use http://host:port)"
+    if parsed.username is not None or parsed.password is not None:
+        return None, "credentials in a URL are not supported; use --token-file"
+    if parsed.query or parsed.fragment:
+        return None, "must not carry a query or fragment"
+    return (
+        urllib.parse.urlunparse(
+            (parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", "")
+        ),
+        None,
+    )
 
 
 def host_facts():
@@ -94,10 +140,10 @@ def tailnet_peers():
     return "ok", count
 
 
-def probe_gateway(url):
+def probe_gateway(url, source):
     gateway = {
         "url": url,
-        "url_source": "env" if os.environ.get("AMG_URL") else "default",
+        "url_source": source,
         "loopback": is_loopback(url),
         "status": "down",
         "http_status": None,
@@ -144,6 +190,44 @@ def env_source():
     }
 
 
+def client_config():
+    """The persisted client address and token-file path, when present.
+
+    The fixed top-level fields are `url` and an optional `token_file`. Only those
+    two are read: `url` is normalized, and a value the CLI would reject is
+    reported by reason. The token file's contents are the CLI's business and are
+    never opened here.
+    """
+    path = os.path.expanduser(os.environ.get("AMG_CLIENT_CONFIG") or CLIENT_CONFIG_DEFAULT)
+    facts = {
+        "path": path,
+        "exists": os.path.isfile(path),
+        "read": False,
+        "url": None,
+        "url_rejected": None,
+        "token_file": None,
+    }
+    if not facts["exists"]:
+        return facts
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        facts["url_rejected"] = "client config is not readable JSON"
+        return facts
+    if not isinstance(data, dict):
+        facts["url_rejected"] = "client config top level is not an object"
+        return facts
+    facts["read"] = True
+    url = data.get("url")
+    if isinstance(url, str) and url.strip():
+        facts["url"], facts["url_rejected"] = normalize_url(url)
+    token_file = data.get("token_file")
+    if isinstance(token_file, str) and token_file.strip():
+        facts["token_file"] = token_file.strip()
+    return facts
+
+
 def tool_facts():
     return {
         "go": bool(shutil.which("go")),
@@ -170,10 +254,10 @@ def decide(gateway, signals):
             "remote runtime already configured (%s)"
             % ", ".join(signals["remote_env_vars"])
         )
-    # A non-loopback AMG_URL is a strong signal only while its target stays
-    # silent; when that target answers, existing_hub_client below covers it.
-    if signals["amg_url_points_away_from_loopback"] and gateway["status"] != "ok":
-        strong.append("AMG_URL already points away from loopback")
+    # A non-loopback configured address is a strong signal only while its target
+    # stays silent; when that target answers, existing_hub_client below covers it.
+    if signals["url_points_away_from_loopback"] and gateway["status"] != "ok":
+        strong.append("the configured gateway address already points away from loopback")
 
     if gateway["status"] == "ok":
         if gateway["protocol"] != "1":
@@ -232,18 +316,37 @@ def main(argv):
     host = host_facts()
     peer_status, peers = tailnet_peers()
     tools = tool_facts()
-    gateway = probe_gateway(os.environ.get("AMG_URL") or DEFAULT_URL)
+    client = client_config()
+    if args.url is not None:
+        url, source, reason = args.url, "flag", None
+    elif os.environ.get("AMG_URL"):
+        url, source, reason = os.environ["AMG_URL"], "env", None
+    elif client["url"]:
+        url, source, reason = client["url"], "persisted", None
+    elif client["url_rejected"]:
+        url, source, reason = None, "persisted", client["url_rejected"]
+    else:
+        url, source, reason = DEFAULT_URL, "default", None
+    if reason is None:
+        url, reason = normalize_url(url)
+    if reason:
+        print("preflight: configured_gateway_url_rejected (%s): %s" % (source, reason), file=sys.stderr)
+        return 2
+    gateway = probe_gateway(url, source)
 
     remote_vars = [name for name in REMOTE_VARS if os.environ.get(name)]
-    url_away = gateway["url_source"] == "env" and not gateway["loopback"]
+    configured_away = source in ("flag", "env", "persisted") and not gateway["loopback"]
     signals = {
         "headless_linux": host["headless_linux"],
         "online_peers": {"status": peer_status, "count": peers},
         "tailscale_cli": tools["tailscale_cli"],
         "remote_env_vars": remote_vars,
-        "amg_url_points_away_from_loopback": url_away,
-        "remote_client_configured": bool(remote_vars) or url_away,
+        "amg_url_points_away_from_loopback": source == "env" and configured_away,
+        "persisted_url_points_away_from_loopback": source == "persisted" and configured_away,
+        "url_points_away_from_loopback": configured_away,
+        "remote_client_configured": bool(remote_vars) or configured_away,
         "headless_linux_with_online_peers": host["headless_linux"] and bool(peers),
+        "client_config_present": client["exists"],
     }
 
     decision, reasons, warnings = decide(gateway, signals)
@@ -256,6 +359,7 @@ def main(argv):
         "gateway": gateway,
         "host": host,
         "tools": tools,
+        "client_config": client,
         "env_source": env_source(),
         "read_only": True,
         "write_ops": [],

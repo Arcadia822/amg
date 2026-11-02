@@ -1,24 +1,29 @@
 # Install Skill append: roundtrip demo (FAC-30)
 
-This file is the demo half of the install Skill. `SKILL.md` keeps its own numbered
-steps unchanged and does not include the demo; this file is the gated step that
-follows its handoff section. Contract and full details:
+This file is the demo half of the install Skill: it is `SKILL.md` step 8, between
+verification and handoff. Contract and full details:
 `docs/development/install-roundtrip-demo.md`.
 
 ## 8. Demonstrate the roundtrip (M6 gate)
 
-Run this only after the bridge is loaded — a real in-host `amg_apps` call already
-succeeded. Configuration ready, host loaded and a real message passed are three
-separate statements; only this step proves the third.
+Run this only in a host session that already listed AMG's tools and completed a real
+`amg_apps` call, which means after the restart in `SKILL.md` step 7. A `doctor` pass,
+a written config, or a shell `amg tool` call is not this gate: an unloaded host can
+produce all three. Configuration ready, host loaded and a real message passed are
+three separate statements; only this step proves the third.
 
 ```sh
 # --no-wait prints the host steps and returns: this session cannot act while the
 # script blocks waiting for the receipt. The background run keeps going and cleans
 # itself up once the reply is verified (or its deadline passes).
 bash scripts/install-roundtrip-demo.sh --host manual --no-wait \
-  --url "$URL" --session <real-session-id> \
+  --url "$URL" --session <host-published-session-id> \
   --state-dir "$DEMO_DIR"
 ```
+
+`$AMG_BIN` is the CLI from step 1, `$URL` the address persisted in step 5, and
+`<host-published-session-id>` the id this host handed its own session. Never
+substitute a minted id: an id the gateway does not know cannot receive the nonce.
 
 The run owned the delivery Inbox and its token, so the loaded bridge must read that
 token (`<DEMO_DIR>/delivery.token`, printed by the script) to read the message; in
@@ -41,7 +46,7 @@ tools:
 Then read the result:
 
 ```sh
-amg demo status --state-dir "$DEMO_DIR" --json
+"$AMG_BIN" demo status --state-dir "$DEMO_DIR" --json
 ```
 
 Pass requires `state=replied` with `expected_nonce == verified_nonce` and
@@ -65,3 +70,9 @@ steps with the machine's existing model login. `--host claude` is the alternate
 MCP-config path. Without `--url` the script starts a throwaway gateway on an
 OS-assigned loopback port with a temporary data directory, so its own checks never
 touch the real gateway's state.
+
+There is no automated `--host codex` receipt yet: the script accepts `claude`, `omp`
+and `manual`. In a Codex session use `--host manual`, perform the five steps there,
+and report that the automated receipt was `omp` or `claude`. Do not describe a manual
+run as an automated one, and do not add a codex mode to this file before the script
+has one.

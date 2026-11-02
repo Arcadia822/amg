@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Exercises the commands SKILL.md prescribes against a throwaway gateway,
-# temporary config roots, and a temporary state directory. It never touches the
-# real AMG data directory or the user's harness configuration.
+# temporary client config, temporary host roots, and a temporary state
+# directory. It never touches the real AMG data directory, the real client
+# config, or the user's harness configuration.
 set -u
 
 SKILL_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,6 +26,17 @@ PID=""
 PASS=0
 FAIL=0
 SKIP=0
+
+# The caller's AMG environment would outrank the persisted client config and
+# make every precedence assertion meaningless.
+unset AMG_URL AMG_SESSION_ID AMG_HARNESS AMG_WORKSPACE AMG_TOKEN_FILE AMG_EXTENSION_SOURCE
+export AMG_CLIENT_CONFIG="$TMP/client.json"
+export AMG_SETUP_STATE_DIR="$TMP/state"
+CLAUDE_ROOT="$TMP/hosts/claude"
+OMP_ROOT="$TMP/hosts/omp"
+CODEX_ROOT="$TMP/hosts/codex"
+export CLAUDE_CONFIG_DIR="$CLAUDE_ROOT"
+mkdir -p "$CLAUDE_ROOT" "$OMP_ROOT" "$CODEX_ROOT" "$TMP/ws"
 
 pass() { printf 'PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
 fail() { printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
@@ -96,7 +108,8 @@ if [ -z "$URL" ] || ! kill -0 "$PID" 2> /dev/null; then
   exit 1
 fi
 
-printf 'url: %s (owned by pid %s)\n\n' "$URL" "$PID"
+printf 'url: %s (owned by pid %s)\n' "$URL" "$PID"
+printf 'client config: %s\n\n' "$AMG_CLIENT_CONFIG"
 
 if curl -fsS -o "$TMP/hello.json" "$URL/api/v1/hello" 2> /dev/null \
   && is_ok "print('ok' if d.get('name')=='amg' and d.get('mode')=='local' and d.get('protocol')=='1' else 'no')" "$TMP/hello.json"; then
@@ -106,56 +119,199 @@ else
   sed -n '1,5p' "$TMP/serve.log"
 fi
 
-# The session registration below must target this run's own gateway, still alive.
-if ! kill -0 "$PID" 2> /dev/null; then
-  fail "throwaway gateway alive before session registration"
-  sed -n '1,5p' "$TMP/serve.log"
+# ---------------------------------------------------------------- connect <url>
+
+if "$BIN" connect "$URL" --json > "$TMP/connect.json" 2> "$TMP/connect.err"; then
+  pass "amg connect <url> exits 0"
+else
+  fail "amg connect <url> exits 0 (this build does not carry the install contract)"
+  sed -n '1,8p' "$TMP/connect.err"
+  printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
   exit 1
 fi
 
-SESSION="selfcheck-$(date +%s)-$$"
-mkdir -p "$TMP/ws"
-if "$BIN" connect --harness claude-code --session "$SESSION" --workspace "$TMP/ws" \
-  --url "$URL" --output "$TMP/amg-mcp.json" > "$TMP/connect.json" 2> "$TMP/connect.err"; then
-  pass "amg connect exits 0"
+if [ -s "$AMG_CLIENT_CONFIG" ] && grep -Fq "$URL" "$AMG_CLIENT_CONFIG"; then
+  pass "connect persisted the address in the client config"
 else
-  fail "amg connect exits 0"
-  sed -n '1,5p' "$TMP/connect.err"
+  fail "connect persisted the address in the client config"
 fi
 
-if is_ok "print('ok' if d.get('query_probe','').startswith('ok') and 'amg_apps' in d.get('tools',[]) else 'no')" "$TMP/connect.json"; then
-  pass "connect report: query_probe ok and amg_apps in tools"
+hash_of() {
+  python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"
+}
+CONNECT_HASH=$(hash_of "$AMG_CLIENT_CONFIG" 2> /dev/null || true)
+if "$BIN" connect "$URL" --json > "$TMP/connect-again.json" 2> "$TMP/connect-again.err" \
+  && [ -n "$CONNECT_HASH" ] && [ "$(hash_of "$AMG_CLIENT_CONFIG" 2> /dev/null)" = "$CONNECT_HASH" ]; then
+  pass "re-running connect with the same address is idempotent"
 else
-  fail "connect report: query_probe ok and amg_apps in tools"
+  fail "re-running connect with the same address is idempotent"
+  sed -n '1,5p' "$TMP/connect-again.err"
 fi
 
-if is_ok "print('ok' if list(d.get('mcpServers',{}))==['amg'] else 'no')" "$TMP/amg-mcp.json"; then
-  pass "generated MCP config declares the amg server"
+if is_ok "print('ok' if isinstance(d,dict) and (d.get('gateway') or {}).get('name')=='amg' else 'no')" "$TMP/connect.json"; then
+  pass "connect report carries the gateway identity"
 else
-  fail "generated MCP config declares the amg server"
+  fail "connect report carries the gateway identity"
+  sed -n '1,12p' "$TMP/connect.json"
 fi
 
-if "$BIN" tool amg_apps --session "$SESSION" --json '{}' --url "$URL" > "$TMP/tool.json" 2> "$TMP/tool.err"; then
-  pass "amg tool amg_apps exits 0"
+# A connect that registered a session would make the "never invent identity"
+# rule unverifiable here.
+if curl -fsS "$URL/api/v1/subscribers" > "$TMP/subscribers.json" 2> /dev/null \
+  && is_ok "print('ok' if d==[] else 'no')" "$TMP/subscribers.json"; then
+  pass "connect registered no session"
 else
-  fail "amg tool amg_apps exits 0"
-  sed -n '1,5p' "$TMP/tool.err"
+  fail "connect registered no session"
+  sed -n '1,5p' "$TMP/subscribers.json"
 fi
 
-if is_ok "print('ok' if isinstance(d,list) and all(isinstance(x,dict) and 'app' in x for x in d) else 'no')" "$TMP/tool.json"; then
-  pass "amg_apps returns the app list"
+# Verification happens before the write, so a failed connect leaves no file.
+if AMG_CLIENT_CONFIG="$TMP/client-bad.json" "$BIN" connect http://127.0.0.1:1 --json \
+  > "$TMP/connect-bad.json" 2> "$TMP/connect-bad.err"; then
+  fail "failed connect exits non-zero"
 else
-  fail "amg_apps returns the app list"
+  pass "failed connect exits non-zero"
+fi
+if [ ! -e "$TMP/client-bad.json" ]; then
+  pass "failed connect persisted nothing"
+else
+  fail "failed connect persisted nothing"
 fi
 
-  if python3 - "$BIN" "$URL" "$SESSION" <<'PY'
-import json, select, subprocess, sys
+# ------------------------------------------------ preflight: the address
 
-binary, url, session = sys.argv[1:4]
+# AMG_URL and --url are unset above, so the preflight must find this throwaway
+# gateway through the client config `connect` just wrote.
+PREFLIGHT="$SKILL_DIR/scripts/deployment-preflight.py"
+if python3 "$PREFLIGHT" > "$TMP/preflight.json" 2> "$TMP/preflight.err"; then
+  pass "preflight exits 0"
+else
+  fail "preflight exits 0"
+  sed -n '1,5p' "$TMP/preflight.err"
+fi
+if is_ok "g=d.get('gateway') or {};c=d.get('client_config') or {};print('ok' if g.get('url_source')=='persisted' and g.get('url')=='$URL' and c.get('read') is True and c.get('url')=='$URL' else 'no')" "$TMP/preflight.json"; then
+  pass "preflight resolves the persisted address and names its source"
+else
+  fail "preflight resolves the persisted address and names its source"
+  sed -n '1,40p' "$TMP/preflight.json"
+fi
+
+# The token file is the CLI's business: the preflight reports its path and
+# never its contents.
+PREFLIGHT_SECRET="preflight-check-token-$RANDOM-$RANDOM"
+printf '%s\n' "$PREFLIGHT_SECRET" > "$TMP/preflight.token"
+python3 -c "import json,sys;json.dump({'url':sys.argv[1],'token_file':sys.argv[2]},open(sys.argv[3],'w'))" \
+  "$URL" "$TMP/preflight.token" "$TMP/client-token.json"
+AMG_CLIENT_CONFIG="$TMP/client-token.json" python3 "$PREFLIGHT" \
+  > "$TMP/preflight-token.json" 2> "$TMP/preflight-token.err" || true
+if is_ok "c=d.get('client_config') or {};print('ok' if c.get('token_file')=='$TMP/preflight.token' and c.get('url')=='$URL' else 'no')" "$TMP/preflight-token.json" \
+  && ! grep -Fq "$PREFLIGHT_SECRET" "$TMP/preflight-token.json" "$TMP/preflight-token.err"; then
+  pass "preflight reports the token file path, never its contents"
+else
+  fail "preflight reports the token file path, never its contents"
+  sed -n '1,20p' "$TMP/preflight-token.json"
+fi
+
+# A credential in the URL is rejected by reason, and the reason never quotes it.
+python3 -c "import json,sys;json.dump({'url':'http://user:'+sys.argv[1]+'@127.0.0.1:1'},open(sys.argv[2],'w'))" \
+  "$PREFLIGHT_SECRET" "$TMP/client-cred.json"
+AMG_CLIENT_CONFIG="$TMP/client-cred.json" python3 "$PREFLIGHT" \
+  > "$TMP/preflight-cred.json" 2> "$TMP/preflight-cred.err"
+PERSISTED_RC=$?
+if [ "$PERSISTED_RC" -eq 2 ] && grep -Fq configured_gateway_url_rejected "$TMP/preflight-cred.err" \
+  && ! grep -Fq "$PREFLIGHT_SECRET" "$TMP/preflight-cred.json" "$TMP/preflight-cred.err"; then
+  pass "preflight rejects a credential-bearing persisted URL without echoing it"
+else
+  fail "preflight rejects a credential-bearing persisted URL without echoing it"
+  sed -n '1,20p' "$TMP/preflight-cred.json"
+fi
+
+python3 "$PREFLIGHT" --url "http://user:$PREFLIGHT_SECRET@127.0.0.1:1" \
+  > "$TMP/preflight-flag.json" 2> "$TMP/preflight-flag.err"
+FLAG_RC=$?
+if [ "$FLAG_RC" -eq 2 ] && ! grep -Fq "$PREFLIGHT_SECRET" "$TMP/preflight-flag.json" "$TMP/preflight-flag.err"; then
+  pass "preflight rejects a credential-bearing --url as a usage error"
+else
+  fail "preflight rejects a credential-bearing --url as a usage error (exit $FLAG_RC)"
+  sed -n '1,5p' "$TMP/preflight-flag.err"
+fi
+
+# ------------------------------------------- setup: claude-code, omp, codex
+
+# host_cycle HARNESS CONFIG_ROOT: dry-run, install, idempotent rerun. Returns
+# non-zero only when the build cannot write that host at all.
+host_cycle() {
+  local h=$1 root=$2 report
+  if ! "$BIN" setup "$h" --dry-run --json --config-root "$root" --state-dir "$TMP/state" \
+    --extension-source "$ROOT/extensions" > "$TMP/setup-$h-dry.json" 2> "$TMP/setup-$h-dry.err"; then
+    fail "amg setup $h --dry-run exits 0"
+    sed -n '1,8p' "$TMP/setup-$h-dry.err"
+    return 1
+  fi
+  if is_ok "print('ok' if d.get('status')=='dry-run' and d.get('changes') else 'no')" "$TMP/setup-$h-dry.json"; then
+    pass "amg setup $h --dry-run reports planned changes"
+  else
+    fail "amg setup $h --dry-run reports planned changes"
+    return 1
+  fi
+  if ! "$BIN" setup "$h" --json --config-root "$root" --state-dir "$TMP/state" \
+    --extension-source "$ROOT/extensions" > "$TMP/setup-$h.json" 2> "$TMP/setup-$h.err"; then
+    fail "amg setup $h writes its owned entry"
+    sed -n '1,8p' "$TMP/setup-$h.err"
+    sed -n '1,20p' "$TMP/setup-$h.json"
+    return 1
+  fi
+  report=$(json "print(d.get('status'))" "$TMP/setup-$h.json" 2> /dev/null || true)
+  if [ "$report" = "installed" ] || [ "$report" = "unchanged" ]; then
+    pass "amg setup $h reports $report"
+  else
+    fail "amg setup $h reports installed (got ${report:-no-report}; a manual-only host does not satisfy this contract)"
+    return 1
+  fi
+  if "$BIN" setup "$h" --json --config-root "$root" --state-dir "$TMP/state" \
+    --extension-source "$ROOT/extensions" > "$TMP/setup-$h-again.json" 2> "$TMP/setup-$h-again.err" \
+    && is_ok "print('ok' if d.get('status')=='unchanged' else 'no')" "$TMP/setup-$h-again.json"; then
+    pass "second amg setup $h is idempotent (unchanged)"
+  else
+    fail "second amg setup $h is idempotent (unchanged)"
+  fi
+  return 0
+}
+
+CLAUDE_OK=0
+OMP_OK=0
+CODEX_OK=0
+
+if host_cycle claude-code "$CLAUDE_ROOT"; then
+  CLAUDE_OK=1
+  CLAUDE_ENTRY="$CLAUDE_ROOT/.claude.json"
+  if is_ok "e=d.get('mcpServers',{}).get('amg') or {}; print('ok' if e.get('type')=='stdio' and e.get('command') and any(a=='--url' for a in e.get('args',[])) and '$URL' in e.get('args',[]) else 'no')" "$CLAUDE_ENTRY"; then
+    pass "installed claude-code entry runs amg mcp against the persisted address"
+  else
+    fail "installed claude-code entry runs amg mcp against the persisted address"
+    sed -n '1,20p' "$CLAUDE_ENTRY"
+  fi
+  if is_ok "e=d.get('mcpServers',{}).get('amg') or {}; print('ok' if '--session-env' in e.get('args',[]) and 'CLAUDE_CODE_SESSION_ID' in e.get('args',[]) else 'no')" "$CLAUDE_ENTRY"; then
+    pass "installed entry takes the session id from the host, not a literal"
+  else
+    fail "installed entry takes the session id from the host, not a literal"
+  fi
+
+  # The installed entry itself must complete the stdio handshake. The session
+  # id is a throwaway stand-in for the id a real host exports from that same
+  # variable; nothing here registers it on the user's behalf.
+  SESSION="selfcheck-$(date +%s)-$$"
+  if python3 - "$CLAUDE_ENTRY" "$SESSION" <<'PY'
+import json, os, select, subprocess, sys
+
+config_path, session = sys.argv[1:3]
+entry = json.load(open(config_path))["mcpServers"]["amg"]
+env = dict(os.environ)
+env["CLAUDE_CODE_SESSION_ID"] = session
 proc = subprocess.Popen(
-    [binary, "mcp", "--url", url, "--session", session],
+    [entry["command"], *entry.get("args", [])],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    text=True, bufsize=1,
+    text=True, bufsize=1, env=env,
 )
 
 def send(message):
@@ -182,6 +338,8 @@ call = recv()
 proc.stdin.close()
 code = proc.wait(timeout=10)
 server = (init or {}).get("result", {}).get("serverInfo", {}).get("name")
+
+
 def app_list(payload):
     """The app list a tools/call returned, or None when it did not return one."""
     if not isinstance(payload, dict) or "error" in payload:
@@ -201,6 +359,7 @@ def app_list(payload):
             return data
     return None
 
+
 apps = app_list(call)
 print(f"mcp server={server} tools={len(tools)} "
       f"apps={'invalid' if apps is None else len(apps)} exit={code}")
@@ -208,103 +367,139 @@ ok = server == "amg" and "amg_apps" in tools and apps is not None and code == 0
 sys.exit(0 if ok else 1)
 PY
   then
-    pass "stdio MCP initialize, tools/list, tools/call"
+    pass "installed entry completes initialize, tools/list, tools/call"
   else
-    fail "stdio MCP initialize, tools/list, tools/call"
+    fail "installed entry completes initialize, tools/list, tools/call"
   fi
+fi
 
-case "$HELP" in
-  *"  doctor "*)
-    "$BIN" doctor --json --url "$URL" --session "$SESSION" --data-dir "$TMP/data" \
-      > "$TMP/doctor.json" 2> "$TMP/doctor.err"
-    DOCTOR_EXIT=$?
-    if [ "$DOCTOR_EXIT" -eq 0 ] || [ "$DOCTOR_EXIT" -eq 2 ]; then
-      pass "amg doctor emits a diagnosis (exit $DOCTOR_EXIT)"
-    else
-      fail "amg doctor emits a diagnosis (exit $DOCTOR_EXIT)"
-      sed -n '1,5p' "$TMP/doctor.err"
-    fi
-    if is_ok "print('ok' if d.get('schema')=='amg.doctor.v1' and d.get('gateway',{}).get('reachable') else 'no')" "$TMP/doctor.json"; then
-      pass "doctor reports the gateway reachable"
-    else
-      fail "doctor reports the gateway reachable"
-    fi
-    if is_ok "print('ok' if d.get('summary',{}).get('fail')==0 else 'no')" "$TMP/doctor.json"; then
-      pass "doctor summary.fail == 0"
-    elif is_ok "print('ok' if [c for c in d['checks'] if c['status']=='fail'] and all(c['id']=='harness' for c in d['checks'] if c['status']=='fail') else 'no')" "$TMP/doctor.json"; then
-      skip "doctor summary.fail == 0 (only the harness check fails: this machine has no harness installed)"
-    else
-      fail "doctor summary.fail == 0"
-    fi
-    ;;
-  *) skip "amg doctor (not in this build; dependency on the doctor milestone)" ;;
-esac
+if host_cycle omp "$OMP_ROOT"; then
+  OMP_OK=1
+  OMP_EXT="$OMP_ROOT/.omp/agent/extensions/amg"
+  if [ -f "$OMP_EXT/package.json" ] && [ -f "$OMP_EXT/index.ts" ]; then
+    pass "omp extension package installed where the host discovers it"
+  else
+    fail "omp extension package installed where the host discovers it"
+  fi
+  # The installed package must resolve its own relative imports; a partial copy
+  # installs cleanly and fails only when the host loads it.
+  if python3 - "$OMP_EXT" <<'PY'
+import os, re, sys
 
-case "$HELP" in
-  *"  integrations "*)
-    if "$BIN" integrations --json --no-probe > "$TMP/integrations.json" 2> "$TMP/integrations.err" \
-      && is_ok "print('ok' if d.get('schema')=='amg.integrations.v1' and d.get('integrations') else 'no')" "$TMP/integrations.json"; then
-      pass "amg integrations --json --no-probe returns the registry"
-    else
-      fail "amg integrations --json --no-probe returns the registry"
-      sed -n '1,5p' "$TMP/integrations.err"
-    fi
-    ;;
-  *) skip "amg integrations (not in this build; dependency on the harness registry milestone)" ;;
-esac
+root = sys.argv[1]
+pattern = re.compile(r"""from\s+["'](\.{1,2}/[^"']+)["']""")
+missing = []
+for base, _, files in os.walk(root):
+    for name in files:
+        if not name.endswith(".ts"):
+            continue
+        path = os.path.join(base, name)
+        for spec in pattern.findall(open(path, encoding="utf-8").read()):
+            target = os.path.normpath(os.path.join(base, spec))
+            candidates = [target]
+            if target.endswith(".js"):
+                candidates.append(target[:-3] + ".ts")
+            candidates.append(target + ".ts")
+            if not any(os.path.isfile(c) for c in candidates):
+                missing.append(f"{os.path.relpath(path, root)} -> {spec}")
+if missing:
+    print("unresolved relative imports:")
+    for line in missing:
+        print("  " + line)
+    sys.exit(1)
+print("all relative imports resolve")
+PY
+  then
+    pass "installed omp package resolves every relative import"
+  else
+    fail "installed omp package resolves every relative import"
+  fi
+fi
 
-case "$HELP" in
-  *"  setup "*)
-    CFG="$TMP/cfg"
-    STATE="$TMP/state"
-    if "$BIN" setup claude-code --dry-run --json --config-root "$CFG" --state-dir "$STATE" \
-      --url "$URL" > "$TMP/setup-dry.json" 2> "$TMP/setup-dry.err" \
-      && is_ok "print('ok' if d.get('status')=='dry-run' and d.get('changes') else 'no')" "$TMP/setup-dry.json"; then
-      pass "amg setup claude-code --dry-run reports planned changes"
-    else
-      fail "amg setup claude-code --dry-run reports planned changes"
-      sed -n '1,5p' "$TMP/setup-dry.err"
-    fi
-    if "$BIN" setup claude-code --json --config-root "$CFG" --state-dir "$STATE" --url "$URL" \
-      > "$TMP/setup.json" 2> "$TMP/setup.err" \
-      && is_ok "print('ok' if d.get('status')=='installed' else 'no')" "$TMP/setup.json"; then
-      pass "amg setup claude-code writes its owned entry"
-    else
-      fail "amg setup claude-code writes its owned entry"
-      sed -n '1,5p' "$TMP/setup.err"
-    fi
-    if "$BIN" setup claude-code --json --config-root "$CFG" --state-dir "$STATE" --url "$URL" \
-      > "$TMP/setup-again.json" 2>&1 \
-      && is_ok "print('ok' if d.get('status')=='unchanged' else 'no')" "$TMP/setup-again.json"; then
-      pass "second amg setup is idempotent (unchanged)"
-    else
-      fail "second amg setup is idempotent (unchanged)"
-    fi
-    if "$BIN" unsetup claude-code --json --config-root "$CFG" --state-dir "$STATE" \
-      > "$TMP/unsetup.json" 2>&1 \
-      && is_ok "print('ok' if d.get('status')=='removed' else 'no')" "$TMP/unsetup.json" \
-      && [ ! -e "$CFG/.claude.json" ]; then
-      pass "amg unsetup removes only the entry AMG owned"
-    else
-      fail "amg unsetup removes only the entry AMG owned"
-    fi
-    ;;
-  *) skip "amg setup and amg unsetup (not in this build; dependency on the setup milestone)" ;;
-esac
+if host_cycle codex "$CODEX_ROOT"; then
+  CODEX_OK=1
+  if is_ok "print('ok' if any('config.toml' in (c.get('path') or '') for c in d.get('changes',[])) else 'no')" "$TMP/setup-codex.json"; then
+    pass "codex setup records a config.toml member"
+  else
+    fail "codex setup records a config.toml member"
+    sed -n '1,25p' "$TMP/setup-codex.json"
+  fi
+fi
 
-case "$HELP" in
-  *"  config "*)
-    if "$BIN" config mcp show --host claude-code --json --config-root "$TMP/cfg" --url "$URL" \
-      > "$TMP/snippet.json" 2> "$TMP/snippet.err" \
-      && is_ok "print('ok' if d.get('supported') and d.get('snippet') else 'no')" "$TMP/snippet.json"; then
-      pass "amg config mcp show prints the fragment without writing"
-    else
-      fail "amg config mcp show prints the fragment without writing"
-      sed -n '1,5p' "$TMP/snippet.err"
-    fi
-    ;;
-  *) skip "amg config mcp show (not in this build; dependency on the setup milestone)" ;;
-esac
+# ------------------------------------------------------------- doctor, registry
+
+"$BIN" doctor --json --harness claude-code --data-dir "$TMP/data" \
+  > "$TMP/doctor.json" 2> "$TMP/doctor.err"
+DOCTOR_EXIT=$?
+if [ "$DOCTOR_EXIT" -eq 0 ] || [ "$DOCTOR_EXIT" -eq 2 ]; then
+  pass "amg doctor runs with no session (exit $DOCTOR_EXIT)"
+else
+  fail "amg doctor runs with no session (exit $DOCTOR_EXIT)"
+  sed -n '1,8p' "$TMP/doctor.err"
+fi
+if is_ok "print('ok' if d.get('schema')=='amg.doctor.v1' and (d.get('gateway') or {}).get('reachable') else 'no')" "$TMP/doctor.json"; then
+  pass "doctor reports the persisted gateway reachable"
+else
+  fail "doctor reports the persisted gateway reachable"
+fi
+if is_ok "g=(d.get('gateway') or {}); print('ok' if (g.get('url') or '').rstrip('/')=='$URL'.rstrip('/') else 'no')" "$TMP/doctor.json"; then
+  pass "doctor resolved the gateway from the persisted client config"
+else
+  fail "doctor resolved the gateway from the persisted client config"
+  json "print((d.get('gateway') or {}).get('url'))" "$TMP/doctor.json" 2> /dev/null || true
+fi
+if is_ok "print('ok' if (d.get('summary') or {}).get('fail')==0 else 'no')" "$TMP/doctor.json"; then
+  pass "doctor summary.fail == 0"
+elif is_ok "f=[c['id'] for c in d['checks'] if c['status']=='fail']; print('ok' if f and all(i=='harness' for i in f) else 'no')" "$TMP/doctor.json"; then
+  skip "doctor summary.fail == 0 (only the harness check fails: this machine has no harness installed)"
+else
+  fail "doctor summary.fail == 0"
+  json "print([(c['id'], c['code']) for c in d['checks'] if c['status']=='fail'])" "$TMP/doctor.json" 2> /dev/null || true
+fi
+
+if "$BIN" integrations --json --no-probe > "$TMP/integrations.json" 2> "$TMP/integrations.err" \
+  && is_ok "print('ok' if d.get('schema')=='amg.integrations.v1' and d.get('integrations') else 'no')" "$TMP/integrations.json"; then
+  pass "amg integrations --json --no-probe returns the registry"
+else
+  fail "amg integrations --json --no-probe returns the registry"
+  sed -n '1,5p' "$TMP/integrations.err"
+fi
+
+# ------------------------------------------------------------------- unsetup
+
+for h in claude-code omp codex; do
+  case "$h" in
+    claude-code) HR=$CLAUDE_ROOT; OK=$CLAUDE_OK ;;
+    omp) HR=$OMP_ROOT; OK=$OMP_OK ;;
+    codex) HR=$CODEX_ROOT; OK=$CODEX_OK ;;
+  esac
+  if [ "$OK" -ne 1 ]; then
+    skip "amg unsetup $h (setup did not install this host)"
+    continue
+  fi
+  if "$BIN" unsetup "$h" --json --config-root "$HR" --state-dir "$TMP/state" \
+    > "$TMP/unsetup-$h.json" 2> "$TMP/unsetup-$h.err" \
+    && is_ok "print('ok' if d.get('status')=='removed' else 'no')" "$TMP/unsetup-$h.json"; then
+    pass "amg unsetup $h removes only the entry AMG owned"
+  else
+    fail "amg unsetup $h removes only the entry AMG owned"
+    sed -n '1,8p' "$TMP/unsetup-$h.err"
+    cat "$TMP/unsetup-$h.json"
+  fi
+done
+
+CLAUDE_ENTRY_REMOVED=1
+if [ -e "$CLAUDE_ROOT/.claude.json" ] \
+  && ! is_ok "print('ok' if 'amg' not in (d.get('mcpServers') or {}) else 'no')" "$CLAUDE_ROOT/.claude.json"; then
+  CLAUDE_ENTRY_REMOVED=0
+fi
+if [ "$CLAUDE_ENTRY_REMOVED" -eq 1 ] \
+  && [ ! -d "$OMP_ROOT/.omp/agent/extensions/amg" ] \
+  && { [ ! -e "$CODEX_ROOT/config.toml" ] || ! grep -q 'mcp_servers.amg' "$CODEX_ROOT/config.toml"; }; then
+  pass "unsetup left no AMG entry in any temporary host root"
+else
+  fail "unsetup left no AMG entry in any temporary host root"
+fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" -eq 0 ]

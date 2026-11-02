@@ -129,9 +129,9 @@ credential; the demo therefore never reads, prints or embeds one.
 
 Run the demo only after the install steps that establish them:
 
-1. `amg setup <harness>` (or `amg connect` for the standalone fallback) wrote the
-   host entry, and the host **reloaded** it;
-2. `amg doctor --json` reported `summary.fail == 0` when the build has `doctor`;
+1. `amg connect <url>` persisted the gateway address and `amg setup <harness>` wrote
+   the host entry, and the host **reloaded** it;
+2. `amg doctor --json --harness <harness>` reported `summary.fail == 0`;
 3. the real in-host tool call (`amg_apps`) succeeded at least once, so the session
    under test is registered and the bridge is loaded.
 
@@ -186,7 +186,7 @@ runs `amg demo run` in the background.
   limitation, the script passes `--notify=false` and the host polls `amg_app`: the red
   dot is proven as the unread badge, and the notification path is not claimed for this
   batch receipt.
-- `--host claude`: writes a temporary MCP config with `amg connect` and runs
+- `--host claude`: writes a temporary MCP config with the single-session `amg connect --output` export and runs
   `claude -p ... --mcp-config <temporary file> --allowedTools mcp__amg__*
   --session-id <session>`. This proves the MCP bridge path, not the omp extension
   path.
