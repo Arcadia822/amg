@@ -179,6 +179,158 @@ func findMember(members []memberSpan, key string) (memberSpan, bool) {
 	return memberSpan{}, false
 }
 
+// arrayElement is one element of a JSON array: its byte range.
+type arrayElement struct {
+	start int
+	end   int
+}
+
+// arraySpans parses the JSON array at src[start], returning each element and
+// the offsets of the opening bracket and just past the closing bracket.
+func arraySpans(src []byte, start int) ([]arrayElement, int, int, error) {
+	s := &jsonScanner{src: src, i: start}
+	s.skipSpace()
+	if s.i >= len(src) || src[s.i] != '[' {
+		return nil, 0, 0, fmt.Errorf("expected array at byte %d", s.i)
+	}
+	arrStart := s.i
+	s.i++
+	elements := []arrayElement{}
+	for {
+		s.skipSpace()
+		if s.i >= len(src) {
+			return nil, 0, 0, fmt.Errorf("unterminated array")
+		}
+		if src[s.i] == ']' {
+			return elements, arrStart, s.i + 1, nil
+		}
+		if len(elements) > 0 {
+			if src[s.i] != ',' {
+				return nil, 0, 0, fmt.Errorf("expected ',' at byte %d", s.i)
+			}
+			s.i++
+			s.skipSpace()
+		}
+		elementStart := s.i
+		if err := s.skipValue(); err != nil {
+			return nil, 0, 0, err
+		}
+		elements = append(elements, arrayElement{start: elementStart, end: s.i})
+	}
+}
+
+// arrayLocation is a parsed array member: its elements, the byte offsets of
+// its brackets, and the indentation its elements use.
+type arrayLocation struct {
+	elements []arrayElement
+	arrStart int
+	arrEnd   int
+	indent   string
+	unit     string
+}
+
+// arrayAtPath resolves the array stored at pointer. A missing member or parent
+// reports errMissing so callers can create it.
+func arrayAtPath(src []byte, pointer []string) (arrayLocation, error) {
+	if len(pointer) == 0 {
+		return arrayLocation{}, fmt.Errorf("empty array path")
+	}
+	parent, parentStart, _, err := objectAt(src, pointer[:len(pointer)-1])
+	if err != nil {
+		return arrayLocation{}, err
+	}
+	m, ok := findMember(parent, pointer[len(pointer)-1])
+	if !ok {
+		return arrayLocation{}, errMissing
+	}
+	elements, arrStart, arrEnd, err := arraySpans(src, m.valStart)
+	if err != nil {
+		return arrayLocation{}, fmt.Errorf("member %q is not an array: %w", pointer[len(pointer)-1], err)
+	}
+	indent, unit := arrayIndent(src, m.keyStart, parentStart, parent, elements)
+	return arrayLocation{elements: elements, arrStart: arrStart, arrEnd: arrEnd, indent: indent, unit: unit}, nil
+}
+
+// arrayIndent derives the element indentation from an existing element when
+// there is one, and otherwise from the parent object's own indentation step.
+func arrayIndent(src []byte, keyStart, parentStart int, parent []memberSpan, elements []arrayElement) (string, string) {
+	parentUnit := indentUnit(src, parentStart, parent)
+	keyIndent := indentOf(src, keyStart)
+	if len(elements) > 0 {
+		elementIndent := indentOf(src, elements[0].start)
+		if len(elementIndent) > len(keyIndent) && strings.HasPrefix(elementIndent, keyIndent) {
+			return elementIndent, elementIndent[len(keyIndent):]
+		}
+	}
+	return keyIndent + parentUnit, parentUnit
+}
+
+// insertArrayElement appends item to a parsed array, matching the array's own
+// one-line or multi-line layout and leaving every other byte untouched.
+func insertArrayElement(src []byte, loc arrayLocation, item []byte) []byte {
+	compact := !bytes.ContainsRune(src[loc.arrStart:loc.arrEnd], '\n')
+	var b bytes.Buffer
+	if len(loc.elements) == 0 {
+		b.Write(src[:loc.arrStart+1])
+		if compact {
+			b.Write(item)
+		} else {
+			b.WriteString("\n")
+			b.WriteString(loc.indent)
+			b.Write(indentJSON(item, loc.indent, loc.unit))
+			b.WriteString("\n")
+			b.WriteString(indentOf(src, loc.arrStart))
+		}
+		b.Write(src[loc.arrEnd-1:])
+		return b.Bytes()
+	}
+	last := loc.elements[len(loc.elements)-1]
+	b.Write(src[:last.end])
+	if compact {
+		b.WriteString(", ")
+		b.Write(item)
+	} else {
+		b.WriteString(",\n")
+		b.WriteString(loc.indent)
+		b.Write(indentJSON(item, loc.indent, loc.unit))
+	}
+	b.Write(src[last.end:])
+	return b.Bytes()
+}
+
+// replaceArrayElement replaces one element in place, keeping the separator and
+// the indentation of the line it occupies.
+func replaceArrayElement(src []byte, loc arrayLocation, index int, item []byte) []byte {
+	element := loc.elements[index]
+	text := item
+	if indentOf(src, element.start) == loc.indent {
+		text = indentJSON(item, loc.indent, loc.unit)
+	}
+	var b bytes.Buffer
+	b.Write(src[:element.start])
+	b.Write(text)
+	b.Write(src[element.end:])
+	return b.Bytes()
+}
+
+// deleteArrayElement removes one element and its separator, preserving the
+// remaining elements' own lines.
+func deleteArrayElement(src []byte, loc arrayLocation, index int) []byte {
+	var b bytes.Buffer
+	switch {
+	case len(loc.elements) == 1:
+		b.Write(src[:loc.arrStart+1])
+		b.Write(src[loc.arrEnd-1:])
+	case index > 0:
+		b.Write(src[:loc.elements[index-1].end])
+		b.Write(src[loc.elements[index].end:])
+	default:
+		b.Write(src[:loc.elements[0].start])
+		b.Write(src[loc.elements[1].start:])
+	}
+	return b.Bytes()
+}
+
 // objectAt resolves the object at the given member path, returning its members
 // and the byte range of the object itself. The root range starts at the real
 // opening brace, so a document that begins with whitespace keeps it.

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/api"
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/harness"
 	"github.com/arcadia/amg/internal/plugin"
@@ -113,8 +114,9 @@ type doctorOptions struct {
 	// Token is the credential the caller supplied, already read from its file by
 	// the CLI wrapper: a named but unreadable token file is an invocation error,
 	// never a silent unauthenticated probe.
-	Token   string
-	Timeout time.Duration
+	Token     string
+	TokenFile string
+	Timeout   time.Duration
 	// Detector is the read-only harness detector. Tests supply a fake; nil means
 	// the real machine.
 	Detector harness.Detector
@@ -124,14 +126,23 @@ func runDoctor(args []string) error {
 	f := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	jsonOut := f.Bool("json", false, "Emit the diagnosis as stable JSON on stdout")
-	url := f.String("url", envOr("AMG_URL", "http://127.0.0.1:17890"), "Gateway URL")
+	url := f.String("url", os.Getenv("AMG_URL"), "Gateway URL")
 	session := f.String("session", os.Getenv("AMG_SESSION_ID"), "Harness Session ID used for the trigger and harness checks")
 	harnessID := f.String("harness", os.Getenv("AMG_HARNESS"), "Harness ID to diagnose (defaults to the registered session's harness)")
 	config := f.String("config", "", "Serve configuration file to validate read-only")
 	dataDir := f.String("data-dir", "", "Local gateway data directory to measure; measured only when given")
-	tokenFile := f.String("token-file", os.Getenv("AMG_TOKEN_FILE"), "Path to private bearer token file")
+	tokenFile := f.String("token-file", "", "Path to private bearer token file (default: AMG_TOKEN_FILE, or the binding for this gateway)")
 	timeout := f.Duration("timeout", 5*time.Second, "Per-request and probe timeout")
+	f.Usage = func() {
+		fmt.Fprintln(f.Output(), "Usage: amg doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH] [--token-file PATH] [--timeout 5s]")
+		f.PrintDefaults()
+		fmt.Fprintln(f.Output(), "\nExamples:\n  amg doctor --json\n  amg doctor --json --session <host-session-id> --harness omp")
+	}
 	if err := f.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			f.Usage()
+			return nil
+		}
 		return err
 	}
 	if f.NArg() != 0 {
@@ -140,8 +151,13 @@ func runDoctor(args []string) error {
 	if !*jsonOut {
 		return errors.New("only --json output is supported; add --json")
 	}
+	resolvedURL, resolvedToken, err := resolveGatewayCredential(*url, *tokenFile)
+	if err != nil {
+		return err
+	}
+	path := strings.TrimSpace(resolvedToken)
 	token := ""
-	if path := strings.TrimSpace(*tokenFile); path != "" {
+	if path != "" {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("failed to read token file %s: %w", path, err)
@@ -149,13 +165,14 @@ func runDoctor(args []string) error {
 		token = strings.TrimSpace(string(b))
 	}
 	opts := doctorOptions{
-		URL:     strings.TrimSpace(*url),
-		Session: strings.TrimSpace(*session),
-		Harness: strings.TrimSpace(*harnessID),
-		Config:  strings.TrimSpace(*config),
-		DataDir: strings.TrimSpace(*dataDir),
-		Token:   token,
-		Timeout: *timeout,
+		URL:       strings.TrimSpace(resolvedURL),
+		Session:   strings.TrimSpace(*session),
+		Harness:   strings.TrimSpace(*harnessID),
+		Config:    strings.TrimSpace(*config),
+		DataDir:   strings.TrimSpace(*dataDir),
+		Token:     token,
+		TokenFile: path,
+		Timeout:   *timeout,
 	}
 	report, code := doctor(context.Background(), opts)
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -182,6 +199,8 @@ func doctor(ctx context.Context, opts doctorOptions) (DoctorReport, int) {
 		GeneratedAt: time.Now().UTC(),
 		Gateway:     snapshot,
 		Checks: []DoctorCheck{
+			clientBindingCheck(),
+			credentialCheck(opts),
 			gatewayCheck(snapshot, helloErr),
 			protocolCheck(hello, helloErr),
 			modeCheck(hello, helloErr),
@@ -1022,4 +1041,78 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func clientBindingCheck() DoctorCheck {
+	check := DoctorCheck{ID: "client.binding"}
+	path := clientconfig.Path("")
+	cfg, err := clientconfig.Load(path)
+	if err != nil {
+		check.Status = statusFail
+		check.Code = "client.binding_invalid"
+		check.Detail = err.Error()
+		check.Suggestion = fmt.Sprintf("repair or remove %s, then run 'amg connect URL'", path)
+		return check
+	}
+	if cfg == nil {
+		check.Status = statusNotConfigured
+		check.Code = "client.binding_missing"
+		check.Detail = fmt.Sprintf("no client binding at %s; the loopback default or AMG_URL is in use", path)
+		check.Suggestion = "run 'amg connect URL' to persist the gateway address"
+		return check
+	}
+	check.Status = statusOK
+	check.Code = "client.binding_present"
+	check.Detail = fmt.Sprintf("client binding %s points at %s", path, cfg.GatewayURL)
+	check.Facts = map[string]any{
+		"path":        path,
+		"url":         cfg.GatewayURL,
+		"token_file":  cfg.TokenFile,
+		"verified_at": cfg.VerifiedAt,
+		"gateway":     cfg.Gateway,
+	}
+	return check
+}
+
+func credentialCheck(opts doctorOptions) DoctorCheck {
+	check := DoctorCheck{ID: "client.credential"}
+	if strings.TrimSpace(opts.TokenFile) == "" {
+		if isLoopbackURL(opts.URL) {
+			check.Status = statusNotConfigured
+			check.Code = "client.credential_none"
+			check.Detail = "no token file is configured for a loopback gateway"
+			return check
+		}
+		check.Status = statusWarn
+		check.Code = "client.credential_missing"
+		check.Detail = "a non-loopback gateway has no configured token file"
+		check.Suggestion = "use --token-file or 'amg connect URL --token-file PATH' if this gateway requires a bearer"
+		return check
+	}
+	info, err := os.Stat(opts.TokenFile)
+	if err != nil {
+		check.Status = statusFail
+		check.Code = "client.credential_unreadable"
+		check.Detail = fmt.Sprintf("token file %s cannot be read: %v", opts.TokenFile, err)
+		check.Suggestion = "verify the token file path and permissions"
+		return check
+	}
+	if info.IsDir() {
+		check.Status = statusFail
+		check.Code = "client.credential_not_file"
+		check.Detail = fmt.Sprintf("token path %s is a directory", opts.TokenFile)
+		return check
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		check.Status = statusWarn
+		check.Code = "client.credential_permissions"
+		check.Detail = fmt.Sprintf("token file %s is mode %04o; group or other permissions are set", opts.TokenFile, info.Mode().Perm())
+		check.Suggestion = "chmod 600 the token file"
+		return check
+	}
+	check.Status = statusOK
+	check.Code = "client.credential_ready"
+	check.Detail = fmt.Sprintf("token file %s is readable and private", opts.TokenFile)
+	check.Facts = map[string]any{"token_file": opts.TokenFile, "mode": fmt.Sprintf("%04o", info.Mode().Perm())}
+	return check
 }

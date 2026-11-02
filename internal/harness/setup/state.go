@@ -112,6 +112,10 @@ type Entry struct {
 	Pointer []string `json:"pointer,omitempty"`
 	Digest  string   `json:"digest"`
 	Bytes   int      `json:"bytes"`
+	// OwnedNewline records that appending this region also added the newline
+	// the previous last line was missing. Removal drops that byte again, so a
+	// file that did not end with a newline keeps not ending with one.
+	OwnedNewline bool `json:"owned_newline,omitempty"`
 }
 
 // FileRecord is the ownership state for one file.

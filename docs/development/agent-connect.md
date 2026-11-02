@@ -256,24 +256,27 @@ amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
 | :--- | :--- | :--- |
 | `--dry-run` | 关 | 只报告计划，不写任何文件，也不产生 ownership record。 |
 | `--json` | 关 | 在 stdout 输出稳定 JSON（`schema: amg.setup.v1`）。 |
-| `--config-root` | `$HOME`；`claude-code` 优先取 `CLAUDE_CONFIG_DIR` | 宿主配置根。真实机器用默认值；隔离验证显式指定，绝不改真实 HOME 配置。 |
+| `--config-root` | `claude-code`：`CLAUDE_CONFIG_DIR` 或 `$HOME`；`codex`：`CODEX_HOME` 或 `$HOME/.codex`；`omp`/`pi`：`$HOME` | 宿主配置根，必须与该宿主真正读取配置的目录一致。真实机器用默认值；隔离验证显式指定，绝不改真实 HOME 配置。 |
 | `--state-dir` | `$AMG_SETUP_STATE_DIR` 或 `~/.amg/setup` | AMG 自己的状态目录：`records/`（ownership）、`intents/`（写入意图）、`backups/` 与 `writer.lock`（AMG 进程互斥锁）。只存安装事实，不存网关或 App 业务数据。 |
-| `--url` | `AMG_URL` 或 `http://127.0.0.1:17890` | 写进安装配置的网关地址。 |
-| `--token-file` | 无 | 只写**文件路径引用**，token 明文永不进入配置。 |
-| `--extension-source` | 二进制旁或工作目录的 `extensions/` | 发行版扩展源目录；缺失时显式失败，不回退到内置或残缺副本。 |
+| `--url` | `AMG_URL`、持久连接、loopback 默认值，按顺序取值 | 写进安装配置的网关地址。 |
+| `--token-file` | `AMG_TOKEN_FILE`，或同一网关的持久凭据引用 | 只写**文件路径引用**，token 明文永不进入配置。 |
+| `--extension-source` | 发行版内嵌副本，或二进制旁的 `extensions/` | 开发覆盖用的扩展源目录；显式指定的目录不完整时直接失败，不回退到其它目录或内嵌副本。 |
 
 `amg mcp` 新增 `--session-env NAME`：从宿主导出的环境变量读取权威会话 ID（Claude Code 为 `CLAUDE_CODE_SESSION_ID`）。显式传入该参数时它是权威来源，覆盖继承的 `AMG_SESSION_ID` 与显式 `--session`；变量为空时显式失败，绝不回退到其他来源，也绝不生成随机 ID。安装出的配置因此不含任何一次性的会话 ID。
 
-### 2. 三个宿主的真实写入点
+### 2. 四个宿主的真实写入点
 
 | 宿主 | 注册表 setup 自主度 | 写入点 | 形态 |
 | :--- | :--- | :--- | :--- |
-| `claude-code` | guided | `<config-root>/.claude.json` 的 `mcpServers.amg` | 单成员手术式 JSON 编辑，保留文件其余字节与格式 |
-| `omp` | automatic | `<config-root>/.omp/agent/extensions/amg/` | 扩展包：`package.json`（`omp.extensions`）、`index.ts`、`lib/omp/index.ts`、`lib/shared/hints.ts` |
-| `pi` | guided | `<config-root>/.pi/agent/extensions/amg/` | 扩展包：`package.json`（`pi.extensions`）、`index.ts`、`lib/pi/index.ts`、`lib/shared/hints.ts` |
-| `codex` / `dsh` / `cursor` / `hermes` / `openclaw` | manual | 不写 | 只输出可执行的人工步骤与 `codex mcp add ...` 形式 |
+| `claude-code` | guided | `<config-root>/.claude.json` 的 `mcpServers.amg`；Claude 实际配置目录的 `skills/amg-runtime/SKILL.md` | 单成员手术式 JSON 编辑；skill 为整文件 owned |
+| `omp` | automatic | `<config-root>/.omp/agent/extensions/amg/` 和 `<config-root>/.omp/agent/skills/amg/SKILL.md` | 扩展包包含 `package.json`、`index.ts`、`lib/omp/index.ts`、`lib/shared/*.ts`；skill 通过宿主原生用户技能目录发现 |
+| `pi` | guided | `<config-root>/.pi/agent/extensions/amg/` | 扩展包：`package.json`（`pi.extensions`）、`index.ts`、`lib/pi/index.ts`、`lib/shared/*.ts` |
+| `codex` | guided | `<config-root>/config.toml` 的受管块、`hooks.json` 的 `SessionStart` 数组项、`<config-root>/amg/` 下的 bridge/hook/skill | 文本块按起止标记删除；hooks 数组项按 canonical digest 识别，只增删自己的一项，保留其它 hook 与整份文件排版 |
+| `dsh` / `cursor` / `hermes` / `openclaw` | manual | 不写 | 只输出可执行的人工步骤 |
 
-`omp` 与 `pi` 的 `index.ts` 由 AMG 生成：它 `||=` 设置 `AMG_URL`（与 `AMG_TOKEN_FILE`，若给了 `--token-file`），再 `export { default } from "./lib/<host>/index.ts"` 转发到原样复制的发行版扩展。生成物与发行版扩展分开，因此宿主 SDK 升级后重新 `amg setup` 只会替换被记录的整文件。
+Claude 的技能目录默认是 `$HOME/.claude/skills/`；选择 `CLAUDE_CONFIG_DIR` 时直接使用该目录下的 `skills/`，不重复嵌套 `.claude/`。
+
+`omp` 与 `pi` 的 `index.ts` 由 AMG 生成：它 `||=` 设置 `AMG_URL`（与 `AMG_TOKEN_FILE`，若给了 `--token-file`），再 `export { default } from "./lib/<host>/index.ts"` 转发到原样复制的发行版扩展。`lib/shared/*.ts` 复制除 `*.test.ts` 之外的全部模块，`endpoint.ts` → `sse.ts` 这类二级依赖不会遗漏。生成物与发行版扩展分开，因此宿主 SDK 升级后重新 `amg setup` 只会替换被记录的整文件。
 
 ### 3. 写入纪律
 
@@ -283,11 +286,11 @@ amg config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
    提交结果只有三种，且只有第一种能产生 ownership：`installed`（本步的临时文件被 rename 进目标，且 rename 后目标仍是该文件身份）、`notWritten`（AMG 没有改动目标：检查被拒，或目标已持有想要的内容——可能来自他人）、`unknown`（rename 已发出但无法核实目标仍是本步暂存的文件）。
    诚实限制：`rename(2)` 不提供 compare-and-swap，最终读取到 `rename` 之间的微秒窗口对**非协作的外部编辑器**无法完全消除；state 目录不是事务日志，任何情况下都不承诺回滚，只承诺检测到的冲突不覆盖对方内容。
 4. **只动自己写的字节**：JSON 编辑按字节区间插入/替换/删除成员，不重新序列化整份文件；路径含空格时同样成立；文档以空白开头时保留其真实根对象偏移。
-5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`；`unsetup` 发现 entry 或整文件已被他人改动、或文件身份已不是 AMG 提交时核对的那一个 → 同样保留并 `exit 3`，record 保留以便日后重试。内容与 AMG 要写的一致但没有 record 也没有可核实的 write intent 时，视为外来内容：`setup` 报 `unchanged` 且不登记 ownership，`unsetup` 不删除。
-6. **不越权**：`unsetup` 只在 `file_created` 为真且文件已空时删除该文件，并只回收 AMG 自己创建的容器（如空的 `mcpServers`）；他人后来新增的成员与文件永不删除。
+5. **并行改动显式冲突**：目标 entry 已存在且内容不同、且不在 ownership 记录里 → `conflict`，保留原样，`exit 3`。卸载共享 JSON/TOML 时逐项校验 AMG 区域的 digest；宿主原子重写周围配置不会阻止移除未变的 AMG 条目。AMG 条目自身已变则保留并报冲突，record 留供重试。没有 record 或可核实 intent 的外来相同内容不被接管。
+6. **不越权**：删除整文件还必须证明它由 AMG 创建、文件身份未变且已空。被宿主替换的共享文件保留，只移除校验通过的 AMG 条目；他人新增的成员、文件与容器保留。
 7. **幂等**：重复 `setup` 报 `unchanged`，不改写文件（mtime 不变）；重复 `unsetup` 在 record 已删除后报 `noop`。
 8. **先证明可记录、再改目标，且只认亲自写下的文件身份**：写入顺序是「同目录临时文件 + `fsync` → 在 rename 前把该临时文件的 dev/inode、digest，以及**本次实际编辑创建的容器**落到 `<state-dir>/intents/<harness>.json` → 核对目标 → `rename` → 核对目标身份」。因此 record 落盘失败或进程在提交与 record 保存之间中断时，intent 能指名 AMG 亲手写进哪个文件、亲手建过哪些容器。重试（目标在读取与提交之间被改动后按最新字节重算）会重新登记重试这一次的临时文件身份与容器归属，第二次编辑若发现容器已由他人建好，intent 就不再声称该容器。相反，pre-rename 的明确失败（权限、并发冲突、临时文件写失败）会清掉本步骤未提交的 intent（多文件安装只移除本步骤那一条，其它文件的证据保留），不会留下任何删除授权。rename 已发出但无法核实的 `unknown` 不产生 ownership，intent 保留可见。
-9. **root 与文件身份按真实目录/文件判定**：`setup`/`unsetup` 只处理 record 与 intent 里记录的 config root，比较的是解析 symlink 后的真实目录 dev/inode（`root_identity`），不是路径字符串；同一 `--state-dir` 上换 root、或 root / 祖先目录的 symlink 改指向，都算另一个 root：`conflict`（有 record 时）或 `noop`（只有别的 root 的 intent 时），不动任何文件。文件级同理：record 里的 `identity` 与当前文件不一致（被替换、被整改写）时，`unsetup` 视为无法证明，保留原样并 `exit 3`。
+9. **root 与整文件身份按真实目录/文件判定**：配置根按解析 symlink 后的真实目录 dev/inode 比较。换 root、或祖先 symlink 改指向均拒绝操作。共享配置按成员或区域 digest 判断条目归属；整文件 owned 产物仍要求当前文件身份与记录一致。符号链接目标不会被覆盖。
 10. **崩溃后的人工路径（不假装全自动恢复）**：intent 存在但无法用「文件身份 + digest」核实（例如崩溃发生在 rename 之前而目标已被别人改动、或目标已不存在）时，`setup` / `unsetup` 都报 `conflict`、`exit 3`，**不删除任何用户内容，也不自动回滚**，intent 留在 `<state-dir>/intents/<harness>.json` 里等待处置。`setup` 在写入前先核实同名路径的旧 intent：可核实（目标仍是那次暂存的字节）才允许用新写入取代它，否则不覆盖、不清除，也不改写目标。人工核对顺序：读 intent 里的 `path` / `identity` / `digest`，对照目标当前字节与 `stat` 身份，确认后再决定删除该 intent 或手工修正配置；intent 不在，`unsetup` 就只按 record 行动。record 缺失 `identity` / `root_identity`、或 root 已不可解析时同样按冲突处理，需要人工确认。
 
 ### 4. 退出码
@@ -376,3 +379,17 @@ amg tool amg_send --session <peer-session-id> \
 | `protocol` 不一致 | 客户端与网关版本不匹配，升级任一侧，不跨协议接入 |
 | `connect` 报 `credentials in a URL are not supported` | 删除 URL 中的 userinfo，改用 `--token-file` / `AMG_TOKEN_FILE` |
 | `doctor` 显示 `storage.remote_gateway` | 正常：远端网关的磁盘无法在本机测量，不伪造本地用量 |
+
+## 八、持久连接与四宿主 setup（FAC-368）
+
+`amg connect URL` 是持久连接模式：先 `GET /api/v1/hello` 校验 `name=amg` 与协议，再读取 `GET /api/v1/tool-schemas` 确认真实工具目录（至少含 `amg_apps`），最后写客户端绑定。它不登记 session，也不访问 `/api/v1/subscribers`；失败不落盘，同一连接重复执行保持文件字节不变。
+
+客户端绑定默认位于 `~/.amg/client.json`，可用 `AMG_CLIENT_CONFIG` 重定位。顶层字段是 `url` 与可选的 `token_file`，以及 hello 的 `gateway` 事实；token 只存绝对路径，不存正文。
+
+解析顺序统一为：显式 flag > 环境变量 > 持久绑定 > loopback 默认值；解析发生在 flag 解析之后，因此显式 `--url` / `--token-file` 不会被损坏的低优先级绑定挡住。持久绑定的 `token_file` 只在目标 URL 与该绑定自己的网关相同时继承：A 网关的 token 绝不会发给 B 网关，跨网关时必须显式给 `--token-file` 或 `AMG_TOKEN_FILE`。`setup`、`doctor`、`status`、`tool`、`mcp` 都读取同一份绑定；但每个宿主写入的入口仍然固化 setup 时解析出的 URL 与 token 绝对路径，不要求宿主进程继承 `AMG_CLIENT_CONFIG`。原始 `amg connect --harness ... --session ... --output ...` 单会话模式保留。
+
+Codex 的 SessionStart hook 只使用 payload 的 `session_id` 与 `cwd` 登记，不伪造 `CODEX_SESSION_ID`。用户级安装的 bridge 必须从 `_meta["x-codex-turn-metadata"]` 取得会话 ID；缺失时明确失败，不读取共享的 `codex-session.id`。Runtime 按运行隔离的部署仍可使用它自己目录下的 ID 文件。Codex 不再返回 manual/exit 4；通知注入仍按注册表标为 manual。
+
+OMP/Pi 安装会复制 `extensions/shared/*.ts`（排除 `*.test.ts`），因此 `hints.ts`、`endpoint.ts`、`sse.ts` 及后续模块不会遗漏。发行版二进制内嵌同一份 extension 源，`--extension-source` / `AMG_EXTENSION_SOURCE` 仅用于开发覆盖；显式来源不完整时直接报错，不会静默回退到其他目录或内嵌副本。
+
+`amg doctor --json` 新增 `client.binding`、`client.credential` 检查：前者报告持久绑定是否存在与可用，后者报告 token 文件的可读性与权限。`setup` / `unsetup` / `doctor` 的 `--help` 正常退出 0。

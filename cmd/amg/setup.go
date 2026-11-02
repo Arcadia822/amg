@@ -30,28 +30,28 @@ func setupStateDir(flagValue string) string {
 }
 
 // defaultConfigRoot is the directory the harness keeps its own configuration in.
-// CLAUDE_CONFIG_DIR relocates Claude Code's home-level config, so it names the
-// root directly; every other host keeps its config under the user's home.
+// claude-code uses CLAUDE_CONFIG_DIR when set; codex uses CODEX_HOME or the
+// host's real config directory ~/.codex, never the bare home.
 func defaultConfigRoot(harnessID, flagValue string) (string, error) {
 	if strings.TrimSpace(flagValue) != "" {
 		return filepath.Abs(flagValue)
 	}
-	if harnessID == "claude-code" {
+	switch harnessID {
+	case "claude-code":
 		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 			return filepath.Abs(dir)
 		}
+	case "codex":
+		if dir := strings.TrimSpace(os.Getenv("CODEX_HOME")); dir != "" {
+			return filepath.Abs(dir)
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, ".codex"), nil
 	}
 	return os.UserHomeDir()
-}
-
-func gatewayURL(flagValue string) string {
-	if strings.TrimSpace(flagValue) != "" {
-		return strings.TrimSpace(flagValue)
-	}
-	if env := strings.TrimSpace(os.Getenv("AMG_URL")); env != "" {
-		return env
-	}
-	return "http://127.0.0.1:17890"
 }
 
 // splitPositional peels leading positional arguments and returns them with the
@@ -72,20 +72,35 @@ func runSetup(args []string) (int, error) {
 	f.SetOutput(os.Stderr)
 	dryRun := f.Bool("dry-run", false, "Report the planned writes without touching any file")
 	jsonOut := f.Bool("json", false, "Emit the stable JSON report on stdout")
-	configRoot := f.String("config-root", "", "Harness configuration root (default: home, or CLAUDE_CONFIG_DIR for claude-code)")
+	configRoot := f.String("config-root", "", "Harness configuration root (default: home, CLAUDE_CONFIG_DIR, or CODEX_HOME)")
 	stateDir := f.String("state-dir", "", "AMG-owned setup state directory for records and backups")
 	url := f.String("url", "", "Gateway URL written into the installed configuration")
 	tokenFile := f.String("token-file", "", "Private token file the installed configuration references (never inlined)")
-	extensionSource := f.String("extension-source", "", "Directory holding the shipped extensions (default: next to the amg executable)")
+	extensionSource := f.String("extension-source", "", "Directory holding the shipped extensions (default: embedded, or next to the amg executable)")
+	noPrompt := f.Bool("no-prompt", false, "Do not install the AMG behavior skill into the host")
+	f.Usage = func() {
+		fmt.Fprintln(f.Output(), "Usage: amg setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]")
+		f.PrintDefaults()
+		fmt.Fprintln(f.Output(), "\nHarnesses: omp, codex, claude-code")
+		fmt.Fprintln(f.Output(), "Examples:\n  amg setup omp\n  amg setup codex --dry-run --json\n  amg setup claude-code --url http://127.0.0.1:17890")
+	}
 	pos, rest := splitPositional(args)
 	if err := f.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			f.Usage()
+			return setup.ExitOK, nil
+		}
 		return setup.ExitUsage, err
 	}
 	pos = append(pos, f.Args()...)
 	if len(pos) != 1 {
 		return setup.ExitUsage, errors.New("usage: amg setup <harness> [--dry-run] [--json] [--config-root PATH]")
 	}
-	integ, ok := harness.Get(pos[0])
+	harnessID := pos[0]
+	if harnessID == "claude" {
+		harnessID = "claude-code"
+	}
+	integ, ok := harness.Get(harnessID)
 	if !ok {
 		return setup.ExitUsage, fmt.Errorf("unknown harness %q; run amg integrations --json --no-probe to list them", pos[0])
 	}
@@ -97,15 +112,33 @@ func runSetup(args []string) (int, error) {
 	if err != nil {
 		return setup.ExitError, fmt.Errorf("failed to resolve the amg executable path: %w", err)
 	}
+	resolvedURL, resolvedToken, err := resolveGatewayCredential(*url, *tokenFile)
+	if err != nil {
+		return setup.ExitError, err
+	}
+	if strings.TrimSpace(resolvedToken) != "" {
+		abs, absErr := filepath.Abs(resolvedToken)
+		if absErr != nil {
+			return setup.ExitError, absErr
+		}
+		resolvedToken = abs
+	}
 	opts := setup.Options{
 		Harness:         integ.ID,
 		ConfigRoot:      root,
 		StateDir:        setupStateDir(*stateDir),
-		GatewayURL:      gatewayURL(*url),
-		TokenFile:       strings.TrimSpace(*tokenFile),
+		GatewayURL:      resolvedURL,
+		TokenFile:       strings.TrimSpace(resolvedToken),
 		AMGBinary:       filepath.Clean(binary),
 		ExtensionSource: strings.TrimSpace(*extensionSource),
+		NoPrompt:        *noPrompt,
 		DryRun:          *dryRun,
+	}
+	if integ.ID == "claude-code" {
+		opts.ClaudeDir = filepath.Join(root, ".claude")
+		if strings.TrimSpace(*configRoot) == "" && strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")) != "" {
+			opts.ClaudeDir = root
+		}
 	}
 	report, err := setup.Setup(integ, opts)
 	if report != nil {
@@ -123,17 +156,30 @@ func runUnsetup(args []string) (int, error) {
 	f.SetOutput(os.Stderr)
 	dryRun := f.Bool("dry-run", false, "Report the planned removals without touching any file")
 	jsonOut := f.Bool("json", false, "Emit the stable JSON report on stdout")
-	configRoot := f.String("config-root", "", "Harness configuration root (default: home, or CLAUDE_CONFIG_DIR for claude-code)")
+	configRoot := f.String("config-root", "", "Harness configuration root (default: home, CLAUDE_CONFIG_DIR, or CODEX_HOME)")
 	stateDir := f.String("state-dir", "", "AMG-owned setup state directory holding the ownership records")
+	f.Usage = func() {
+		fmt.Fprintln(f.Output(), "Usage: amg unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]")
+		f.PrintDefaults()
+		fmt.Fprintln(f.Output(), "\nHarnesses: omp, codex, claude-code")
+	}
 	pos, rest := splitPositional(args)
 	if err := f.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			f.Usage()
+			return setup.ExitOK, nil
+		}
 		return setup.ExitUsage, err
 	}
 	pos = append(pos, f.Args()...)
 	if len(pos) != 1 {
 		return setup.ExitUsage, errors.New("usage: amg unsetup <harness> [--dry-run] [--json] [--config-root PATH]")
 	}
-	integ, ok := harness.Get(pos[0])
+	harnessID := pos[0]
+	if harnessID == "claude" {
+		harnessID = "claude-code"
+	}
+	integ, ok := harness.Get(harnessID)
 	if !ok {
 		return setup.ExitUsage, fmt.Errorf("unknown harness %q", pos[0])
 	}
@@ -243,7 +289,11 @@ func runConfigMCPShow(args []string) (int, error) {
 	if err != nil {
 		return setup.ExitError, fmt.Errorf("failed to resolve the amg executable path: %w", err)
 	}
-	snippet, code := buildMCPSnippet(integ, root, gatewayURL(*url), strings.TrimSpace(*tokenFile), filepath.Clean(binary))
+	resolvedURL, resolvedToken, err := resolveGatewayCredential(*url, *tokenFile)
+	if err != nil {
+		return setup.ExitError, err
+	}
+	snippet, code := buildMCPSnippet(integ, root, resolvedURL, strings.TrimSpace(resolvedToken), filepath.Clean(binary))
 	if *jsonOut {
 		data, err := json.MarshalIndent(snippet, "", "  ")
 		if err != nil {
@@ -305,7 +355,7 @@ func buildMCPSnippet(integ harness.Integration, root, url, tokenFile, binary str
 			Schema:    "amg.mcp.snippet.v1",
 			Host:      integ.ID,
 			Supported: true,
-			Path:      filepath.Join(root, ".codex", "config.toml"),
+			Path:      filepath.Join(root, "config.toml"),
 			Format:    "toml",
 			Snippet:   snippet,
 		}, setup.ExitOK

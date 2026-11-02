@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	extensionassets "github.com/arcadia/amg/extensions"
 	"github.com/arcadia/amg/internal/harness"
 )
 
@@ -21,7 +22,7 @@ const (
 
 	ompSourceEntry = "omp/index.ts"
 	piSourceEntry  = "pi/index.ts"
-	sharedSource   = "shared/hints.ts"
+	sharedDir      = "shared"
 )
 
 // extensionLayout describes one host's on-disk extension package.
@@ -37,6 +38,11 @@ type extensionLayout struct {
 	// SessionEnv names the environment variable the host exports with its
 	// authoritative session id, when it has one.
 	SessionEnv string
+	// SkillRoot is the host's own user-level skill directory relative to the
+	// config root. The behavior skill is installed there, not inside the
+	// extension package, because that is the directory the host actually scans.
+	// Empty means the host has no managed skill surface.
+	SkillRoot string
 }
 
 func layoutFor(harnessID string) (extensionLayout, error) {
@@ -47,6 +53,8 @@ func layoutFor(harnessID string) (extensionLayout, error) {
 			ManifestField:  "omp",
 			SourceEntry:    ompSourceEntry,
 			InstalledEntry: filepath.Join("lib", "omp", "index.ts"),
+			// OMP scans user skills from <agentDir>/skills.
+			SkillRoot: filepath.Join(".omp", "agent", "skills"),
 		}, nil
 	case "pi":
 		return extensionLayout{
@@ -60,17 +68,24 @@ func layoutFor(harnessID string) (extensionLayout, error) {
 	}
 }
 
-// ResolveExtensionSource finds the shipped extension sources. There is no
-// embedded fallback: a missing source is an explicit failure naming the
-// prerequisite, never a fabricated or partial install.
-func ResolveExtensionSource(explicit, executable string) (string, error) {
+// behaviorSkillName is the directory and frontmatter name of the installed
+// behavior skill, so unsetup removes exactly the directory AMG created.
+const behaviorSkillName = "amg"
+
+// ResolveExtensionSource finds the shipped extension sources. An explicit
+// directory (flag or AMG_EXTENSION_SOURCE) must be usable: a typo never falls
+// through to another tree. With no explicit source, a release binary may fall
+// back to directories beside its own executable and then to the embedded tree.
+// The working directory is deliberately not a candidate: running `amg setup`
+// inside an unrelated checkout must never install that checkout's code.
+func ResolveExtensionSource(explicit, executable string) (fs.FS, string, error) {
+	if dir := strings.TrimSpace(explicit); dir != "" {
+		return extensionSourceDir(dir, "--extension-source")
+	}
+	if dir := strings.TrimSpace(os.Getenv("AMG_EXTENSION_SOURCE")); dir != "" {
+		return extensionSourceDir(dir, "AMG_EXTENSION_SOURCE")
+	}
 	candidates := []string{}
-	if strings.TrimSpace(explicit) != "" {
-		candidates = append(candidates, explicit)
-	}
-	if env := strings.TrimSpace(os.Getenv("AMG_EXTENSION_SOURCE")); env != "" {
-		candidates = append(candidates, env)
-	}
 	if executable != "" {
 		dir := filepath.Dir(executable)
 		candidates = append(candidates,
@@ -78,27 +93,45 @@ func ResolveExtensionSource(explicit, executable string) (string, error) {
 			filepath.Join(dir, "..", "extensions"),
 		)
 	}
-	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(wd, "extensions"))
-	}
 	tried := []string{}
 	for _, candidate := range candidates {
 		abs, err := filepath.Abs(candidate)
 		if err != nil {
 			continue
 		}
-		if hasExtensionSources(abs) {
-			return abs, nil
+		root := os.DirFS(abs)
+		if hasExtensionSources(root) {
+			return root, abs, nil
 		}
 		tried = append(tried, abs)
 	}
-	return "", fmt.Errorf("AMG extension sources not found (looked for omp/index.ts, pi/index.ts and shared/hints.ts in %s); pass --extension-source DIR",
-		strings.Join(tried, ", "))
+	if hasExtensionSources(extensionassets.Assets) {
+		return extensionassets.Assets, "embedded", nil
+	}
+	detail := ""
+	if len(tried) > 0 {
+		detail = " (also looked in " + strings.Join(tried, ", ") + ")"
+	}
+	return nil, "", fmt.Errorf("AMG extension sources not found in the embedded binary%s; pass --extension-source DIR or set AMG_EXTENSION_SOURCE", detail)
 }
 
-func hasExtensionSources(root string) bool {
-	for _, rel := range []string{ompSourceEntry, piSourceEntry, sharedSource} {
-		info, err := os.Stat(filepath.Join(root, rel))
+// extensionSourceDir opens one explicit source directory, refusing a directory
+// that does not carry the whole shipped tree.
+func extensionSourceDir(dir, source string) (fs.FS, string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to resolve %s %q: %w", source, dir, err)
+	}
+	root := os.DirFS(abs)
+	if !hasExtensionSources(root) {
+		return nil, "", fmt.Errorf("%s points at %s, which does not contain omp/index.ts, pi/index.ts and shared/{hints,endpoint,sse}.ts; fix or unset it", source, abs)
+	}
+	return root, abs, nil
+}
+
+func hasExtensionSources(root fs.FS) bool {
+	for _, rel := range []string{ompSourceEntry, piSourceEntry, "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts"} {
+		info, err := fs.Stat(root, rel)
 		if err != nil || info.IsDir() {
 			return false
 		}
@@ -106,12 +139,35 @@ func hasExtensionSources(root string) bool {
 	return true
 }
 
+// extensionSharedFiles lists every shipped shared module. Tests are skipped:
+// they are repository material, not installable host code. A new module added
+// by another branch is copied automatically.
+func extensionSharedFiles(root fs.FS) ([]string, error) {
+	entries, err := fs.ReadDir(root, sharedDir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".test.ts") || strings.HasSuffix(name, "_test.ts") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return nil, fmt.Errorf("embedded extension tree has no shared modules")
+	}
+	return names, nil
+}
+
 func setupExtensionHost(integ harness.Integration, opts Options, report *Report) (*Report, error) {
 	layout, err := layoutFor(integ.ID)
 	if err != nil {
 		return report, err
 	}
-	sourceRoot, err := ResolveExtensionSource(opts.ExtensionSource, opts.AMGBinary)
+	sourceRoot, sourceLabel, err := ResolveExtensionSource(opts.ExtensionSource, opts.AMGBinary)
 	if err != nil {
 		return report, err
 	}
@@ -125,13 +181,13 @@ func setupExtensionHost(integ harness.Integration, opts Options, report *Report)
 	if err != nil {
 		return report, err
 	}
-	hostSource, err := os.ReadFile(filepath.Join(sourceRoot, layout.SourceEntry))
+	hostSource, err := fs.ReadFile(sourceRoot, layout.SourceEntry)
 	if err != nil {
 		return report, fmt.Errorf("failed to read %s: %w", layout.SourceEntry, err)
 	}
-	sharedSource, err := os.ReadFile(filepath.Join(sourceRoot, sharedSource))
+	sharedNames, err := extensionSharedFiles(sourceRoot)
 	if err != nil {
-		return report, fmt.Errorf("failed to read %s: %w", sharedSource, err)
+		return report, err
 	}
 
 	files := []struct {
@@ -142,8 +198,29 @@ func setupExtensionHost(integ harness.Integration, opts Options, report *Report)
 		{filepath.Join(pkgDir, "package.json"), manifest, 0o644},
 		{filepath.Join(pkgDir, "index.ts"), entry, 0o644},
 		{filepath.Join(pkgDir, layout.InstalledEntry), hostSource, 0o644},
-		{filepath.Join(pkgDir, "lib", "shared", "hints.ts"), sharedSource, 0o644},
 	}
+	for _, name := range sharedNames {
+		content, err := fs.ReadFile(sourceRoot, sharedDir+"/"+name)
+		if err != nil {
+			return report, fmt.Errorf("failed to read shared/%s: %w", name, err)
+		}
+		files = append(files, struct {
+			path    string
+			content []byte
+			mode    os.FileMode
+		}{filepath.Join(pkgDir, "lib", "shared", name), content, 0o644})
+	}
+	// OMP's extension package is not a registered extension root, so its own
+	// skills/ directory is never scanned. Install the behavior skill in the
+	// user-level directory the host does scan, exactly once.
+	if !opts.NoPrompt && layout.SkillRoot != "" {
+		files = append(files, struct {
+			path    string
+			content []byte
+			mode    os.FileMode
+		}{filepath.Join(opts.ConfigRoot, layout.SkillRoot, behaviorSkillName, "SKILL.md"), []byte(amgSkill(behaviorSkillName)), 0o644})
+	}
+	report.Notes = append(report.Notes, "extension sources: "+sourceLabel)
 
 	if !opts.DryRun {
 		release, err := acquireWriterLock(opts.StateDir)
@@ -201,6 +278,11 @@ func unsetupExtensionHost(integ harness.Integration, opts Options, report *Repor
 		return report, nil
 	}
 	pruneEmptyDirs(filepath.Join(opts.ConfigRoot, layout.Dir))
+	if layout.SkillRoot != "" {
+		skillRoot := filepath.Join(opts.ConfigRoot, layout.SkillRoot)
+		_ = os.Remove(filepath.Join(skillRoot, behaviorSkillName))
+		_ = os.Remove(skillRoot)
+	}
 	report.Steps = append(report.Steps, "Restart the harness so it stops loading the removed extension.")
 	return report, nil
 }

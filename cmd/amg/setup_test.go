@@ -56,7 +56,7 @@ func TestSetupCommandRoundTripOnIsolatedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, out := runSetupCommand(t, "claude-code", "--config-root", root, "--state-dir", state, "--url", "http://127.0.0.1:19999", "--json")
+	code, out := runSetupCommand(t, "claude-code", "--config-root", root, "--state-dir", state, "--url", "http://127.0.0.1:19999", "--no-prompt", "--json")
 	if code != setup.ExitOK {
 		t.Fatalf("setup exit code = %d\n%s", code, out)
 	}

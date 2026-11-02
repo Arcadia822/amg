@@ -16,6 +16,25 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
+// TestMain keeps every CLI test away from the developer's real client binding.
+// A permissive or broken ~/.amg/client.json must not change a test's diagnosis
+// or credential resolution.
+func TestMain(m *testing.M) {
+	if os.Getenv("AMG_CLIENT_CONFIG") != "" {
+		os.Exit(m.Run())
+	}
+	dir, err := os.MkdirTemp("", "amg-test-client-")
+	if err != nil {
+		os.Exit(m.Run())
+	}
+	if err := os.Setenv("AMG_CLIENT_CONFIG", filepath.Join(dir, "client.json")); err != nil {
+		os.Exit(m.Run())
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 // TestLoopbackDetection verifies loopback addresses are recognized accurately.
 func TestLoopbackDetection(t *testing.T) {
 	for _, tc := range []struct {
