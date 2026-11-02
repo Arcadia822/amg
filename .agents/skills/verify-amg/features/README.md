@@ -29,11 +29,11 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 | Feature | Entry points | Map |
 |---|---|---|
 | Progressive event reading | Pad app/event rows, notification cards, CLI/HTTP/MCP tools | [Event reading](event-reading.md) |
-| Unified subscriptions, notifications and ownership | Session tools, durable CLI/config rows, read-only Pad rules/notifications | [Subscriptions](subscriptions.md) |
+| Unified subscriptions, notifications and ownership | Session tools, durable CLI/config rows, read-only Pad rules/notifications, per-turn `<amg-active-subscriptions>` extension projection | [Subscriptions](subscriptions.md) |
 | Direct messages to Inbox default addresses | Agent send tools (`session.<id>` / `agent.<owner>`), Inbox in Pad; bare session ids and `channel:<name>` are refused | [Messages](messages.md) |
 | Sources, unclaimed inbound staging, schema, plugin lifecycle and downstream behavior results | 来源 page, CLI/API plugin management, catalog/validate tools, `/webhook` staging under Unrecognized, read-only `historical` archive, event details and subscriber behavior-results API | [Sources](sources.md) |
 | Named Inbox and coordinator continuation | Program sender, named discovery, idle/busy OMP, manual cursor history pagination, missed notifications not auto-injected, duplicates via dedup_key, and receiver takeover | [Messages](messages.md), [Subscriptions](subscriptions.md) |
-| Runtime-created interactive sessions, external harness onboarding and integration | Runtime registration, heartbeat, frozen runtime target, creation result, amg connect harness verification, and actual Runtime interaction | [Harness and transports](harness-transports.md) |
+| Runtime-created interactive sessions, external harness onboarding and integration | Runtime registration, heartbeat, frozen runtime target, creation result, `amg connect` binding, `amg setup`/`amg unsetup` host entry installation, and actual Runtime interaction | [Harness and transports](harness-transports.md) |
 | App credentials and settings vault | 来源 app page vault section, `amg vault` CLI, `/api/v1/apps/{app}/vault` routes | [Credentials and settings](vault.md) |
 | Task lifecycle dispatch and updates | `amg_task_create` / `amg_task_update`, retained `task.*` events, Task App page | [Task](task.md) |
 | Timer scheduling and fired occurrences | `amg_timer_set` / `amg_timer_cancel`, `timer.fired` events, durable scheduler | [Timer](timer.md) |

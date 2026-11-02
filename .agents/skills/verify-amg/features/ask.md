@@ -14,6 +14,8 @@ An Agent asks one human a question through a channel App and later reads what ha
 - `end` covers `EndSession` of the asking session *and* any termination of the forced subscription: unresolved questions settle `ended`, the deadline is cancelled, and a late answer is kept only as the channel's own event (`answer_event_id` stays empty). Reads still work for a registered, ended session; new questions from it are refused.
 - `single-outstanding` allows one unresolved question per caller session; a second ask is refused with `ErrAskPending`. Each failure class therefore needs its own session when several questions stay pending.
 - `state-caveat` the state keeps echoing `subscription_id` after resolution even though the subscription row is gone: prove the deletion with `amg_subscriptions`, never with that field.
+- `answer-visibility` the forced notification subscription is an ordinary in-session row, so the next turn's `<amg-active-subscriptions>` projection shows it (App plus the `correlation_id` predicate) while the question is unresolved, and it disappears from that projection once the question is answered, expired or ended. This is model-visible state, not a second notification path.
+- `answer-duplicate` an answer for a question that is already `answered` is ignored: the stored `answer_event_id` and `resolved_at` stay those of the first answer, no new notification is produced (the forced subscription is already deleted), and the later answer event remains only as the channel's own event.
 
 ## How to get to it (user POV)
 

@@ -4,16 +4,16 @@ Agents send a direct message to a default Inbox address (`session.<id>` or `agen
 
 ## Sub-features
 
-- `direct` delivers to the addressed default Inbox (`session.<id>` / `agent.<owner>`), records the authenticated sender and the receiver's address, and stamps `reply_to` with the sender's own default address. Registering a session also creates its two silent in-session Inbox rules (`session.<id>` and `agent.<owner>`); the `agent.<owner>` address fans out to every online session of that owner. Rules are cancelled with the session, deleted when it ends, and are not rebuilt by a reconnect.
+- `direct` delivers to the addressed default Inbox (`session.<id>` / `agent.<owner>`), records the authenticated sender and the receiver's address, and stamps `reply_to` with the sender's own default address. Registering a session creates the `session.<id>` rule and, only when the registration resolves an owner, the `agent.<owner>` fan-out rule; both are silent in-session rules, cancelled with the session, deleted when it ends, and not rebuilt by a reconnect.
 - `removed-targets` refuses a bare session id and `channel:<name>`; the bare-id refusal names `session.<id>` as the replacement, and no channel alias exists.
 - `dedup` uses transport operation identity (`Idempotency-Key` HTTP header, MCP `_meta["amg/operation-id"]`, CLI `--operation-id`) scoped to session ID to keep repeated publish delivery stable and idempotent without exposing dedup keys as tool parameters.
 - `isolation` avoids creating unread state for nonrecipients.
 - `named-inbox` is a builtin App with named instances, stable addresses and discovery independent of a receiving session.
 - `program-sender` accepts an external program's delivery after its worker and model session have exited.
 - `continuation` resumes an idle original coordinator and serializes messages while it is busy (accepted follow-ups stay queued in host queue, serial execution).
-- `reception-recovery`: missed notifications are never auto-injected upon reconnect; retained original events are retrieved via manual authenticated cursor history query (`amg_app` with `scope=retained`) with pagination; reconnect and manual queries never auto-steer model turns.
+- `reception-recovery`: missed notifications are never auto-injected upon reconnect; retained original events are retrieved via manual authenticated cursor history query (`amg_app` with `scope=retained`) with pagination; reconnect and manual queries never auto-steer model turns. A cursor that has fallen out of the retained window is refused as a history gap instead of silently replaying or skipping events.
 - `takeover` lets a different coordinator subscribe to the same Inbox through ordinary `amg_subscribe` using its externally supplied token, preserving address and retained history without reviving ended sessions.
-- `unread-hints` extensions (OMP, Pi) periodically poll unread counts (60s) without auto-triggering turns, and attach gentle unread badge reminders to user prompts via context hooks during normal turns with freshness decay (120s) and throttling (10m).
+- `unread-hints` extensions (OMP, Pi) periodically poll unread counts (60s) without auto-triggering turns, and attach gentle unread badge reminders to user prompts via context hooks during normal turns with freshness decay (120s) and throttling (10m). The same hook carries the per-turn `<amg-active-subscriptions>` projection described in [Subscriptions](subscriptions.md): the block describes what the session is watching, the unread hint describes what it has not read.
 
 ## How to get to it (user POV)
 
