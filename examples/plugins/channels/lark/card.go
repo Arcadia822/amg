@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -184,6 +186,72 @@ func markdownElement(text string) map[string]any {
 		"tag":  "div",
 		"text": map[string]any{"tag": "lark_md", "content": text},
 	}
+}
+
+// laneStateText is what the status card says about one reachability state. The
+// wording never promises delivery: "online" says where a message goes, and
+// "offline" says plainly that a message stays in the thread instead of being
+// replayed into the session. A reader must be able to tell whether a reply will
+// reach the session without asking the bot.
+var laneStateText = map[string]string{
+	channel.LaneStateOnline:  "会话在线：这条线程的新消息会送到该会话。",
+	channel.LaneStateOffline: "会话离线：新消息会保留在这条线程里，不会自动重放到会话；会话重新连接后也不会补发。",
+	channel.LaneStateEnded:   "会话已结束：这条线程不再送到任何会话。",
+	channel.LaneStateUnknown: "会话状态未知：无法确认这条线程的消息能否送到会话。",
+}
+
+// laneStateTemplate is the header colour of each state. Colour is a summary, never
+// the only signal: the body always spells the state out.
+var laneStateTemplate = map[string]string{
+	channel.LaneStateOnline:  "green",
+	channel.LaneStateOffline: "orange",
+	channel.LaneStateEnded:   "grey",
+	channel.LaneStateUnknown: "blue",
+}
+
+// laneCard renders the status card of one lane. It is the only card this App
+// patches: the same message shows the session's reachability for as long as the
+// lane is open, so a human reading the thread sees the current state instead of
+// the state at creation. It carries no form and no button: answering happens by
+// replying in the thread.
+func laneCard(lane channel.Lane, state, title string, seenAt *time.Time) (string, error) {
+	if !channel.ValidLaneState(state) {
+		return "", fmt.Errorf("render lane card: unknown state %q", state)
+	}
+	headerTitle := strings.TrimSpace(title)
+	if headerTitle == "" {
+		headerTitle = "飞书线程 · " + lane.ID
+	}
+	lastSeen := "未观测到连接"
+	if seenAt != nil && !seenAt.IsZero() {
+		lastSeen = seenAt.UTC().Format("2006-01-02 15:04") + " UTC"
+	}
+	body := fmt.Sprintf("%s\n\n会话 `%s` · lane `%s`\n最近在线：%s",
+		laneStateText[state], shortSession(lane.SessionID), lane.ID, lastSeen)
+	card := map[string]any{
+		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
+		"header": map[string]any{
+			"template": laneStateTemplate[state],
+			"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(headerTitle, 80)},
+		},
+		"elements": []any{markdownElement(body)},
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return "", fmt.Errorf("render lane card: %w", err)
+	}
+	return string(raw), nil
+}
+
+// shortSession keeps enough of a session id to identify it in a card without
+// printing the whole identifier a human would have to compare character by
+// character.
+func shortSession(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if len(trimmed) <= 12 {
+		return trimmed
+	}
+	return trimmed[:12]
 }
 
 // truncateRunes shortens a label without splitting a rune, so a card never carries

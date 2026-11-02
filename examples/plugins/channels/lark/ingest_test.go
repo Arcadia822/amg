@@ -793,3 +793,99 @@ func TestThreadReplyPrefersDirectParent(t *testing.T) {
 		t.Fatalf("the replied-to question must be settled with the answer, got %+v %v %v", second, ok, err)
 	}
 }
+
+// TestHumanThreadReplyCarriesItsLaneChannel proves the channel an event carries is
+// exactly the lane thread it happened in: that is the value a per-lane subscription
+// filters on, so a human's reply in the thread reaches the session that owns it.
+func TestHumanThreadReplyCarriesItsLaneChannel(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+
+	if err := b.onMessage(context.Background(), messageEnvelope(userSender("ou_bob"), larkim.EventMessage{
+		MessageId:   new("om_600"),
+		ChatId:      new("oc_direct"),
+		ChatType:    new("p2p"),
+		ThreadId:    new("omt_lane"),
+		MessageType: new("text"),
+		Content:     textContent("looks good"),
+	})); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if got := app.last().Channel; got != channel.LaneChannel("omt_lane") {
+		t.Fatalf("a thread reply must carry its lane channel, got %q", got)
+	}
+
+	// The App's own messages never carry the lane channel: they are not the
+	// session's conversation, and a subscription must not see its own echo.
+	bot := larkim.EventSender{SenderId: &larkim.UserId{OpenId: new("ou_bot")}, SenderType: new("bot")}
+	if err := b.onMessage(context.Background(), messageEnvelope(bot, larkim.EventMessage{
+		MessageId:   new("om_601"),
+		ChatId:      new("oc_direct"),
+		ChatType:    new("p2p"),
+		ThreadId:    new("omt_lane"),
+		MessageType: new("text"),
+		Content:     textContent("status"),
+	})); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if got := app.last().Channel; got != "" {
+		t.Fatalf("a bot message must not claim a lane channel, got %q", got)
+	}
+
+	// A message outside any thread carries none either.
+	if err := b.onMessage(context.Background(), messageEnvelope(userSender("ou_bob"), larkim.EventMessage{
+		MessageId:   new("om_602"),
+		ChatId:      new("oc_direct"),
+		ChatType:    new("p2p"),
+		MessageType: new("text"),
+		Content:     textContent("plain"),
+	})); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if got := app.last().Channel; got != "" {
+		t.Fatalf("a message outside a thread has no lane channel, got %q", got)
+	}
+}
+
+// TestCardClickInALaneCarriesTheSessionsChannel proves a button answer reaches the
+// session through its lane: the lane is looked up by the session that asked, not by
+// anything the click carried.
+func TestCardClickInALaneCarriesTheSessionsChannel(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+	seedPending(t, app, "cor_lane_1", "oc_direct", "om_card_lane", []model.AskOption{
+		{ID: "yes", Label: "Yes"},
+	})
+	lane := seedLane(t, app, "sess_asker", channel.LaneStateOnline)
+
+	if _, err := b.onCardAction(context.Background(), cardActionEnvelope("evt_lane_1", "oc_direct", "om_card_lane", "ou_carol",
+		map[string]any{"amg_cor": "cor_lane_1", "opt": "yes"})); err != nil {
+		t.Fatalf("onCardAction: %v", err)
+	}
+	event := app.last()
+	if event.Type != channel.TypeQuestionAnswered || event.CorrelationID != "cor_lane_1" {
+		t.Fatalf("the click must still resolve the question, got %+v", event)
+	}
+	if event.Channel != lane.Channel {
+		t.Fatalf("a lane answer must reach the asking session's channel, got %q want %q", event.Channel, lane.Channel)
+	}
+}
+
+// TestCardClickWithoutALaneCarriesNoChannel is the other half of the rule: a
+// question asked outside a lane is resolved by its correlation, and the App never
+// invents a channel for it.
+func TestCardClickWithoutALaneCarriesNoChannel(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+	seedPending(t, app, "cor_plain_1", "oc_group", "om_card_plain", []model.AskOption{
+		{ID: "yes", Label: "Yes"},
+	})
+
+	if _, err := b.onCardAction(context.Background(), cardActionEnvelope("evt_plain_1", "oc_group", "om_card_plain", "ou_carol",
+		map[string]any{"amg_cor": "cor_plain_1", "opt": "yes"})); err != nil {
+		t.Fatalf("onCardAction: %v", err)
+	}
+	if got := app.last().Channel; got != "" {
+		t.Fatalf("an answer outside a lane must carry no channel, got %q", got)
+	}
+}
