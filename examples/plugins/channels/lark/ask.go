@@ -203,6 +203,23 @@ func replyChatIDOf(data *larkim.ReplyMessageRespData) string {
 	return *data.ChatId
 }
 
+// tenantTokenOption carries the credential this process fetched itself. Every
+// platform write passes it explicitly so a token failure is always a provable
+// non-send instead of an opaque error from inside the client.
+func tenantTokenOption(token string) larkcore.RequestOptionFunc {
+	return larkcore.WithTenantAccessToken(token)
+}
+
+// replyThreadIDOf is the thread a threaded reply landed in. The platform only
+// reports it for a reply that opened or joined a thread, which is what makes the
+// channel of a lane knowable at all.
+func replyThreadIDOf(data *larkim.ReplyMessageRespData) string {
+	if data == nil || data.ThreadId == nil {
+		return ""
+	}
+	return *data.ThreadId
+}
+
 func createdChatIDOf(data *larkim.CreateMessageRespData) string {
 	if data == nil || data.ChatId == nil {
 		return ""
