@@ -140,10 +140,10 @@ conversation turns without triggering unsolicited turns or modifying persistent 
 - **Display throttle**: Hints are throttled to at most once every 10 minutes
   (`DISPLAY_THROTTLE_MS = 600_000`), formatted as:
   `AMG 截至 HH:MM 有 N 条未读，可用 amg_apps 查看。可自行决定何时查看。`
-- **Normal turn temporary injection**: The `context` hook inspects the in-memory snapshot synchronously
-  before provider requests, introducing zero network latency. If eligible, it appends a normal user
-  message to the copy of `messages` sent to the model. The hint is temporary: it is never written to
-  the persistent session history, never triggers a turn, and never uses `followUp`, `steer`, or `sendMessage`.
+- **Normal turn temporary injection**: The `context` hook reads the cached unread snapshot without a
+  network request for badges. If eligible, it appends a normal user message to the copy of `messages`
+  sent to the model. The hint is temporary: it is never written to persistent session history and
+  never triggers a turn. Subscription refresh in the same hook has the bounded budget described below.
 - **Independent generation guards**: Cached snapshots are protected by both `sessionGeneration` and an
   independent `badgeGeneration`. An asynchronous badge response must match the active `sessionId`,
   `sessionGeneration`, and `badgeGeneration` to be accepted; stale responses are dropped.
@@ -160,6 +160,51 @@ conversation turns without triggering unsolicited turns or modifying persistent 
 - **Local capabilities reporting**: On successful session registration, the extension inspects its verified
   bindings and logs a truthful local capabilities report (`query`, `hint`, `notification`). Failed registration
   does not start badge checking or the endpoint and does not report active capabilities.
+
+## Active subscriptions and context hook
+
+The same `context` hook carries one compact expression per in-session subscription this session owns,
+so a turn starts knowing what the session already watches. The expression is a projection of the stored
+record, not a new subscription language:
+
+- **Scope**: only `mode: "in-session"` rows whose `owner_id` is the current session, with `enabled: true`,
+  `status: "active"`, and no deadline that has already passed. `new-session` rows of the stable owner are
+  not part of this session's block. The record does not carry App enabledness, so the block never claims
+  an App is effective, and it adds no presence or App description.
+- **Shape**: `<amg-active-subscriptions count="N" shown="M" full="amg_subscriptions">` followed by one line
+  per subscription, `app[@channel] on <predicates> -> notify|badge[,once][,until=<deadline>]`. The predicates
+  are exactly the stored filters, all ANDed: `eq` renders `path=value`, `gte` `path>=value`, `lte`
+  `path<=value`, `prefix` `path^=value`, `exists` `path exists` / `path !exists`, `in` `path in (a,b)`.
+  Paths stay verbatim, so `type` and `data.type` remain different fields. JSON string values are quoted
+  when their bare form would not round-trip as the same type; numbers keep their JSON literal, and an
+  unsafe integer is omitted instead of being rounded. An empty filter list renders `on *`; no predicate is
+  ever synthesized (`status=changed` is not a concept this layer knows). A `channel` that cannot be
+  rendered exactly omits the whole row instead of printing a broader App-only scope. A nonempty
+  `behaviors` list is execution detail, not a printable predicate: it is counted in the footer and left
+  to `amg_subscriptions`.
+- **Bounds and omission**: every line is one physical line of at most 80 codepoints (`SUBSCRIPTION_LINE_MAX`),
+  values are escaped before the bound is applied, and a predicate that cannot be rendered exactly is omitted
+  and counted. Channel and value tokens are capped at 48 codepoints; a longer value drops its predicate and
+  a longer channel drops the row, rather than being shortened into a different predicate. A line that hides
+  predicates says `(+N)`; the block footer names each omitted category and always points at
+  `amg_subscriptions` for ids, complete filters and delivery policy. The block is capped at four lines and
+  640 codepoints (`SUBSCRIPTION_MAX_LINES`, `SUBSCRIPTION_BLOCK_MAX`); the newest rows are considered first,
+  and a line dropped by that cap becomes a counted omission, not a silent deletion. The abbreviation is
+  display-only and is never a tool argument.
+- **Refresh**: before each eligible turn, `amg_subscriptions` is read with a 2 s budget, so external
+  subscription changes — including one made by a tool call in the previous turn — are reflected on the next
+  turn rather than after a polling interval. A failed read is marked unavailable.
+- **Isolation and failure**: the cache records the session id and both generations; a response must match
+  the active session, `sessionGeneration`, and its own `contextGeneration` or it is dropped. A session
+  switch or shutdown clears the cache and aborts the in-flight read, so one session's rows never reach
+  another session's turn. A failed or malformed listing renders `state="unavailable"` with the reason
+  escaped once — it is never presented as an empty session. The success path keeps the failure state
+  separate from an actual empty list.
+- **Injection**: blocks are appended to the copy of `messages` for that provider request only, as one
+  synthetic user message; nothing is persisted, no turn is triggered, and a block already present in the
+  trailing synthetic message is not appended again on a retried request, even when the throttled unread
+  hint is missing from that retry. The unread hint keeps its own 10-minute throttle; the subscription
+  block is not throttled.
 
 ## Failure handling
 

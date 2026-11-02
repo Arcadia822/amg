@@ -5,7 +5,6 @@ import {
 	formatUnreadHint,
 	selectUnreadHint,
 	canAttachUnreadContext,
-	attachUnreadContext,
 	parseAppsBadgeResult,
 	applyBadgeResult,
 	handleToolAttentionEffects,
@@ -13,8 +12,21 @@ import {
 	resetAttentionOnSessionChange,
 	SNAPSHOT_FRESHNESS_MS,
 	DISPLAY_THROTTLE_MS,
+	createInitialSubscriptionContext,
+	formatSubscriptionLine,
+	isSessionSubscription,
+	projectSubscriptionContext,
+	selectSubscriptionContext,
+	applySubscriptionList,
+	failSubscriptionContext,
+	attachContextBlocks,
+	parseSubscriptionRecords,
+	SUBSCRIPTION_LINE_MAX,
+	SUBSCRIPTION_BLOCK_MAX,
+	SUBSCRIPTION_MAX_LINES,
 	type BadgeSnapshot,
 	type AttentionState,
+	type SubscriptionRecord,
 } from "./hints.js";
 
 describe("AMG Unread Hints - Attention Logic & Race Safety", () => {
@@ -152,11 +164,11 @@ describe("AMG Unread Hints - Attention Logic & Race Safety", () => {
 		assert.equal(canAttachUnreadContext(trailingToolResult), false);
 	});
 
-	it("attachUnreadContext returns real message union and preserves original messages non-mutatingly", () => {
+	it("attachContextBlocks returns a real message union and preserves original messages non-mutatingly", () => {
 		const original = [{ role: "user", content: "Status" }];
 		const hint = "AMG 截至 14:00 有 2 条未读，可用 amg_apps 查看。可自行决定何时查看。";
 
-		const attached = attachUnreadContext(original, hint);
+		const attached = attachContextBlocks(original, [hint]);
 		assert.equal(attached.length, 2);
 		assert.equal(original.length, 1);
 
@@ -166,7 +178,7 @@ describe("AMG Unread Hints - Attention Logic & Race Safety", () => {
 		assert.deepEqual(hintMessage.content, [{ type: "text", text: hint }]);
 	});
 
-	it("attachUnreadContext works with AgentMessage without index signature and mutable content block array", () => {
+	it("attachContextBlocks works with AgentMessage without index signature and mutable content block array", () => {
 		type MockAgentMessage =
 			| { role: "user"; content: Array<{ type: "text"; text: string }> }
 			| { role: "assistant"; content: Array<{ type: "text"; text: string }> };
@@ -175,7 +187,7 @@ describe("AMG Unread Hints - Attention Logic & Race Safety", () => {
 			{ role: "user", content: [{ type: "text", text: "Hello" }] },
 		];
 
-		const res = attachUnreadContext(messages, "AMG 未读提示");
+		const res = attachContextBlocks(messages, ["AMG 未读提示"]);
 		assert.equal(res.length, 2);
 		const last = res[1];
 		assert.equal(last.role, "user");
@@ -386,5 +398,332 @@ describe("AMG Unread Hints - Attention Logic & Race Safety", () => {
 		assert.equal(state.snapshot, null);
 		assert.equal(state.badgeGeneration, 1);
 		assert.equal(state.lastShownAt, null);
+	});
+});
+
+function subscriptionRecord(overrides: Partial<SubscriptionRecord> = {}): SubscriptionRecord {
+	return {
+		id: "sub_1",
+		mode: "in-session",
+		owner_id: "sess_a",
+		app: "github",
+		filters: [],
+		"enable-notify": false,
+		once: false,
+		enabled: true,
+		status: "active",
+		...overrides,
+	};
+}
+
+describe("AMG Subscription Context - exact bounded projection", () => {
+	const now = Date.UTC(2026, 10, 2, 10, 0, 0);
+
+	it("keeps each operator distinct and every path verbatim", () => {
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "type", op: "eq", value: "issues.opened" }] }))?.text,
+			"github on type=issues.opened -> badge",
+		);
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "data.n", op: "gte", value: 15 }] }))?.text,
+			"github on data.n>=15 -> badge",
+		);
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "data.n", op: "lte", value: 20 }] }))?.text,
+			"github on data.n<=20 -> badge",
+		);
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "data.ref", op: "prefix", value: "refs/" }] }))?.text,
+			"github on data.ref^=refs/ -> badge",
+		);
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "data.body", op: "exists", value: false }] }))?.text,
+			"github on data.body !exists -> badge",
+		);
+		assert.equal(
+			formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "data.label", op: "in", value: ["bug", "ui"] }] }))?.text,
+			"github on data.label in (bug,ui) -> badge",
+		);
+	});
+
+	it("preserves the JSON type of a value instead of dropping quotes", () => {
+		const text = formatSubscriptionLine(
+			subscriptionRecord({ filters: [{ path: "data.number", op: "eq", value: "15" }] }),
+		)?.text;
+		assert.equal(text, 'github on data.number="15" -> badge');
+	});
+
+	it("states an empty filter list as a wildcard and never invents a predicate", () => {
+		assert.equal(formatSubscriptionLine(subscriptionRecord())?.text, "github on * -> badge");
+	});
+
+	it("renders a repository name and a session channel exactly when they fit", () => {
+		const repo = "Arcadia822/agent-message-gateway";
+		const line = formatSubscriptionLine(
+			subscriptionRecord({ filters: [{ path: "data.repository.full_name", op: "eq", value: repo }] }),
+		);
+		assert.equal(line?.text, `github on data.repository.full_name=${repo} -> badge`);
+		assert.ok(Array.from(line?.text ?? "").length <= SUBSCRIPTION_LINE_MAX);
+		const widerRepo = `${repo}x`;
+		assert.equal(Array.from(widerRepo).length, 33);
+		assert.equal(
+			formatSubscriptionLine(
+				subscriptionRecord({ filters: [{ path: "data.repository.full_name", op: "eq", value: widerRepo }] }),
+			)?.text,
+			`github on data.repository.full_name=${widerRepo} -> badge`,
+		);
+		const channel = `session.${"01234567-89ab-cdef-0123-456789abcdef"}`;
+		assert.equal(Array.from(channel).length, 44);
+		assert.equal(formatSubscriptionLine(subscriptionRecord({ channel }))?.text, `github@${channel} on * -> badge`);
+	});
+
+	it("applies the 48-codepoint channel and value caps strictly", () => {
+		const channel = "c".repeat(48);
+		assert.equal(formatSubscriptionLine(subscriptionRecord({ channel }))?.text, `github@${channel} on * -> badge`);
+		assert.equal(formatSubscriptionLine(subscriptionRecord({ channel: `${channel}c` })), null);
+		const value = "v".repeat(48);
+		const line = formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "v", op: "eq", value }] }));
+		assert.equal(line?.text, `github on v=${value} -> badge`);
+		assert.equal(
+			formatSubscriptionLine(
+				subscriptionRecord({ filters: [{ path: "v", op: "eq", value: `${value}v` }] }),
+			)?.omittedPredicates,
+			1,
+		);
+		const emoji = "😀".repeat(46);
+		const unicodeLine = formatSubscriptionLine(subscriptionRecord({ filters: [{ path: "v", op: "eq", value: emoji }] }));
+		assert.equal(unicodeLine?.omittedPredicates, 0);
+		assert.ok(Array.from(unicodeLine?.text ?? "").length <= SUBSCRIPTION_LINE_MAX);
+		assert.equal(
+			formatSubscriptionLine(
+				subscriptionRecord({ filters: [{ path: "v", op: "eq", value: `${emoji}😀` }] }),
+			)?.omittedPredicates,
+			1,
+		);
+	});
+
+	it("counts a nonempty behaviors list as an omitted policy term", () => {
+		assert.equal(formatSubscriptionLine(subscriptionRecord({ behaviors: [] }))?.omittedPolicy, 0);
+		const line = formatSubscriptionLine(subscriptionRecord({ behaviors: ["forward"] }));
+		assert.equal(line?.text, "github on * -> badge");
+		assert.equal(line?.omittedPolicy, 1);
+	});
+
+	it("omits a row whose channel cannot be rendered instead of broadening the scope", () => {
+		assert.equal(formatSubscriptionLine(subscriptionRecord({ channel: "c".repeat(49) })), null);
+	});
+
+	it("omits a predicate it cannot render exactly and counts it", () => {
+		const line = formatSubscriptionLine(
+			subscriptionRecord({
+				filters: [
+					{ path: "data.status", op: "changed", value: "opened" },
+					{ path: "data.body", op: "eq", value: "x".repeat(200) },
+				],
+			}),
+		);
+		assert.ok(line);
+		assert.equal(line.predicatesShown, 0);
+		assert.equal(line.omittedPredicates, 2);
+		assert.match(line.text, /not shown/);
+		assert.ok(!line.text.includes("changed"));
+	});
+
+	it("escapes control characters and tag-shaped values after quoting", () => {
+		for (const value of ["a<b\nc", "a\u0085b", "a\u2028b", "a\u2029b"]) {
+			const line = formatSubscriptionLine(
+				subscriptionRecord({ filters: [{ path: "data.value", op: "eq", value }] }),
+			);
+			assert.ok(line);
+			assert.equal(/[\n\r\u007f-\u009f\u2028\u2029]/u.test(line.text), false);
+			assert.equal(line.text.includes("</amg-active-subscriptions>"), false);
+			const encoded = line.text.slice("github on data.value=".length, -" -> badge".length);
+			assert.equal(JSON.parse(encoded), value);
+		}
+	});
+
+	it("bounds every line and reports how many predicates did not fit", () => {
+		const filters = Array.from({ length: 12 }, (_, index) => ({
+			path: `data.field_number_${index}`,
+			op: "eq",
+			value: `value-${index}`,
+		}));
+		const line = formatSubscriptionLine(subscriptionRecord({ filters }));
+		assert.ok(line);
+		assert.ok(Array.from(line.text).length <= SUBSCRIPTION_LINE_MAX);
+		assert.equal(line.predicatesShown < filters.length, true);
+		assert.equal(line.omittedPredicates, filters.length - line.predicatesShown);
+	});
+
+	it("renders the notify policy, once and an exact deadline", () => {
+		const line = formatSubscriptionLine(
+			subscriptionRecord({
+				"enable-notify": true,
+				once: true,
+				deadline: "2026-11-03T09:00:00Z",
+			}),
+		);
+		assert.ok(line);
+		assert.ok(line.text.endsWith("-> notify,once,until=2026-11-03T09:00:00Z"));
+	});
+});
+
+describe("AMG Subscription Context - scope, isolation and failure", () => {
+	const now = Date.UTC(2026, 10, 2, 10, 0, 0);
+	const request = { sessionId: "sess_a", sessionGeneration: 3, contextGeneration: 0 };
+	const current = { activeSessionId: "sess_a", sessionGeneration: 3 };
+
+	it("shows only this session's active, enabled, unexpired in-session rows", () => {
+		assert.equal(isSessionSubscription(subscriptionRecord(), "sess_a", now), true);
+		assert.equal(isSessionSubscription(subscriptionRecord({ mode: "new-session" }), "sess_a", now), false);
+		assert.equal(isSessionSubscription(subscriptionRecord({ owner_id: "sess_b" }), "sess_a", now), false);
+		assert.equal(isSessionSubscription(subscriptionRecord({ enabled: false }), "sess_a", now), false);
+		assert.equal(isSessionSubscription(subscriptionRecord({ status: "cancelled" }), "sess_a", now), false);
+		assert.equal(
+			isSessionSubscription(subscriptionRecord({ deadline: "2026-11-02T09:00:00Z" }), "sess_a", now),
+			false,
+		);
+	});
+
+	it("bounds the block and keeps the full-list pointer", () => {
+		const state = createInitialSubscriptionContext();
+		const records = Array.from({ length: 6 }, (_, index) =>
+			subscriptionRecord({
+				id: `sub_${index}`,
+				filters: [
+					{ path: "data.repository.full_name", op: "eq", value: `owner/repo-${index}` },
+					{ path: "data.action", op: "eq", value: "opened" },
+				],
+			}),
+		);
+		assert.equal(applySubscriptionList(state, request, current, records), true);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(Array.from(block).length <= SUBSCRIPTION_BLOCK_MAX);
+		assert.ok(block.split("\n").length <= SUBSCRIPTION_MAX_LINES + 3);
+		assert.ok(block.includes('count="6"'));
+		assert.ok(block.includes("amg_subscriptions"));
+		assert.ok(block.includes("not shown"));
+	});
+
+	it("counts a row whose overlong channel cannot be rendered as an omitted subscription", () => {
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [subscriptionRecord({ channel: "c".repeat(49) })]);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes('shown="0"'));
+		assert.equal(block.includes("on *"), false);
+		assert.ok(block.includes("1 subscription"));
+	});
+
+	it("names omitted behaviors in the footer", () => {
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [subscriptionRecord({ behaviors: ["forward"] })]);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes("1 policy"));
+	});
+
+	it("never projects another session's rows", () => {
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [subscriptionRecord()]);
+		assert.equal(projectSubscriptionContext(state, "sess_b", 3, now), null);
+		assert.equal(selectSubscriptionContext(state, "sess_b", 3, now), null);
+	});
+
+	it("drops a late response from a superseded generation", () => {
+		const state = createInitialSubscriptionContext();
+		const staleRequest = { sessionId: "sess_a", sessionGeneration: 2, contextGeneration: 0 };
+		assert.equal(applySubscriptionList(state, staleRequest, current, [subscriptionRecord()]), false);
+		assert.equal(state.records.length, 0);
+		assert.equal(state.sessionId, "");
+	});
+
+	it("reports a failed refresh as unavailable, never as an empty session", () => {
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [subscriptionRecord()]);
+		assert.equal(failSubscriptionContext(state, request, current, "HTTP 500 <bad>"), true);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes('state="unavailable"'));
+		assert.ok(block.includes("amg_subscriptions"));
+		assert.equal(block.includes("<bad>"), false);
+	});
+
+	it("escapes an unavailable reason exactly once", () => {
+		const state = createInitialSubscriptionContext();
+		assert.equal(
+			failSubscriptionContext(state, request, current, 'HTTP 500 & {"error":"<bad>"}'),
+			true,
+		);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes("&amp;"));
+		assert.equal(block.includes("&amp;amp;"), false);
+		assert.equal(block.includes("<bad>"), false);
+	});
+
+	it("shows the newest subscription first under the four-row cap", () => {
+		const state = createInitialSubscriptionContext();
+		const records = Array.from({ length: 5 }, (_, index) =>
+			subscriptionRecord({
+				id: `sub_${index}`,
+				filters: [{ path: "data.pull_request.number", op: "eq", value: index + 1 }],
+				created_at: `2026-11-02T09:0${index}:00Z`,
+			}),
+		);
+		assert.equal(applySubscriptionList(state, request, current, records), true);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.match(block, /count="5" shown="4"/);
+		assert.ok(block.includes("data.pull_request.number=5"));
+		assert.equal(block.includes("data.pull_request.number=1"), false);
+		assert.ok(block.includes("1 subscription"));
+	});
+
+	it("cuts an unavailable reason without splitting an escape", () => {
+		const state = createInitialSubscriptionContext();
+		failSubscriptionContext(state, request, current, "&".repeat(200));
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes("&amp;[truncated]"));
+		assert.equal(block.includes("&am[truncated]"), false);
+	});
+
+	it("rejects a malformed listing instead of treating it as empty", () => {
+		assert.equal(parseSubscriptionRecords("not json"), null);
+		assert.equal(parseSubscriptionRecords({}), null);
+		assert.equal(parseSubscriptionRecords([{ id: "sub_1" }]), null);
+		assert.equal(parseSubscriptionRecords([subscriptionRecord()])?.length, 1);
+	});
+});
+
+describe("AMG Subscription Context - context attachment", () => {
+	it("appends one synthetic message and does not repeat it on a retried request", () => {
+		const messages = [{ role: "user", content: "status" }];
+		const attached = attachContextBlocks(messages, ["first", "second"]);
+		assert.equal(attached.length, 2);
+		assert.equal(messages.length, 1);
+		const again = attachContextBlocks(attached, ["first", "second"]);
+		assert.equal(again.length, 2);
+	});
+
+	it("does not repeat a block when a retry throttles the other block", () => {
+		const messages = [{ role: "user", content: "status" }];
+		const first = attachContextBlocks(messages, ["unread hint", "subscription block"]);
+		assert.equal(first.length, 2);
+		const retried = attachContextBlocks(first, ["subscription block"]);
+		assert.equal(retried.length, 2);
+		assert.equal(retried[0], messages[0]);
+		assert.deepEqual(retried[1], first[1]);
+	});
+
+	it("does not attach while a tool call is pending", () => {
+		const messages = [
+			{ role: "user", content: "go" },
+			{ role: "assistant", content: [{ type: "toolCall", id: "call_1" }] },
+		];
+		const attached = attachContextBlocks(messages, ["block"]);
+		assert.equal(attached.length, 2);
 	});
 });

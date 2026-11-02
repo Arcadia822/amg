@@ -79,9 +79,20 @@ amg tool amg_send --session "$AMG_SESSION_ID" --json '{"format":"amg.message.v1"
 
 ## Harness differences
 
-- OMP with the AMG extension: registration, unread hints and notification injection are automatic. The extension long-polls `amg_wait` and starts an idle turn.
-- Plain stdio or HTTP MCP (Claude Code, Codex, others): pull only. Nothing is pushed. Query with `amg_apps`, and use `amg_wait` when you choose to block.
-- Do not claim a notification path or an automatic model turn that the connected host does not provide.
+- OMP and pi with the AMG extension: registration, unread hints and notification injection are automatic.
+  The extension long-polls `amg_wait` and starts an idle turn. A turn may also start with an
+  `<amg-active-subscriptions>` block: up to four bounded lines, newest subscription first, for the
+  in-session subscriptions of this session (`app[@channel] on field=value ... -> notify|badge`). Read it as
+  the current picture of what this session watches, not as a complete record: a line may carry `(+N)` for
+  predicates it did not print, the footer counts rows and behaviors it left out, and
+  `full="amg_subscriptions"` points at the authoritative list. The shorthand is display-only; it is never
+  a tool argument, an id, or a callable query. For complete ids, filters and delivery policy, call
+  `amg_subscriptions`; discover Apps and their declared fields with `amg_catalog`, and read an event's
+  content with `amg_open` after its summary.
+- Plain stdio or HTTP MCP (Claude Code, Codex, others): pull only. Nothing is pushed. Query with
+  `amg_apps`; call `amg_subscriptions` for the current rows. Use `amg_wait` when you choose to block.
+- Do not claim a notification path, an injected subscription block, or an automatic model turn that the
+  connected host does not provide.
 
 ## Deeper references
 
