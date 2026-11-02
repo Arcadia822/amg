@@ -660,7 +660,7 @@ func TestDoctorReportIsStableJSON(t *testing.T) {
 	if !ok {
 		t.Fatalf("checks is not an array")
 	}
-	wantOrder := []string{"gateway", "protocol", "mode", "config", "harness", "runtime", "triggers", "storage"}
+	wantOrder := []string{"client.binding", "client.credential", "gateway", "protocol", "mode", "config", "harness", "runtime", "triggers", "storage"}
 	if len(checks) != len(wantOrder) {
 		t.Fatalf("checks length = %d, want %d", len(checks), len(wantOrder))
 	}

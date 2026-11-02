@@ -70,9 +70,9 @@ func runStatus(args []string) error {
 	f := flag.NewFlagSet("status", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	jsonOut := f.Bool("json", false, "Emit the snapshot as stable JSON on stdout")
-	url := f.String("url", envOr("AMG_URL", "http://127.0.0.1:17890"), "Gateway URL")
+	url := f.String("url", os.Getenv("AMG_URL"), "Gateway URL")
 	session := f.String("session", os.Getenv("AMG_SESSION_ID"), "Harness Session ID")
-	tokenFile := f.String("token-file", os.Getenv("AMG_TOKEN_FILE"), "Path to private bearer token file")
+	tokenFile := f.String("token-file", "", "Path to private bearer token file (default: AMG_TOKEN_FILE, or the binding for this gateway)")
 	timeout := f.Duration("timeout", 5*time.Second, "Per-request timeout")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -92,8 +92,13 @@ func runStatus(args []string) error {
 			source = sourceFlag
 		}
 	})
+	resolvedURL, resolvedToken, err := resolveGatewayCredential(*url, *tokenFile)
+	if err != nil {
+		return err
+	}
+	path := strings.TrimSpace(resolvedToken)
 	token := ""
-	if path := strings.TrimSpace(*tokenFile); path != "" {
+	if path != "" {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("failed to read token file %s: %w", path, err)
@@ -101,7 +106,7 @@ func runStatus(args []string) error {
 		token = strings.TrimSpace(string(b))
 	}
 	report, err := status(context.Background(), statusOptions{
-		URL:     strings.TrimSpace(*url),
+		URL:     strings.TrimSpace(resolvedURL),
 		Session: strings.TrimSpace(*session),
 		Source:  source,
 		Token:   token,

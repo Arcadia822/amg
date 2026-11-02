@@ -17,14 +17,27 @@ import (
 
 // Options are the inputs shared by setup and unsetup.
 type Options struct {
-	Harness         string
-	ConfigRoot      string
+	Harness    string
+	ConfigRoot string
+	// ClaudeDir is the directory Claude Code reads its user configuration
+	// from. It is not always a subdirectory of ConfigRoot: CLAUDE_CONFIG_DIR
+	// may name it directly. Empty means ConfigRoot/.claude.
+	ClaudeDir       string
 	StateDir        string
 	GatewayURL      string
 	TokenFile       string
 	AMGBinary       string
 	ExtensionSource string
+	NoPrompt        bool
 	DryRun          bool
+}
+
+// claudeConfigDir is where Claude Code reads settings and skills from.
+func (o Options) claudeConfigDir() string {
+	if o.ClaudeDir != "" {
+		return o.ClaudeDir
+	}
+	return filepath.Join(o.ConfigRoot, ".claude")
 }
 
 // Change is one file-level outcome of a command.
@@ -107,6 +120,8 @@ func Setup(integ harness.Integration, opts Options) (*Report, error) {
 		return setupClaudeCode(integ, opts, report)
 	case "omp", "pi":
 		return setupExtensionHost(integ, opts, report)
+	case "codex":
+		return setupCodex(integ, opts, report)
 	default:
 		return manualReport(integ, opts, report)
 	}
@@ -121,6 +136,8 @@ func Unsetup(integ harness.Integration, opts Options) (*Report, error) {
 		return unsetupClaudeCode(integ, opts, report)
 	case "omp", "pi":
 		return unsetupExtensionHost(integ, opts, report)
+	case "codex":
+		return unsetupCodex(integ, opts, report)
 	default:
 		return manualReport(integ, opts, report)
 	}
@@ -210,6 +227,24 @@ func setupClaudeCode(integ harness.Integration, opts Options, report *Report) (*
 	if err := applyJSONMember(integ, opts, report, rec, file, pointer, value, 0o600); err != nil {
 		return report, err
 	}
+	if rec == nil {
+		loaded, loadErr := loadRecord(opts.StateDir, integ.ID)
+		if loadErr != nil {
+			return report, loadErr
+		}
+		rec = loaded
+	}
+	if rec == nil {
+		rec = &Record{Harness: integ.ID}
+	}
+	if len(report.Conflicts) == 0 && !opts.NoPrompt {
+		// Claude Code discovers skills under its own configuration directory,
+		// which CLAUDE_CONFIG_DIR may place outside the home-like root.
+		skillPath := filepath.Join(opts.claudeConfigDir(), "skills", "amg-runtime", "SKILL.md")
+		if err := applyOwnedFile(integ, opts, report, rec, skillPath, []byte(amgSkill("amg-runtime")), 0o600); err != nil {
+			return report, err
+		}
+	}
 	if report.Status == "" {
 		report.Status = "unchanged"
 	}
@@ -243,6 +278,13 @@ func applyJSONMember(integ harness.Integration, opts Options, report *Report, re
 	existed := readErr == nil
 	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
 		return fmt.Errorf("failed to read %s: %w", file, readErr)
+	}
+	// A link is the user's indirection, not AMG's file: renaming over it would
+	// silently fork the config from the copy it points at.
+	if linked, err := isSymlink(file); err != nil {
+		return err
+	} else if linked {
+		return keepContent(report, file, strings.Join(pointer, "."), "the target is a symbolic link; AMG edits the file itself and will not replace the link, so it was preserved untouched")
 	}
 	if existed && !json.Valid(orig) {
 		return fmt.Errorf("%s is not valid JSON; refusing to rewrite a file AMG cannot parse", file)
@@ -574,7 +616,26 @@ func removeRecordedFiles(integ harness.Integration, opts Options, report *Report
 			return err
 		}
 	}
-	for _, fr := range rec.Files {
+	// Shared configuration is removed first and wholly owned files last: a
+	// script must never disappear while a live hook or server entry still names
+	// it, so each owned file is checked against what the shared files still say
+	// once their own removal has been dealt with.
+	shared, owned := splitRecordedFiles(rec.Files)
+	for _, fr := range shared {
+		if err := removeOneFile(integ, opts, report, fr); err != nil {
+			return err
+		}
+	}
+	for _, fr := range owned {
+		if refs := sharedReferences(shared, report, opts.DryRun, fr.Path); len(refs) > 0 {
+			report.Conflicts = append(report.Conflicts, Conflict{
+				Path:   fr.Path,
+				Reason: fmt.Sprintf("%s still references this file after AMG's own entries were dealt with, so it was preserved; clean that reference and run unsetup again", strings.Join(refs, ", ")),
+			})
+			report.Changes = append(report.Changes, Change{Action: "keep", Path: fr.Path, Pointer: "file"})
+			report.Status = "conflict"
+			continue
+		}
 		if err := removeOneFile(integ, opts, report, fr); err != nil {
 			return err
 		}
@@ -598,6 +659,56 @@ func removeRecordedFiles(integ harness.Integration, opts Options, report *Report
 	}
 	report.Record = ""
 	return nil
+}
+
+// splitRecordedFiles separates the files AMG shares with the host or the user
+// from the files AMG owns outright, keeping the record's order inside each.
+func splitRecordedFiles(files []FileRecord) (shared, owned []FileRecord) {
+	for _, fr := range files {
+		if fr.Kind == KindFile {
+			owned = append(owned, fr)
+			continue
+		}
+		shared = append(shared, fr)
+	}
+	return shared, owned
+}
+
+// sharedReferences lists the recorded shared files that still mention target
+// after their own removal step. A real run leaves the answer in the bytes on
+// disk; a dry run has not written them yet, so a file whose entries were all
+// planned for removal is treated as cleaned.
+func sharedReferences(shared []FileRecord, report *Report, dryRun bool, target string) []string {
+	refs := []string{}
+	for _, fr := range shared {
+		if dryRun && entriesPlannedForRemoval(report, fr.Path) {
+			continue
+		}
+		raw, err := os.ReadFile(fr.Path)
+		if err != nil || !bytes.Contains(raw, []byte(target)) {
+			continue
+		}
+		refs = append(refs, fr.Path)
+	}
+	return refs
+}
+
+// entriesPlannedForRemoval reports whether a file's recorded entries were all
+// planned for removal, with none kept.
+func entriesPlannedForRemoval(report *Report, path string) bool {
+	removed := false
+	for _, change := range report.Changes {
+		if change.Path != path {
+			continue
+		}
+		switch change.Action {
+		case "remove":
+			removed = true
+		case "keep":
+			return false
+		}
+	}
+	return removed
 }
 
 // mergeIntentFiles folds an unfinished install's evidence into the record, but
@@ -689,6 +800,45 @@ func intentIntact(fr FileRecord) (bool, error) {
 	if fr.Kind == KindFile {
 		return len(fr.Entries) == 1 && digest(raw) == fr.Entries[0].Digest, nil
 	}
+	if fr.Kind == KindTextBlock {
+		for _, e := range fr.Entries {
+			start, end, present, err := findBlock(raw, strings.Join(e.Pointer, "."))
+			if err != nil {
+				return false, err
+			}
+			if !present || digest(raw[start:end]) != e.Digest {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if fr.Kind == KindJSONArrayItem {
+		var root map[string]any
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return false, nil
+		}
+		for _, e := range fr.Entries {
+			items, present, _ := arrayAt(root, e.Pointer)
+			if !present {
+				return false, nil
+			}
+			found := false
+			for _, item := range items {
+				got, err := itemDigest(item)
+				if err != nil {
+					return false, err
+				}
+				if got == e.Digest {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 	if !json.Valid(raw) {
 		return false, nil
 	}
@@ -730,6 +880,13 @@ func checkRecordRoot(rec *Record, opts Options, report *Report) bool {
 
 func removeOneFile(integ harness.Integration, opts Options, report *Report, fr FileRecord) error {
 	file := fr.Path
+	// A link is the user's indirection, not the file AMG recorded: writing
+	// through it or renaming over it would act on something AMG never verified.
+	if linked, err := isSymlink(file); err != nil {
+		return err
+	} else if linked {
+		return keepContent(report, file, "file", "the target is a symbolic link; AMG edits the file itself and will not replace the link, so it was preserved untouched")
+	}
 	src, readErr := os.ReadFile(file)
 	if readErr != nil {
 		if errors.Is(readErr, fs.ErrNotExist) {
@@ -738,23 +895,37 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 		}
 		return readErr
 	}
-	// Ownership is acted on only while the target still is the file the commit
-	// verified: identical bytes are not proof that AMG wrote this file.
-	installed, err := stillInstalled(file, fr)
-	if err != nil {
-		return err
+	if fr.Identity == nil {
+		return keepContent(report, file, "file", "the ownership record carries no installed file identity; AMG cannot prove it wrote this file, so it was preserved untouched")
 	}
-	if !installed {
-		reason := "the file was replaced by another writer after AMG installed it (its identity changed); preserved untouched"
-		if fr.Identity == nil {
-			reason = "the ownership record carries no installed file identity; AMG cannot prove it wrote this file, so it was preserved untouched"
+	if fr.Kind == KindTextBlock || fr.Kind == KindJSONArrayItem || fr.Kind == KindJSON {
+		// Shared files may be atomically rewritten around AMG's owned regions.
+		// Region digests decide removal; file identity decides whole-file deletion.
+		if fr.FileCreated {
+			owned, err := stillInstalled(file, fr)
+			if err != nil {
+				return err
+			}
+			if !owned {
+				report.Notes = append(report.Notes, fmt.Sprintf("%s was created by AMG but another writer replaced it since; AMG's own entries are removed and the file itself is left in place.", file))
+				fr.FileCreated = false
+			}
 		}
-		report.Conflicts = append(report.Conflicts, Conflict{Path: file, Reason: reason})
-		report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: "file"})
-		report.Status = "conflict"
-		return nil
+		if fr.Kind == KindTextBlock {
+			return removeTextBlockFile(integ, opts, report, fr, src)
+		}
+		if fr.Kind == KindJSONArrayItem {
+			return removeJSONArrayItemFile(integ, opts, report, fr, src)
+		}
 	}
 	if fr.Kind == KindFile {
+		installed, err := stillInstalled(file, fr)
+		if err != nil {
+			return err
+		}
+		if !installed {
+			return keepContent(report, file, "file", "the file was replaced by another writer after AMG installed it (its identity changed); preserved untouched")
+		}
 		return removeOwnedFile(opts, report, fr, src)
 	}
 	if !json.Valid(src) {
@@ -763,6 +934,7 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 		return nil
 	}
 	planned := []string{}
+	conflicted := false
 	for _, e := range fr.Entries {
 		name := strings.Join(e.Pointer, ".")
 		current, present, err := pathValue(src, e.Pointer)
@@ -780,11 +952,12 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 				Reason:  "entry was modified after AMG wrote it; preserved untouched",
 			})
 			report.Changes = append(report.Changes, Change{Action: "keep", Path: file, Pointer: name})
+			conflicted = true
 			continue
 		}
 		planned = append(planned, name)
 	}
-	if len(report.Conflicts) > 0 {
+	if conflicted {
 		report.Status = "conflict"
 		return nil
 	}
@@ -875,8 +1048,9 @@ func removeOneFile(integ harness.Integration, opts Options, report *Report, fr F
 	return nil
 }
 
-// pruneContainers removes objects AMG created, deepest first, once they are
-// empty, and reports which containers it removed.
+// pruneContainers removes the containers AMG created, deepest first, once they
+// are empty, and reports which containers it removed. Only recorded paths are
+// candidates, so a container of someone else's — even an empty one — stays.
 func pruneContainers(doc []byte, containers []string) ([]byte, []string) {
 	ordered := append([]string(nil), containers...)
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -890,7 +1064,10 @@ func pruneContainers(doc []byte, containers []string) ([]byte, []string) {
 		if err != nil || !present {
 			continue
 		}
-		if trimmed := bytes.TrimSpace(value); len(trimmed) != 2 || trimmed[0] != '{' || trimmed[1] != '}' {
+		trimmed := bytes.TrimSpace(value)
+		empty := len(trimmed) == 2 &&
+			(trimmed[0] == '{' && trimmed[1] == '}' || trimmed[0] == '[' && trimmed[1] == ']')
+		if !empty {
 			continue
 		}
 		updated, derr := deleteMember(next, path[:len(path)-1], path[len(path)-1])

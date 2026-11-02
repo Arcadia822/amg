@@ -222,3 +222,18 @@ func removeChecked(path string, expected []byte) error {
 	}
 	return os.Remove(path)
 }
+
+// isSymlink reports whether path itself is a symbolic link. AMG edits and
+// removes the file at the path it recorded: renaming over a link would replace
+// the link and leave the user's real file (a dotfiles copy, for example)
+// untouched and stale, so a linked target is refused instead.
+func isSymlink(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.Mode()&os.ModeSymlink != 0, nil
+}

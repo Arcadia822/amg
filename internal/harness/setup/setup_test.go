@@ -3,17 +3,23 @@ package setup
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	extensionassets "github.com/arcadia/amg/extensions"
 	"github.com/arcadia/amg/internal/harness"
 )
 
+// newOptions defaults to --no-prompt so a test that is about config ownership
+// deals with exactly the host entry. Tests that cover the managed skill turn it
+// back on explicitly.
 func newOptions(t *testing.T, harnessID string) (Options, string, string) {
 	t.Helper()
 	root := t.TempDir()
@@ -24,6 +30,7 @@ func newOptions(t *testing.T, harnessID string) (Options, string, string) {
 		StateDir:   state,
 		GatewayURL: "http://127.0.0.1:17890",
 		AMGBinary:  "/opt/amg/bin/amg",
+		NoPrompt:   true,
 	}, root, state
 }
 
@@ -35,7 +42,7 @@ func repoExtensions(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasExtensionSources(dir) {
+	if !hasExtensionSources(os.DirFS(dir)) {
 		t.Fatalf("shipped extension sources are missing from %s", dir)
 	}
 	return dir
@@ -284,22 +291,31 @@ func TestUnsetupRemovesOnlyEmptyCreatedContainers(t *testing.T) {
 }
 
 // TestExtensionHostInstallsDiscoverablePackage proves the omp and pi packages
-// land where each host discovers them and that unsetup removes exactly those
-// files.
+// land where each host discovers them with every shipped module their imports
+// reach, and that unsetup removes exactly those files.
 func TestExtensionHostInstallsDiscoverablePackage(t *testing.T) {
 	source := repoExtensions(t)
+	shared, err := extensionSharedFiles(os.DirFS(source))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"omp", "pi"} {
 		t.Run(id, func(t *testing.T) {
 			opts, root, _ := newOptions(t, id)
 			opts.ExtensionSource = source
+			opts.NoPrompt = false
 			integ := mustIntegration(t, id)
 
+			wantChanges := 3 + len(shared)
+			if id == "omp" {
+				wantChanges++ // the managed behavior skill
+			}
 			report, err := Setup(integ, opts)
 			if err != nil {
 				t.Fatalf("setup failed: %v", err)
 			}
-			if report.Status != "installed" || len(report.Changes) != 4 {
-				t.Fatalf("setup report = status %q changes %d", report.Status, len(report.Changes))
+			if report.Status != "installed" || len(report.Changes) != wantChanges {
+				t.Fatalf("setup report = status %q changes %d, want %d", report.Status, len(report.Changes), wantChanges)
 			}
 			layout, err := layoutFor(id)
 			if err != nil {
@@ -317,8 +333,18 @@ func TestExtensionHostInstallsDiscoverablePackage(t *testing.T) {
 			if !strings.Contains(entry, `export { default } from "./`+filepath.ToSlash(layout.InstalledEntry)+`"`) {
 				t.Errorf("entry does not delegate to the shipped extension:\n%s", entry)
 			}
-			if _, err := os.Stat(filepath.Join(pkg, layout.InstalledEntry)); err != nil {
-				t.Errorf("extension entry is missing: %v", err)
+			for _, name := range shared {
+				installed := filepath.Join(pkg, "lib", "shared", name)
+				if got, want := readFile(t, installed), readFile(t, filepath.Join(source, "shared", name)); got != want {
+					t.Errorf("installed shared module %s does not match the shipped source", name)
+				}
+			}
+			assertInstalledImportsShipped(t, pkg, layout.InstalledEntry)
+			if id == "omp" {
+				skill := readFile(t, filepath.Join(root, layout.SkillRoot, behaviorSkillName, "SKILL.md"))
+				if !strings.Contains(skill, "name: amg") || !strings.Contains(skill, "amg_apps") {
+					t.Errorf("managed skill is not the AMG behavior contract:\n%s", skill)
+				}
 			}
 
 			again, err := Setup(integ, opts)
@@ -336,6 +362,327 @@ func TestExtensionHostInstallsDiscoverablePackage(t *testing.T) {
 				t.Errorf("installed package should be gone, stat err=%v", err)
 			}
 		})
+	}
+}
+
+var relativeExtensionImport = regexp.MustCompile(`from\s+"(\.[^"]+)"`)
+
+// assertInstalledImportsShipped proves every relative module the installed
+// entry reaches, directly or through another installed module, was shipped.
+// A missing shared module would otherwise only surface inside the host.
+func assertInstalledImportsShipped(t *testing.T, pkg, entry string) {
+	t.Helper()
+	seen := map[string]bool{}
+	queue := []string{entry}
+	for len(queue) > 0 {
+		rel := queue[0]
+		queue = queue[1:]
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		path := filepath.Join(pkg, rel)
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("installed extension imports %s but the package does not ship it: %v", rel, err)
+			continue
+		}
+		for _, match := range relativeExtensionImport.FindAllStringSubmatch(readFile(t, path), -1) {
+			target := filepath.Clean(filepath.Join(filepath.Dir(rel), match[1]))
+			queue = append(queue, strings.TrimSuffix(target, ".js")+".ts")
+		}
+	}
+}
+
+// TestExtensionSetupWithoutSkill proves --no-prompt leaves the host's own skill
+// surface alone.
+func TestExtensionSetupWithoutSkill(t *testing.T) {
+	opts, root, _ := newOptions(t, "omp")
+	opts.ExtensionSource = repoExtensions(t)
+	opts.NoPrompt = true
+	if _, err := Setup(mustIntegration(t, "omp"), opts); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	layout, err := layoutFor("omp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, layout.SkillRoot, behaviorSkillName, "SKILL.md")); !os.IsNotExist(err) {
+		t.Errorf("--no-prompt installed a skill, stat err=%v", err)
+	}
+}
+
+// TestClaudeCodeInstallsAndRemovesManagedSkill proves the default setup writes
+// the behavior skill beside the host entry and unsetup removes exactly it.
+func TestClaudeCodeInstallsAndRemovesManagedSkill(t *testing.T) {
+	opts, root, _ := newOptions(t, "claude-code")
+	opts.NoPrompt = false
+	integ := mustIntegration(t, "claude-code")
+	skillPath := filepath.Join(root, ".claude", "skills", "amg-runtime", "SKILL.md")
+
+	report, err := Setup(integ, opts)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "installed" {
+		t.Fatalf("setup status = %q conflicts %+v", report.Status, report.Conflicts)
+	}
+	skill := readFile(t, skillPath)
+	if !strings.Contains(skill, "name: amg-runtime") || !strings.Contains(skill, "amg_apps") {
+		t.Errorf("managed skill is not the AMG behavior contract:\n%s", skill)
+	}
+
+	if _, err := Unsetup(integ, opts); err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if _, err := os.Stat(skillPath); !os.IsNotExist(err) {
+		t.Errorf("unsetup left the managed skill, stat err=%v", err)
+	}
+}
+
+// TestExtensionSetupUsesEmbeddedSources proves a release binary with no
+// repository tree and no explicit source installs the embedded copy.
+func TestExtensionSetupUsesEmbeddedSources(t *testing.T) {
+	opts, root, _ := newOptions(t, "omp")
+	opts.AMGBinary = filepath.Join(t.TempDir(), "amg")
+	report, err := Setup(mustIntegration(t, "omp"), opts)
+	if err != nil {
+		t.Fatalf("embedded setup failed: %v", err)
+	}
+	if !reportNotesContain(report.Notes, "embedded") {
+		t.Errorf("setup report does not name the embedded source: %v", report.Notes)
+	}
+	layout, err := layoutFor("omp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(root, layout.Dir)
+	embeddedEntry, err := fs.ReadFile(extensionassets.Assets, "omp/index.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(pkg, layout.InstalledEntry)); got != string(embeddedEntry) {
+		t.Errorf("installed entry does not match the embedded source")
+	}
+	shared, err := extensionSharedFiles(extensionassets.Assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range shared {
+		want, err := fs.ReadFile(extensionassets.Assets, "shared/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(pkg, "lib", "shared", name)); got != string(want) {
+			t.Errorf("installed shared module %s does not match the embedded source", name)
+		}
+	}
+	assertInstalledImportsShipped(t, pkg, layout.InstalledEntry)
+}
+
+// TestExtensionSetupRejectsInvalidExplicitSource proves a broken explicit
+// source is an error, never a silent fallback to another tree.
+func TestExtensionSetupRejectsInvalidExplicitSource(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply func(*testing.T, *Options)
+	}{
+		{"flag", func(t *testing.T, opts *Options) { opts.ExtensionSource = t.TempDir() }},
+		{"env", func(t *testing.T, opts *Options) { t.Setenv("AMG_EXTENSION_SOURCE", t.TempDir()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, root, state := newOptions(t, "omp")
+			tc.apply(t, &opts)
+			report, err := Setup(mustIntegration(t, "omp"), opts)
+			if err == nil {
+				t.Fatalf("setup accepted an incomplete explicit source: %+v", report)
+			}
+			if !strings.Contains(err.Error(), "extension-source") && !strings.Contains(err.Error(), "AMG_EXTENSION_SOURCE") {
+				t.Errorf("error does not name the source: %v", err)
+			}
+			if entries, readErr := os.ReadDir(root); readErr == nil && len(entries) != 0 {
+				t.Errorf("setup wrote into the config root: %v", entries)
+			}
+			if _, statErr := os.Stat(filepath.Join(state, "records")); !os.IsNotExist(statErr) {
+				t.Errorf("setup wrote an ownership record, stat err=%v", statErr)
+			}
+		})
+	}
+}
+
+func reportNotesContain(notes []string, want string) bool {
+	for _, note := range notes {
+		if strings.Contains(note, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCodexSetupPreservesForeignConfigAndUnsetupRestores proves setup adds only
+// its own TOML blocks and one hook item, keeps another tool's hook in the same
+// array untouched, and unsetup restores every foreign byte.
+func TestCodexSetupPreservesForeignConfigAndUnsetupRestores(t *testing.T) {
+	opts, root, _ := newOptions(t, "codex")
+	opts.ExtensionSource = repoExtensions(t)
+	opts.NoPrompt = false
+	integ := mustIntegration(t, "codex")
+	configFile := filepath.Join(root, "config.toml")
+	hooksFile := filepath.Join(root, "hooks.json")
+	configOriginal := "model = \"gpt-5-codex\"\n\n[mcp_servers.other]\ncommand = \"node\"\nargs = [\"other.js\"]\n\n[[skills.config]]\npath = \"/home/u/.codex/skills/other/SKILL.md\"\n"
+	hooksOriginal := `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo foreign",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "foreignKey": true
+}
+`
+	if err := os.WriteFile(configFile, []byte(configOriginal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hooksFile, []byte(hooksOriginal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Setup(integ, opts)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "installed" {
+		t.Fatalf("setup status = %q conflicts %+v", report.Status, report.Conflicts)
+	}
+	installedConfig := readFile(t, configFile)
+	if !strings.HasPrefix(installedConfig, configOriginal) {
+		t.Errorf("setup rewrote foreign TOML:\n%s", installedConfig)
+	}
+	for _, want := range []string{"# amg:begin mcp", "[mcp_servers.amg]", "amg_mcp_bridge.py", "# amg:end mcp", "[[skills.config]]", "amg-runtime/SKILL.md"} {
+		if !strings.Contains(installedConfig, want) {
+			t.Errorf("installed config is missing %q:\n%s", want, installedConfig)
+		}
+	}
+
+	installedHooks := readFile(t, hooksFile)
+	if strings.Contains(installedHooks, "\t") {
+		t.Errorf("setup re-indented the hooks file:\n%s", installedHooks)
+	}
+	if !strings.Contains(installedHooks, `"command": "echo foreign"`) || !strings.Contains(installedHooks, `"command": "echo stop"`) {
+		t.Errorf("setup dropped a foreign hook:\n%s", installedHooks)
+	}
+	if strings.Contains(installedHooks, "foreignKey\": true") && strings.Index(installedHooks, `"hooks"`) > strings.Index(installedHooks, `"foreignKey"`) {
+		t.Errorf("setup reordered the hooks document:\n%s", installedHooks)
+	}
+	var hooks struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(installedHooks), &hooks); err != nil {
+		t.Fatalf("installed hooks are not valid JSON: %v\n%s", err, installedHooks)
+	}
+	starts := hooks.Hooks["SessionStart"]
+	if len(starts) != 2 {
+		t.Fatalf("SessionStart has %d entries, want the foreign one plus AMG's", len(starts))
+	}
+	foundAmg := false
+	for _, entry := range starts {
+		for _, hook := range entry.Hooks {
+			if strings.Contains(hook.Command, "session_start.sh") {
+				foundAmg = true
+			}
+		}
+	}
+	if !foundAmg {
+		t.Errorf("no AMG SessionStart hook was installed:\n%s", installedHooks)
+	}
+	if len(hooks.Hooks["Stop"]) != 1 {
+		t.Errorf("setup touched the Stop hooks: %+v", hooks.Hooks["Stop"])
+	}
+
+	again, err := Setup(integ, opts)
+	if err != nil {
+		t.Fatalf("second setup failed: %v", err)
+	}
+	if again.Status != "unchanged" {
+		t.Errorf("second setup status = %q, want unchanged", again.Status)
+	}
+	if got := readFile(t, hooksFile); got != installedHooks {
+		t.Errorf("second setup rewrote the hooks file:\n%s", got)
+	}
+
+	removed, err := Unsetup(integ, opts)
+	if err != nil {
+		t.Fatalf("unsetup failed: %v", err)
+	}
+	if removed.Status != "removed" {
+		t.Fatalf("unsetup status = %q conflicts %+v", removed.Status, removed.Conflicts)
+	}
+	if got := readFile(t, configFile); got != configOriginal {
+		t.Errorf("unsetup did not restore the TOML byte for byte\nwant:\n%s\ngot:\n%s", configOriginal, got)
+	}
+	if got := readFile(t, hooksFile); got != hooksOriginal {
+		t.Errorf("unsetup did not restore the hooks file byte for byte\nwant:\n%s\ngot:\n%s", hooksOriginal, got)
+	}
+}
+
+// TestCodexSetupKeepsForeignStructures proves an existing hooks member with a
+// different shape, and a foreign amg TOML table, are reported and preserved
+// instead of being replaced.
+func TestCodexSetupKeepsForeignStructures(t *testing.T) {
+	opts, root, _ := newOptions(t, "codex")
+	opts.ExtensionSource = repoExtensions(t)
+	integ := mustIntegration(t, "codex")
+	configFile := filepath.Join(root, "config.toml")
+	hooksFile := filepath.Join(root, "hooks.json")
+	configOriginal := "model = \"gpt-5-codex\"\n\n[mcp_servers.amg]\ncommand = \"other-amg\"\n"
+	hooksOriginal := "{\n  \"hooks\": {\n    \"SessionStart\": {\n      \"note\": \"managed elsewhere\"\n    }\n  }\n}\n"
+	if err := os.WriteFile(configFile, []byte(configOriginal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hooksFile, []byte(hooksOriginal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Setup(integ, opts)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if report.Status != "conflict" {
+		t.Fatalf("setup status = %q, want conflict", report.Status)
+	}
+	byPath := map[string]string{}
+	for _, conflict := range report.Conflicts {
+		byPath[conflict.Path] = conflict.Reason
+	}
+	if byPath[configFile] == "" || byPath[hooksFile] == "" {
+		t.Errorf("conflicts do not name both foreign structures: %+v", report.Conflicts)
+	}
+	if !strings.HasPrefix(readFile(t, configFile), configOriginal) {
+		t.Errorf("setup replaced the foreign amg table:\n%s", readFile(t, configFile))
+	}
+	if got := readFile(t, hooksFile); got != hooksOriginal {
+		t.Errorf("setup replaced the foreign hooks shape:\n%s", got)
 	}
 }
 
@@ -1148,10 +1495,7 @@ func TestExtensionSetupDoesNotClaimForeignIdenticalFile(t *testing.T) {
 	}
 }
 
-// TestUnsetupRefusesFileReplacedByIdenticalBytes proves identical bytes are not
-// proof of authorship: a file replaced under AMG (same bytes, new file) is
-// preserved, and the record survives so a later run can retry.
-func TestUnsetupRefusesFileReplacedByIdenticalBytes(t *testing.T) {
+func TestUnsetupRemovesOwnedMemberAfterHostRewritesSharedFile(t *testing.T) {
 	integ := mustIntegration(t, "claude-code")
 	opts, root, state := newOptions(t, "claude-code")
 	file := filepath.Join(root, ".claude.json")
@@ -1159,8 +1503,17 @@ func TestUnsetupRefusesFileReplacedByIdenticalBytes(t *testing.T) {
 		t.Fatalf("setup failed: %v", err)
 	}
 	installed := readFile(t, file)
+	var rewritten map[string]any
+	if err := json.Unmarshal([]byte(installed), &rewritten); err != nil {
+		t.Fatal(err)
+	}
+	rewritten["theme"] = "dark"
+	content, err := json.Marshal(rewritten)
+	if err != nil {
+		t.Fatal(err)
+	}
 	replacement := filepath.Join(root, ".claude.json.replacement")
-	if err := os.WriteFile(replacement, []byte(installed), 0o600); err != nil {
+	if err := os.WriteFile(replacement, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(replacement, file); err != nil {
@@ -1171,14 +1524,18 @@ func TestUnsetupRefusesFileReplacedByIdenticalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unsetup failed: %v", err)
 	}
-	if report.Status != "conflict" || report.ExitCode() != ExitConflict {
-		t.Fatalf("unsetup = status %q exit %d, want a conflict: %+v", report.Status, report.ExitCode(), report.Conflicts)
+	if report.Status != "removed" || report.ExitCode() != ExitOK {
+		t.Fatalf("unsetup = status %q exit %d: %+v", report.Status, report.ExitCode(), report.Conflicts)
 	}
-	if got := readFile(t, file); got != installed {
-		t.Errorf("unsetup touched a file it did not install:\n%s", got)
+	var remaining map[string]any
+	if err := json.Unmarshal([]byte(readFile(t, file)), &remaining); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(recordPath(state, "claude-code")); err != nil {
-		t.Errorf("record must survive so a later run can retry: %v", err)
+	if len(remaining) != 1 || remaining["theme"] != "dark" {
+		t.Errorf("unsetup did not preserve only the host's unrelated setting: %+v", remaining)
+	}
+	if _, err := os.Stat(recordPath(state, "claude-code")); !os.IsNotExist(err) {
+		t.Errorf("completed uninstall retained its ownership record: %v", err)
 	}
 }
 

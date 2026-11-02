@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/plugin"
 )
 
@@ -88,6 +89,23 @@ func gatewayURLDiagnostic(raw string) string {
 		return "[redacted-url]"
 	}
 	return parsed.Host
+}
+
+// resolveGatewayCredential resolves the gateway URL and its token file
+// together: explicit flag, then environment, then the persisted binding. A
+// lower-priority source is not read when a higher-priority value exists, so a
+// broken binding never blocks an explicit --url or --token-file. A persisted
+// token is returned only for the gateway it was saved for.
+func resolveGatewayCredential(urlFlag, tokenFlag string) (string, string, error) {
+	gateway, _, err := clientconfig.ResolveURL(urlFlag)
+	if err != nil {
+		return "", "", err
+	}
+	token, _, err := clientconfig.ResolveTokenFor(gateway, tokenFlag)
+	if err != nil {
+		return "", "", err
+	}
+	return gateway, token, nil
 }
 
 // probeGatewayHello fetches the gateway identity and validates it. It is the

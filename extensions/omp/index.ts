@@ -281,6 +281,9 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	}
 
 	const gatewayUrl = normalizeGatewayUrl(rawGatewayUrl) ?? rawGatewayUrl.replace(/\/+$/, "");
+	// The behavior skill is installed by `amg setup` directly in
+	// <agentDir>/skills, the directory this host scans. Nothing is registered
+	// here: `resources_discover` is declared by the host but never emitted.
 	const triggerId = process.env.AMG_TRIGGER_ID || "";
 	// Stable Agent identity for this process. Seeded from AMG_AGENT_ID when
 	// present, and captured from the gateway's authoritative registration

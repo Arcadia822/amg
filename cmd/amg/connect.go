@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -61,7 +62,24 @@ type mcpConfigFile struct {
 	MCPServers map[string]mcpServerConfig `json:"mcpServers"`
 }
 
+// ConnectBindingReport is the stable result of `amg connect URL`.
+type ConnectBindingReport struct {
+	Schema       string          `json:"schema"`
+	Mode         string          `json:"mode"`
+	Status       string          `json:"status"`
+	ClientConfig string          `json:"client_config"`
+	GatewayURL   string          `json:"gateway_url"`
+	Gateway      GatewayIdentity `json:"gateway"`
+	TokenFile    string          `json:"token_file,omitempty"`
+	Warnings     []string        `json:"warnings"`
+	Missing      []string        `json:"missing,omitempty"`
+	NextSteps    []string        `json:"next_steps,omitempty"`
+}
+
 func runConnect(args []string) error {
+	if connectBindingRequested(args) {
+		return runConnectBinding(args)
+	}
 	f := flag.NewFlagSet("connect", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	harness := f.String("harness", os.Getenv("AMG_HARNESS"), "Harness name (e.g. claude-code)")
@@ -69,7 +87,7 @@ func runConnect(args []string) error {
 	workspace := f.String("workspace", os.Getenv("AMG_WORKSPACE"), "Workspace directory")
 	url := f.String("url", os.Getenv("AMG_URL"), "Gateway URL")
 	output := f.String("output", "", "Path to output standalone MCP configuration file")
-	tokenFile := f.String("token-file", os.Getenv("AMG_TOKEN_FILE"), "Path to private bearer token file")
+	tokenFile := f.String("token-file", "", "Path to private bearer token file (default: AMG_TOKEN_FILE, or the binding for this gateway)")
 	f.Usage = func() {
 		fmt.Fprintln(f.Output(), "Usage: amg connect --harness HARNESS --session ID --workspace PATH --output PATH [options]")
 		f.PrintDefaults()
@@ -85,15 +103,16 @@ func runConnect(args []string) error {
 	if len(f.Args()) > 0 {
 		return fmt.Errorf("unexpected arguments: %v", f.Args())
 	}
-	if *url == "" {
-		*url = "http://127.0.0.1:17890"
+	resolvedURL, _, err := clientconfig.ResolveURL(*url)
+	if err != nil {
+		return err
 	}
 
 	opts := ConnectOptions{
 		Harness:   strings.TrimSpace(*harness),
 		Session:   strings.TrimSpace(*session),
 		Workspace: strings.TrimSpace(*workspace),
-		URL:       strings.TrimSpace(*url),
+		URL:       strings.TrimSpace(resolvedURL),
 		Output:    strings.TrimSpace(*output),
 		TokenFile: strings.TrimSpace(*tokenFile),
 	}
@@ -106,6 +125,239 @@ func runConnect(args []string) error {
 		}
 	}
 	return err
+}
+
+// connectBindingRequested separates the persistent URL mode from the original
+// one-session MCP configuration mode. Any explicit session flag keeps the old
+// meaning.
+func connectBindingRequested(args []string) bool {
+	for _, arg := range args {
+		name := arg
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		switch name {
+		case "--harness", "--session", "--workspace", "--output":
+			return false
+		}
+	}
+	return true
+}
+
+// splitConnectBindingArgs separates the optional positional URL from flags, so
+// the documented `amg connect URL --json` form parses even though Go's flag
+// package stops at the first positional argument.
+func splitConnectBindingArgs(args []string) (flags, positional []string) {
+	valueFlags := map[string]bool{"url": true, "token-file": true}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		if strings.ContainsRune(name, '=') || !valueFlags[name] || i+1 >= len(args) {
+			flags = append(flags, arg)
+			continue
+		}
+		flags = append(flags, arg, args[i+1])
+		i++
+	}
+	return flags, positional
+}
+
+// runConnectBinding implements `amg connect URL [--token-file PATH] [--json]`.
+// It proves the address answers as a compatible AMG gateway with a usable tool
+// catalog, then persists the binding. It never registers a session.
+func runConnectBinding(args []string) error {
+	f := flag.NewFlagSet("connect", flag.ContinueOnError)
+	f.SetOutput(os.Stderr)
+	urlFlag := f.String("url", "", "Gateway URL (alternative to the positional URL)")
+	tokenFile := f.String("token-file", "", "Path to private bearer token file (default: AMG_TOKEN_FILE, or the binding for this gateway)")
+	jsonOut := f.Bool("json", false, "Emit the binding report as JSON on stdout")
+	f.Usage = func() {
+		fmt.Fprintln(f.Output(), "Usage: amg connect URL [--token-file PATH] [--json]")
+		fmt.Fprintln(f.Output(), "       amg connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [options]")
+		f.PrintDefaults()
+		fmt.Fprintln(f.Output(), "\nExamples:\n  amg connect http://127.0.0.1:17890\n  amg connect http://hub:17890 --token-file ~/.amg/token --json")
+	}
+	flagArgs, positional := splitConnectBindingArgs(args)
+	if err := f.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if len(positional) > 1 {
+		return fmt.Errorf("connect accepts at most one URL, got %d arguments", len(positional))
+	}
+	rawURL := strings.TrimSpace(*urlFlag)
+	if len(positional) == 1 {
+		if rawURL != "" {
+			return errors.New("pass the gateway URL either positionally or with --url, not both")
+		}
+		rawURL = strings.TrimSpace(positional[0])
+	}
+	if rawURL == "" {
+		return errors.New("usage: amg connect URL [--token-file PATH] [--json]")
+	}
+	report := ConnectBindingReport{
+		Schema:    "amg.connect.v1",
+		Mode:      "binding",
+		Status:    "failed",
+		Warnings:  []string{},
+		Missing:   []string{},
+		NextSteps: []string{},
+	}
+	baseURL, err := normalizeGatewayURL(rawURL)
+	if err != nil {
+		report.Missing = append(report.Missing, "valid gateway URL")
+		report.NextSteps = append(report.NextSteps, "pass a URL such as http://127.0.0.1:17890")
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	report.GatewayURL = baseURL
+	report.ClientConfig = clientconfig.Path("")
+
+	// A token saved for another gateway is never offered here: only an explicit
+	// --token-file, AMG_TOKEN_FILE, or the binding for this exact URL counts.
+	tokenPath, _, err := clientconfig.ResolveTokenFor(baseURL, *tokenFile)
+	if err != nil {
+		report.Missing = append(report.Missing, "readable client binding carrying the token-file path")
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	if tokenPath != "" {
+		abs, absErr := filepath.Abs(tokenPath)
+		if absErr != nil {
+			report.Missing = append(report.Missing, "resolvable token file path")
+			emitConnectBinding(report, *jsonOut)
+			return absErr
+		}
+		body, readErr := os.ReadFile(abs)
+		if readErr != nil {
+			report.Missing = append(report.Missing, fmt.Sprintf("readable token file at %s", abs))
+			report.NextSteps = append(report.NextSteps, "verify the token file path and permissions")
+			emitConnectBinding(report, *jsonOut)
+			return fmt.Errorf("failed to read token file %s: %w", abs, readErr)
+		}
+		if strings.TrimSpace(string(body)) == "" {
+			report.Missing = append(report.Missing, fmt.Sprintf("non-empty token file at %s", abs))
+			emitConnectBinding(report, *jsonOut)
+			return fmt.Errorf("token file %s is empty", abs)
+		}
+		tokenPath = abs
+	}
+
+	client := &http.Client{Timeout: helloProbeTimeout}
+	identity, err := probeGatewayHello(context.Background(), client, baseURL)
+	if err != nil {
+		report.Missing = append(report.Missing, fmt.Sprintf("AMG gateway answering /api/v1/hello at %s", baseURL))
+		report.NextSteps = append(report.NextSteps, "start the gateway with 'amg serve' and verify the URL")
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	report.Gateway = identity
+	report.Warnings = gatewayWarnings(baseURL, identity)
+
+	// A hello alone does not prove the management surface works. Read the
+	// authoritative tool catalog once; it is the same source the MCP bridge and
+	// extensions consume.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/tool-schemas", nil)
+	if err != nil {
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	if tokenPath != "" {
+		body, readErr := os.ReadFile(tokenPath)
+		if readErr != nil {
+			emitConnectBinding(report, *jsonOut)
+			return readErr
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(body)))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		report.Missing = append(report.Missing, "reachable gateway tool-schemas endpoint")
+		report.NextSteps = append(report.NextSteps, "verify the gateway answered /api/v1/hello and retry")
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	defer resp.Body.Close()
+	schemaBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		report.Missing = append(report.Missing, fmt.Sprintf("tool-schemas HTTP 2xx (got %d)", resp.StatusCode))
+		emitConnectBinding(report, *jsonOut)
+		return fmt.Errorf("gateway tool-schemas returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(schemaBody)))
+	}
+	var definitions []map[string]any
+	if err := json.Unmarshal(schemaBody, &definitions); err != nil {
+		report.Missing = append(report.Missing, "valid JSON tool schemas")
+		emitConnectBinding(report, *jsonOut)
+		return fmt.Errorf("failed to decode tool schemas: %w", err)
+	}
+	hasAmgApps := false
+	for _, definition := range definitions {
+		if name, ok := definition["name"].(string); ok && name == "amg_apps" {
+			hasAmgApps = true
+		}
+	}
+	if len(definitions) == 0 || !hasAmgApps {
+		report.Missing = append(report.Missing, "non-empty tool schemas including amg_apps")
+		report.NextSteps = append(report.NextSteps, "upgrade or start an AMG gateway that serves its tool catalog")
+		emitConnectBinding(report, *jsonOut)
+		return errors.New("gateway did not publish the amg_apps tool schema")
+	}
+
+	cfg := &clientconfig.Config{
+		Schema:     clientconfig.Schema,
+		GatewayURL: baseURL,
+		TokenFile:  tokenPath,
+		VerifiedAt: time.Now().UTC(),
+		Gateway: clientconfig.Gateway{
+			Name:           identity.Name,
+			Version:        identity.Version,
+			Protocol:       identity.Protocol,
+			Mode:           identity.Mode,
+			TrustedNetwork: identity.TrustedNetwork,
+		},
+	}
+	if err := clientconfig.Save(report.ClientConfig, cfg); err != nil {
+		report.Missing = append(report.Missing, fmt.Sprintf("writable client config at %s", report.ClientConfig))
+		emitConnectBinding(report, *jsonOut)
+		return err
+	}
+	report.Status = "connected"
+	report.TokenFile = tokenPath
+	report.NextSteps = append(report.NextSteps, "run 'amg setup <harness>' to write the harness entry")
+	emitConnectBinding(report, *jsonOut)
+	return nil
+}
+
+func emitConnectBinding(report ConnectBindingReport, asJSON bool) {
+	if asJSON {
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err == nil {
+			fmt.Println(string(data))
+		}
+		return
+	}
+	if report.Status == "connected" {
+		fmt.Printf("AMG connected %s\nclient config: %s\n", report.GatewayURL, report.ClientConfig)
+		if report.TokenFile != "" {
+			fmt.Printf("token file: %s\n", report.TokenFile)
+		}
+		return
+	}
+	fmt.Printf("AMG connection failed: %s\n", strings.Join(report.Missing, "; "))
 }
 
 func shellQuote(s string) string {
@@ -178,6 +430,15 @@ func connect(ctx context.Context, options ConnectOptions) (*ConnectReport, error
 	options.URL = baseURL
 	report.GatewayURL = baseURL
 
+	// The credential follows the gateway actually selected: a persisted token
+	// belongs to the binding's own address and is never offered to another one.
+	tokenPath, _, err := clientconfig.ResolveTokenFor(baseURL, options.TokenFile)
+	if err != nil {
+		report.Binding = "failed (stage: credential)"
+		report.Missing = append(report.Missing, "readable client binding carrying the token-file path")
+		return report, err
+	}
+	options.TokenFile = tokenPath
 	var token string
 	if options.TokenFile != "" {
 		b, err := os.ReadFile(options.TokenFile)

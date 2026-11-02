@@ -72,19 +72,19 @@ var integrations = []Integration{
 		Description: "OpenAI Codex CLI and terminal assistant",
 		Autonomy: Autonomy{
 			Level:    AutonomyGuided,
-			Register: AutonomyAutomatic,
+			Register: AutonomyGuided,
 			Notify:   AutonomyManual,
 			Setup:    AutonomyGuided,
 		},
-		AccessMode: "mcp-config",
+		AccessMode: "stdio-mcp",
 		Capabilities: Capabilities{
 			Register: CapabilityInfo{
 				Status: CapabilityUnverified,
-				Detail: "Historical Core Manager.Launch captured the authoritative thread_id from the initial exec json frame; no registered Runtime currently launches Codex (adapter pending FAC-55)",
+				Detail: "amg setup installs a SessionStart hook that registers the payload session_id; Codex hook trust must be approved once, and native registration is not yet smoke-verified",
 			},
 			NotificationInject: CapabilityInfo{
 				Status: CapabilityUnverified,
-				Detail: "codex queue --thread message help observed but mid-turn spontaneous injection not verified in live testing",
+				Detail: "codex queue --thread message help observed but mid-turn spontaneous injection not verified in live testing; setup does not claim automatic injection",
 			},
 			BadgePrompt: CapabilityInfo{
 				Status: CapabilityUnsupported,
@@ -96,7 +96,7 @@ var integrations = []Integration{
 			},
 			SessionEndReport: CapabilityInfo{
 				Status: CapabilityUnverified,
-				Detail: "Historical Core Manager.Launch reported process exit to the gateway HTTP end endpoint; no registered Runtime currently launches Codex (adapter pending FAC-55)",
+				Detail: "Codex 0.163.0 does not dispatch a SessionEnd hook on TUI exit; amg setup installs no end hook and reports no ended fact",
 			},
 		},
 		Detection: DetectionSpec{
@@ -117,10 +117,10 @@ var integrations = []Integration{
 			Description: "Verify Codex CLI authentication status",
 		},
 		Evidence: Evidence{
-			Date:          "2026-10-13",
+			Date:          "2026-11-02",
 			Status:        "partially_verified",
-			Summary:       "Managed launch and process exit verified; in-model tool calls and queue injection unverified",
-			Prerequisites: "Requires Codex login and Runtime plugin adapter supporting Codex (FAC-55)",
+			Summary:       "Codex 0.166.0 accepted the managed MCP and enabled skill configuration; installed bridge and hook behavior are exercised against a recording gateway. Native hook-trust approval, in-model calls and queue injection remain unverified",
+			Prerequisites: "Requires Codex installation and login for model calls; approve the AMG SessionStart hook and MCP tools in the host. Runtime plugins are optional for this user-level integration",
 		},
 	},
 	{
