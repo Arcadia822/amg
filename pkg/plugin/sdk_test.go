@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -225,5 +226,85 @@ func TestShutdownEndsServeWithStdinOpen(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve kept reading stdin after answering shutdown")
+	}
+}
+
+// TestSessionFactsRelaysAndStaysScoped pins the one M7 query the stdio transport
+// carries: the App scope relays the ids it names and decodes the facts Core
+// answers, the tool scope stops answering once its call is released, and every
+// other M7 query still refuses instead of inventing an empty fact.
+func TestSessionFactsRelaysAndStaysScoped(t *testing.T) {
+	h := &Handlers{Apps: []App{{ID: "a", Name: "A"}}}
+	tc := newTestConn(t, h)
+
+	var factsMu sync.Mutex
+	var factInputs []string
+	gatewayDone := make(chan struct{})
+	go func() {
+		defer close(gatewayDone)
+		for {
+			line, err := tc.out.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var frame wireFrame
+			if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &frame); err != nil {
+				return
+			}
+			if frame.Method != "ctx.session.facts" {
+				continue
+			}
+			var params reverseParams
+			_ = json.Unmarshal(frame.Params, &params)
+			factsMu.Lock()
+			factInputs = append(factInputs, string(params.Input))
+			factsMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": *frame.ID,
+				"result": []map[string]any{{
+					"session_id":      "sess_a",
+					"status":          "active",
+					"endpoint_online": true,
+				}},
+			})
+			_, _ = tc.in.Write(append(raw, '\n'))
+		}
+	}()
+
+	scope := &remoteApp{conn: tc.conn, scopeID: "s1", appID: "a", ctx: context.Background()}
+	facts, err := scope.SessionFacts(context.Background(), []string{"sess_a", "sess_b"})
+	if err != nil {
+		t.Fatalf("session facts: %v", err)
+	}
+	if len(facts) != 1 || facts[0].SessionID != "sess_a" || !facts[0].EndpointOnline || facts[0].Status != "active" {
+		t.Fatalf("the fact Core answered must be decoded, got %+v", facts)
+	}
+	factsMu.Lock()
+	recorded := append([]string(nil), factInputs...)
+	factsMu.Unlock()
+	if len(recorded) != 1 || !strings.Contains(recorded[0], "sess_a") || !strings.Contains(recorded[0], "sess_b") {
+		t.Fatalf("the query must carry the ids the App named, got %v", recorded)
+	}
+
+	// A tool scope answers while its call lives and refuses afterwards: the
+	// embedded App method alone would keep working past Release.
+	tool := &remoteToolCall{remoteApp: *scope, caller: model.CallerRef{SessionID: "sess_a"}, cancel: func() {}}
+	if _, err := tool.SessionFacts(context.Background(), []string{"sess_a"}); err != nil {
+		t.Fatalf("a live tool scope must answer session facts: %v", err)
+	}
+	tool.Release()
+	if _, err := tool.SessionFacts(context.Background(), []string{"sess_a"}); !errors.Is(err, model.ErrToolCallEnded) {
+		t.Fatalf("a released tool scope must refuse, got %v", err)
+	}
+
+	// The rest of the M7 surface has no transport method and must say so.
+	if _, err := scope.MatchReceiverRules(context.Background(), model.ReceiverTarget{}, model.Event{}); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("receiver rules must stay refused, got %v", err)
+	}
+	if _, err := scope.Deliveries(context.Background(), "d", model.ReceiverTarget{}); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("delivery facts must stay refused, got %v", err)
+	}
+	if err := scope.Cleanup(context.Background(), model.CleanupRef("ref")); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("cleanup must stay refused, got %v", err)
 	}
 }

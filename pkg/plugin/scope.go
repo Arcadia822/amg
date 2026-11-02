@@ -96,16 +96,39 @@ func (a *remoteApp) Store() model.DocumentStore {
 	return remoteStore{conn: a.conn, scope: a}
 }
 
-// The M7 query surface is the in-process App contract: it answers from Core's
-// own tables and, for cleanup, spends a preparation credential Core minted. The
-// stdio transport carries no method for any of them, so a plugin scope refuses
-// each one explicitly instead of answering an empty fact that would read as
-// "nothing happened". Scheduling is not in this group: `ctx.schedule` and
-// `ctx.schedule.cancel` are real transport methods, so the two above relay them.
-func (a *remoteApp) SessionFacts(context.Context, []string) ([]model.SessionFact, error) {
-	return nil, fmt.Errorf("a stdio plugin scope has no session fact authority: %w", model.ErrForbidden)
+// SessionFacts answers the persisted lifecycle facts of the requested sessions.
+// The ids are the only thing the App names: Core answers from its own tables for
+// the sessions it knows and refuses an absurdly wide query, so a scope can never
+// read another App's rows or Core's schema. It is the one M7 query the stdio
+// transport carries, because a channel that describes a session's reachability
+// has to read the fact instead of guessing it.
+func (a *remoteApp) SessionFacts(ctx context.Context, ids []string) ([]model.SessionFact, error) {
+	if err := a.alive(); err != nil {
+		return nil, err
+	}
+	input, err := json.Marshal(struct {
+		IDs []string `json:"ids"`
+	}{IDs: ids})
+	if err != nil {
+		return nil, fmt.Errorf("marshal session fact query: %w", err)
+	}
+	var facts []model.SessionFact
+	if err := a.conn.request(ctx, "ctx.session.facts", reverseParams{
+		ScopeID: a.scopeID,
+		AppID:   a.appID,
+		Input:   input,
+	}, &facts); err != nil {
+		return nil, err
+	}
+	return facts, nil
 }
 
+// The rest of the M7 query surface stays in-process: MatchReceiverRules,
+// Deliveries and Cleanup answer from Core's own dispatch and resource tables, and
+// the stdio transport carries no method for any of them. A plugin scope refuses
+// each one explicitly instead of answering an empty fact that would read as
+// "nothing happened". Scheduling is not in this group: `ctx.schedule` and
+// `ctx.schedule.cancel` are real transport methods, so those two relay.
 func (a *remoteApp) MatchReceiverRules(context.Context, model.ReceiverTarget, model.Event) ([]model.ReceiverRuleFact, error) {
 	return nil, fmt.Errorf("a stdio plugin scope has no receiver rule authority: %w", model.ErrForbidden)
 }
@@ -149,6 +172,16 @@ func (t *remoteToolCall) Publish(ctx context.Context, event model.Event) (model.
 		return model.Event{}, err
 	}
 	return t.remoteApp.Publish(ctx, event)
+}
+
+// SessionFacts keeps the tool scope's own liveness guard: the embedded App
+// method would answer for a released call, because a Go method on the embedded
+// value never sees the wrapper's release.
+func (t *remoteToolCall) SessionFacts(ctx context.Context, ids []string) ([]model.SessionFact, error) {
+	if err := t.alive(); err != nil {
+		return nil, err
+	}
+	return t.remoteApp.SessionFacts(ctx, ids)
 }
 
 func (t *remoteToolCall) Subscribe(ctx context.Context, req model.SubscriptionRequest) (model.Subscription, error) {

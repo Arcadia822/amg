@@ -28,6 +28,12 @@ const reverseOpTimeout = 60 * time.Second
 // callbacks keep flowing while every lane slot is busy.
 const reverseHandlerLane = 64
 
+// sessionFactQueryLimit bounds one session fact query. A channel reconciles the
+// sessions it holds lanes for, so the query is small by construction; the bound
+// exists so a runaway plugin cannot turn one reverse request into a full table
+// scan of Core's sessions.
+const sessionFactQueryLimit = 256
+
 // wireFrame is one decoded JSON-RPC 2.0 line. Direction is derived from the
 // fields: a method with an id is a request, a method without one is a
 // notification, and anything else is a response to a request this side issued.
@@ -553,6 +559,36 @@ func (g *generation) serveInbound(frame wireFrame) {
 			return
 		}
 		_ = g.writeResponse(ctx, id, struct{}{}, nil)
+
+	case "ctx.session.facts":
+		var input struct {
+			IDs []string `json:"ids"`
+		}
+		if err := json.Unmarshal(params.Input, &input); err != nil {
+			g.replyErr(ctx, id, fmt.Errorf("invalid session fact query: %w", err))
+			return
+		}
+		if len(input.IDs) > sessionFactQueryLimit {
+			g.replyErr(ctx, id, fmt.Errorf("session fact query names %d ids, the limit is %d",
+				len(input.IDs), sessionFactQueryLimit))
+			return
+		}
+		// Both scope kinds answer here: a background App reconciles its own lanes
+		// and a tool call describes the session it is acting for. The scope is
+		// Core's object either way, so the ids select facts and never an identity.
+		var scope model.AppContext = rec.app
+		if rec.tool != nil {
+			scope = rec.tool
+		}
+		facts, err := scope.SessionFacts(ctx, input.IDs)
+		if err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		if facts == nil {
+			facts = []model.SessionFact{}
+		}
+		_ = g.writeResponse(ctx, id, facts, nil)
 
 	case "ctx.state.read":
 		var input struct {
