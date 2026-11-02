@@ -153,7 +153,11 @@ func runDoctor(args []string) error {
 	}
 	resolvedURL, resolvedToken, err := resolveGatewayCredential(*url, *tokenFile)
 	if err != nil {
-		return err
+		// The persisted binding is unreadable, so there is nothing to inherit.
+		// Doctor still has to answer: client.binding reports binding_invalid, and
+		// the probe reports what the chosen address actually answered.
+		resolvedURL = strings.TrimSpace(*url)
+		resolvedToken = strings.TrimSpace(*tokenFile)
 	}
 	path := strings.TrimSpace(resolvedToken)
 	token := ""

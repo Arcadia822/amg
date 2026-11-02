@@ -89,6 +89,30 @@ func foreignTableConflict(src []byte, table []string) string {
 	return ""
 }
 
+// tomlDocumentInvalid reports why the document AMG is about to write is not
+// valid TOML, or "" when the host can load it. Checking the merged bytes is the
+// only guard that covers every syntax TOML allows: an inline table cannot be
+// extended with a header, and a statically defined array cannot be redefined as
+// a table array, so a structurally sensible-looking append can still produce a
+// file the host refuses at startup.
+func tomlDocumentInvalid(document []byte, file string) string {
+	if !strings.EqualFold(filepath.Ext(file), ".toml") {
+		return ""
+	}
+	if len(bytes.TrimSpace(document)) == 0 {
+		return ""
+	}
+	var parsed map[string]any
+	if err := toml.Unmarshal(document, &parsed); err != nil {
+		detail := strings.TrimSpace(strings.SplitN(err.Error(), "\n", 2)[0])
+		if len(detail) > 160 {
+			detail = detail[:160] + "…"
+		}
+		return fmt.Sprintf("writing AMG's block would leave %s invalid TOML that the host cannot load (%s); the file was preserved untouched", file, detail)
+	}
+	return ""
+}
+
 // findBlock returns the byte range covering both marker lines, including the
 // trailing newline of the end marker. A partially present marker is an error:
 // AMG must never guess which half belongs to it.
@@ -170,6 +194,11 @@ func applyTextBlock(integ harness.Integration, opts Options, report *Report, rec
 		next = replaceRange(src, start, end, content)
 		action = "update"
 	}
+	if action != "unchanged" {
+		if reason := tomlDocumentInvalid(next, file); reason != "" {
+			return keepContent(report, file, id, reason)
+		}
+	}
 	entry := Entry{Pointer: []string{id}, Digest: newDigest, Bytes: len(content), OwnedNewline: addedNewline || ownedNewline}
 
 	report.Changes = append(report.Changes, Change{
@@ -183,12 +212,32 @@ func applyTextBlock(integ harness.Integration, opts Options, report *Report, rec
 		if ownedDigest == newDigest {
 			return persistTextBlock(opts, report, rec, integ, file, entry, false, nil)
 		}
-		report.Notes = append(report.Notes, fmt.Sprintf("%s already holds the AMG block but AMG has no record of writing it; nothing was recorded, so unsetup will leave it alone.", file))
-		return nil
+		previous, found, proven, err := intentMemberRecord(opts.StateDir, integ.ID, opts.ConfigRoot, file, entry.Pointer, newDigest)
+		if err != nil {
+			return err
+		}
+		if found && !proven {
+			return keepContent(report, file, id, fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target; ownership was not recorded and the write intent was kept at %s", file, intentPath(opts.StateDir, integ.ID)))
+		}
+		if !found {
+			report.Notes = append(report.Notes, fmt.Sprintf("%s already holds the AMG block but AMG has no record of writing it; nothing was recorded, so unsetup will leave it alone.", file))
+			return nil
+		}
+		report.Notes = append(report.Notes, fmt.Sprintf("%s was written by an earlier AMG install whose record never landed; ownership was adopted from its write intent.", file))
+		return persistTextBlock(opts, report, rec, integ, file, entry, previous.FileCreated, previous.Identity)
 	}
 	if opts.DryRun {
 		report.Status = "dry-run"
 		return nil
+	}
+	// A new write would replace the evidence an unfinished install left for this
+	// file; that is only allowed while the target still proves it.
+	present, verified, err := pendingEvidence(opts.StateDir, integ.ID, opts.ConfigRoot, file)
+	if err != nil {
+		return err
+	}
+	if present && !verified {
+		return keepContent(report, file, id, fmt.Sprintf("an unfinished AMG write for %s cannot be verified against the target, so nothing was written and its write intent was kept at %s for manual review", file, intentPath(opts.StateDir, integ.ID)))
 	}
 	if existed {
 		backup, err := backupFile(opts.StateDir, integ.ID, file)
@@ -230,6 +279,9 @@ func applyTextBlock(integ harness.Integration, opts Options, report *Report, rec
 				return nil, nil, errConcurrentChange
 			}
 			appended, newline := appendBlock(cur, content)
+			if reason := tomlDocumentInvalid(appended, file); reason != "" {
+				return nil, nil, errConcurrentChange
+			}
 			entry.OwnedNewline = newline || ownedNewline
 			return appended, nil, nil
 		}
@@ -239,7 +291,11 @@ func applyTextBlock(integ harness.Integration, opts Options, report *Report, rec
 		if ownedDigest == "" || digest(cur[s:e]) != ownedDigest {
 			return nil, nil, errConcurrentChange
 		}
-		return replaceRange(cur, s, e, content), nil, nil
+		replaced := replaceRange(cur, s, e, content)
+		if reason := tomlDocumentInvalid(replaced, file); reason != "" {
+			return nil, nil, errConcurrentChange
+		}
+		return replaced, nil, nil
 	}
 	var expected []byte
 	if existed {

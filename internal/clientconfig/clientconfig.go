@@ -157,7 +157,11 @@ func ResolveTokenFor(gatewayURL, flagValue string) (string, string, error) {
 	}
 	cfg, err := Load(Path(""))
 	if err != nil {
-		return "", "", err
+		// The caller already chose its gateway (a flag, the environment, or the
+		// binding). A binding this process cannot read must not turn that choice
+		// into a failure: it only means no persisted credential is available.
+		// `amg doctor` reports the broken binding as client.binding_invalid.
+		return "", "invalid", nil
 	}
 	if cfg != nil && strings.TrimSpace(cfg.TokenFile) != "" && SameGatewayURL(cfg.GatewayURL, gatewayURL) {
 		return cfg.TokenFile, "client", nil
