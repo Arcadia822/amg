@@ -116,6 +116,15 @@ func runSetup(args []string) (int, error) {
 	if err != nil {
 		return setup.ExitError, err
 	}
+	// Every installed artifact carries this address verbatim: the Codex bridge
+	// hands it to urllib, and the extension entry exports it as AMG_URL. The help
+	// documents the host:port spelling, so setup has to canonicalize exactly like
+	// `amg connect`, or the host receives an address no HTTP client can use.
+	normalizedURL, err := normalizeGatewayURL(resolvedURL)
+	if err != nil {
+		return setup.ExitUsage, err
+	}
+	resolvedURL = normalizedURL
 	if strings.TrimSpace(resolvedToken) != "" {
 		abs, absErr := filepath.Abs(resolvedToken)
 		if absErr != nil {

@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/arcadia/amg/internal/harness"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 // Options are the inputs shared by setup and unsetup.
@@ -237,6 +239,14 @@ func setupClaudeCode(integ harness.Integration, opts Options, report *Report) (*
 	if rec == nil {
 		rec = &Record{Harness: integ.ID}
 	}
+	// An identical foreign entry is never adopted, so no persistRecord call runs
+	// before the skill file below. The record therefore has to carry its root
+	// identity here: a record saved with an empty ConfigRoot resolves to "."
+	// and every later setup or unsetup of this root reports a conflict.
+	rec.ConfigRoot = opts.ConfigRoot
+	rec.GatewayURL = opts.GatewayURL
+	rec.TokenFile = opts.TokenFile
+	rec.AMGBinary = opts.AMGBinary
 	if len(report.Conflicts) == 0 && !opts.NoPrompt {
 		// Claude Code discovers skills under its own configuration directory,
 		// which CLAUDE_CONFIG_DIR may place outside the home-like root.
@@ -685,12 +695,57 @@ func sharedReferences(shared []FileRecord, report *Report, dryRun bool, target s
 			continue
 		}
 		raw, err := os.ReadFile(fr.Path)
-		if err != nil || !bytes.Contains(raw, []byte(target)) {
+		if err != nil || !mentionsPath(fr.Path, raw, target) {
 			continue
 		}
 		refs = append(refs, fr.Path)
 	}
 	return refs
+}
+
+// mentionsPath reports whether a shared configuration file still names target.
+// A raw byte search alone is not enough: JSON and TOML store the same absolute
+// path escaped (\" and \\), so a configuration root containing a quote or a
+// backslash matched nothing — and the script it still referenced was deleted
+// while the entry stayed behind. The decoded document is the authoritative
+// answer; the byte search stays as a cheap first pass for other formats.
+func mentionsPath(file string, raw []byte, target string) bool {
+	if bytes.Contains(raw, []byte(target)) {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".json":
+		var document any
+		if json.Unmarshal(raw, &document) == nil {
+			return valueMentionsPath(document, target)
+		}
+	case ".toml":
+		var document map[string]any
+		if toml.Unmarshal(raw, &document) == nil {
+			return valueMentionsPath(document, target)
+		}
+	}
+	return false
+}
+
+func valueMentionsPath(value any, target string) bool {
+	switch typed := value.(type) {
+	case string:
+		return strings.Contains(typed, target)
+	case []any:
+		for _, item := range typed {
+			if valueMentionsPath(item, target) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range typed {
+			if valueMentionsPath(key, target) || valueMentionsPath(item, target) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // entriesPlannedForRemoval reports whether a file's recorded entries were all

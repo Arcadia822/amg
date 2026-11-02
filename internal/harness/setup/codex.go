@@ -37,8 +37,8 @@ func setupCodex(integ harness.Integration, opts Options, report *Report) (*Repor
 	if err != nil {
 		return report, fmt.Errorf("failed to read codex/amg_mcp_bridge.py: %w", err)
 	}
-	bridge := strings.ReplaceAll(string(bridgeSource), "@AMG_URL@", opts.GatewayURL)
-	bridge = strings.ReplaceAll(bridge, "@AMG_TOKEN_FILE@", opts.TokenFile)
+	bridge := strings.ReplaceAll(string(bridgeSource), "@AMG_URL@", pythonStringContent(opts.GatewayURL))
+	bridge = strings.ReplaceAll(bridge, "@AMG_TOKEN_FILE@", pythonStringContent(opts.TokenFile))
 	// Empty means "this deployment owns no run": the bridge has no run-scoped
 	// session id file, so a call without turn metadata fails closed.
 	bridge = strings.ReplaceAll(bridge, "@AMG_SESSION_ID_FILE@", "")
@@ -250,5 +250,37 @@ func tomlQuote(s string) string {
 		}
 	}
 	b.WriteByte('"')
+	return b.String()
+}
+
+// pythonStringContent renders one value for the inside of a double-quoted
+// Python string literal. The bridge template carries the placeholders inside
+// quotes, so a raw substitution let a legal path containing a quote or a
+// backslash end the literal: the installed bridge then either failed to parse
+// or read a different path. Every character the literal treats specially is
+// escaped here; control characters become escapes so a newline cannot end the
+// statement either.
+func pythonStringContent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, r)
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
 	return b.String()
 }
