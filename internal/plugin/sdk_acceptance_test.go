@@ -445,6 +445,43 @@ func TestSDKProbeCallbackLaneWhileToolsSaturated(t *testing.T) {
 	}
 }
 
+// TestSDKProbeSessionFactsThroughStdio drives ctx.session.facts through a real
+// plugin process and the real gateway handler: the fact Core holds for the
+// registered session comes back over the wire, the same call refuses an unknown
+// id instead of inventing a fact, and the M7 methods without a transport method
+// stay refused rather than answering an empty result.
+func TestSDKProbeSessionFactsThroughStdio(t *testing.T) {
+	env := newSDKEnv(t)
+	result, err := env.call(t, context.Background(), "probe_facts", map[string]any{
+		"ids": []string{env.session.ID, "sess_missing"},
+	})
+	if err != nil {
+		t.Fatalf("read session facts: %v", err)
+	}
+	facts, ok := result["facts"].([]any)
+	if !ok || len(facts) != 1 {
+		t.Fatalf("expected exactly the registered session's fact, got %+v", result["facts"])
+	}
+	fact, ok := facts[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected an object fact, got %T", facts[0])
+	}
+	if fact["session_id"] != env.session.ID {
+		t.Fatalf("expected the registered session, got %+v", fact)
+	}
+	if fact["status"] != "active" {
+		t.Fatalf("expected the persisted active status, got %+v", fact)
+	}
+	if online, ok := fact["endpoint_online"].(bool); !ok || online {
+		t.Fatalf("a session without a notification stream is not online, got %+v", fact)
+	}
+
+	rulesErr, _ := result["rules_error"].(string)
+	if !strings.Contains(rulesErr, model.ErrForbidden.Error()) {
+		t.Fatalf("receiver rules have no stdio method and must refuse, got %q", rulesErr)
+	}
+}
+
 // TestSDKProbeRestartKeepsDocuments proves a document committed by one process
 // generation survives a disable/enable cycle, and that the restarted process
 // routes tool calls again.
