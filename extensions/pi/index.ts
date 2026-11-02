@@ -52,7 +52,7 @@ import { Type } from "@sinclair/typebox";
 import { createInitialAttentionState,
 	selectUnreadHint,
 	canAttachUnreadContext,
-	attachUnreadContext,
+	attachContextBlocks,
 	parseAppsBadgeResult,
 	applyBadgeResult,
 	handleToolAttentionEffects,
@@ -60,7 +60,14 @@ import { createInitialAttentionState,
 	resetAttentionOnSessionChange,
 	buildLocalCapabilitiesReport,
 	CHECK_INTERVAL_MS,
-	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl } from "../shared/hints.js";
+	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl,
+	createInitialSubscriptionContext,
+	resetSubscriptionContextOnSessionChange,
+	applySubscriptionList,
+	failSubscriptionContext,
+	selectSubscriptionContext,
+	parseSubscriptionRecords,
+	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS } from "../shared/hints.js";
 import { runSessionEndpoint } from "../shared/endpoint.js";
 interface PiExtensionContext {
 	sessionManager: {
@@ -328,6 +335,10 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	let badgeCheckerGeneration = -1;
 	let badgeCheckerStopped = false;
 
+	// Subscription responses remain bound to the session that requested them.
+	const subscriptionState = createInitialSubscriptionContext();
+	let currentSubscriptionAbort: AbortController | null = null;
+
 	const queryBadges = async (sessionId: string, sessionGen: number): Promise<void> => {
 		if (
 			endpointStopped ||
@@ -392,6 +403,68 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			attentionState.snapshot = null;
 			attentionState.badgeGeneration++;
 			console.error(`[AMG-Pi] badge check failed, cleared snapshot: ${String(err)}`);
+		}
+	};
+
+	// Read stored subscriptions within a bounded turn budget.
+	const querySubscriptions = async (
+		sessionId: string,
+		sessionGen: number,
+		timeoutMs: number = BADGE_QUERY_TIMEOUT_MS,
+	): Promise<void> => {
+		if (
+			endpointStopped ||
+			badgeCheckerStopped ||
+			!sessionId ||
+			sessionGen !== sessionGeneration ||
+			shutdownAbort.signal.aborted
+		) {
+			return;
+		}
+		if (currentSubscriptionAbort) {
+			currentSubscriptionAbort.abort("superseded");
+			currentSubscriptionAbort = null;
+		}
+		const requestAbort = new AbortController();
+		currentSubscriptionAbort = requestAbort;
+		const request = {
+			sessionId,
+			sessionGeneration: sessionGen,
+			contextGeneration: subscriptionState.contextGeneration,
+		};
+		const liveState = (): { activeSessionId: string; sessionGeneration: number; aborted: boolean } => ({
+			activeSessionId,
+			sessionGeneration,
+			aborted: requestAbort.signal.aborted || shutdownAbort.signal.aborted,
+		});
+		try {
+			const signal = AbortSignal.any([
+				requestAbort.signal,
+				shutdownAbort.signal,
+				AbortSignal.timeout(timeoutMs),
+			]);
+			const rawText = await callAmgTool(gatewayUrl, sessionId, "amg_subscriptions", {}, signal);
+			if (currentSubscriptionAbort === requestAbort) {
+				currentSubscriptionAbort = null;
+			}
+			const records = parseSubscriptionRecords(rawText);
+			if (records === null) {
+				if (failSubscriptionContext(subscriptionState, request, liveState(), "invalid subscription list")) {
+					console.error("[AMG-Pi] subscription check failed: amg_subscriptions returned an invalid list");
+				}
+				return;
+			}
+			applySubscriptionList(subscriptionState, request, liveState(), records);
+		} catch (err) {
+			if (currentSubscriptionAbort === requestAbort) {
+				currentSubscriptionAbort = null;
+			}
+			if (requestAbort.signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
+				return;
+			}
+			if (failSubscriptionContext(subscriptionState, request, liveState(), String(err))) {
+				console.error(`[AMG-Pi] subscription check failed: ${String(err)}`);
+			}
 		}
 	};
 
@@ -553,6 +626,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			activeSessionId = sessionId;
 			sessionGeneration++;
 			resetAttentionOnSessionChange(attentionState);
+			resetSubscriptionContextOnSessionChange(subscriptionState);
 			const cwd = process.env.AMG_WORKSPACE || ctx.cwd || process.cwd();
 
 			const res = await fetch(`${gatewayUrl}/api/v1/sessions`, {
@@ -602,11 +676,16 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	pi.on("session_before_switch", async (_event, ctx?: PiExtensionContext) => {
 		sessionGeneration++;
 		resetAttentionOnSessionChange(attentionState);
+		resetSubscriptionContextOnSessionChange(subscriptionState);
 		const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
 		const gen = sessionGeneration;
 		if (currentBadgeAbort) {
 			currentBadgeAbort.abort("session_before_switch");
 			currentBadgeAbort = null;
+		}
+		if (currentSubscriptionAbort) {
+			currentSubscriptionAbort.abort("session_before_switch");
+			currentSubscriptionAbort = null;
 		}
 		if (currentEndpointAbort) {
 			currentEndpointAbort.abort("session_before_switch");
@@ -622,10 +701,15 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		badgeCheckerStopped = true;
 		sessionGeneration++;
 		resetAttentionOnSessionChange(attentionState);
+		resetSubscriptionContextOnSessionChange(subscriptionState);
 		shutdownAbort.abort();
 		if (currentBadgeAbort) {
 			currentBadgeAbort.abort("shutdown");
 			currentBadgeAbort = null;
+		}
+		if (currentSubscriptionAbort) {
+			currentSubscriptionAbort.abort("shutdown");
+			currentSubscriptionAbort = null;
 		}
 		if (currentEndpointAbort) {
 			currentEndpointAbort.abort("shutdown");
@@ -644,20 +728,49 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			console.error(`[AMG-Pi] Failed to report session end: ${String(err)}`);
 		}
 	});
-	pi.on("context", async (event: unknown) => {
+	pi.on("context", async (event: unknown, ctx: PiExtensionContext) => {
 		if (!event || typeof event !== "object" || !("messages" in event) || !Array.isArray(event.messages)) {
 			return;
 		}
 		const messages = event.messages as Array<{ role: string; [key: string]: unknown }>;
+		if (!activeSessionId || ctx.sessionManager.getSessionId() !== activeSessionId) {
+			return;
+		}
 		if (!canAttachUnreadContext(messages)) {
 			return;
 		}
+		const contextSessionId = activeSessionId;
+		const contextSessionGeneration = sessionGeneration;
+		await querySubscriptions(contextSessionId, contextSessionGeneration, SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS);
+		if (
+			activeSessionId !== contextSessionId ||
+			sessionGeneration !== contextSessionGeneration ||
+			ctx.sessionManager.getSessionId() !== contextSessionId
+		) {
+			return;
+		}
+		const blocks: string[] = [];
 		const hint = selectUnreadHint(attentionState, Date.now());
-		if (!hint) {
+		if (hint) {
+			blocks.push(hint);
+		}
+		// Not throttled like the weak unread hint: this is the turn's starting
+		// picture of what the session is watching. Empty adds nothing; a failed
+		// refresh adds the unavailable notice.
+		const subscriptions = selectSubscriptionContext(
+			subscriptionState,
+			activeSessionId,
+			sessionGeneration,
+			Date.now(),
+		);
+		if (subscriptions) {
+			blocks.push(subscriptions);
+		}
+		if (blocks.length === 0) {
 			return;
 		}
 		return {
-			messages: attachUnreadContext(messages, hint),
+			messages: attachContextBlocks(messages, blocks),
 		};
 	});
 
