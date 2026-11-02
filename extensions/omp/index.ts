@@ -11,9 +11,9 @@
  *    `launch_settings` (inherited harness/workspace, plus runtime from AMG_RUNTIME_ID
  *    when the process runs under a registered Runtime) and `launch_bound: true`.
  * 2. Termination: `session_shutdown` fires at process end only — never on a
- *    switch. It POSTs /api/v1/sessions/{current-session}/end and stops polling. A
- *    session switched away from is never ended: /new, fork and resume keep it
- *    resumable, so switching away only disconnects its listener.
+ *    switch. It POSTs /api/v1/sessions/{current-session}/end and stops the
+ *    endpoint. A session switched away from is never ended: /new, fork and resume
+ *    keep it resumable, so switching away only disconnects its endpoint.
  * 3. Tools: fetch the tool definitions from GET /api/v1/tool-schemas — the single
  *    definition source — strip the bound harness/workspace (and runtime, when the
  *    process runs under AMG_RUNTIME_ID) out of amg_subscribe's new-session-setup,
@@ -23,31 +23,36 @@
  *    local spec set. The surface stays dynamic: a tool the gateway adds (an Inbox
  *    create tool, the Runtime directory) is registered without a local change.
  * 4. Credential: every request — registration, session end, tool calls and the
- *    background amg_wait poll — carries the standard `Authorization: Bearer` value
+ *    notification endpoint — carries the standard `Authorization: Bearer` value
  *    read from AMG_TOKEN_FILE. With no configured credential, the token returned by
  *    an Inbox creation result is adopted privately in memory for later calls and the
- *    background poll is woken to use it. The token never becomes a business tool
+ *    endpoint is reattached so it uses it. The token never becomes a business tool
  *    argument, never replaces a configured credential, and an unreadable configured
  *    file fails the request closed instead of falling back to another identity.
- * 5. Notify injection: the background long-poll on amg_wait is the session's only
- *    notification path. Each injected message carries the event's own summary
- *    (title/body) plus its Event ID, and is sent into the live session with
- *    pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true }): an idle
- *    session starts a turn, a busy session queues the message behind the running one.
- *    sendMessage returns void, so host acceptance is not observable from the
- *    extension: every event is recorded as attempted before the send, a synchronous
- *    failure and the receipt-less unknown outcome are logged truthfully, and neither
- *    is ever resent automatically.
- *    It runs for every session, including one hosted by a Runtime adapter, and never
- *    depends on the gateway injecting notifications over RPC. It never calls
+ * 5. Notify injection: `GET /api/v1/sessions/{id}/endpoint` is the session's
+ *    notification path — one persistent SSE stream the process holds, not a poll.
+ *    The gateway writes a ready frame, then one `notification` frame per live
+ *    signal, and a keepalive comment every 15 s; the stream is a live signal, so a
+ *    reconnect never replays what it missed (the durable notification rows stay
+ *    readable through the tools). Each injected message carries the event's own
+ *    summary (title/body) plus its Event ID, and is sent into the live session
+ *    with pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true }): an
+ *    idle session starts a turn, a busy session queues the message behind the
+ *    running one. sendMessage returns void, so host acceptance is not observable
+ *    from the extension: every event is recorded as attempted before the send, a
+ *    synchronous failure and the receipt-less unknown outcome are logged
+ *    truthfully, and neither is ever resent automatically.
+ *    It runs for every session, including one hosted by a Runtime adapter, and
+ *    never depends on the gateway injecting notifications over RPC. It never calls
  *    amg_open/amg_clear, so it never marks events seen or clears badges, and silent
- *    subscriptions stay silent (amg_wait only ever returns notify-enabled deliveries).
+ *    subscriptions stay silent. The amg_wait tool stays available for an agent
+ *    that wants to block on the next notification itself.
  * 6. Identity switch: `session_before_switch` detaches the departing identity's
- *    listener (generation bump plus poll abort) without ending its registration,
+ *    endpoint (generation bump plus stream abort) without ending its registration,
  *    then restarts it at once for the same still-current identity so a switch a
  *    handler cancels keeps its notification path. `session_switch` registers the
- *    incoming identity and starts only its poller. Every in-flight registration
- *    result, late amg_wait response and notification send is guarded by a
+ *    incoming identity and starts only its endpoint. Every in-flight registration
+ *    result, late endpoint frame and notification send is guarded by a
  *    generation/identity check plus a live read of ctx.sessionManager (the one
  *    live SessionManager instance the runner binds, so it reports the session
  *    current at call time): one session's signal can never be injected into
@@ -74,6 +79,7 @@ import { createInitialAttentionState,
 	buildLocalCapabilitiesReport,
 	CHECK_INTERVAL_MS,
 	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl } from "../shared/hints.js";
+import { runSessionEndpoint } from "../shared/endpoint.js";
 
 interface ToolSchemaItem {
 	name: string;
@@ -139,7 +145,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 // adopted privately for this process. The configured file is re-read per request so a
 // rotated token needs no restart, and the credential never travels as a tool argument.
 let adoptedCredential = "";
-let notifyPollerRestart: (() => void) | null = null;
+let notifyEndpointRestart: (() => void) | null = null;
 
 function configuredCredential(): string {
 	const path = process.env.AMG_TOKEN_FILE || "";
@@ -153,7 +159,7 @@ function configuredCredential(): string {
 	}
 }
 
-// Every request — tool call, registration, session end, poll — carries the same
+// Every request — tool call, registration, session end, endpoint attempt — carries the same
 // standard bearer: the configured AMG_TOKEN_FILE value when there is one, otherwise
 // the credential this process adopted from an Inbox creation result.
 function authHeader(): Record<string, string> {
@@ -182,7 +188,7 @@ function adoptCredentialFromResult(result: unknown): void {
 	const token = raw.trim();
 	if (adoptedCredential === "") {
 		adoptedCredential = token;
-		notifyPollerRestart?.();
+		notifyEndpointRestart?.();
 		return;
 	}
 	if (adoptedCredential !== token) {
@@ -236,18 +242,6 @@ function stripBoundLaunchFields(node: unknown): unknown {
 	return out;
 }
 
-// AmgHttpError marks a gateway response the poller must not reconnect over: a
-// business or validation rejection is a real answer, not a transport failure.
-class AmgHttpError extends Error {
-	constructor(
-		readonly status: number,
-		readonly toolName: string,
-		body: string,
-	) {
-		super(`AMG tool ${toolName} failed (${status}): ${body}`);
-	}
-}
-
 async function callAmgTool(
 	gatewayUrl: string,
 	sessionId: string,
@@ -274,7 +268,7 @@ async function callAmgTool(
 
 	if (!res.ok) {
 		const rawText = await res.text().catch(() => "");
-		throw new AmgHttpError(res.status, toolName, rawText);
+		throw new Error(`AMG tool ${toolName} failed (${res.status}): ${rawText}`);
 	}
 
 	return await res.text();
@@ -296,27 +290,32 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	let resolvedOwnerId = process.env.AMG_AGENT_ID || "";
 
 	let activeSessionId = "";
-	let pollerStopped = false;
-	let pollerRunning = false;
-	let currentPollAbort: AbortController | null = null;
+	let endpointStopped = false;
+	let endpointRunning = false;
+	let currentEndpointAbort: AbortController | null = null;
+	// Monotonic attempt epoch. Every start is its own attempt, so a draining
+	// attempt can never clear the running flag of the one that replaced it, even
+	// within the same session generation.
+	let endpointEpoch = 0;
 	const shutdownAbort = new AbortController();
 	// Generation of the process's AMG identity. Bumped on session_before_switch,
 	// session_switch and session_shutdown; every async artifact (a registration
-	// result, a poll response, a notification send) records the generation it
+	// result, an endpoint frame, a notification send) records the generation it
 	// belongs to and is dropped once the process has moved to a newer one.
 	let sessionGeneration = 0;
-	// The generation the running poll loop serves, so a draining loop from a
-	// departed generation cannot clear its replacement's running flag.
-	let pollerGeneration = -1;
+	// The generation and session the running endpoint serves, so a repeated start
+	// for the same identity is a no-op instead of a second stream.
+	let endpointGeneration = -1;
+	let endpointSessionId = "";
 	// The most recent lifecycle ExtensionContext. The runner binds every context to
 	// its one live SessionManager, so reading the session id through it at send
 	// time reports the session that is actually current — the authoritative guard
 	// before pi.sendMessage, which always targets the session current at send time.
 	let liveCtx: ExtensionContext | null = null;
-	// Attempt ledger shared by the poller and the agent's own amg_wait results, so a
-	// notification is never attempted twice and the poller never echoes a wait the
-	// agent already consumed. It records attempts, not host acceptance: the SDK's
-	// sendMessage returns void, so acceptance is not observable here.
+	// Attempt ledger shared by the endpoint and the agent's own amg_wait results, so
+	// a notification is never attempted twice and the endpoint never echoes a wait
+	// the agent already consumed. It records attempts, not host acceptance: the
+	// SDK's sendMessage returns void, so acceptance is not observable here.
 	const attemptedEventIDs = new Set<string>();
 
 	// Attention and unread hints state
@@ -327,7 +326,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 
 	const queryBadges = async (sessionId: string, gen: number): Promise<void> => {
 		if (
-			pollerStopped ||
+			endpointStopped ||
 			badgeCheckerStopped ||
 			!sessionId ||
 			gen !== sessionGeneration ||
@@ -376,7 +375,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			if (currentBadgeAbort === badgeAbort) {
 				currentBadgeAbort = null;
 			}
-			if (badgeAbort.signal.aborted || pollerStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
+			if (badgeAbort.signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
 				return;
 			}
 			if (
@@ -393,7 +392,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	};
 
 	const startBadgeChecker = (sessionId: string, gen: number): void => {
-		if (pollerStopped || badgeCheckerStopped || !sessionId || gen !== sessionGeneration) {
+		if (endpointStopped || badgeCheckerStopped || !sessionId || gen !== sessionGeneration) {
 			return;
 		}
 		if (badgeCheckerGeneration === gen) {
@@ -402,7 +401,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		badgeCheckerGeneration = gen;
 		void (async () => {
 			while (
-				!pollerStopped &&
+				!endpointStopped &&
 				!badgeCheckerStopped &&
 				!shutdownAbort.signal.aborted &&
 				gen === sessionGeneration &&
@@ -413,7 +412,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 				} catch {
 				}
 				if (
-					pollerStopped ||
+					endpointStopped ||
 					badgeCheckerStopped ||
 					shutdownAbort.signal.aborted ||
 					gen !== sessionGeneration ||
@@ -429,18 +428,15 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			}
 		})().catch(() => {});
 	};
-	const restartPoller = (): void => {
-		if (pollerStopped || !activeSessionId) {
+	const restartEndpoint = (): void => {
+		if (endpointStopped || !activeSessionId) {
 			return;
 		}
-		if (currentPollAbort) {
-			currentPollAbort.abort("credential_adopted");
-		}
-		if (!pollerRunning) {
-			startPoller(activeSessionId, sessionGeneration);
-		}
+		// A newly adopted credential must reach the stream, so the live attempt is
+		// replaced instead of being left with the headers it started with.
+		startEndpoint(activeSessionId, sessionGeneration, true);
 	};
-	notifyPollerRestart = restartPoller;
+	notifyEndpointRestart = restartEndpoint;
 
 	const injectNotification = (notif: AmgNotification, sessionId: string, gen: number): void => {
 		// Identity guard: pi.sendMessage targets the session current at send time, so
@@ -481,74 +477,65 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		}
 	};
 
-	const startPoller = (sessionId: string, gen: number): void => {
-		if (pollerStopped || !sessionId || gen !== sessionGeneration) {
+	const startEndpoint = (sessionId: string, gen: number, force = false): void => {
+		if (endpointStopped || !sessionId || gen !== sessionGeneration) {
 			return;
 		}
-		if (pollerRunning && pollerGeneration === gen) {
+		if (!force && endpointRunning && endpointGeneration === gen && endpointSessionId === sessionId) {
 			return;
 		}
-		// A loop from a departed generation may still be draining its last poll;
-		// aborting its request makes it observe the generation change and exit
-		// without touching its replacement.
-		if (currentPollAbort) {
-			currentPollAbort.abort("session_switch");
+		// One session owns one endpoint: any attempt still running is aborted
+		// before the new one starts, so a departed generation or a superseded
+		// attempt never shares the stream with its replacement.
+		if (currentEndpointAbort) {
+			currentEndpointAbort.abort("superseded");
 		}
-		pollerGeneration = gen;
-		pollerRunning = true;
+		const epoch = ++endpointEpoch;
+		const abort = new AbortController();
+		currentEndpointAbort = abort;
+		endpointGeneration = gen;
+		endpointSessionId = sessionId;
+		endpointRunning = true;
+		// The shutdown signal joins every attempt, so a shutdown stops a live
+		// stream and a pending retry alike.
+		const signal = AbortSignal.any([abort.signal, shutdownAbort.signal]);
 		void (async () => {
 			try {
-				while (!pollerStopped && gen === sessionGeneration && !shutdownAbort.signal.aborted) {
-					const pollAbort = new AbortController();
-					currentPollAbort = pollAbort;
-					try {
-						const rawText = await callAmgTool(
-							gatewayUrl,
-							sessionId,
-							"amg_wait",
-							{ timeout_ms: 30000 },
-							pollAbort.signal,
-						);
-						// A response from a switched-away identity is dropped here, never
+				const result = await runSessionEndpoint({
+					gatewayUrl,
+					sessionId,
+					// Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
+					// Inbox credential reaches the reconnect without a restart.
+					headers: authHeader,
+					signal,
+					onNotification: (notification) => {
+						// A frame from a departed generation is dropped here, never
 						// replayed into whichever session is live now.
 						if (gen !== sessionGeneration || sessionId !== activeSessionId) {
 							return;
 						}
-						let parsed: unknown = null;
-						try {
-							parsed = JSON.parse(rawText);
-						} catch {}
-						if (isNotification(parsed)) {
-							injectNotification(parsed, sessionId, gen);
+						if (isNotification(notification)) {
+							injectNotification(notification, sessionId, gen);
 						}
-					} catch (err) {
-						if (pollerStopped || gen !== sessionGeneration || shutdownAbort.signal.aborted) {
-							return;
-						}
-						if (pollAbort.signal.aborted) {
-							continue;
-						}
-						// A 4xx is a real answer — a missing or non-authorizing credential, or
-						// an invalid session — and is never retried. A 5xx is the gateway or
-						// an intermediary failing, so it reconnects like a dropped transport
-						// instead of stopping the session's only notification path.
-						if (err instanceof AmgHttpError && err.status < 500) {
-							console.error(`[AMG] notify poll rejected (${err.status}), stopping: ${err.message}`);
-							return;
-						}
-						console.error(`[AMG] notify poll transport error, reconnecting: ${String(err)}`);
-						await delay(1000);
-					} finally {
-						if (currentPollAbort === pollAbort) {
-							currentPollAbort = null;
-						}
-					}
+					},
+					log: (message) => console.log(`[AMG] ${message}`),
+				});
+				if (result.reason === "rejected" && !endpointStopped && gen === sessionGeneration) {
+					console.error(`[AMG] notification endpoint rejected (${result.status ?? "unknown"}), stopping`);
 				}
+			} catch (err) {
+				if (endpointStopped || gen !== sessionGeneration || shutdownAbort.signal.aborted) {
+					return;
+				}
+				console.error(`[AMG] notification endpoint failed: ${String(err)}`);
 			} finally {
-				// Only the newest generation's loop may clear the running flag; a
-				// draining predecessor must leave its replacement's state alone.
-				if (pollerGeneration === gen) {
-					pollerRunning = false;
+				// Only the newest attempt may clear the running flag; a draining
+				// predecessor must leave its replacement's state alone.
+				if (endpointEpoch === epoch) {
+					endpointRunning = false;
+					if (currentEndpointAbort === abort) {
+						currentEndpointAbort = null;
+					}
 				}
 			}
 		})();
@@ -616,7 +603,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			return;
 		}
 
-		startPoller(sessionId, gen);
+		startEndpoint(sessionId, gen);
 		startBadgeChecker(sessionId, gen);
 		const report = buildLocalCapabilitiesReport(true, true);
 		console.log(
@@ -630,15 +617,15 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		await registerAndListen(ctx, true);
 	});
 
-	// Identity switch, phase 1: detach the departing identity's listener before the
-	// host swaps its session file. The generation bump makes every in-flight poll
-	// response and registration result of the departing identity drop instead of
-	// being replayed into the incoming one, and the poll abort stops the request
-	// early. The departing session is never ended here: /new, fork and resume all
-	// keep it resumable, so switching away only disconnects it. The listener
-	// restarts at once for the same, still-current identity so a switch some
-	// handler cancels leaves the notification path alive; if the switch proceeds,
-	// the send-time identity guard and the session_switch handler supersede it.
+	// Identity switch, phase 1: detach the departing identity's endpoint before the
+	// host swaps its session file. The generation bump makes every in-flight frame
+	// and registration result of the departing identity drop instead of being
+	// replayed into the incoming one, and the stream abort stops the request early.
+	// The departing session is never ended here: /new, fork and resume all keep it
+	// resumable, so switching away only disconnects it. The endpoint restarts at
+	// once for the same, still-current identity so a switch some handler cancels
+	// leaves the notification path alive; if the switch proceeds, the send-time
+	// identity guard and the session_switch handler supersede it.
 	pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
 		sessionGeneration++;
 		resetAttentionOnSessionChange(attentionState);
@@ -648,20 +635,21 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("session_before_switch");
 			currentBadgeAbort = null;
 		}
-		if (currentPollAbort) {
-			currentPollAbort.abort("session_before_switch");
+		if (currentEndpointAbort) {
+			currentEndpointAbort.abort("session_before_switch");
 		}
-		startPoller(sessionId, gen);
+		startEndpoint(sessionId, gen);
 		startBadgeChecker(sessionId, gen);
 	});
 
 	// Identity switch, phase 2: the host completed the swap (reason "new", "fork"
 	// or "resume" — session_start is never re-fired for an identity switch).
 	// Rebind: register the now-current session under the same immutable launch
-	// facts (runtime, harness, workspace, owner) and start only its listener; any
-	// loop still serving a departed generation exits on this bump. Old signals are
-	// not replayed: the shared attempt ledger keeps every event this process
-	// already consumed, and the trigger association is never resent.
+	// facts (runtime, harness, workspace, owner) and start only its endpoint; any
+	// attempt still serving a departed generation exits on this bump. Old signals
+	// are not replayed: the shared attempt ledger keeps every event this process
+	// already consumed, the stream carries no cursor, and the trigger association
+	// is never resent.
 	pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
 		sessionGeneration++;
 		resetAttentionOnSessionChange(attentionState);
@@ -677,7 +665,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 	// its registration and can legitimately be resumed later.
 	pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
 		liveCtx = ctx;
-		pollerStopped = true;
+		endpointStopped = true;
 		badgeCheckerStopped = true;
 		sessionGeneration++;
 		resetAttentionOnSessionChange(attentionState);
@@ -686,8 +674,8 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("shutdown");
 			currentBadgeAbort = null;
 		}
-		if (currentPollAbort) {
-			currentPollAbort.abort();
+		if (currentEndpointAbort) {
+			currentEndpointAbort.abort("shutdown");
 		}
 		const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
 		if (!sessionId) {
@@ -780,8 +768,8 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 					try {
 						parsed = JSON.parse(rawText);
 					} catch {}
-					// Record ids the agent consumed through its own wait, so the poller
-					// does not attempt to inject the same notification again.
+					// Record ids the agent consumed through its own wait, so the
+					// endpoint does not attempt to inject the same notification again.
 					if (spec.name === "amg_wait" && isNotification(parsed)) {
 						attemptedEventIDs.add(parsed.event_id);
 					}

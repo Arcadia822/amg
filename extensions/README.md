@@ -31,8 +31,8 @@ argument, query parameter or body field. Two sources, in this order:
    sends no bearer, and an unreadable file fails the request closed — the process never silently
    switches to another identity because its configured credential could not be read.
 2. When `AMG_TOKEN_FILE` is unset, the token the gateway returned with this session's own
-   `amg_inbox_create` result, adopted privately in memory for the rest of the process. Adoption also
-   wakes the notification poll, so it resumes with the new bearer without ending the session.
+  `amg_inbox_create` result, adopted privately in memory for the rest of the process. Adoption also
+  reattaches the notification endpoint, so it reconnects with the new bearer without ending the session.
 
 A second creation result carrying a *different* token never silently replaces an adopted one: the
 extension keeps the credential it adopted first, logs the difference, and leaves the choice to an
@@ -55,8 +55,8 @@ authorize the named scope. `amg_wait` reads the caller's own notifications and n
   `owner_id`; when none is supplied the gateway derives a stable one from harness plus the configured
   workspace. This registration is also what links a Runtime-created session to its trigger, so the
   trigger reaches `started` only here — a Runtime's receipt or heartbeat is not a start.
-- On `session_shutdown`: stop the poller and `POST /api/v1/sessions/{id}/end`. A dropped connection
-  is not an end.
+- On `session_shutdown`: stop the notification endpoint and `POST /api/v1/sessions/{id}/end`. A dropped
+  stream is a disconnect, never an end.
 
 ## Tools
 
@@ -87,20 +87,41 @@ Tool output text is delivered directly from the gateway's verbatim HTTP response
 numbers larger than 2^53 are never truncated or rounded by JavaScript JSON numeric parsing.
 ## Notification path
 
-The extension's background long-poll (`amg_wait`, 30 s) is the session's only notification path. It
-is always on, including for a session hosted by a Runtime adapter: nothing injects AMG notifications
-over RPC, so there is no mode that switches the poll off. It is a live signal, not a replay: a
-reconnect or an ordinary list/detail query never re-steers an already-delivered event, and only
-`amg_wait` results that actually arrived are injected.
+`GET /api/v1/sessions/{id}/endpoint` is the session's notification path: one persistent SSE stream the
+extension holds for as long as the process hosts that session, not a poll. It is always on, including for
+a session hosted by a Runtime adapter: nothing injects AMG notifications over RPC, so there is no mode
+that switches the stream off. The request carries `X-AMG-Session-ID` equal to the path id and the bearer
+above.
 
-- It sends the event's own summary (title/body) plus its Event ID into the live session
-  via `pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true })`: an idle session starts a
-  turn, while a session in the middle of a turn queues the message behind the running one instead of
-  interrupting it. An empty wait (a timeout returning no event) never starts a turn.
+Frames, exactly three kinds:
+
+| Frame | Meaning |
+| :--- | :--- |
+| `event: ready` | the attach was accepted; written once, before any notification |
+| `event: notification` | `data` is the JSON of one `model.Notification`, the same shape `amg_wait` returns |
+| `: keepalive` | a comment every 15 s proving the stream is still writable; it carries no data |
+
+The endpoint is the session's reachability fact, not an inference from traffic: **online** means this
+process holds the stream, and Core records it as `endpoint_online` on the session fact. A disconnect marks
+it offline together with the time it was last seen — it is never an end, and a Hub restart resets the
+observation instead of trusting it. One endpoint exists per session: a new attach replaces the previous
+stream and the old handler exits. Attaching never replays history, so a reconnect carries only the
+signals that arrive after it; the durable notification rows stay readable through the tools. `amg_wait`
+remains available as an agent tool for a turn that wants to block itself.
+
+Delivery semantics:
+
+- Each notification frame is injected into the live session via
+  `pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true })`: an idle session starts a turn,
+  while a session in the middle of a turn queues the message behind the running one instead of
+  interrupting it. A keepalive never starts a turn.
 - It never calls `amg_open`/`amg_clear`, so it never marks an event seen and never clears a badge,
   and silent subscriptions stay silent.
-- Deduplication uses one shared `event_id` attempt ledger covering both poller sends and the agent's
-  own `amg_wait` results, so a notification is never sent twice and the poller never echoes a wait
+- Every frame is identity-guarded (`sessionGeneration` plus the session id) before injection, so a frame
+  from a departed generation is dropped instead of steering whichever session is live now, and a dropped
+  frame is never replayed.
+- Deduplication uses one shared `event_id` attempt ledger covering both endpoint frames and the agent's
+  own `amg_wait` results, so a notification is never sent twice and the endpoint never echoes a wait
   the agent already consumed.
 - The SDK's `sendMessage` returns void, so there is no receipt and host acceptance is not observable
   from the extension. An event is recorded as attempted when the send is made; a synchronous send
@@ -138,15 +159,17 @@ conversation turns without triggering unsolicited turns or modifying persistent 
   stops all loops and aborts pending queries immediately.
 - **Local capabilities reporting**: On successful session registration, the extension inspects its verified
   bindings and logs a truthful local capabilities report (`query`, `hint`, `notification`). Failed registration
-  does not start badge checking or polling and does not report active capabilities.
+  does not start badge checking or the endpoint and does not report active capabilities.
 
 ## Failure handling
 
-- Only transport failures reconnect the long poll (1 s backoff). A **4xx** is a real answer — a missing
-  or non-authorizing credential, an unreadable `AMG_TOKEN_FILE`, or an invalid session — and stops the
-  poller instead of retrying a business rejection. A **5xx** (a gateway or intermediary/proxy failure)
-  is a transport failure like a dropped connection: the poller reconnects and resumes the same
-  `amg_wait` listener, with no resend of already-delivered steer and no replay of anything missed
-  while it was cut off. Adopting an Inbox creation credential wakes the poller — restarting the
-  in-flight request with the new bearer — without ending the session.
-- An `AbortController` is aborted on `session_shutdown`, so the in-flight poll exits immediately.
+- Only transport failures reconnect the endpoint (1 s backoff). A **4xx** is a real answer — a missing
+  or non-authorizing credential, an unreadable `AMG_TOKEN_FILE`, an unknown or ended session, or a
+  mismatched `X-AMG-Session-ID` — and stops the stream instead of retrying a business rejection. A
+  **5xx** (a gateway or intermediary/proxy failure) is a transport failure like a dropped connection:
+  the extension reattaches, with no resend of already-delivered steer and no replay of anything missed
+  while it was cut off. Adopting an Inbox creation credential restarts the stream — reattaching with
+  the new bearer — without ending the session.
+- `session_before_switch`, `session_switch` and `session_shutdown` abort the stream through an
+  `AbortController`: a switch aborts it before the host swaps the session file and then starts the new
+  session's stream, and shutdown aborts it so the handler exits immediately.
