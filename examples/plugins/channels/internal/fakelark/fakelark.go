@@ -83,17 +83,18 @@ type Ack struct {
 type Server struct {
 	http *httptest.Server
 
-	mu           sync.Mutex
-	upgrader     websocket.Upgrader
-	conns        []*websocket.Conn
-	connCh       chan struct{}
-	sends        []Send
-	patches      []Patch
-	messageChats map[string]string
-	acks         []Ack
-	tokens       int
-	botCalls     int
-	seq          int
+	mu             sync.Mutex
+	upgrader       websocket.Upgrader
+	conns          []*websocket.Conn
+	connCh         chan struct{}
+	sends          []Send
+	patches        []Patch
+	messageChats   map[string]string
+	threadMessages map[string][]Message
+	acks           []Ack
+	tokens         int
+	botCalls       int
+	seq            int
 
 	tokenMode    SendMode
 	sendMode     SendMode
@@ -114,8 +115,9 @@ func New(t testing.TB) *Server {
 		businessCode: 99991672,
 		// A channel App has to know which bot it runs as; the fake platform reports
 		// one fixed bot unless a test names another.
-		botOpenID:    "ou_fake_bot",
-		messageChats: make(map[string]string),
+		botOpenID:      "ou_fake_bot",
+		messageChats:   make(map[string]string),
+		threadMessages: make(map[string][]Message),
 	}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() {
@@ -229,6 +231,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveToken(w, r)
 	case r.URL.Path == "/open-apis/bot/v3/info":
 		s.serveBotInfo(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages":
+		s.serveListMessages(w, r)
 	case r.URL.Path == "/open-apis/im/v1/messages":
 		s.serveCreate(w, r)
 	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
@@ -445,6 +449,33 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok"})
 	}
 }
+func (s *Server) serveListMessages(w http.ResponseWriter, r *http.Request) {
+	threadID := r.URL.Query().Get("container_id")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := make([]map[string]any, 0)
+	for _, m := range s.threadMessages[threadID] {
+		contentJSON, _ := json.Marshal(map[string]string{"text": m.Text})
+		senderType := m.SenderType
+		if senderType == "" {
+			senderType = "user"
+		}
+		items = append(items, map[string]any{
+			"message_id":  m.MessageID,
+			"root_id":     m.RootID,
+			"parent_id":   m.ParentID,
+			"msg_type":    "text",
+			"create_time": fmt.Sprintf("%d", time.Now().UnixMilli()),
+			"body":        map[string]any{"content": string(contentJSON)},
+			"sender":      map[string]any{"id": m.SenderID, "sender_type": senderType},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code": 0,
+		"msg":  "ok",
+		"data": map[string]any{"items": items},
+	})
+}
 
 // fakeChatID is the direct conversation every fake send lands in. It is fixed so a
 // test can assert the conversation a record kept without decoding a random id.
@@ -626,6 +657,11 @@ func (s *Server) PushMessage(msg Message) error {
 	if msg.MessageID != "" && msg.ChatID != "" {
 		s.mu.Lock()
 		s.messageChats[msg.MessageID] = msg.ChatID
+		s.mu.Unlock()
+	}
+	if msg.ThreadID != "" {
+		s.mu.Lock()
+		s.threadMessages[msg.ThreadID] = append(s.threadMessages[msg.ThreadID], msg)
 		s.mu.Unlock()
 	}
 	return s.push(eventTypeMessageReceive, event)

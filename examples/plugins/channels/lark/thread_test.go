@@ -218,11 +218,6 @@ func TestThreadToolRendersUnknownWhenTheFactIsUnreadable(t *testing.T) {
 		Header struct {
 			Template string `json:"template"`
 		} `json:"header"`
-		Elements []struct {
-			Text struct {
-				Content string `json:"content"`
-			} `json:"text"`
-		} `json:"elements"`
 	}
 	if err := json.Unmarshal([]byte(sends[1].Content), &card); err != nil {
 		t.Fatalf("decode the status card: %v", err)
@@ -230,8 +225,8 @@ func TestThreadToolRendersUnknownWhenTheFactIsUnreadable(t *testing.T) {
 	if card.Header.Template != laneStateTemplate[channel.LaneStateUnknown] {
 		t.Fatalf("an unknown session must be rendered as unknown, got %q", card.Header.Template)
 	}
-	if len(card.Elements) == 0 || !strings.Contains(card.Elements[0].Text.Content, laneStateText[channel.LaneStateUnknown]) {
-		t.Fatalf("the card body must say the state is unknown, got %+v", card.Elements)
+	if !strings.Contains(sends[1].Content, laneStateText[channel.LaneStateUnknown]) {
+		t.Fatalf("the card body must say the state is unknown, got %s", sends[1].Content)
 	}
 
 	lane, ok, err := channel.NewLaneBook(app.Store()).OpenFor(context.Background(), "sess_worker")

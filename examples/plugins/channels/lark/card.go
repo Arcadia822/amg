@@ -3,9 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 	"github.com/arcadia/amg/pkg/model"
@@ -194,47 +194,142 @@ func markdownElement(text string) map[string]any {
 // replayed into the session. A reader must be able to tell whether a reply will
 // reach the session without asking the bot.
 var laneStateText = map[string]string{
-	channel.LaneStateOnline:  "会话在线：这条线程的新消息会送到该会话。",
-	channel.LaneStateOffline: "会话离线：新消息会保留在这条线程里，不会自动重放到会话；会话重新连接后也不会补发。",
-	channel.LaneStateEnded:   "会话已结束：这条线程不再送到任何会话。",
-	channel.LaneStateUnknown: "会话状态未知：无法确认这条线程的消息能否送到会话。",
+	channel.LaneStateConnecting: "订阅建立中，请稍候回复",
+	channel.LaneStateOnline:     "准备就绪，消息可即时送达",
+	channel.LaneStateOffline:    "进程未连接，新消息保留不自动补发",
+	channel.LaneStateEnded:      "会话已终止，不再接收新消息",
+	channel.LaneStateUnknown:    "无法确认连通性",
 }
 
-// laneStateTemplate is the header colour of each state. Colour is a summary, never
-// the only signal: the body always spells the state out.
+var laneStateBadge = map[string]string{
+	channel.LaneStateConnecting: `<text_tag color="orange">⏳ 准备中</text_tag>`,
+	channel.LaneStateOnline:     `<text_tag color="green">● 在线</text_tag>`,
+	channel.LaneStateOffline:    `<text_tag color="red">✕ 离线</text_tag>`,
+	channel.LaneStateEnded:      `<text_tag color="neutral">○ 已结束</text_tag>`,
+	channel.LaneStateUnknown:    `<text_tag color="blue">? 状态未知</text_tag>`,
+}
+
+var laneStateTitleLabel = map[string]string{
+	channel.LaneStateConnecting: "⏳ 准备中",
+	channel.LaneStateOnline:     "● 在线",
+	channel.LaneStateOffline:    "✕ 离线",
+	channel.LaneStateEnded:      "○ 已结束",
+	channel.LaneStateUnknown:    "? 状态未知",
+}
+
 var laneStateTemplate = map[string]string{
-	channel.LaneStateOnline:  "green",
-	channel.LaneStateOffline: "orange",
-	channel.LaneStateEnded:   "grey",
-	channel.LaneStateUnknown: "blue",
+	channel.LaneStateConnecting: "orange",
+	channel.LaneStateOnline:     "green",
+	channel.LaneStateOffline:    "carmine",
+	channel.LaneStateEnded:      "grey",
+	channel.LaneStateUnknown:    "blue",
 }
 
-// laneCard renders the status card of one lane. It is the only card this App
-// patches: the same message shows the session's reachability for as long as the
-// lane is open, so a human reading the thread sees the current state instead of
-// the state at creation. It carries no form and no button: answering happens by
-// replying in the thread.
-func laneCard(lane channel.Lane, state, title string, seenAt *time.Time) (string, error) {
+var laneStateFooter = map[string]string{
+	channel.LaneStateConnecting: `<font color="grey">⏳ 提示：通道正在建立，请稍候回复；生效后卡片将自动更新为「在线」。</font>`,
+	channel.LaneStateOnline:     `<font color="grey">💡 提示：在当前话题直接回复，消息将实时送入会话并触发响应。</font>`,
+	channel.LaneStateOffline:    `<font color="grey">⚠️ 提示：会话当前离线，发送的消息将保存在线程中，重连后不会自动补发。</font>`,
+	channel.LaneStateEnded:      `<font color="grey">会话已显式终止，不再接收新消息。</font>`,
+	channel.LaneStateUnknown:    `<font color="grey">无法获取会话连通性事实，消息可能无法即时送达。</font>`,
+}
+
+func escapeMarkdownPipe(s string) string {
+	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+func laneCard(lane channel.Lane, state string, fact *model.SessionFact, title string) (string, error) {
 	if !channel.ValidLaneState(state) {
 		return "", fmt.Errorf("render lane card: unknown state %q", state)
 	}
 	headerTitle := strings.TrimSpace(title)
+	if headerTitle == "" && fact != nil && strings.TrimSpace(fact.Title) != "" {
+		headerTitle = strings.TrimSpace(fact.Title)
+	}
 	if headerTitle == "" {
 		headerTitle = "飞书线程 · " + lane.ID
 	}
-	lastSeen := "未观测到连接"
-	if seenAt != nil && !seenAt.IsZero() {
-		lastSeen = seenAt.UTC().Format("2006-01-02 15:04") + " UTC"
+
+	taskName := headerTitle
+	if fact != nil && fact.Title != "" {
+		taskName = fact.Title
 	}
-	body := fmt.Sprintf("%s\n\n会话 `%s` · lane `%s`\n最近在线：%s",
-		laneStateText[state], shortSession(lane.SessionID), lane.ID, lastSeen)
+	if !strings.HasPrefix(taskName, "【AMG】") {
+		taskName = "【AMG】 " + taskName
+	}
+	harness := "omp"
+	workspace := "未指定"
+	lastSeen := "刚刚"
+	if fact != nil {
+		if fact.Harness != "" {
+			harness = fact.Harness
+		}
+		if fact.Workspace != "" {
+			workspace = fact.Workspace
+		}
+		if fact.EndpointSeenAt != nil && !fact.EndpointSeenAt.IsZero() {
+			lastSeen = fact.EndpointSeenAt.UTC().Format("2006-01-02 15:04") + " UTC"
+		}
+	}
+
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "localhost"
+	}
+
+	statusDesc := laneStateText[state]
+	statusBadge := laneStateBadge[state]
+
+	mainTable := fmt.Sprintf("| 属性 | 详情 |\n| :--- | :--- |\n| **运行底座** | `%s` |\n| **执行主机** | `%s` |\n| **连通说明** | %s %s |",
+		escapeMarkdownPipe(harness),
+		escapeMarkdownPipe(host),
+		statusBadge,
+		statusDesc,
+	)
+
+	collapsibleTable := fmt.Sprintf("| 底层字段 | 标识值 |\n| :--- | :--- |\n| **会话 ID** | `%s` |\n| **通道地址** | `%s` |\n| **工作目录** | `%s` |\n| **话题线程** | `%s` |\n| **Lane 标识** | `%s` |\n| **最近活跃** | %s |",
+		lane.SessionID,
+		lane.Channel,
+		escapeMarkdownPipe(workspace),
+		lane.ThreadID,
+		lane.ID,
+		lastSeen,
+	)
+
+	elements := []any{
+		map[string]any{
+			"tag":     "markdown",
+			"content": mainTable,
+		},
+		map[string]any{
+			"tag": "collapsible_panel",
+			"header": map[string]any{
+				"title": map[string]any{"tag": "plain_text", "content": "展开底层标识与调试详情"},
+			},
+			"elements": []any{
+				map[string]any{
+					"tag":     "markdown",
+					"content": collapsibleTable,
+				},
+			},
+		},
+		map[string]any{
+			"tag":     "markdown",
+			"content": laneStateFooter[state],
+		},
+	}
+
+	fullTitle := fmt.Sprintf("%s · %s", taskName, laneStateTitleLabel[state])
 	card := map[string]any{
+		"schema": "2.0",
 		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
 		"header": map[string]any{
 			"template": laneStateTemplate[state],
-			"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(headerTitle, 80)},
+			"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(fullTitle, 80)},
 		},
-		"elements": []any{markdownElement(body)},
+		"body": map[string]any{
+			"direction": "vertical",
+			"elements":  elements,
+		},
 	}
 	raw, err := json.Marshal(card)
 	if err != nil {

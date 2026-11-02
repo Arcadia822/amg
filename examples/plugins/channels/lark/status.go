@@ -81,11 +81,11 @@ func (b *bridge) refreshLanes(ctx context.Context, app model.AppContext) {
 			}
 			token, tokenLoaded = loaded, true
 		}
-		title, seenAt := "", (*time.Time)(nil)
+		title := ""
 		if fact != nil {
-			title, seenAt = fact.Title, fact.EndpointSeenAt
+			title = fact.Title
 		}
-		if err := b.patchLaneCard(ctx, token, lane, state, title, seenAt); err != nil {
+		if err := b.patchLaneCard(ctx, token, lane, state, fact, title); err != nil {
 			b.logger.Warnf("patch lane %s card: %v", lane.ID, err)
 			continue
 		}
@@ -98,8 +98,8 @@ func (b *bridge) refreshLanes(ctx context.Context, app model.AppContext) {
 // patchLaneCard replaces the content of the lane's status card. The message id is
 // the card M1 this App replied when the lane was opened, so the human's thread
 // keeps one card instead of accumulating states.
-func (b *bridge) patchLaneCard(ctx context.Context, token string, lane channel.Lane, state, title string, seenAt *time.Time) error {
-	card, err := laneCard(lane, state, title, seenAt)
+func (b *bridge) patchLaneCard(ctx context.Context, token string, lane channel.Lane, state string, fact *model.SessionFact, title string) error {
+	card, err := laneCard(lane, state, fact, title)
 	if err != nil {
 		return err
 	}
