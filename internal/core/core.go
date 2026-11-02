@@ -163,6 +163,51 @@ type Service struct {
 	factsMu        sync.Mutex
 	factSubs       map[string]*factSubscription
 	factSubsClosed bool
+	// endpointsMu guards the per-session notification endpoints. A session owns
+	// at most one: a new attach replaces the previous generation and closes it,
+	// so a stale handler can never keep receiving after its replacement.
+	endpointsMu     sync.Mutex
+	endpoints       map[string]*sessionEndpoint
+	endpointsClosed bool
+}
+
+// endpointNotificationBuffer bounds one endpoint stream's in-flight frames. The
+// endpoint is a live signal, not a queue: a frame that finds no room here is
+// dropped and stays durable as its own notification row.
+const endpointNotificationBuffer = 8
+
+// sessionEndpoint is one attached notification-stream generation. Core creates
+// and closes it; the HTTP handler only reads. The notification channel is never
+// closed, so a push racing a close selects on done instead of sending into a
+// closed channel, and close is idempotent because replacement, detach, end and
+// shutdown may all reach the same generation.
+type sessionEndpoint struct {
+	notifications chan *model.Notification
+	done          chan struct{}
+	once          sync.Once
+}
+
+func newSessionEndpoint() *sessionEndpoint {
+	return &sessionEndpoint{
+		notifications: make(chan *model.Notification, endpointNotificationBuffer),
+		done:          make(chan struct{}),
+	}
+}
+
+// close ends this generation exactly once. The handler observes it through the
+// done channel and releases the stream.
+func (e *sessionEndpoint) close() {
+	e.once.Do(func() { close(e.done) })
+}
+
+// EndpointStream is the read side of one attached session notification stream.
+// Core owns both channels: a handler only reads them and hands the value back to
+// DetachEndpoint, which removes exactly that generation and nothing else.
+type EndpointStream struct {
+	SessionID     string
+	Notifications <-chan *model.Notification
+	Done          <-chan struct{}
+	endpoint      *sessionEndpoint
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -383,6 +428,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		engine:              stateEngine,
 		vault:               vault,
 		factSubs:            make(map[string]*factSubscription),
+		endpoints:           make(map[string]*sessionEndpoint),
 		ctx:                 svcCtx,
 		cancel:              cancel,
 	}
@@ -513,6 +559,11 @@ func (s *Service) Close() error {
 	// everything remains readable through SessionFact/SessionFacts.
 	s.closeSessionFactSubs()
 
+	// Closing every endpoint ends delivery for good: each handler observes its
+	// done channel, stops writing, and releases its stream. Attaching after this
+	// point is refused instead of registering a stream nothing can feed.
+	s.closeEndpoints()
+
 	// 1. Drain any in-flight ingest/recovery pipeline: after this returns, no new
 	//    dispatch turn or runtime delivery can be registered.
 	s.pipelineMu.Lock()
@@ -558,7 +609,15 @@ func (s *Service) Close() error {
 	return errors.Join(errs...)
 }
 
+// notifyWaiters is the single live-notification fanout of one session: the
+// endpoint stream an attached plugin holds and, additionally, every waiter the
+// same session has parked. The endpoint push runs before the waiter fast path,
+// because an attached endpoint is the session's live signal and must not depend
+// on a long-poll also being registered. Both sends are non-blocking: a full
+// mailbox drops the frame, and the notification row stays durable.
 func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) {
+	s.pushEndpoint(subscriberID, notif)
+
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
 
@@ -572,6 +631,87 @@ func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) 
 		case ch <- notif:
 		default:
 		}
+	}
+}
+
+// addEndpoint registers one attached endpoint generation for a session and
+// reports whether it did. A second attach replaces the previous generation,
+// which is closed so its handler exits; an attach after Close is refused, so
+// no handler registers a stream nothing can feed.
+func (s *Service) addEndpoint(sessionID string, ep *sessionEndpoint) bool {
+	s.endpointsMu.Lock()
+	defer s.endpointsMu.Unlock()
+	if s.endpointsClosed {
+		return false
+	}
+	if previous := s.endpoints[sessionID]; previous != nil && previous != ep {
+		previous.close()
+	}
+	s.endpoints[sessionID] = ep
+	return true
+}
+
+// endpointIsCurrent reports whether the given generation is still the live
+// endpoint of the session. A replaced generation keeps its done channel closed
+// but must not write an offline observation over its replacement.
+func (s *Service) endpointIsCurrent(sessionID string, ep *sessionEndpoint) bool {
+	s.endpointsMu.Lock()
+	defer s.endpointsMu.Unlock()
+	return s.endpoints[sessionID] == ep
+}
+
+// removeEndpoint removes exactly the generation it is given and reports whether
+// it was the live one. A stale detach of a replaced endpoint is a no-op, so it
+// can never silence its replacement or own the resulting fact.
+func (s *Service) removeEndpoint(sessionID string, ep *sessionEndpoint) bool {
+	s.endpointsMu.Lock()
+	defer s.endpointsMu.Unlock()
+	if current := s.endpoints[sessionID]; current == ep {
+		delete(s.endpoints, sessionID)
+		current.close()
+		return true
+	}
+	return false
+}
+
+// releaseEndpoint closes and forgets whatever endpoint generation a session
+// currently holds. It is what an end uses: the session is gone, so no later
+// detach can still be the one that observes the transition.
+func (s *Service) releaseEndpoint(sessionID string) {
+	s.endpointsMu.Lock()
+	defer s.endpointsMu.Unlock()
+	if ep := s.endpoints[sessionID]; ep != nil {
+		delete(s.endpoints, sessionID)
+		ep.close()
+	}
+}
+
+// pushEndpoint hands one notification to the session's attached endpoint, if
+// any. It is non-blocking and called on the committing goroutine: a full
+// endpoint mailbox drops the frame instead of delaying the caller, and the
+// notification row remains the durable record.
+func (s *Service) pushEndpoint(sessionID string, notif *model.Notification) {
+	s.endpointsMu.Lock()
+	ep := s.endpoints[sessionID]
+	s.endpointsMu.Unlock()
+	if ep == nil {
+		return
+	}
+	select {
+	case ep.notifications <- notif:
+	case <-ep.done:
+	default:
+	}
+}
+
+// closeEndpoints closes every attached endpoint exactly once.
+func (s *Service) closeEndpoints() {
+	s.endpointsMu.Lock()
+	defer s.endpointsMu.Unlock()
+	s.endpointsClosed = true
+	for sessionID, ep := range s.endpoints {
+		ep.close()
+		delete(s.endpoints, sessionID)
 	}
 }
 

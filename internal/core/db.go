@@ -35,7 +35,9 @@ const schemaTables = `
 		settings_json TEXT,
 		trigger_id TEXT,
 		inbox_defaults_done INTEGER NOT NULL DEFAULT 0,
-		ended_at TIMESTAMP
+		ended_at TIMESTAMP,
+		endpoint_online INTEGER NOT NULL DEFAULT 0,
+		endpoint_seen_at TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS subscriptions (
@@ -267,6 +269,8 @@ func initSchema(db *sql.DB) error {
 		{"subscribers", "launch_bound", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscribers", "inbox_defaults_done", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscribers", "ended_at", "TIMESTAMP"},
+		{"subscribers", "endpoint_online", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscribers", "endpoint_seen_at", "TIMESTAMP"},
 		{"triggers", "notify", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscriptions", "created_by_app", "TEXT"},
 		{"triggers", "runtime", "TEXT"},
@@ -297,6 +301,13 @@ func initSchema(db *sql.DB) error {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
 		}
+	}
+	// No endpoint process survives a Hub restart: the persisted observation is
+	// reset once here instead of being trusted across starts, and no fact is
+	// replayed for it. A row whose plugin reattaches is marked online again by
+	// the attach itself.
+	if _, err := db.Exec(`UPDATE subscribers SET endpoint_online = 0 WHERE endpoint_online != 0`); err != nil {
+		return fmt.Errorf("failed to reset session endpoint observations: %w", err)
 	}
 	// Every subscription lifetime owns one server-generated window generation.
 	// Backfill rows written before the column existed; the value is never taken

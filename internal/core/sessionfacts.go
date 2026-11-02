@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/arcadia/amg/pkg/model"
 )
@@ -16,7 +17,7 @@ import (
 // its delivery.
 const sessionFactSubscriptionSize = 64
 
-const sessionFactColumns = `id, trigger_id, owner_id, title, harness, workspace, status, created_at, ended_at`
+const sessionFactColumns = `id, trigger_id, owner_id, title, harness, workspace, status, created_at, ended_at, endpoint_online, endpoint_seen_at`
 
 // factSubscription is one App's fact mailbox. Core creates and closes the
 // channel; the App only receives from it. The subscription pointer is its
@@ -83,13 +84,18 @@ func (s *Service) publishSessionFact(update model.SessionFactUpdate) {
 	}
 }
 
-// copySessionFactUpdate deep-copies the one mutable field of an update so no
-// two recipients share the time an end was recorded at.
+// copySessionFactUpdate deep-copies every mutable field of an update so no two
+// recipients share the time an end was recorded at or the time an endpoint was
+// last seen.
 func copySessionFactUpdate(update model.SessionFactUpdate) model.SessionFactUpdate {
 	copied := update
 	if update.Fact.EndedAt != nil {
 		ended := *update.Fact.EndedAt
 		copied.Fact.EndedAt = &ended
+	}
+	if update.Fact.EndpointSeenAt != nil {
+		seen := *update.Fact.EndpointSeenAt
+		copied.Fact.EndpointSeenAt = &seen
 	}
 	return copied
 }
@@ -163,13 +169,15 @@ func (s *Service) sessionFactLocked(ctx context.Context, sessionID string) (mode
 
 // scanSessionFact decodes one session row into the fact shape. The status column
 // is the persisted lifecycle fact, so an ended session stays ended across a
-// restart without any replay.
+// restart without any replay; the endpoint columns are the persisted observation
+// of the notification stream, reset at every start.
 func scanSessionFact(row subscriberRowScanner) (model.SessionFact, error) {
 	var fact model.SessionFact
 	var triggerID, ownerID sql.NullString
-	var endedAt sql.NullTime
+	var endedAt, endpointSeenAt sql.NullTime
+	var endpointOnline int
 	if err := row.Scan(&fact.SessionID, &triggerID, &ownerID, &fact.Title, &fact.Harness, &fact.Workspace,
-		&fact.Status, &fact.RegisteredAt, &endedAt); err != nil {
+		&fact.Status, &fact.RegisteredAt, &endedAt, &endpointOnline, &endpointSeenAt); err != nil {
 		return model.SessionFact{}, err
 	}
 	fact.TriggerID = triggerID.String
@@ -178,5 +186,20 @@ func scanSessionFact(row subscriberRowScanner) (model.SessionFact, error) {
 		ended := endedAt.Time
 		fact.EndedAt = &ended
 	}
+	fact.EndpointOnline = endpointOnline != 0
+	if endpointSeenAt.Valid {
+		seen := endpointSeenAt.Time
+		fact.EndpointSeenAt = &seen
+	}
 	return fact, nil
+}
+
+// nullTimePtr converts a nullable column into the fact shape: an absent value is
+// no observation at all, never a fabricated zero time.
+func nullTimePtr(value sql.NullTime) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	at := value.Time
+	return &at
 }
