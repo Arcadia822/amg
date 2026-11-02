@@ -50,7 +50,7 @@ Run the read-only preflight before you start, connect, or reuse a gateway.
 python3 .agents/skills/amg-install/scripts/deployment-preflight.py
 ```
 
-The JSON reports host facts, the hello identity, and `gateway.url_source` using step 5's address precedence. It reads only the client config's `url` and `token_file` path, never the token. An invalid configured URL exits 2 without probing another address or echoing the rejected value. Nothing is written. Decisions:
+The JSON reports host facts, the hello identity, and `gateway.url_source` using step 5's address precedence. It reads only the client config's `url` and `token_file` path, never the token. An invalid configured URL exits 2 without probing another address or echoing the rejected value. Nothing is written. When the user names the gateway, pass it as `--url <address>`: the report then shows `url_source=flag`, and `gateway.url` is the address every later step targets. Decisions:
 
 | `decision` | Meaning | What you do |
 |---|---|---|
@@ -66,6 +66,8 @@ Before preparing a server deployment, read [references/server-deployment.md](ref
 ## 0. Record preflight facts
 
 Record from that same JSON rather than a second probe: `host` (`os`, `arch`, `headless_linux`), `tools.go`, `client_config`, and `gateway` (`url`, `url_source`, `loopback`, `status`, hello fields). A hello that did not answer is a recorded fact, not an error. A source build needs Go 1.27 or newer.
+
+When `gateway.url_source` is `env` and `client_config.url` names a different address, `AMG_URL` is what the CLI would use without a flag and the client config holds what was persisted earlier: record both, say which address this run selected, and treat the other as stale rather than merging the two. A `persisted` gateway whose `status` is not `ok` and whose `warnings` carry `persisted_loopback_target_not_answering` is a stopped gateway at that address, not a reason to fall back to the default port.
 
 Probe nothing here: a hardcoded `127.0.0.1:17890` would test a different gateway whenever the persisted address wins.
 
@@ -93,20 +95,29 @@ The install flow needs all three: URL-form `amg connect <url>`, `amg setup <harn
 
 ## 3. Start the gateway in local mode
 
+Start it at the address the preflight resolved, never at a fixed port: `$GW_URL` is that report's `gateway.url` (a persisted address may carry a path prefix), and `$GW_LISTEN` is its `host:port`.
+
 ```sh
+GW_URL="<gateway.url from the preflight report>"
+GW_LISTEN="<host:port of $GW_URL>"
 mkdir -p "$HOME/.amg/data"
 nohup "$AMG_BIN" serve --data-dir "$HOME/.amg/data" \
-  --listen 127.0.0.1:17890 --web-dir "$REPO/web" \
+  --listen "$GW_LISTEN" --web-dir "$REPO/web" \
   >"$HOME/.amg/serve.log" 2>&1 &
 ```
 
 Verify from outside the process.
 
 ```sh
-curl -fsS http://127.0.0.1:17890/api/v1/hello
+curl -fsS "$GW_URL/api/v1/hello"
 ```
 
-Require `name=amg`, `mode=local`, `protocol=1` and the loopback sentence in `trusted_network`. If hello already answers with `name=amg`, reuse it instead of starting a second gateway. A listen address in that log other than the one above is not the process this step started: handle it as the `existing_hub_client` branch, not as a local gateway.
+Require `name=amg`, `mode=local`, `protocol=1` and the loopback sentence in `trusted_network`. If hello already answers with `name=amg`, reuse that process and start nothing.
+
+- `$GW_URL` is loopback, carries no path prefix, and is silent — including a persisted address such as `127.0.0.1:19000` whose gateway was stopped, which the preflight's `persisted_loopback_target_not_answering` warning names: start the gateway with `--listen "$GW_LISTEN"`. That restores the address `setup` and `doctor` resolve. Never substitute `127.0.0.1:17890` and never re-point the client config to a port this step picked: a second gateway on the default port splits the flow from the target it selected.
+- `$GW_URL` is not loopback, or hello reports `mode=hub`: start, restart and re-listen nothing; this is the `existing_hub_client` branch.
+- `$GW_URL` carries a path prefix, or `--listen "$GW_LISTEN"` fails because another process owns the port or lacks permission: nothing here can serve that exact address. Report that `$GW_URL` could not be restored and stop; do not move to a free port.
+- A listen address in `serve.log` other than `$GW_LISTEN` is not the process this step started: report it and stop.
 
 `nohup` survives the launching shell but not a reboot or session cleanup. Say which applies; for durability use the shipped `packaging/systemd/amg.service`, and let `.agents/skills/amg-ops/SKILL.md` own upgrade, backup and restore.
 
@@ -123,14 +134,16 @@ Choose in this order: the host you are running in when known, then the single in
 ## 5. Persist the gateway address
 
 ```sh
-"$AMG_BIN" connect <url> --json
+"$AMG_BIN" connect "$GW_URL" --json
 ```
+
+`$GW_URL` is the address this flow selected: the preflight's `gateway.url`, or the address the user named for an `existing_hub_client`. Persisting that one, not whatever `AMG_URL` happens to hold, is what keeps the client config, the host entry and `doctor` on one gateway.
 
 `connect` verifies `GET /api/v1/hello` (`name=amg`, protocol `1`) and performs the gateway's read-only tool discovery before writing anything. It then persists `url` in AMG's client config (`~/.amg/client.json`, or the file named by `AMG_CLIENT_CONFIG`); never edit that file by hand.
 
 - It registers no session and mints no identity. `--token-file <path>` stores the absolute path, never the token.
 - A non-zero exit means nothing was persisted; report raw stdout and stderr and stop. A foreign service or a protocol mismatch is a stop, not a retry loop.
-- Address precedence everywhere after this: `--url` flag, then `AMG_URL`, then the persisted client address, then `http://127.0.0.1:17890`.
+- Address precedence in the CLI is `--url` flag, then `AMG_URL`, then the persisted client address, then `http://127.0.0.1:17890`. The persisted address alone therefore does not pin the flow: a leftover `AMG_URL` outranks it. Pass the selected address explicitly as `--url "$GW_URL"` on every `setup` and `doctor` call in steps 6 and 7 — the explicit flag wins, and an environment value must never silently replace it. Do not edit `AMG_URL` to compensate.
 - For `existing_hub_client` this is the whole gateway step: the URL and any token file come from the user, no listener is opened, nothing is restarted.
 
 Carry the report's gateway identity (`name`, `version`, `protocol`, `mode`, `trusted_network`) into the final report; on a non-loopback gateway, `trusted_network` is the no-authentication warning.
@@ -138,11 +151,13 @@ Carry the report's gateway identity (`name`, `version`, `protocol`, `mode`, `tru
 ## 6. Install AMG's entry into the host
 
 ```sh
-"$AMG_BIN" setup <harness> --dry-run --json
-"$AMG_BIN" setup <harness> --json
+"$AMG_BIN" setup <harness> --url "$GW_URL" --dry-run --json
+"$AMG_BIN" setup <harness> --url "$GW_URL" --json
 ```
 
-`setup` reads the persisted address, so `--url` is only an override for this install. `--dry-run` is offline: it reports the planned writes without touching a file or contacting the gateway.
+`setup` resolves `--url`, then `AMG_URL`, then the persisted address, so `--url "$GW_URL"` is what keeps the entry on the address this flow selected even when `AMG_URL` names another gateway. The report's `gateway_url` must equal `$GW_URL`; anything else means the host entry points at a different gateway — stop and report the mismatch instead of continuing.
+
+`--dry-run` is offline: it reports the planned writes without touching a file or contacting the gateway.
 
 Show the plan before committing: `changes[]` (`action`, `path`, `pointer`) and `backups[]`. Then run the real command and keep its JSON.
 
@@ -161,8 +176,10 @@ Show the plan before committing: `changes[]` (`action`, `path`, `pointer`) and `
 ## 7. Verify
 
 ```sh
-"$AMG_BIN" doctor --json --harness <harness>
+"$AMG_BIN" doctor --json --harness <harness> --url "$GW_URL"
 ```
+
+`doctor` resolves the address the same way and needs the same explicit `--url`; its `gateway.url` must equal `$GW_URL`. A pass against another address proves that address, not this install.
 
 No `--session` is required. Exit `1` is an invocation error; exit `2` means inspect failed checks. Resolve failures before claiming gateway verification. Before the host reloads, `harness.not_wired` alone means configuration is ready but not loaded: report that state and continue with the reload/proof below. Keep the JSON and preserve `warn`, `unknown` and `not_configured` as observed.
 
@@ -182,7 +199,7 @@ Then the host must reload, and the proof must come from that reloaded session:
 
 ## 8. Demonstrate the roundtrip
 
-Only after a real in-host `amg_apps` call. The gated demo, its host modes and its pass condition live in [ROUNDTRIP-DEMO.md](ROUNDTRIP-DEMO.md); run it from the repository root. It adds the end-to-end message: delivered, read and answered by the loaded host.
+Only after a real in-host `amg_apps` call. The gated demo, its host modes and its pass condition live in [ROUNDTRIP-DEMO.md](ROUNDTRIP-DEMO.md); run it from the repository root with `--url "$GW_URL"`. It adds the end-to-end message: delivered, read and answered by the loaded host.
 
 ## 9. Hand off
 
@@ -193,11 +210,11 @@ The behavior skill is `.agents/skills/amg/SKILL.md`: load it and continue there 
 Report these, in order, from facts you observed:
 
 1. OS and architecture, Go version or reused binary version, `AMG_BIN` path.
-2. Gateway address and its source (`flag`, `env`, `persisted`, `default`), mode, data directory, log path, process lifetime.
+2. Gateway address and its source (`flag`, `env`, `persisted`, `default`), the `--url` value passed to `setup` and `doctor`, mode, data directory, log path, process lifetime.
 3. Harness id, `evidence.status`, `autonomy.setup`, and why you chose it.
 4. Client config path, whether it was readable, the persisted address it holds, and a referenced token file path — never its value.
 5. `amg setup` status, written paths and pointers, backups, conflicts, and what was deliberately not written.
-6. `amg doctor` raw JSON and exit code.
+6. `amg doctor` raw JSON and exit code, with `gateway.url` equal to the selected address.
 7. `configuration ready`, `gateway verified`, and `loaded and used`, stated separately, each true or explicitly not observed.
 8. Missing premises and the next human action: restart or reload, hook-trust or tool approval.
 9. `Credentials: none printed.`
@@ -207,7 +224,7 @@ Report these, in order, from facts you observed:
 ## Rerun, resume, remove
 
 - Gateway: hello answers, reuse it.
-- `amg connect <url>`: verification runs first, so a failure leaves the previous client config intact; the same address is idempotent, and a different one re-points only after it verifies. A re-point moves where later `setup` and `doctor` look, so say so.
+- `amg connect <url>`: verification runs first, so a failure leaves the previous client config intact; the same address is idempotent, and a different one re-points only after it verifies. A re-point moves where later `setup` and `doctor` look, so say so and carry the new address into their `--url`.
 - `amg setup`: rerun is idempotent and reports `unchanged`. Conflicts and drift are preserved and reported.
 - `amg unsetup <harness>`: removes only entries AMG still owns byte for byte; drift becomes a preserved conflict. `--dry-run` first, and it touches one host only.
 - Failed step: fix the cause, rerun that step only. One automatic retry, then report.
@@ -220,6 +237,6 @@ From the repository root.
 bash .agents/skills/amg-install/scripts/agent-install-check.sh
 ```
 
-The script builds a throwaway binary, starts a throwaway gateway on an OS-assigned port (`AMG_CHECK_PORT` pins it), and drives the contract against temporary roots only (`AMG_CLIENT_CONFIG`, `CLAUDE_CONFIG_DIR`, `--config-root`, `--state-dir`). It asserts: `connect <url>` persists with no session and is idempotent; a failed connect persists nothing; the preflight resolves the persisted address as `url_source=persisted`, reports the token file path and never its contents, and rejects a credential-bearing address without echoing it; `setup` without `--url` bakes the persisted address into the `claude-code`, `omp` and `codex` entries; the installed claude-code entry completes the stdio handshake; the installed omp package resolves every relative import; `doctor --harness` runs with no session; `unsetup` removes only owned entries. It never touches the real data directory, client config or host configuration. A build without URL-form `connect` fails the first check rather than testing another flow.
+The script builds a throwaway binary, starts a throwaway gateway on an OS-assigned port (`AMG_CHECK_PORT` pins it), and drives the contract against temporary roots only (`AMG_CLIENT_CONFIG`, `CLAUDE_CONFIG_DIR`, `--config-root`, `--state-dir`). It asserts: `connect <url>` persists with no session and is idempotent; a failed connect persists nothing; the preflight resolves the persisted address as `url_source=persisted`, reports the token file path and never its contents, rejects a credential-bearing address without echoing it, keeps a persisted address's `;params` path, and names a silent persisted loopback target as the address to restore instead of the default port; `setup` without `--url` bakes the persisted address into the `claude-code`, `omp` and `codex` entries; the installed claude-code entry completes the stdio handshake; the installed omp package resolves every relative import; `doctor --harness` runs with no session; `unsetup` removes only owned entries. It never touches the real data directory, client config or host configuration. A build without URL-form `connect` fails the first check rather than testing another flow.
 
 The preflight proves its own branches: `--expect local_default` with a loopback gateway running and again with every gateway stopped, `--expect existing_hub_client` with `AMG_URL` at a hub-mode gateway, and `--expect ask_user` with a remote gateway variable set. A structural validator (`quick_validate.py`) checks format only; it is not evidence about those branches, and no test greps this file for policy.

@@ -129,9 +129,10 @@ credential; the demo therefore never reads, prints or embeds one.
 
 Run the demo only after the install steps that establish them:
 
-1. `amg connect <url>` persisted the gateway address and `amg setup <harness>` wrote
-   the host entry, and the host **reloaded** it;
-2. `amg doctor --json --harness <harness>` reported `summary.fail == 0`;
+1. `amg connect <url>` persisted the gateway address, `amg setup <harness> --url <url>`
+   wrote the host entry on that same address, and the host **reloaded** it;
+2. `amg doctor --json --harness <harness> --url <url>` reported `summary.fail == 0`
+   with `gateway.url` equal to that address;
 3. the real in-host tool call (`amg_apps`) succeeded at least once, so the session
    under test is registered and the bridge is loaded.
 

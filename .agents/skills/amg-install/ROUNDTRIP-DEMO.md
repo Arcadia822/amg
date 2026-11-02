@@ -21,9 +21,11 @@ bash scripts/install-roundtrip-demo.sh --host manual --no-wait \
   --state-dir "$DEMO_DIR"
 ```
 
-`$AMG_BIN` is the CLI from step 1, `$URL` the address persisted in step 5, and
-`<host-published-session-id>` the id this host handed its own session. Never
-substitute a minted id: an id the gateway does not know cannot receive the nonce.
+`$AMG_BIN` is the CLI from step 1, `$URL` is `$GW_URL` — the address the preflight
+selected and step 5 persisted, passed the same way steps 6 and 7 pass it, never
+whatever `AMG_URL` happens to hold — and `<host-published-session-id>` is the id
+this host handed its own session. Never substitute a minted id: an id the gateway
+does not know cannot receive the nonce.
 
 The run owned the delivery Inbox and its token, so the loaded bridge must read that
 token (`<DEMO_DIR>/delivery.token`, printed by the script) to read the message; in
