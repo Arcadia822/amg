@@ -139,7 +139,7 @@ Close only the browser tabs this run opened, then run this after success and aft
 .agents/skills/verify-amg/scripts/verify.py cleanup --run skill-proof
 ```
 
-The helper validates ownership before signaling the recorded process group, waits for termination, and removes only its recorded `verify-amg-*` temporary directory. Never kill by process name. If ownership changed, stop and report it rather than signaling an unrelated PID.
+The helper validates ownership before signaling the recorded process group, waits for termination, and removes only its recorded `verify-amg-*` temporary directory. Never kill by process name. A recorded PID can be reused the moment the gateway exits, so after a signal the helper decides by the recorded address instead: a mismatched PID whose `/health` no longer answers is a stopped gateway (nothing is signalled, the scratch directory is still removed, and `cleanup.json` carries a `note`), while a mismatched PID whose address still answers is refused for a human. `cleanup` therefore succeeds for both a live and an already-exited gateway; read `gateway_stopped` and `scratch_removed` rather than assuming which path ran.
 
 Read `.amg/logs/verify-amg/skill-proof/cleanup.json` and list the evidence directory after cleanup. Require `gateway_stopped=true`, `scratch_removed=true`, and retained screenshots/transcripts/state proof. Cleanup never removes evidence. A stale browser tab or missing evidence makes the run incomplete.
 

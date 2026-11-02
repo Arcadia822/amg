@@ -34,13 +34,19 @@ def command(pid):
 
 
 def owned(state):
-    text = command(state['pid'])
+    pid = state['pid']
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        # The process is gone; an exited gateway is not a foreign one.
+        return False
+    if pgid != pid:
+        raise RuntimeError('Gateway no longer owns its recorded process group')
+    text = command(pid)
     if not text or text.startswith('Z'):
         return False
     if state['binary'] not in text or state['scratch'] not in text:
         raise RuntimeError('PID no longer identifies this verification gateway; refuse to signal it')
-    if os.getpgid(state['pid']) != state['pid']:
-        raise RuntimeError('Gateway no longer owns its recorded process group')
     return True
 
 
@@ -173,18 +179,68 @@ def tool(run, state, session, name, body, bearer=None, token_path=None, operatio
     return cli(run, state, args, token_path=token_path)
 
 
+def signal_group(state, sig):
+    """Signal the recorded process group, tolerating a group that just exited.
+
+    owned() and the signal are two separate observations, so the gateway can
+    exit in between. That race must not abort cleanup: the scratch directory
+    would survive with no cleanup.json, which is worse than the exit it raced
+    with.
+    """
+    try:
+        os.killpg(state['pid'], sig)
+    except ProcessLookupError:
+        return
+
+
+def answers(url):
+    """True while the recorded gateway address still answers readiness."""
+    if not url:
+        return False
+    try:
+        with urllib.request.urlopen(url.rstrip('/') + '/health', timeout=1) as response:
+            return json.loads(response.read().decode('utf-8')) == {'ok': True}
+    except (OSError, ValueError):
+        return False
+
+
+def still_running(state):
+    """Is the gateway this run launched still running?
+
+    A recorded PID can be reused the instant the gateway exits, so after a
+    signal the identity check alone is not the answer: a mismatched PID whose
+    recorded address no longer answers is a stopped gateway, not a foreign one.
+    """
+    try:
+        return owned(state)
+    except RuntimeError:
+        return answers(state.get('url'))
+
+
 def cleanup(run, state):
-    if owned(state):
-        os.killpg(state['pid'], signal.SIGTERM)
+    note = None
+    try:
+        live = owned(state)
+    except RuntimeError as err:
+        # The recorded PID now names another process. Do not signal it: if the
+        # gateway's own address no longer answers, the gateway is gone and only
+        # the scratch directory is left; if it does answer, the identity clash
+        # needs a human because this run cannot prove what it is talking to.
+        if answers(state.get('url')):
+            raise RuntimeError(f'{err}; the recorded address still answers, so scratch state was retained') from err
+        live = False
+        note = f'identity could not be proven ({err}); the gateway no longer answers, so nothing was signalled'
+    if live:
+        signal_group(state, signal.SIGTERM)
         deadline = time.monotonic() + 8
-        while owned(state) and time.monotonic() < deadline:
+        while still_running(state) and time.monotonic() < deadline:
             time.sleep(0.1)
-        if owned(state):
-            os.killpg(state['pid'], signal.SIGKILL)
+        if still_running(state):
+            signal_group(state, signal.SIGKILL)
             deadline = time.monotonic() + 3
-            while owned(state) and time.monotonic() < deadline:
+            while still_running(state) and time.monotonic() < deadline:
                 time.sleep(0.1)
-        if owned(state):
+        if still_running(state):
             raise RuntimeError('Gateway remains live; retain scratch state for diagnosis')
     scratch = Path(state['scratch'])
     if scratch.parent != Path(tempfile.gettempdir()).resolve() or not scratch.name.startswith('verify-amg-'):
@@ -195,6 +251,8 @@ def cleanup(run, state):
     save(run / 'instance.json', state)
     evidence = sorted(p.name for p in run.iterdir() if p.is_file())
     result = {'gateway_stopped': True, 'scratch_removed': not scratch.exists(), 'evidence_directory': str(run), 'evidence_files': evidence}
+    if note:
+        result['note'] = note
     save(run / 'cleanup.json', result)
     return result
 
