@@ -333,6 +333,13 @@ export interface Condition {
 	readonly path: string;
 	readonly op: string;
 	readonly value: unknown;
+	// Exact JSON source text of `value`, kept only when the record was parsed
+	// from text. A double cannot carry the literal it came from, so rendering
+	// `String(value)` would state a different predicate for a rounded
+	// (`1.0000000000000001`) or underflowed (`1e-400`) number. For an `in`
+	// filter this holds one entry per element of the array, null where the
+	// element is not a number with a surviving literal.
+	readonly valueLiteral?: string | ReadonlyArray<string | null>;
 }
 
 export interface SubscriptionRecord {
@@ -417,7 +424,7 @@ function encodeText(value: string, max: number): string | null {
 	return codepointLength(text) <= max ? text : null;
 }
 
-function encodeValue(value: unknown): string | null {
+function encodeValue(value: unknown, literal?: string | null): string | null {
 	switch (typeof value) {
 		case "string":
 			return encodeText(value, SUBSCRIPTION_VALUE_MAX);
@@ -425,9 +432,20 @@ function encodeValue(value: unknown): string | null {
 			if (!Number.isFinite(value)) {
 				return null;
 			}
-			// JSON.parse has already lost the exact literal of an unsafe integer, so
-			// rendering it would state a value the subscription does not contain.
-			if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+			// A stored literal is the only exact rendering of a number JSON.parse
+			// rounded or underflowed. It is still checked against the value it was
+			// parsed into, so a literal that does not reproduce this number is never
+			// printed.
+			if (typeof literal === "string") {
+				if (!JSON_NUMBER_RE.test(literal) || Number(literal) !== value) {
+					return null;
+				}
+				return codepointLength(literal) <= SUBSCRIPTION_VALUE_MAX ? literal : null;
+			}
+			// Without a literal, only a safe integer is provably the value the
+			// subscription contains; any other double is omitted instead of printed
+			// as an approximation.
+			if (!Number.isSafeInteger(value)) {
 				return null;
 			}
 			const text = String(value);
@@ -463,7 +481,8 @@ function renderCondition(condition: Condition): string | null {
 		case "gte":
 		case "lte":
 		case "prefix": {
-			const value = encodeValue(condition.value);
+			const literal = typeof condition.valueLiteral === "string" ? condition.valueLiteral : null;
+			const value = encodeValue(condition.value, literal);
 			if (value === null) {
 				return null;
 			}
@@ -479,9 +498,12 @@ function renderCondition(condition: Condition): string | null {
 			if (!Array.isArray(condition.value)) {
 				return null;
 			}
+			const literals: ReadonlyArray<string | null> | null =
+				typeof condition.valueLiteral === "string" ? null : condition.valueLiteral ?? null;
 			const items: string[] = [];
-			for (const item of condition.value) {
-				const value = encodeValue(item);
+			for (let index = 0; index < condition.value.length; index++) {
+				const literal = literals?.[index] ?? null;
+				const value = encodeValue(condition.value[index], literal);
 				if (value === null) {
 					// One unrenderable element makes the whole predicate different; omitting
 					// the predicate is the only exact choice.
@@ -615,14 +637,79 @@ export function isSessionSubscription(record: SubscriptionRecord, sessionId: str
 	return true;
 }
 
+// A parsed double no longer carries the text it was written as. When the
+// runtime hands the JSON.parse reviver the source of the node it just parsed
+// (ECMAScript 2025 `context.source`), that text is kept per holder object and
+// key, so a predicate can be printed exactly instead of being reconstructed
+// from a rounded or underflowed value. A runtime without it simply keeps no
+// literals, and encodeValue falls back to the conservative rule.
+type NumberLiteralTable = WeakMap<object, Map<string, string>>;
+
+function parseWithNumberLiterals(text: string): { value: unknown; literals: NumberLiteralTable } | null {
+	const literals: NumberLiteralTable = new WeakMap();
+	try {
+		const value = JSON.parse(text, function (this: unknown, key: string, node: unknown, context?: { source?: string }) {
+			if (typeof node === "number" && typeof context?.source === "string") {
+				const holder = this;
+				if (typeof holder === "object" && holder !== null) {
+					let keys = literals.get(holder);
+					if (keys === undefined) {
+						keys = new Map();
+						literals.set(holder, keys);
+					}
+					keys.set(key, context.source);
+				}
+			}
+			return node;
+		});
+		return { value, literals };
+	} catch {
+		return null;
+	}
+}
+
+// withNumberLiteral copies a condition only when its own holder kept a literal
+// for the value, or for one of the elements of an `in` array.
+function withNumberLiteral(condition: Condition, literals: NumberLiteralTable): Condition {
+	if (!condition || typeof condition !== "object") {
+		return condition;
+	}
+	if (typeof condition.value === "number") {
+		const literal = literals.get(condition)?.get("value");
+		return typeof literal === "string" ? { ...condition, valueLiteral: literal } : condition;
+	}
+	if (Array.isArray(condition.value)) {
+		const values = condition.value;
+		const keys = literals.get(values);
+		if (keys === undefined) {
+			return condition;
+		}
+		const items: Array<string | null> = [];
+		let found = false;
+		for (let index = 0; index < values.length; index++) {
+			const literal = keys.get(String(index));
+			if (typeof literal === "string") {
+				found = true;
+				items.push(literal);
+			} else {
+				items.push(null);
+			}
+		}
+		return found ? { ...condition, valueLiteral: items } : condition;
+	}
+	return condition;
+}
+
 export function parseSubscriptionRecords(data: unknown): SubscriptionRecord[] | null {
 	let raw = data;
+	let literals: NumberLiteralTable | null = null;
 	if (typeof raw === "string") {
-		try {
-			raw = JSON.parse(raw);
-		} catch {
+		const parsed = parseWithNumberLiterals(raw);
+		if (parsed === null) {
 			return null;
 		}
+		raw = parsed.value;
+		literals = parsed.literals;
 	}
 	if (!Array.isArray(raw)) {
 		return null;
@@ -632,7 +719,15 @@ export function parseSubscriptionRecords(data: unknown): SubscriptionRecord[] | 
 		if (!isSubscriptionRecord(item)) {
 			return null;
 		}
-		records.push(item);
+		if (literals === null || !Array.isArray(item.filters)) {
+			records.push(item);
+			continue;
+		}
+		const table = literals;
+		records.push({
+			...item,
+			filters: item.filters.map(condition => withNumberLiteral(condition, table)),
+		});
 	}
 	return records;
 }
@@ -730,6 +825,70 @@ export function failSubscriptionContext(
 	// the unavailable block is rendered.
 	state.lastError = reason.trim() === "" ? "unknown error" : reason;
 	return true;
+}
+
+// A subscription read describes one exact picture: this session, this session
+// generation and this context generation. Two context hooks asking for the same
+// picture must share one request instead of aborting each other: a superseded
+// hook would otherwise return while its replacement is still in flight and
+// project whatever list the shared state held before, which can name
+// subscriptions the newest read no longer returns. A read for a different
+// picture, or an explicit abort on switch/shutdown, still cancels the outdated
+// request; its result is then dropped by the generation guards.
+export interface SubscriptionRefreshRequest {
+	readonly sessionId: string;
+	readonly sessionGeneration: number;
+	readonly contextGeneration: number;
+}
+
+export interface SubscriptionRefresh {
+	readonly key: string;
+	readonly controller: AbortController;
+	readonly promise: Promise<void>;
+}
+
+export interface SubscriptionRefreshJoin {
+	readonly refresh: SubscriptionRefresh;
+	/** True when this call joined a read already in flight for the same picture. */
+	readonly joined: boolean;
+}
+
+export class SubscriptionRefresher {
+	private current: SubscriptionRefresh | null = null;
+
+	run(request: SubscriptionRefreshRequest, start: (signal: AbortSignal) => Promise<void>): SubscriptionRefreshJoin {
+		const key = `${request.sessionId}\u0000${request.sessionGeneration}\u0000${request.contextGeneration}`;
+		if (this.current !== null && this.current.key === key) {
+			return { refresh: this.current, joined: true };
+		}
+		this.abort("superseded");
+		const controller = new AbortController();
+		const refresh: { key: string; controller: AbortController; promise: Promise<void> } = {
+			key,
+			controller,
+			promise: Promise.resolve(),
+		};
+		this.current = refresh;
+		refresh.promise = (async () => {
+			try {
+				await start(controller.signal);
+			} catch {
+				// A read that throws has nothing left to apply; the shared state
+				// already reports the failure the caller could observe.
+			} finally {
+				if (this.current === refresh) {
+					this.current = null;
+				}
+			}
+		})();
+		return { refresh, joined: false };
+	}
+
+	abort(reason: string): void {
+		const current = this.current;
+		this.current = null;
+		current?.controller.abort(reason);
+	}
 }
 
 // newestSubscriptionFirst puts the row the session just created at the front, so

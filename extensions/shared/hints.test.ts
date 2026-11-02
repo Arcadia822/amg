@@ -24,6 +24,7 @@ import {
 	SUBSCRIPTION_LINE_MAX,
 	SUBSCRIPTION_BLOCK_MAX,
 	SUBSCRIPTION_MAX_LINES,
+	SubscriptionRefresher,
 	type BadgeSnapshot,
 	type AttentionState,
 	type SubscriptionRecord,
@@ -725,5 +726,185 @@ describe("AMG Subscription Context - context attachment", () => {
 		];
 		const attached = attachContextBlocks(messages, ["block"]);
 		assert.equal(attached.length, 2);
+	});
+});
+
+function subscriptionList(filtersJson: string): string {
+	return `[{"id":"sub_1","mode":"in-session","owner_id":"sess_a","app":"github","enabled":true,"status":"active","filters":${filtersJson}}]`;
+}
+
+describe("AMG Subscription Context - exact numeric literals", () => {
+	const now = Date.UTC(2026, 10, 2, 10, 0, 0);
+	const request = { sessionId: "sess_a", sessionGeneration: 3, contextGeneration: 0 };
+	const current = { activeSessionId: "sess_a", sessionGeneration: 3 };
+
+	it("prints the stored literal of a rounded double instead of the rounded value", () => {
+		const records = parseSubscriptionRecords(
+			subscriptionList('[{"path":"data.n","op":"gte","value":1.0000000000000001}]'),
+		);
+		assert.ok(records);
+		assert.equal(records.length, 1);
+		const line = formatSubscriptionLine(records[0]);
+		assert.equal(line?.text, "github on data.n>=1.0000000000000001 -> badge");
+		assert.equal(line?.omittedPredicates, 0);
+	});
+
+	it("prints an underflowing literal instead of zero", () => {
+		const records = parseSubscriptionRecords(
+			subscriptionList('[{"path":"data.n","op":"gte","value":1e-400}]'),
+		);
+		assert.ok(records);
+		const line = formatSubscriptionLine(records[0]);
+		assert.equal(line?.text, "github on data.n>=1e-400 -> badge");
+		assert.equal(line?.omittedPredicates, 0);
+	});
+
+	it("keeps the literal of every element of an in filter", () => {
+		const records = parseSubscriptionRecords(
+			subscriptionList('[{"path":"data.n","op":"in","value":[1.50,"x",3.0]}]'),
+		);
+		assert.ok(records);
+		assert.equal(formatSubscriptionLine(records[0])?.text, "github on data.n in (1.50,x,3.0) -> badge");
+	});
+
+	it("omits a double that has no literal and is not a safe integer", () => {
+		// An already-parsed record carries no source text, so a double that
+		// JSON.parse could have rounded is not provably the stored value.
+		const records = parseSubscriptionRecords([
+			subscriptionRecord({
+				filters: [
+					{ path: "data.ratio", op: "gte", value: 0.1 + 0.2 },
+					{ path: "data.count", op: "eq", value: 15 },
+				],
+			}),
+		]);
+		assert.ok(records);
+		const line = formatSubscriptionLine(records[0]);
+		assert.ok(line);
+		assert.equal(line.predicatesShown, 1);
+		assert.equal(line.omittedPredicates, 1);
+		assert.equal(line.text.includes("0.30000000000000004"), false);
+		assert.ok(line.text.includes("data.count=15"));
+	});
+
+	it("counts an unprovable number as an omitted predicate in the block", () => {
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [
+			subscriptionRecord({ filters: [{ path: "data.ratio", op: "gte", value: 1 / 3 }] }),
+		]);
+		const block = selectSubscriptionContext(state, "sess_a", 3, now);
+		assert.ok(block);
+		assert.ok(block.includes("1 predicate"));
+		assert.equal(block.includes("0.3333"), false);
+	});
+
+	it("never prints a literal that does not reproduce the parsed number", () => {
+		const line = formatSubscriptionLine(
+			subscriptionRecord({
+				filters: [{ path: "data.n", op: "eq", value: 1, valueLiteral: "1e-400" }],
+			}),
+		);
+		assert.ok(line);
+		assert.equal(line.predicatesShown, 0);
+		assert.equal(line.omittedPredicates, 1);
+	});
+});
+
+describe("AMG Subscription Context - concurrent refresh sharing", () => {
+	const now = Date.UTC(2026, 10, 2, 10, 0, 0);
+	const request = { sessionId: "sess_a", sessionGeneration: 3, contextGeneration: 0 };
+	const current = { activeSessionId: "sess_a", sessionGeneration: 3 };
+
+	function blocker(): { wait: Promise<void>; open: () => void } {
+		const gate = Promise.withResolvers<void>();
+		return { wait: gate.promise, open: gate.resolve };
+	}
+
+	it("joins the in-flight read for the same picture instead of aborting it", async () => {
+		const refresher = new SubscriptionRefresher();
+		const gate = blocker();
+		let reads = 0;
+		const start = async (): Promise<void> => {
+			reads++;
+			await gate.wait;
+		};
+		const first = refresher.run(request, start);
+		const second = refresher.run(request, start);
+		assert.equal(first.joined, false);
+		assert.equal(second.joined, true);
+		assert.equal(second.refresh.promise, first.refresh.promise);
+		assert.equal(first.refresh.controller.signal.aborted, false);
+		gate.open();
+		await Promise.all([first.refresh.promise, second.refresh.promise]);
+		assert.equal(reads, 1);
+	});
+
+	it("projects the newest list for both hooks instead of the previous cache", async () => {
+		const refresher = new SubscriptionRefresher();
+		const state = createInitialSubscriptionContext();
+		applySubscriptionList(state, request, current, [subscriptionRecord({ id: "sub_s" })]);
+		assert.notEqual(selectSubscriptionContext(state, "sess_a", 3, now), null);
+		const gate = blocker();
+		const start = async (): Promise<void> => {
+			await gate.wait;
+			applySubscriptionList(state, request, current, []);
+		};
+		const hookA = refresher.run(request, start);
+		const hookB = refresher.run(request, start);
+		assert.equal(hookB.joined, true);
+		gate.open();
+		await Promise.all([hookA.refresh.promise, hookB.refresh.promise]);
+		// Both hooks project after the shared read, so neither one falls back to
+		// the list that still held sub_s.
+		assert.equal(selectSubscriptionContext(state, "sess_a", 3, now), null);
+	});
+
+	it("aborts the outdated read when the picture changes", async () => {
+		const refresher = new SubscriptionRefresher();
+		const gate = blocker();
+		let aborted = false;
+		const first = refresher.run(request, async signal => {
+			signal.addEventListener("abort", () => {
+				aborted = true;
+			});
+			await gate.wait;
+		});
+		const next = refresher.run({ ...request, contextGeneration: 1 }, async () => {});
+		assert.equal(first.refresh.controller.signal.aborted, true);
+		assert.equal(aborted, true);
+		assert.equal(next.joined, false);
+		gate.open();
+		await Promise.all([first.refresh.promise, next.refresh.promise]);
+	});
+
+	it("drops the in-flight read on an explicit abort and starts a fresh one afterwards", async () => {
+		const refresher = new SubscriptionRefresher();
+		const gate = blocker();
+		const first = refresher.run(request, async () => {
+			await gate.wait;
+		});
+		refresher.abort("session_switch");
+		assert.equal(first.refresh.controller.signal.aborted, true);
+		let reads = 0;
+		const second = refresher.run(request, async () => {
+			reads++;
+		});
+		assert.equal(second.joined, false);
+		assert.equal(second.refresh.promise === first.refresh.promise, false);
+		gate.open();
+		await Promise.all([first.refresh.promise, second.refresh.promise]);
+		assert.equal(reads, 1);
+	});
+
+	it("starts a new read once the previous one settled", async () => {
+		const refresher = new SubscriptionRefresher();
+		let reads = 0;
+		await refresher.run(request, async () => {
+			reads++;
+		}).refresh.promise;
+		await refresher.run(request, async () => {
+			reads++;
+		}).refresh.promise;
+		assert.equal(reads, 2);
 	});
 });

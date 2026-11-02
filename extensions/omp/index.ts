@@ -85,7 +85,8 @@ import { createInitialAttentionState,
 	failSubscriptionContext,
 	selectSubscriptionContext,
 	parseSubscriptionRecords,
-	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS } from "../shared/hints.js";
+	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
+	SubscriptionRefresher } from "../shared/hints.js";
 import { runSessionEndpoint } from "../shared/endpoint.js";
 
 interface ToolSchemaItem {
@@ -333,7 +334,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 
 	// Subscription responses remain bound to the session that requested them.
 	const subscriptionState = createInitialSubscriptionContext();
-	let currentSubscriptionAbort: AbortController | null = null;
+	const subscriptionRefresher = new SubscriptionRefresher();
 
 	const queryBadges = async (sessionId: string, gen: number): Promise<void> => {
 		if (
@@ -402,7 +403,10 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		}
 	};
 
-	// Read stored subscriptions within a bounded turn budget.
+	// Read stored subscriptions within a bounded turn budget. Two context hooks
+	// that describe the same session, generation and context generation share one
+	// read instead of aborting each other, so neither can project the previous
+	// list while the newest one is still in flight.
 	const querySubscriptions = async (
 		sessionId: string,
 		gen: number,
@@ -417,51 +421,42 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 		) {
 			return;
 		}
-		if (currentSubscriptionAbort) {
-			currentSubscriptionAbort.abort("superseded");
-			currentSubscriptionAbort = null;
-		}
-		const requestAbort = new AbortController();
-		currentSubscriptionAbort = requestAbort;
 		const request = {
 			sessionId,
 			sessionGeneration: gen,
 			contextGeneration: subscriptionState.contextGeneration,
 		};
-		const liveState = (): { activeSessionId: string; sessionGeneration: number; aborted: boolean } => ({
-			activeSessionId,
-			sessionGeneration,
-			aborted: requestAbort.signal.aborted || shutdownAbort.signal.aborted,
-		});
-		try {
-			const signal = AbortSignal.any([
-				requestAbort.signal,
-				shutdownAbort.signal,
-				AbortSignal.timeout(timeoutMs),
-			]);
-			const rawText = await callAmgTool(gatewayUrl, sessionId, "amg_subscriptions", {}, signal);
-			if (currentSubscriptionAbort === requestAbort) {
-				currentSubscriptionAbort = null;
-			}
-			const records = parseSubscriptionRecords(rawText);
-			if (records === null) {
-				if (failSubscriptionContext(subscriptionState, request, liveState(), "invalid subscription list")) {
-					console.error("[AMG] subscription check failed: amg_subscriptions returned an invalid list");
+		const read = subscriptionRefresher.run(request, async signal => {
+			const liveState = (): { activeSessionId: string; sessionGeneration: number; aborted: boolean } => ({
+				activeSessionId,
+				sessionGeneration,
+				aborted: signal.aborted || shutdownAbort.signal.aborted,
+			});
+			try {
+				const combinedSignal = AbortSignal.any([
+					signal,
+					shutdownAbort.signal,
+					AbortSignal.timeout(timeoutMs),
+				]);
+				const rawText = await callAmgTool(gatewayUrl, sessionId, "amg_subscriptions", {}, combinedSignal);
+				const records = parseSubscriptionRecords(rawText);
+				if (records === null) {
+					if (failSubscriptionContext(subscriptionState, request, liveState(), "invalid subscription list")) {
+						console.error("[AMG] subscription check failed: amg_subscriptions returned an invalid list");
+					}
+					return;
 				}
-				return;
+				applySubscriptionList(subscriptionState, request, liveState(), records);
+			} catch (err) {
+				if (signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
+					return;
+				}
+				if (failSubscriptionContext(subscriptionState, request, liveState(), String(err))) {
+					console.error(`[AMG] subscription check failed: ${String(err)}`);
+				}
 			}
-			applySubscriptionList(subscriptionState, request, liveState(), records);
-		} catch (err) {
-			if (currentSubscriptionAbort === requestAbort) {
-				currentSubscriptionAbort = null;
-			}
-			if (requestAbort.signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
-				return;
-			}
-			if (failSubscriptionContext(subscriptionState, request, liveState(), String(err))) {
-				console.error(`[AMG] subscription check failed: ${String(err)}`);
-			}
-		}
+		});
+		await read.refresh.promise;
 	};
 
 	const startBadgeChecker = (sessionId: string, gen: number): void => {
@@ -709,10 +704,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("session_before_switch");
 			currentBadgeAbort = null;
 		}
-		if (currentSubscriptionAbort) {
-			currentSubscriptionAbort.abort("session_before_switch");
-			currentSubscriptionAbort = null;
-		}
+		subscriptionRefresher.abort("session_before_switch");
 		if (currentEndpointAbort) {
 			currentEndpointAbort.abort("session_before_switch");
 		}
@@ -736,10 +728,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("session_switch");
 			currentBadgeAbort = null;
 		}
-		if (currentSubscriptionAbort) {
-			currentSubscriptionAbort.abort("session_switch");
-			currentSubscriptionAbort = null;
-		}
+		subscriptionRefresher.abort("session_switch");
 		// The departing identity's endpoint must stop even when registering the
 		// incoming session fails or hangs; otherwise its reconnects keep a
 		// switched-away session looking reachable.
@@ -765,10 +754,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 			currentBadgeAbort.abort("shutdown");
 			currentBadgeAbort = null;
 		}
-		if (currentSubscriptionAbort) {
-			currentSubscriptionAbort.abort("shutdown");
-			currentSubscriptionAbort = null;
-		}
+		subscriptionRefresher.abort("shutdown");
 		if (currentEndpointAbort) {
 			currentEndpointAbort.abort("shutdown");
 		}
