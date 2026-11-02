@@ -77,8 +77,8 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 ### 5. 核心适配与扩展组件职责
 | 组件 | 职责 |
 | --- | --- |
-| `extensions/omp/index.ts` | OMP 扩展：加载期拉取 `GET /api/v1/tool-schemas` 并以 `Type.Unsafe` 注册；拉取失败（HTTP 错误、超时、Schema 非法或为空）时扩展初始化显式报错，不再回退到手写副本；`session_start` 注册 / `session_shutdown` 结束上报；工具经 `POST /api/v1/tools/{name}` 转发，头带 `X-AMG-Session-ID`；会话内通知尽力交付，断线不补投通知，在线忙碌但已接受的 follow-up 保持在宿主队列排队 |
-| `extensions/pi/index.ts` | pi 专用扩展：**零 OMP 运行时依赖**，同样的注册/结束/工具转发语义 |
+| `extensions/omp/index.ts` | OMP 扩展：加载期拉取 `GET /api/v1/tool-schemas` 并以 `Type.Unsafe` 注册；拉取失败（HTTP 错误、超时、Schema 非法或为空）时扩展初始化显式报错，不再回退到手写副本；`session_start` 注册 / `session_shutdown` 结束上报；工具经 `POST /api/v1/tools/{name}` 转发，头带 `X-AMG-Session-ID`；通知路径是持有 `GET /api/v1/sessions/{id}/endpoint` 的 SSE 流，不再后台轮询 `amg_wait`，断线只重连不补投，重连不回放，在线忙碌但已接受的 follow-up 保持在宿主队列排队 |
+| `extensions/pi/index.ts` | pi 专用扩展：**零 OMP 运行时依赖**，同样的注册/结束/工具转发与端点流语义 |
 | Runtime 插件（如 Herdr / Tern 适配器） | 外部 Runtime 进程：实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`；负责启动、托管、展示与交互入口提供，以及真实退出上报 |
 | 网关 Runtime 目录 | 维护 Runtime 声明、持续探测在线心跳、分发创建与状态查询 RPC、记录 `created` / `rejected` / `unknown` 与触发记录的 `pending` / `launching` / `started` / `failed` / `unknown` 等细分状态 |
 ### 6. pi 与 OMP 的共享 RPC 证据
@@ -146,6 +146,22 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 
 已实现并在此引用的 HTTP path（不含未实现项）：`/health`、`/api/v1/tool-schemas`、`/webhook`、`/api/v1/events`、`/api/v1/subscribers`、`/api/v1/subscribers/{id}/apps`、`/api/v1/subscribers/{id}/apps/{app}/events`、`/api/v1/subscribers/{id}/events/{event}`、`/api/v1/subscribers/{id}/notifications`、`/api/v1/subscribers/{id}/triggers`、`/api/v1/subscribers/{id}/behaviors`、`/api/v1/subscribers/{id}/rules`（返回 `{subscriptions:[...]}`）、`/api/v1/subscriptions`、`/api/v1/subscriptions/{id}`、`/api/v1/sessions`、`/api/v1/sessions/{id}/end`、`/api/v1/agents/{id}`、`/api/v1/apps`、`/api/v1/apps/{app}/resources/{id}/credential`（可信网络边界内无鉴权）、`/api/v1/apps/{app}/resources/{id}/close`（可信网络边界内无鉴权）、`/api/v1/plugins`、`/api/v1/plugins/{id}`、`/api/v1/plugins/{id}/enabled`、`/api/v1/runtimes`、`/api/v1/tools/{name}`、`/api/v1/stream`（SSE 只读失效通知）、`/mcp`（Remote Streamable HTTP MCP）。
 
+### 会话通知端点（FAC-366）
+
+`GET /api/v1/sessions/{id}/endpoint` 是会话唯一的通知通道，SSE，需 `X-AMG-Session-ID` 等于路径 id（Bearer 处理与其它路由一致）。
+
+| 帧 | 语义 |
+| :--- | :--- |
+| `event: ready` | attach 被接受；仅一次，先于任何通知 |
+| `event: notification` | `data` 是一条 `model.Notification` 的 JSON，与 `amg_wait` 返回同一形状 |
+| `: keepalive` | 每 15 s 一条注释，证明流仍可写；不携带数据 |
+
+- **在线含义**：在线只表示“该插件进程持有这条流”，不从流量推断；Core 写 `endpoint_online`，并在 detach 时写 `endpoint_seen_at`。断开是断线，不是结束；`ended` 只由显式结束产生。
+- **一个会话一个端点**：新的 attach 替换并关闭旧处理器；同一会话的旧流不会与替代者并存。
+- **不回放**：attach 不补发历史，重连只承载此后产生的信号；已落库的通知行仍由工具可读，因此错过的信号用查询补齐，而不是重投。
+- **重启归零**：网关启动时把所有 `endpoint_online` 置 0，因为没有进程能跨重启持有流；不重放任何事实或通知。
+- **扩展侧策略**：4xx 视为真实答复并停止（未知/已结束会话、凭据不匹配、`X-AMG-Session-ID` 不符）；5xx 与传输错误 1 s 后重连；`session_before_switch` / `session_switch` / `session_shutdown` 中止流。`amg_wait` 工具保留，供某一轮主动阻塞等待。
+
 ### 扩展与 gateway 的进程约定
 
 单一词汇表，无兼容别名：
@@ -154,7 +170,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 | :--- | :--- | :--- |
 | `AMG_URL` | 环境变量 | gateway 基址。由 Runtime 创建会话时注入；手动启动时由人设置。缺失时扩展不注册并保持惰性 |
 | `AMG_TRIGGER_ID` / `AMG_EVENT_ID` / `AMG_AGENT_ID` | 环境变量 | 触发关联、事件标识与 Agent 设定归属，供注册时回填 |
-| `AMG_RUNTIME_ID` | 环境变量 | 当前会话所在的已注册 Runtime；扩展在 launch_settings 中保留绑定，new-session 订阅不可由模型换目标。扩展是唯一通知监听路径，忙时交给宿主 followUp 队列 |
+| `AMG_RUNTIME_ID` | 环境变量 | 当前会话所在的已注册 Runtime；扩展在 launch_settings 中保留绑定，new-session 订阅不可由模型换目标。扩展持有的会话端点是唯一通知监听路径，忙时交给宿主 followUp 队列 |
 | `X-AMG-Session-ID` | 请求头 | `POST /api/v1/tools/{name}` 必填；`/mcp` 工具调用若有则读取。MCP session token 与 AMG session id 分离，不得互相顶替 |
 
 未知或缺失的 session id 一律拒绝（HTTP 400，`AMG Session ID is required` / `unknown AMG Session ID`），不保留宽松的 pending 会话状态，也不隐式创建会话。Streamable HTTP `/mcp` 端点配置 15 分钟闲置超时（`SessionTimeout: 15m`，覆盖单次 long poll 300s 上限），仅用于失联客户端的传输层连接与内存绑定回收。传输层断连或超时绝不结束 Core 中的 Agent/会话生命周期，Agent 随时可通过新传输连接重连继续工作。
