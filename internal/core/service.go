@@ -1758,17 +1758,22 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	}
 
 	if created {
+		// A registration owns no endpoint yet: the plugin process attaches its
+		// stream after this call, and only that attach may claim the session is
+		// reachable. The fact states that explicitly instead of leaving an App to
+		// infer reachability from the row's existence.
 		s.publishSessionFact(model.SessionFactUpdate{
 			Event: model.SessionEventRegistered,
 			Fact: model.SessionFact{
-				SessionID:    sub.ID,
-				TriggerID:    sub.TriggerID,
-				OwnerID:      sub.OwnerID,
-				Title:        sub.Title,
-				Harness:      sub.Harness,
-				Workspace:    sub.Workspace,
-				Status:       sub.Status,
-				RegisteredAt: sub.CreatedAt,
+				SessionID:      sub.ID,
+				TriggerID:      sub.TriggerID,
+				OwnerID:        sub.OwnerID,
+				Title:          sub.Title,
+				Harness:        sub.Harness,
+				Workspace:      sub.Workspace,
+				Status:         sub.Status,
+				RegisteredAt:   sub.CreatedAt,
+				EndpointOnline: false,
 			},
 		})
 	}
@@ -1973,10 +1978,11 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	var kind, status, title, harness, workspace string
 	var ownerID, triggerID sql.NullString
 	var registeredAt time.Time
+	var endpointSeenAt sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
-		SELECT kind, status, owner_id, trigger_id, title, harness, workspace, created_at
+		SELECT kind, status, owner_id, trigger_id, title, harness, workspace, created_at, endpoint_seen_at
 		FROM subscribers WHERE id = ?
-	`, id).Scan(&kind, &status, &ownerID, &triggerID, &title, &harness, &workspace, &registeredAt)
+	`, id).Scan(&kind, &status, &ownerID, &triggerID, &title, &harness, &workspace, &registeredAt, &endpointSeenAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrSessionNotFound
@@ -1996,8 +2002,11 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// The end owns the endpoint fact: the stream is marked offline in the same
+	// transaction that ends the session, so a crash cannot leave a session ended
+	// with a live-looking endpoint. The last time the stream was seen is kept.
 	endedAt := time.Now().UTC()
-	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ? WHERE id = ?`, endedAt, id)
+	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ?, endpoint_online = 0 WHERE id = ?`, endedAt, id)
 	if err != nil {
 		return fmt.Errorf("failed to end session: %w", err)
 	}
@@ -2079,22 +2088,136 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 		_ = s.cancelScheduleLocked(withCoreScope(ctx, subscriptionDeadlineScheduleOwner), scheduleID)
 	}
 
+	// The endpoint stream of the ended session is closed here, after its own row
+	// is durable: the handler it releases sees done, stops writing, and its later
+	// detach is a no-op - the end already owns the fact. An offline fact is never
+	// published for an ended session, and no endpoint is ever replayed into one.
+	s.releaseEndpoint(id)
+
 	// The end is durable before any App hears about it, and a hook can neither
 	// undo nor delay it.
 	s.publishSessionFact(model.SessionFactUpdate{
 		Event: model.SessionEventEnded,
 		Fact: model.SessionFact{
-			SessionID:    id,
-			TriggerID:    triggerID.String,
-			OwnerID:      ownerID.String,
-			Title:        title,
-			Harness:      harness,
-			Workspace:    workspace,
-			Status:       "ended",
-			RegisteredAt: registeredAt,
-			EndedAt:      &endedAt,
+			SessionID:      id,
+			TriggerID:      triggerID.String,
+			OwnerID:        ownerID.String,
+			Title:          title,
+			Harness:        harness,
+			Workspace:      workspace,
+			Status:         "ended",
+			RegisteredAt:   registeredAt,
+			EndedAt:        &endedAt,
+			EndpointOnline: false,
+			EndpointSeenAt: nullTimePtr(endpointSeenAt),
 		},
 	})
+	return nil
+}
+
+// AttachEndpoint attaches one notification endpoint to an active session and
+// returns its read side. A session owns at most one endpoint: a second attach
+// replaces the first, closes it, and the replaced handler exits. The attach is a
+// persisted observation - the row now says this process holds the stream - and
+// its endpoint_online fact is published only after that observation commits.
+// Online is never inferred from traffic, and attaching replays nothing.
+func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*EndpointStream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+
+	var kind, status string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, ErrSessionNotFound
+	case err != nil:
+		return nil, fmt.Errorf("failed to read session %s: %w", sessionID, err)
+	}
+	if kind != "session" {
+		return nil, fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, sessionID, kind)
+	}
+	// An ended session has no live process to reach: attaching is refused rather
+	// than reopening a session that was explicitly ended.
+	if status == "ended" {
+		return nil, ErrAlreadyEnded
+	}
+
+	ep := newSessionEndpoint()
+	if !s.addEndpoint(sessionID, ep) {
+		return nil, ErrClosed
+	}
+	seenAt := time.Now().UTC()
+	if _, err := s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 1, endpoint_seen_at = ? WHERE id = ?`, seenAt, sessionID); err != nil {
+		s.removeEndpoint(sessionID, ep)
+		return nil, fmt.Errorf("failed to record the endpoint attach of %s: %w", sessionID, err)
+	}
+	fact, err := s.sessionFactLocked(ctx, sessionID)
+	if err != nil {
+		// The stream must not stay reachable when the observation could not be
+		// read back: undo the mark and release the generation.
+		_, _ = s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 0 WHERE id = ?`, sessionID)
+		s.removeEndpoint(sessionID, ep)
+		return nil, err
+	}
+	s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventEndpointOnline, Fact: fact})
+	return &EndpointStream{
+		SessionID:     sessionID,
+		Notifications: ep.notifications,
+		Done:          ep.done,
+		endpoint:      ep,
+	}, nil
+}
+
+// DetachEndpoint detaches exactly the endpoint generation it is given and
+// publishes the offline fact when that generation was still the live one. A
+// detach of a stream that was already replaced, ended or shut down is a no-op:
+// the transition that removed it already owns the fact, an ended session never
+// receives an offline fact, and a reconnect never replays what it missed.
+func (s *Service) DetachEndpoint(ctx context.Context, stream *EndpointStream) error {
+	if stream == nil || stream.endpoint == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		// Close already ended every stream; nothing is left to record.
+		return nil
+	}
+	if !s.endpointIsCurrent(stream.SessionID, stream.endpoint) {
+		// A replacement already owns the live stream and published its own
+		// online observation; the departed handler must not write offline over it.
+		return nil
+	}
+	var status string
+	err := s.db.QueryRowContext(ctx, `SELECT status FROM subscribers WHERE id = ?`, stream.SessionID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		s.removeEndpoint(stream.SessionID, stream.endpoint)
+		return nil
+	case err != nil:
+		return fmt.Errorf("failed to read session %s: %w", stream.SessionID, err)
+	}
+	if status == "ended" {
+		s.removeEndpoint(stream.SessionID, stream.endpoint)
+		return nil
+	}
+	seenAt := time.Now().UTC()
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE subscribers SET endpoint_online = 0, endpoint_seen_at = ? WHERE id = ?
+	`, seenAt, stream.SessionID); err != nil {
+		// The stream stays attached so the persisted observation and the live
+		// connection cannot disagree; the handler will detach again on close.
+		return fmt.Errorf("failed to record the endpoint detach of %s: %w", stream.SessionID, err)
+	}
+	s.removeEndpoint(stream.SessionID, stream.endpoint)
+	fact, err := s.sessionFactLocked(ctx, stream.SessionID)
+	if err != nil {
+		return err
+	}
+	s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventEndpointOffline, Fact: fact})
 	return nil
 }
 

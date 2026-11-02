@@ -251,28 +251,38 @@ type Subscriber struct {
 
 // Session lifecycle fact kinds. A registered fact is recorded once, when a
 // session row is first created; an ended fact is recorded once, when an explicit
-// end is committed. A reconnect, a dropped connection, an idle session and a hub
-// restart are none of these: no code guesses an end.
+// end is committed. Endpoint facts record whether the plugin process currently
+// holds the session's notification stream: they are an observation of that
+// stream, never an inference from traffic, and neither is a lifecycle end. A
+// reconnect, a dropped connection, an idle session and a hub restart are none of
+// these: no code guesses an end.
 const (
-	SessionEventRegistered = "registered"
-	SessionEventEnded      = "ended"
+	SessionEventRegistered      = "registered"
+	SessionEventEnded           = "ended"
+	SessionEventEndpointOnline  = "endpoint_online"
+	SessionEventEndpointOffline = "endpoint_offline"
 )
 
 // SessionFact is the persisted lifecycle fact of one session: its stable
-// identity, the trigger that launched it when one did, and its explicit end when
-// one has been recorded. It carries no credential, transport or storage detail.
-// Core is the only writer; an App observes the fact and never keeps its own copy
-// as the source of truth.
+// identity, the trigger that launched it when one did, its explicit end when one
+// has been recorded, and whether the session's notification endpoint is
+// attached right now. EndpointOnline means the plugin process holds the stream;
+// it is never inferred from traffic, and an absent endpoint is a disconnect, not
+// an end. EndpointSeenAt is the last time that stream detached. It carries no
+// credential, transport or storage detail. Core is the only writer; an App
+// observes the fact and never keeps its own copy as the source of truth.
 type SessionFact struct {
-	SessionID    string     `json:"session_id"`
-	TriggerID    string     `json:"trigger_id,omitempty"`
-	OwnerID      string     `json:"owner_id,omitempty"`
-	Title        string     `json:"title,omitempty"`
-	Harness      string     `json:"harness,omitempty"`
-	Workspace    string     `json:"workspace,omitempty"`
-	Status       string     `json:"status"`
-	RegisteredAt time.Time  `json:"registered_at"`
-	EndedAt      *time.Time `json:"ended_at,omitempty"`
+	SessionID      string     `json:"session_id"`
+	TriggerID      string     `json:"trigger_id,omitempty"`
+	OwnerID        string     `json:"owner_id,omitempty"`
+	Title          string     `json:"title,omitempty"`
+	Harness        string     `json:"harness,omitempty"`
+	Workspace      string     `json:"workspace,omitempty"`
+	Status         string     `json:"status"`
+	RegisteredAt   time.Time  `json:"registered_at"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
+	EndpointOnline bool       `json:"endpoint_online"`
+	EndpointSeenAt *time.Time `json:"endpoint_seen_at,omitempty"`
 }
 
 // SessionFactUpdate is one committed lifecycle transition, delivered on the
@@ -1089,8 +1099,8 @@ type App struct {
 	// Ask declares the channel's question capability: the App accepts questions
 	// from Core's ask tool and emits exactly that answer event type back. Only a
 	// channel App declares it; Core refuses every other App.
-	Ask      *AppAsk     `json:"ask,omitempty"`
-	Delivery AppDelivery `json:"delivery"`
+	Ask           *AppAsk         `json:"ask,omitempty"`
+	Delivery      AppDelivery     `json:"delivery"`
 	Schema        json.RawMessage `json:"schema"`
 	EventTypes    []string        `json:"event_types"`
 	Fields        []Field         `json:"fields"`

@@ -328,6 +328,11 @@ func (s *Server) routes() error {
 		err := s.Core.EndSession(r.Context(), id)
 		reply(w, map[string]any{"ok": err == nil}, err)
 	})
+	// The session endpoint is the session's one live notification stream. It is
+	// an SSE attach, not the placeholder /api/v1/stream below: the response is
+	// framed as ready + notification events, the caller must present its own
+	// session id, and a new attach replaces the previous one.
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/endpoint", s.sessionEndpoint)
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Title    string              `json:"title"`
