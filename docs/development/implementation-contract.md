@@ -16,6 +16,8 @@ Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_k
 
 SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。已提交的 `registered` / `ended` 事实另经 App 观察者下发（见“会话生命周期事实与 App 观察者”），重连、断线与重启都不产生结束事实。
 
+会话可触达性由端点事实表示，不由流量推断：`GET /api/v1/sessions/{id}/endpoint`（SSE，需 `X-AMG-Session-ID` 等于路径 id）是会话唯一的通知通道，插件进程持有该流即 `endpoint_online=true`；断开把端点置为离线并记录最后一次可见时间，但绝不写 ended。一个会话同时只有一个端点，新的 attach 替换并关闭旧的处理器；attach 不回放历史，重连只承载此后产生的信号，已落库的通知行仍可经工具读取。网关重启把所有 `endpoint_online` 归零（没有进程能跨重启持有流），且不重放任何事实或通知。
+
 EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notification_replaced 分别记录已读和通知展示状态；红点直接由 seen 推导。旧 seen 与 badge_cleared 以 OR 合并迁移后删除旧字段。持久 agent 接收者也有自己的事件引用和只读 Pad；触发新 session 再建立该 session 的独立状态。原始 Event 仅由 JetStream 保存一份，SQLite 保存引用、索引、去重和状态。去重按 (app_id,dedup_key) 在有限保留期内稳定；接收时计时，读取/重投不刷新。重启后从持久分发游标接续，恢复索引不补发通知或重发创建请求。Runtime 已创建回执与 Harness 已启动登记分开；创建结果不确定时保留原 request_id 查询，不自动重试、换目标或回退 Core 启动器。
 
 ## 核心对外 Go API
@@ -83,6 +85,7 @@ Core 只把已提交的会话生命周期事实交给 App，不解释任务，�
 - **持久与读取**：事实由 Core 唯一写入 `subscribers`（`status`、`ended_at`，旧库经 `ensureColumn` 补列），重启后 `status=ended` 与 `ended_at` 仍在。`SessionFact(ctx, id)` 单次读、`SessionFacts(ctx)` 批量读（按 `created_at` 升序）供 App 与后续 ctx 接入对账；Agent 行不是会话事实。
 - **观察者**：`SubscribeSessionFacts(appID)` 为每个 App 返回唯一有界事实 channel（容量 64）与幂等 detach 函数；重复订阅替换旧订阅，Core 关闭被替换的 channel（已入队事实仍可排空，之后不再进入新事实），detach 按订阅代际只解除自己创建的那一代，过期 detach 不影响替代者。Core 从不执行 App 代码：事实在事务提交后的提交 goroutine 上非阻塞入队，App 停读只填满自己的 mailbox 并按容量丢弃溢出通知，绝不阻断 `RegisterSession`/`EndSession`，也不回滚已提交状态；每个收到的 update 携带独立的 `ended_at` 副本，一个 App 修改所收指针不影响其他 App 与持久事实。丢弃由事实读取恢复，不提供通用可靠事件队列。channel 只由 Core 关闭；`Close` 关闭全部订阅并停止一切投递，已入队事实仍可排空。新订阅不回放历史，重启后由 `SessionFact`/`SessionFacts` 对账。
 - **边界**：事实不解释任务，也不复制事件接收状态（红点、通知、已读仍在既有事件状态表，由后续 Task 窄查询读取）；`trigger_id` 即新会话触发登记事实，供 Task 对账使用。App 只观察所需事实，不接触传输与数据库。
+- **端点事实（FAC-366）**：`model.SessionFact` 另含 `endpoint_online`（bool）与 `endpoint_seen_at`（可空时间）：它们记录“插件进程是否持有该会话的通知流”，不从流量推断。`endpoint_online` 只在 `AttachEndpoint` 提交后产生，`endpoint_offline` 只在当前代端点 detach 提交后产生并带上最后一次可见时间；被替换、已结束或已关闭端点的 detach 是空操作，已结束会话不产生离线事实。`EndSession` 在同一事务里把端点置离线并先关闭流，再发布 `ended` 事实（`endpoint_online=false`）；`registered` 与 `ended` 事实都携带端点字段。旧库经 `ensureColumn` 补 `endpoint_online INTEGER NOT NULL DEFAULT 0` 与 `endpoint_seen_at TIMESTAMP`，每次启动把 `endpoint_online` 归零且不重放事实。验证见 `internal/core/sessionendpoint_test.go`（attach/detach 事实与持久一致、替换关闭旧流且过期 detach 不影响替代者、无 waiter 时投递、窗口聚合唤醒、拒绝非活跃会话、结束关闭端点、重启归零）与 `internal/api/endpoint_test.go`（`X-AMG-Session-ID` 校验、ready/notification 帧、替换与结束、断线不结束会话）。
 - **验证**：`internal/core/sessionfacts_test.go` 以消费者可观察行为覆盖：停读 App 不阻断 `EndSession` 与 `Close`、两个 App 各自的 `ended_at` 副本互不影响、detach/替换后旧 channel 不再收到新事实、mailbox 溢出丢弃后全部事实仍可读、重启订阅不回放历史、重连与重复结束不重放、登记/结束事实词汇与订阅方回读 Core 不死锁；`internal/api/sessionfacts_test.go` 用真实 loopback 监听驱动 HTTP 登记、结束、重复结束（HTTP 400）、订阅观察事实与 Core 持久对账。
 
 ## Task App 与 M7 ctx 窄接口（FAC-33，2026-10-26）
