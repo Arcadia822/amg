@@ -36,17 +36,23 @@
  *    reconnect never replays what it missed (the durable notification rows stay
  *    readable through the tools). Each injected message carries the event's own
  *    summary (title/body) plus its Event ID, and is sent into the live session
- *    with pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true }): an
- *    idle session starts a turn, a busy session queues the message behind the
- *    running one. sendMessage returns void, so host acceptance is not observable
+ *    with pi.sendMessage(..., { deliverAs: "aside", triggerTurn: true }): an idle
+ *    session starts a turn; a busy session keeps every foreground tool running but
+ *    injects the message at its next step boundary, and it ends a running
+ *    interruptible `wait` instead of leaving the turn blocked. followUp cannot do
+ *    that: `wait` races only owned jobs, IRC, services and its own 30-minute cap,
+ *    so a queued follow-up would stay unseen until the turn ends. Only `wait` and
+ *    `vibe` are interruptible, so no other tool is cut short.
+ *    sendMessage returns void, so host acceptance is not observable
  *    from the extension: every event is recorded as attempted before the send, a
  *    synchronous failure and the receipt-less unknown outcome are logged
  *    truthfully, and neither is ever resent automatically.
  *    It runs for every session, including one hosted by a Runtime adapter, and
  *    never depends on the gateway injecting notifications over RPC. It never calls
  *    amg_open/amg_clear, so it never marks events seen or clears badges, and silent
- *    subscriptions stay silent. The amg_wait tool stays available for an agent
- *    that wants to block on the next notification itself.
+ *    subscriptions stay silent. It removes amg_wait from the registered surface: in
+ *    an extension-managed session this stream is the only wake path, and there is
+ *    no pull call for the agent to make.
  * 6. Identity switch: `session_before_switch` detaches the departing identity's
  *    endpoint (generation bump plus stream abort) without ending its registration,
  *    then restarts it at once for the same still-current identity so a switch a
@@ -536,7 +542,13 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 					display: true,
 					details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
 				},
-				{ deliverAs: "followUp", triggerTurn: true },
+				// aside, not followUp: a follow-up only drains where the turn yields,
+				// so a notification arriving while this session blocks a job in `wait`
+				// would sit unseen for the wait's whole 30-minute cap. An aside is
+				// delivered at the next step boundary and ends a running interruptible
+				// tool (only `wait` and `vibe` declare that), leaving every other
+				// foreground tool untouched; an idle session still starts a turn.
+				{ deliverAs: "aside", triggerTurn: true },
 			);
 			// The send returned without throwing, which is not acceptance: the SDK
 			// exposes no receipt, so the outcome stays unknown.
@@ -676,7 +688,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
 
 		startEndpoint(sessionId, gen);
 		startBadgeChecker(sessionId, gen);
-		const report = buildLocalCapabilitiesReport(true, true);
+		const report = buildLocalCapabilitiesReport(true, "aside");
 		console.log(
 			`[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
 		);
