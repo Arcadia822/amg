@@ -13,7 +13,7 @@ title: Project AMG 总览
 
 本仓库当前为私有。上面的相对链接对具有仓库访问权限的人有效；绝对地址 `https://github.com/Arcadia822/amg/blob/main/.agents/skills/amg-install/SKILL.md` 同样只对有权访问该私有仓库的人生效。项目没有对外公开站点，请勿把本地 checkout 路径当作公网 URL 转发。服务器与远端 Hub 的部署执行（安装服务、开启监听、创建云资源）不在该 Skill 范围内：Skill 交付的是部署判定、只读预检与可审查的部署命令交接，实际部署由你明确选择后自行执行。
 
-Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；渠道提问工具 `amg_ask` 已实现（FAC-42，由渠道 App 提供 Ask 能力，Mac 回答界面仍未实现），Chat App 与 A2A 对话按用户 2026-10-26 决定暂缓。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
+Project AMG 是面向个人与互信团队 Agent 工作流的开源消息中间件，暂定项目名为 Project AMG，展开为 **Agent Message Gateway**。核心是**持久订阅与跨 Session 接续**、**未预知外部事件响应**及**事件渐进式披露**，并支持会话互聊、无原生 Monitor 的 Harness 会话内监听；飞书对话使用 `lark_thread_open`，Chat App 与 A2A 对话按用户 2026-10-26 决定暂缓。Agent 通过统一 `amg_subscribe` 选择 `in-session` 或 `new-session`，持久配置经 JSON 和 CLI 维护，Pad 只读展示。`new-session` 按创建时冻结的 Runtime、Harness、工作区与指令创建全新 Session；Runtime 托管执行并提供真实交互入口，AMG 不运行 Harness。`in-session` 默认仅累积红点，可选实时概要通知；没有监听时错过的通知不补投，历史由 Agent 主动查询。保存事件与生成概要均不调用模型，原详情通过 `amg_open` 按字段和分页读取。应用操作继续使用各平台 MCP 或已有工具。
 
 ## 当前状态
 
@@ -56,14 +56,11 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 ### 2026-10-26 App 存储后端（FAC-56）
 
 - Core 内新增按 App 隔离的文档存储后端：`pkg/model` 的 `DocumentStore`（`Read` 与 CAS `Commit`，缺失返回 `RevisionAbsent`，stale 返回携带当前 revision 的类型化 conflict）、`internal/storage` 的文件快照引擎（`<DataDir>/appstate`，独占锁，App ID 与文档名以大小写无碰撞编码落盘、逻辑名仍区分大小写且互不串档，temp→file sync→rename→目录链逐级 sync；同步范围在任何创建之前确定并持久记录于 `appstate/CEILING`，覆盖本轮新建的目录及创建时已存在的各级祖先，失败的初始化由重试补齐整条链后才可报成功，损坏与未知版本 failClosed；校验和保护 revision 与 payload，不宣称信封任意位翻转必被拒绝）、`internal/core` 的 `Service.AppStore(appID)` 作用域绑定与 `Options.DocumentEngine` 引擎替换（所有权随 Options 转交：失败的 `New` 也恰好关闭…
-- **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）的 `pkg/plugin` 基座已并入本分支并验收（`ctx.state.read` / `ctx.state.commit` 由真实子进程覆盖），提问处理器（AskHandler）已随 FAC-21 `a1a09aa` 并入本分支。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
+- **接线状态**：ctx（FAC-20）已通过 `AppContext.Store()` 暴露该能力，绑定 App 命名空间；插件 SDK（FAC-21）的 `pkg/plugin` 基座已并入本分支并验收（`ctx.state.read` / `ctx.state.commit` 由真实子进程覆盖）。不提供删除、GC、备份自动恢复或 HA，普通卸载默认保留持久状态。
 
-### 2026-10-26 渠道提问（FAC-42）
+### 2026-11-04 移除集中提问工具（FAC-390）
 
-- 系统工具 `amg_ask` 落地：`{app, target, question, options?, deadline?}` 创建提问，`{ask_id}` 或 `{correlation_id}` 只读状态；只有声明了提问能力的渠道 App 可用，`amg_send` 的五个参数不变，也未新增独立 Ask App 或 Mac 回答界面。
-- Core 先持久化问题状态与提问会话的强制 `in-session` 通知订阅，再登记到期调度，最后才让渠道发送。答案只认「声明该能力的同一 App + 该 App 声明的答案事件类型 + 本问题的 `correlation_id`」，事件照常走发布授权。
-- 状态机为 `sending` / `sent` / `unknown` / `answered` / `expired` / `ended`：只有真实平台 `message_id` 才记 `sent`；`Dispatched=false` 的确定性拒绝会清理本次提问创建的行、订阅与调度并返回错误；超时、写入后失联、渠道进程退出与缺 `message_id` 的回执一律记 `unknown` 且绝不重发。提问会话结束后答案仍作为渠道事件保存，不新建会话、不新触发。详见 [数据模型](docs/data-model.md) 与 [接口语义](docs/interfaces.md)。
-- 验收：真实子进程渠道 App 的行为测试（`go test ./internal/plugin -run TestAsk`）与真实网关黑盒场景（`--scenario ask`），回执见 [smoke](docs/development/smoke.md)。渠道验收使用 `pkg/plugin` SDK 的 App.Ask 处理器（FAC-21 `a1a09aa` 已合入本分支）；未注册处理器的插件仍由宿主按“确定未发出”拒绝。
+移除 `amg_ask`、渠道 Ask 能力、问题状态机和强制作答订阅。飞书交流通过 `lark_thread_open` 建立会话线程，回复作为普通消息事件按订阅送回原会话。Task 的关联回执继续保留。
 
 ### 2026-10-27 里程碑收口（M5–M10）与规划入口
 

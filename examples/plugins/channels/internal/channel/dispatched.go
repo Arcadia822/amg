@@ -1,19 +1,17 @@
 package channel
 
-import "github.com/arcadia/amg/pkg/model"
-
-// Outcome is what one platform send attempt proved about whether the question
-// could already have reached a human. Core's rule is that a question whose
-// delivery is not disproved is never sent twice, so the only outcome that lets
-// Core clean up is a definite refusal.
+// Outcome is what one platform send attempt proved about whether the message could
+// already have reached a human. A message whose delivery is not disproved is never
+// sent twice, so the only outcome that lets the caller clean up is a definite
+// refusal.
 type Outcome int
 
 const (
 	// OutcomeSent means the platform confirmed the send with its own message id.
 	OutcomeSent Outcome = iota
-	// OutcomeRefused means the question certainly never reached the platform.
+	// OutcomeRefused means the message certainly never reached the platform.
 	OutcomeRefused
-	// OutcomeUnknown means the question may have reached the platform.
+	// OutcomeUnknown means the message may have reached the platform.
 	OutcomeUnknown
 )
 
@@ -23,8 +21,7 @@ const (
 // only when it knows the connection was never established.
 type SendFacts struct {
 	// ValidationRefused: the request was rejected before any network work - an
-	// unparseable target, an out-of-range option set, a message that cannot be
-	// built. Nothing was attempted.
+	// unparseable target, a message that cannot be built. Nothing was attempted.
 	ValidationRefused bool
 	// CredentialUnavailable: the token needed to send could not be obtained, so no
 	// message request was written.
@@ -51,14 +48,14 @@ type SendFacts struct {
 // same table for every channel:
 //
 //	validation or credential refusal         -> refused  (nothing was sent)
-//	request never written, no response       -> refused  (dial failed)
-//	business refusal on a 2xx/4xx answer     -> refused  (platform said no)
+//	request never written, no response      -> refused  (dial failed)
+//	business refusal on a 2xx/4xx answer    -> refused  (platform said no)
 //	written then broken, or 5xx, or garbage  -> unknown  (may have been delivered)
 //	successful answer                        -> sent
 //
-// A 5xx is never treated as proof of non-delivery even when it carries a code:
-// the platform already accepted the request, and Core's cost of resending a
-// question a human already answered is higher than the cost of an unknown.
+// A 5xx is never treated as proof of non-delivery even when it carries a code: the
+// platform already accepted the request, and resending a message a human already
+// read costs more than an unknown.
 func Judge(f SendFacts) Outcome {
 	switch {
 	case f.ValidationRefused, f.CredentialUnavailable:
@@ -86,22 +83,4 @@ func Judge(f SendFacts) Outcome {
 	default:
 		return OutcomeSent
 	}
-}
-
-// Refusal builds the definite-failure answer Core may clean up after.
-func Refusal(code, message string) *model.AskError {
-	return &model.AskError{Code: code, Message: message, Dispatched: false}
-}
-
-// Unknown builds the answer Core must never resend after: the channel cannot
-// prove the question did not reach a human.
-func Unknown(code, message string) *model.AskError {
-	return &model.AskError{Code: code, Message: message, Dispatched: true}
-}
-
-// MissingReceipt is the failure of a send the platform accepted without returning
-// the identifier Core reconciles against. The question may exist, so it is never
-// resent.
-func MissingReceipt() error {
-	return Unknown("invalid_receipt", "the platform accepted the question but returned no message id")
 }

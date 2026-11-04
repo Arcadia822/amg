@@ -15,12 +15,8 @@
         "default_mode": "in-session",
         "default_notify": false,
         "by_event_type": {
-          "question.answered": ["in-session"],
           "card.action": ["in-session"]
         }
-      },
-      "ask": {
-        "answer_type": "question.answered"
       },
       "credentials": [
         {
@@ -50,13 +46,13 @@
         {
           "name": "owner_open_id",
           "env": "LARK_OWNER_OPEN_ID",
-          "help": "人类的 open_id（ou_ 开头）：lark_thread_open 在这个人的飞书单聊里开线程。留空时线程工具明确报错，提问能力照常工作"
+          "help": "人类的 open_id（ou_ 开头）：lark_thread_open 在这个人的飞书单聊里开线程。留空时线程工具明确报错"
         }
       ],
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "FeishuChannelEvent",
-        "description": "飞书长连接事件归一化后的信封。一条平台消息只产生一个事件，类型按 question.answered > message.mention > thread.reply > message.received 的固定优先级判定；thread_id 是归一化后的线程根。",
+        "description": "飞书长连接事件归一化后的信封。一条平台消息只产生一个事件，类型按 message.mention > thread.reply > message.received 的固定优先级判定；thread_id 是归一化后的线程根。",
         "type": "object",
         "properties": {
           "type": {
@@ -65,21 +61,16 @@
               "message.mention",
               "message.received",
               "thread.reply",
-              "card.action",
-              "question.answered"
+              "card.action"
             ],
             "description": "本条平台消息归一化后的唯一事件类型"
-          },
-          "correlation_id": {
-            "type": "string",
-            "description": "仅出现在通过校验的 question.answered 上：Core 铸造的问题关联标识"
           },
           "data": {
             "type": "object",
             "properties": {
               "chat_id": {
                 "type": "string",
-                "description": "平台会话 ID（oc_ 开头）。回复与提问都用它定位会话"
+                "description": "平台会话 ID（oc_ 开头）"
               },
               "chat_type": {
                 "type": "string",
@@ -141,21 +132,7 @@
               },
               "action": {
                 "type": "string",
-                "description": "card.action 的按钮 value 原样回显（只含问题关联与选项标识）"
-              },
-              "answer": {
-                "type": "object",
-                "description": "question.answered 的答案记录",
-                "properties": {
-                  "option_id": { "type": "string", "description": "被选中的选项标识；无选项问题时为空" },
-                  "text": { "type": "string", "description": "答案文本：选项标签或线程回复原文" },
-                  "responder": { "type": "string", "description": "作答人 open_id；群内任何人可答，这里留证" },
-                  "via": {
-                    "type": "string",
-                    "enum": ["card", "thread_reply"],
-                    "description": "答案来源：点击卡片按钮，或在线程里回复"
-                  }
-                }
+                "description": "card.action 的按钮 value 原样回显"
               }
             }
           }

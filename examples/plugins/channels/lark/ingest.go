@@ -15,14 +15,6 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// The only two keys this App ever puts in a card button value: Core's question
-// correlation and the question's own option identifier. Nothing else - no chat
-// identity, no credential - travels in a card.
-const (
-	cardValueCorrelation = "amg_cor"
-	cardValueOption      = "opt"
-)
-
 // cardDedupSeparator joins the parts of the dedup key a card callback falls back
 // to when the platform delivered no event id.
 const cardDedupSeparator = "|"
@@ -36,20 +28,19 @@ type larkData struct {
 	// a card callback carries a conversation but no chat type, and claiming one
 	// would be a fact the event cannot support. The gateway compiles chat_type as an
 	// enum of the two real kinds, so an empty claim would fail admission.
-	ChatType    string          `json:"chat_type,omitempty"`
-	ThreadID    string          `json:"thread_id"`
-	Sender      string          `json:"sender"`
-	SenderType  string          `json:"sender_type"`
-	MentionsBot bool            `json:"mentions_bot"`
-	MessageID   string          `json:"message_id,omitempty"`
-	RootID      string          `json:"root_id,omitempty"`
-	ParentID    string          `json:"parent_id,omitempty"`
-	MessageType string          `json:"message_type,omitempty"`
-	Text        string          `json:"text,omitempty"`
-	Mentions    []larkMention   `json:"mentions,omitempty"`
-	Operator    string          `json:"operator,omitempty"`
-	Action      string          `json:"action,omitempty"`
-	Answer      *channel.Answer `json:"answer,omitempty"`
+	ChatType    string        `json:"chat_type,omitempty"`
+	ThreadID    string        `json:"thread_id"`
+	Sender      string        `json:"sender"`
+	SenderType  string        `json:"sender_type"`
+	MentionsBot bool          `json:"mentions_bot"`
+	MessageID   string        `json:"message_id,omitempty"`
+	RootID      string        `json:"root_id,omitempty"`
+	ParentID    string        `json:"parent_id,omitempty"`
+	MessageType string        `json:"message_type,omitempty"`
+	Text        string        `json:"text,omitempty"`
+	Mentions    []larkMention `json:"mentions,omitempty"`
+	Operator    string        `json:"operator,omitempty"`
+	Action      string        `json:"action,omitempty"`
 }
 
 // larkMention is one mentioned user or bot. It is kept so a reader can tell who a
@@ -60,16 +51,10 @@ type larkMention struct {
 	Type string `json:"type,omitempty"`
 }
 
-// built is one normalized event plus the pending-question side effect it owes.
-// Settling happens only after Core admitted the event: a question is marked
-// answered once the answer is stored, so a rejected publication leaves the record
-// actionable for the platform's redelivery.
+// built is one normalized event plus the callback acknowledgement it owes.
 type built struct {
-	event       model.Event
-	correlation string
-	settle      bool
-	answer      channel.Answer
-	toast       string
+	event model.Event
+	toast string
 }
 
 // onMessage turns one platform message into exactly one AMG event. Returning an
@@ -94,15 +79,12 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	if err := b.publish(ctx, app, out.event); err != nil {
 		return err
 	}
-	b.settleAnswer(ctx, app, out)
 	return nil
 }
 
-// onCardAction turns one card button callback into one event. A click that
-// validates against a question this App asked becomes question.answered with the
-// question's correlation id; every other click is a plain card.action, so a
-// subscriber that watches buttons still sees it but Core can never resolve a
-// question from a click that did not match one.
+// onCardAction turns one card button callback into one event. It carries the raw
+// button value and the operator, so a subscriber that watches buttons sees the
+// click without this App inferring what any particular button meant.
 func (b *bridge) onCardAction(ctx context.Context, ev *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
 	if ev == nil || ev.Event == nil {
 		return &larkcallback.CardActionTriggerResponse{}, nil
@@ -118,7 +100,6 @@ func (b *bridge) onCardAction(ctx context.Context, ev *larkcallback.CardActionTr
 	if err := b.publish(ctx, app, out.event); err != nil {
 		return nil, err
 	}
-	b.settleAnswer(ctx, app, out)
 	return &larkcallback.CardActionTriggerResponse{
 		Toast: &larkcallback.Toast{Type: "success", Content: out.toast},
 	}, nil
@@ -133,25 +114,6 @@ func (b *bridge) publish(ctx context.Context, app model.AppContext, event model.
 		return fmt.Errorf("publish feishu %s: %w", event.Type, err)
 	}
 	return nil
-}
-
-// settleAnswer records the answer against the question that produced it.
-func (b *bridge) settleAnswer(ctx context.Context, app model.AppContext, out built) {
-	if !out.settle || out.correlation == "" {
-		return
-	}
-	settleCtx, cancel := context.WithTimeout(ctx, publishBudget)
-	defer cancel()
-	if _, _, err := pendingBook(app).MarkAnswered(settleCtx, out.correlation, channel.AnswerRecord{
-		OptionID:  out.answer.OptionID,
-		Responder: out.answer.Responder,
-		Via:       out.answer.Via,
-	}); err != nil {
-		// The answer event is already admitted; only this App's own record of it
-		// failed. A second click republishes and Core stores it as an ordinary
-		// event, so the failure is logged and not retried.
-		b.logger.Warnf("record answer for question %s: %v", out.correlation, err)
-	}
 }
 
 // messageEvent normalizes one platform message.
@@ -180,33 +142,7 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		Mentions:    mentionsOf(msg.Mentions),
 	}
 
-	out := built{}
-	answered := false
-	if chatID != "" && senderType != channel.SenderTypeBot {
-		// Only a human's thread reply can answer, and only when it matches the
-		// question this App recorded for that thread. The roots are ordered: the
-		// message this one replies to is the question it answers, and the thread
-		// root only names whichever question came first in the thread.
-		pending, answer, ok, err := b.matchThreadAnswer(ctx, app, chatID, sender,
-			[]string{parentID, rootID, threadRoot}, data.Text)
-		if err != nil {
-			// The record could not be read, so whether this reply answers a
-			// question is unknown. Publishing now would store an answer without
-			// its correlation under a dedup key the redelivery reuses, which would
-			// lose it for good: ask the platform to deliver again instead.
-			return built{}, err
-		}
-		if ok {
-			answered = true
-			data.Answer = &answer
-			out.correlation = pending.CorrelationID
-			out.answer = answer
-			out.settle = true
-		}
-	}
-
 	eventType := channel.Classify(channel.Message{
-		Answered:    answered,
 		MentionsBot: data.MentionsBot,
 		ChatType:    chatType,
 		Threaded:    channel.IsThreadReply(threadRoot, messageID),
@@ -221,17 +157,17 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		eventChannel = channel.LaneChannel(value(msg.ThreadId))
 	}
 
+	out := built{}
 	out.event = model.Event{
-		AppID:         b.app.ID,
-		Type:          eventType,
-		Channel:       eventChannel,
-		DedupKey:      messageID,
-		MergeKey:      channel.MergeKey(threadRoot),
-		CorrelationID: out.correlation,
-		OccurredAt:    occurredAtOf(value(msg.CreateTime)),
-		Summary:       messageSummary(eventType, data),
-		Data:          mustJSON(data),
-		Source:        model.Source{Platform: "lark", Verified: false},
+		AppID:      b.app.ID,
+		Type:       eventType,
+		Channel:    eventChannel,
+		DedupKey:   messageID,
+		MergeKey:   channel.MergeKey(threadRoot),
+		OccurredAt: occurredAtOf(value(msg.CreateTime)),
+		Summary:    messageSummary(eventType, data),
+		Data:       mustJSON(data),
+		Source:     model.Source{Platform: "lark", Verified: false},
 	}
 	return out, nil
 }
@@ -239,8 +175,6 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 // cardActionEvent normalizes one card button callback.
 func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *larkcallback.CardActionTriggerEvent) (built, error) {
 	req := ev.Event
-	correlation := stringValue(actionValue(req, cardValueCorrelation))
-	optionID := stringValue(actionValue(req, cardValueOption))
 
 	chatID, messageID := "", ""
 	if req.Context != nil {
@@ -265,135 +199,17 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 		Action:     actionEcho(req),
 	}
 
-	// eventChannel routes a validated answer back into the lane the asking session
-	// opened. A question asked outside a lane carries no channel: Core still
-	// resolves it through the correlation, and a guessed channel would deliver the
-	// answer to an unrelated thread.
-	eventChannel := ""
 	out := built{toast: "已收到"}
-	answered := false
-	if correlation != "" {
-		pending, option, ok, err := b.matchCardAnswer(ctx, app, correlation, chatID, messageID, optionID)
-		if err != nil {
-			// An unreadable record means the click's meaning is unknown, so the
-			// callback fails: nothing is stored under the click's dedup key, no
-			// toast claims success, and the click can be repeated. Publishing a
-			// correlation-less event here would burn that key and lose the answer
-			// this App is still able to validate.
-			return built{}, err
-		}
-		if ok {
-			answered = true
-			answer := channel.Answer{
-				OptionID:  option.ID,
-				Text:      option.Label,
-				Responder: operator,
-				Via:       channel.AnswerViaCard,
-			}
-			data.Answer = &answer
-			data.MentionsBot = false
-			out.correlation = pending.CorrelationID
-			out.answer = answer
-			out.settle = true
-			out.toast = "已记录"
-			if lane, found, laneErr := channel.NewLaneBook(app.Store()).OpenFor(ctx, pending.Caller); laneErr != nil {
-				// The answer is already validated; only the lane read failed, so it is
-				// published without a channel and Core resolves it by correlation.
-				b.logger.Warnf("read lane of session %s: %v", pending.Caller, laneErr)
-			} else if found {
-				eventChannel = lane.Channel
-			}
-		}
-	}
-
 	out.event = model.Event{
-		AppID:         b.app.ID,
-		Type:          channel.ClassifyCardAction(answered),
-		Channel:       eventChannel,
-		DedupKey:      cardDedupKey(eventID, correlation, optionID, operator),
-		CorrelationID: out.correlation,
-		OccurredAt:    time.Now().UTC(),
-		Summary:       messageSummary(channel.ClassifyCardAction(answered), data),
-		Data:          mustJSON(data),
-		Source:        model.Source{Platform: "lark", Verified: false},
+		AppID:      b.app.ID,
+		Type:       channel.TypeCardAction,
+		DedupKey:   cardDedupKey(eventID, operator, data.Action),
+		OccurredAt: time.Now().UTC(),
+		Summary:    messageSummary(channel.TypeCardAction, data),
+		Data:       mustJSON(data),
+		Source:     model.Source{Platform: "lark", Verified: false},
 	}
 	return out, nil
-}
-
-// matchThreadAnswer reports whether one thread reply answers an outstanding
-// question. All of these must hold: the reply is a reply to the question card, the
-// conversation is the one the question was asked in, a human wrote it, and the text
-// selects a declared option when the question declared any.
-//
-// A lookup failure is returned, never reported as "no question matched": the
-// caller must fail the frame so the platform redelivers it, otherwise the answer
-// would be stored without its correlation and the platform's own redelivery would
-// be deduplicated against that stored event.
-func (b *bridge) matchThreadAnswer(ctx context.Context, app model.AppContext, chatID, responder string, replyRoots []string, text string) (channel.Pending, channel.Answer, bool, error) {
-	pending, ok, err := pendingBook(app).Outstanding(ctx, replyRoots)
-	if err != nil {
-		return channel.Pending{}, channel.Answer{}, false, fmt.Errorf("look up outstanding question: %w", err)
-	}
-	if !ok {
-		return channel.Pending{}, channel.Answer{}, false, nil
-	}
-	// The card's message id is the reply's identity, so the conversation is only
-	// compared when this App knows it: a thread question whose reply body did not
-	// name the conversation stays answerable by the message id alone.
-	if pending.ChatID != "" && pending.ChatID != chatID {
-		return channel.Pending{}, channel.Answer{}, false, nil
-	}
-	option, matched := channel.MatchOption(pending.Options, text)
-	if !matched {
-		return channel.Pending{}, channel.Answer{}, false, nil
-	}
-	label := strings.TrimSpace(text)
-	if len(pending.Options) > 0 {
-		label = option.Label
-	}
-	return pending, channel.Answer{
-		OptionID:  option.ID,
-		Text:      label,
-		Responder: responder,
-		Via:       channel.AnswerViaThreadReply,
-	}, true, nil
-}
-
-// matchCardAnswer reports whether one card click answers an outstanding question.
-// The correlation must be recorded, the option must be one this question declared,
-// and every part of the card's identity this App knows must be echoed by the
-// callback and equal: the conversation when it was recorded, and the card's message
-// id once the platform backfilled it.
-//
-// A callback that omits a known part - no context, no conversation, no message id -
-// is not an answer. The SDK lets those fields be absent and Core only checks the
-// app, the answer type and the correlation, so accepting a correlation without its
-// identity would let any card carrying it settle a question this App never showed
-// to that conversation.
-//
-// A lookup failure is returned for the same reason as in matchThreadAnswer.
-func (b *bridge) matchCardAnswer(ctx context.Context, app model.AppContext, correlation, chatID, messageID, optionID string) (channel.Pending, model.AskOption, bool, error) {
-	pending, ok, err := pendingBook(app).Get(ctx, correlation)
-	if err != nil {
-		return channel.Pending{}, model.AskOption{}, false, fmt.Errorf("look up question %s: %w", correlation, err)
-	}
-	if !ok {
-		return channel.Pending{}, model.AskOption{}, false, nil
-	}
-	if pending.ChatID != "" && (chatID == "" || pending.ChatID != chatID) {
-		return channel.Pending{}, model.AskOption{}, false, nil
-	}
-	if pending.MessageID != "" && (messageID == "" || pending.MessageID != messageID) {
-		return channel.Pending{}, model.AskOption{}, false, nil
-	}
-	option, found := channel.FindOption(pending.Options, optionID)
-	if !found {
-		// A question with declared options accepts only one of them; a question
-		// without options is answered by a thread reply, so a click on it is an
-		// ordinary card action.
-		return channel.Pending{}, model.AskOption{}, false, nil
-	}
-	return pending, option, true, nil
 }
 
 // ---- platform value helpers ----
@@ -431,11 +247,11 @@ func actionEcho(req *larkcallback.CardActionTriggerRequest) string {
 
 // cardDedupKey is the dedup key of one card callback. The platform event id is the
 // platform's own redelivery identity, so it is used whenever it exists.
-func cardDedupKey(eventID, correlation, optionID, operator string) string {
+func cardDedupKey(eventID, operator, action string) string {
 	if eventID != "" {
 		return eventID
 	}
-	return strings.Join([]string{"card", correlation, optionID, operator}, cardDedupSeparator)
+	return strings.Join([]string{"card", operator, action}, cardDedupSeparator)
 }
 
 func value(s *string) string {
@@ -608,11 +424,10 @@ func mustJSON(v any) json.RawMessage {
 
 // eventTypeLabels name each type for the notification summary a human reads.
 var eventTypeLabels = map[string]string{
-	channel.TypeMessageMention:   "被 @",
-	channel.TypeMessageReceived:  "新消息",
-	channel.TypeThreadReply:      "线程回复",
-	channel.TypeCardAction:       "卡片点击",
-	channel.TypeQuestionAnswered: "回答",
+	channel.TypeMessageMention:  "被 @",
+	channel.TypeMessageReceived: "新消息",
+	channel.TypeThreadReply:     "线程回复",
+	channel.TypeCardAction:      "卡片点击",
 }
 
 func messageSummary(eventType string, data larkData) model.Summary {
@@ -629,9 +444,6 @@ func messageSummary(eventType string, data larkData) model.Summary {
 		title += " · " + where
 	}
 	body := strings.TrimSpace(data.Text)
-	if body == "" && data.Answer != nil {
-		body = strings.TrimSpace(data.Answer.Text)
-	}
 	if body == "" && data.MessageType != "" {
 		body = fmt.Sprintf("(%s 消息)", data.MessageType)
 	}

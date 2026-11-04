@@ -37,7 +37,6 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 | App credentials and settings vault | 来源 app page vault section, `amg vault` CLI, `/api/v1/apps/{app}/vault` routes | [Credentials and settings](vault.md) |
 | Task lifecycle dispatch and updates | `amg_task_create` / `amg_task_update`, retained `task.*` events, Task App page | [Task](task.md) |
 | Timer scheduling and fired occurrences | `amg_timer_set` / `amg_timer_cancel`, `timer.fired` events, durable scheduler | [Timer](timer.md) |
-| Channel questions and answers | `amg_ask`, a channel App declaring `answer_type`, answer events | [Ask](ask.md) |
 | App document storage | `<data-dir>/appstate`, ctx `Store()` read/commit, Task and Timer documents | [App storage](app-storage.md) |
 | Gateway diagnosis and caller status | `amg doctor --json`, `amg status --json`, `/health`; not the helper's `doctor` action | [Diagnosis and status](doctor-status.md) |
 

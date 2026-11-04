@@ -45,21 +45,6 @@ Event 是应用归属和内容的唯一全局记录，会话事件状态与事�
 
 可见原因来源：免打扰时段内到期、启动预算耗尽、订阅取消或停用、归属会话结束、窗口内原始事件已过保留期，以及重启恢复时无法证明唤醒未交付的窗口。`in-session` 的原因只出现在订阅列表的 `delivery.blocked_reason`；`new-session` 同时把它写入对应触发记录的 `error`（`status=failed`）且不扣启动预算。`dispatched` 的 `in-session` 窗口另存一条通知引用，`new-session` 窗口存一个 `batch_id` 唯一的 trigger 引用。
 
-## 提问（ask_requests）
-
-`amg_ask` 的每次提问是 Core 自己的一行状态（`ask_requests`），不是 App 的事件或订阅；它只由 Core 写入，提问会话可只读自己的行。行的可回答字段是 `app`、`target`、`question`、`options_json`、`deadline_at` 与 Core 铸造的 `correlation_id`；`operation_id` 与 `request_hash` 是操作身份，`subscription_id` 与 `schedule_id` 是这次提问自己创建的强制订阅与到期调度。
-
-| 状态 | 如何产生 | 影响 |
-| --- | --- | --- |
-| `sending` | `amg_ask` 已持久化问题并建好强制 `in-session` 订阅与到期调度，正等渠道确认平台发送 | 问题尚未有平台回执；该状态在一次发送期间存在 |
-| `sent` | 渠道 App 返回真实平台 `message_id` | 回答、到期或提问会话结束三者之一才让它离开该状态；`message_id` 是回执丢失时唯一可对账的凭据 |
-| `unknown` | 发送结果不明：协议超时、写入后失联、渠道进程退出，或回执没有 `message_id` | 可能已经送达，绝不重发；仍可被答案事件、到期或会话结束收束 |
-| `answered` | 该 App 声明的答案类型事件、带同一 `correlation_id`、仍属同一 App 且行仍未解决 | 记 `answer_event_id` 与 `resolved_at`，删除强制订阅并取消到期调度；答案本身仍是渠道 App 的事件 |
-| `expired` | 到期调度触发，或任一次读取发现 `deadline_at` 已过 | 记 `resolved_at`，删除强制订阅并取消调度；之后到达的答案只作为渠道事件保存 |
-| `ended` | 提问会话被显式结束 | 记 `resolved_at` 并取消调度；之后到达的答案只作为渠道事件保存，不新建会话 |
-
-发送前的确定性失败（渠道明确拒绝且 `Dispatched=false`，或 Core 自己建不出订阅/调度）不产生终态行：本次提问创建的问题行、订阅与调度一起删除，错误返回调用方。崩溃遗留的 `sending` 行在启动回补时改为 `unknown`，因为通道可能已经送达。
-
 ## 会话事件状态与事件触发关联
 
 每个订阅到某事件的已有会话，以及由 `new-session` 订阅因该事件成功启动的新 Session，都对该事件有一份独立的会话事件状态。

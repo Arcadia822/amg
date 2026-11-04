@@ -60,7 +60,7 @@ func TestPublishedEventsMatchTheShippedSchema(t *testing.T) {
 	}
 	validate("a mention of this bot", mention.events())
 
-	// A reply that selects no option is a thread reply.
+	// A threaded message remains a thread reply.
 	threaded := newFakeApp()
 	threadedBridge := newBridge(t, threaded)
 	if err := threadedBridge.onMessage(context.Background(), messageEnvelope(userSender("ou_alice"), larkim.EventMessage{
@@ -71,8 +71,7 @@ func TestPublishedEventsMatchTheShippedSchema(t *testing.T) {
 	}
 	validate("a thread reply", threaded.events())
 
-	// A card callback that matches no question: the platform sends a conversation
-	// and no conversation kind, so the envelope must not claim one.
+	// Card callbacks may omit the conversation kind.
 	stray := newFakeApp()
 	strayBridge := newBridge(t, stray)
 	if _, err := strayBridge.onCardAction(context.Background(),
@@ -82,31 +81,4 @@ func TestPublishedEventsMatchTheShippedSchema(t *testing.T) {
 	}
 	validate("an unrelated card click", stray.events())
 
-	// A click that answers, and a thread reply that answers: both are the answer
-	// event Core resolves, and both travel the same admission.
-	clicked := newFakeApp()
-	clickedBridge := newBridge(t, clicked)
-	seedPending(t, clicked, "cor_schema_click", "oc_group", "om_card_schema", []model.AskOption{
-		{ID: "yes", Label: "Yes"},
-	})
-	if _, err := clickedBridge.onCardAction(context.Background(),
-		cardActionEnvelope("evt_schema_2", "oc_group", "om_card_schema", "ou_carol",
-			map[string]any{"amg_cor": "cor_schema_click", "opt": "yes"})); err != nil {
-		t.Fatalf("onCardAction: %v", err)
-	}
-	validate("a card answer", clicked.events())
-
-	replied := newFakeApp()
-	repliedBridge := newBridge(t, replied)
-	seedPending(t, replied, "cor_schema_reply", "oc_group", "om_card_schema", []model.AskOption{
-		{ID: "yes", Label: "Yes"},
-	})
-	if err := repliedBridge.onMessage(context.Background(), messageEnvelope(userSender("ou_carol"), larkim.EventMessage{
-		MessageId: new("om_schema_4"), ChatId: new("oc_group"), ChatType: new("group"),
-		RootId: new("om_card_schema"), ParentId: new("om_card_schema"),
-		MessageType: new("text"), Content: textContent("Yes"),
-	})); err != nil {
-		t.Fatalf("onMessage: %v", err)
-	}
-	validate("a thread answer", replied.events())
 }

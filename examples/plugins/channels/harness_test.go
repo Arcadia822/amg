@@ -370,7 +370,6 @@ func newEnv(t *testing.T) *env {
 		Catalog:         registry,
 		AppAuthorizer:   registry,
 		MessageComposer: registry,
-		Asker:           registry,
 		Runtimes:        runtimes,
 		Vault:           vault,
 		GatewayURL:      gatewayURL,
@@ -602,77 +601,6 @@ func (e *env) waitTrigger(t *testing.T, agentID string, match func(model.Trigger
 		return false
 	})
 	return found
-}
-
-// ---- question helpers ----
-
-// callAsk drives the real amg_ask tool with one argument object and returns the
-// question state it answered with.
-func (e *env) callAsk(t *testing.T, sessionID string, args map[string]any) (model.AskState, error) {
-	t.Helper()
-	raw, err := json.Marshal(args)
-	if err != nil {
-		t.Fatalf("marshal amg_ask arguments: %v", err)
-	}
-	result, err := e.tools.Call(context.Background(), sessionID, "amg_ask", raw)
-	if err != nil {
-		return model.AskState{}, err
-	}
-	state, ok := result.(model.AskState)
-	if !ok {
-		t.Fatalf("amg_ask returned %T, want model.AskState", result)
-	}
-	return state, nil
-}
-
-// askState reads one question through amg_ask's read form, which is the same
-// durable state the asking agent sees.
-func (e *env) askState(t *testing.T, sessionID, ref string) model.AskState {
-	t.Helper()
-	state, err := e.callAsk(t, sessionID, map[string]any{"correlation_id": ref})
-	if err != nil {
-		t.Fatalf("read question %s: %v", ref, err)
-	}
-	return state
-}
-
-func (e *env) waitAskStatus(t *testing.T, sessionID, ref, want string) model.AskState {
-	t.Helper()
-	var found model.AskState
-	waitFor(t, "question "+ref+" to become "+want, func() bool {
-		state, err := e.callAsk(t, sessionID, map[string]any{"correlation_id": ref})
-		if err != nil {
-			return false
-		}
-		if state.Status == want {
-			found = state
-			return true
-		}
-		return false
-	})
-	return found
-}
-
-// ask asks one question the way an agent does: through amg_ask.
-func (e *env) ask(t *testing.T, sessionID, target, question string, options ...model.AskOption) model.AskState {
-	t.Helper()
-	args := map[string]any{
-		"app": channelAppID, "target": target, "question": question,
-	}
-	if len(options) > 0 {
-		args["options"] = options
-	}
-	state, err := e.callAsk(t, sessionID, args)
-	if err != nil {
-		t.Fatalf("ask through amg_ask: %v", err)
-	}
-	return state
-}
-
-// cardValue is what a button click carries back: the question correlation and the
-// option id, and nothing else.
-func cardValue(correlation, optionID string) map[string]any {
-	return map[string]any{"amg_cor": correlation, "opt": optionID}
 }
 
 func (e *env) pushCard(t *testing.T, messageID, chatID, operator string, value map[string]any) {

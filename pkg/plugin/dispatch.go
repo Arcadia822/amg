@@ -3,9 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/arcadia/amg/pkg/model"
 )
@@ -17,16 +15,6 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 	defer func() {
 		if r := recover(); r != nil {
 			id := *frame.ID
-			if frame.Method == "ask" {
-				// A panic proves nothing about whether the platform received the
-				// question: the outcome is unknown, never a definite failure.
-				c.askFailure(id, &model.AskError{
-					Code:       "channel_error",
-					Message:    fmt.Sprintf("panic: %v", r),
-					Dispatched: true,
-				})
-				return
-			}
 			c.respond(id, nil, &WireError{Code: CodeInternalError, Message: fmt.Sprintf("panic: %v", r)})
 		}
 	}()
@@ -67,7 +55,6 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"templates":        app.Templates,
 				"title_template":   app.TitleTemplate,
 				"body_template":    app.BodyTemplate,
-				"ask":              app.Ask,
 			})
 		}
 		c.respond(id, apps, nil)
@@ -228,9 +215,6 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 	case "app.tool.call":
 		c.serveToolCall(ctx, frame)
 
-	case "ask":
-		c.serveAsk(ctx, frame)
-
 	case "ctx.activate":
 		var params struct {
 			AppID   string `json:"app_id"`
@@ -369,57 +353,4 @@ func (c *conn) serveToolCall(ctx context.Context, frame wireFrame) {
 
 func invalidParams(err error) *WireError {
 	return &WireError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid params: %v", err)}
-}
-
-// serveAsk delivers one question through the channel App's own transport.
-// The gateway treats only an explicit AskError{Dispatched:false} as "the
-// question certainly never left"; every other failure is an unknown outcome,
-// so Core never clears resources for a question that may have been delivered.
-func (c *conn) serveAsk(ctx context.Context, frame wireFrame) {
-	id := *frame.ID
-	if c.handlers.Ask == nil {
-		// Nothing was attempted: a definite "not sent" the gateway can act on.
-		c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: "this plugin declares no ask handler"})
-		return
-	}
-	var params struct {
-		AppID   string           `json:"app_id"`
-		Caller  string           `json:"caller"`
-		Request model.AskRequest `json:"request"`
-	}
-	if err := json.Unmarshal(frame.Params, &params); err != nil {
-		c.askFailure(id, &model.AskError{Code: "channel_error", Message: fmt.Sprintf("invalid params: %v", err), Dispatched: true})
-		return
-	}
-	app := c.activeApp(params.AppID)
-	if app == nil {
-		c.askFailure(id, &model.AskError{
-			Code:       "channel_unavailable",
-			Message:    fmt.Sprintf("app %q has no activated background scope", params.AppID),
-			Dispatched: false,
-		})
-		return
-	}
-	receipt, err := c.handlers.Ask(ctx, app, params.Caller, params.Request)
-	if err != nil {
-		var askErr *model.AskError
-		if errors.As(err, &askErr) {
-			// Only an explicit classification survives; anything else is unknown.
-			c.askFailure(id, askErr)
-			return
-		}
-		c.askFailure(id, &model.AskError{Code: "channel_error", Message: err.Error(), Dispatched: true})
-		return
-	}
-	if strings.TrimSpace(receipt.MessageID) == "" {
-		// A receipt without a platform message id cannot prove delivery.
-		c.askFailure(id, &model.AskError{Code: "invalid_receipt", Message: "ask receipt carries no message id", Dispatched: true})
-		return
-	}
-	c.respond(id, map[string]any{"receipt": receipt}, nil)
-}
-
-// askFailure reports one ask failure with its delivery classification.
-func (c *conn) askFailure(id int64, askErr *model.AskError) {
-	c.respond(id, nil, WireErrorFrom(askErr))
 }

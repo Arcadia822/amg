@@ -109,15 +109,6 @@ func newConn(h *Handlers, in io.Reader, out io.Writer) (*conn, error) {
 	if len(h.Behaviors) > 0 && h.Dispatch == nil {
 		return nil, errors.New("plugin: Behaviors are declared but Dispatch is nil")
 	}
-	declaresAsk, hasAskHandler := false, h.Ask != nil
-	for i := range h.Apps {
-		if h.Apps[i].Ask != nil {
-			declaresAsk = true
-		}
-	}
-	if declaresAsk != hasAskHandler {
-		return nil, errors.New("plugin: an App that declares Ask needs Handlers.Ask, and a handler needs a declared capability")
-	}
 	return &conn{
 		in:          bufio.NewReader(in),
 		out:         out,

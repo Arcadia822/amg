@@ -192,32 +192,6 @@ const schemaTables = `
 		updated_at TIMESTAMP NOT NULL,
 		canceled_at TIMESTAMP
 	);
-	-- ask_requests is Core's own question state, never an App's. One row is one
-	-- question a session asked through a channel App: the correlation id it must
-	-- see back on the answer, the forced subscription that delivers it, the
-	-- deadline schedule, and the single transition that ends the wait.
-	CREATE TABLE IF NOT EXISTS ask_requests (
-		id TEXT PRIMARY KEY,
-		correlation_id TEXT NOT NULL,
-		app_id TEXT NOT NULL,
-		caller_session_id TEXT NOT NULL,
-		target TEXT NOT NULL,
-		question TEXT NOT NULL,
-		options_json TEXT NOT NULL DEFAULT '[]',
-		deadline_at TIMESTAMP,
-		status TEXT NOT NULL,
-		message_id TEXT,
-		sent_at TIMESTAMP,
-		subscription_id TEXT,
-		schedule_id TEXT,
-		answer_event_id TEXT,
-		operation_id TEXT NOT NULL DEFAULT '',
-		request_hash TEXT NOT NULL DEFAULT '',
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL,
-		resolved_at TIMESTAMP
-	);
-
 	CREATE TABLE IF NOT EXISTS launch_budget_counters (
 		subscription_id TEXT PRIMARY KEY,
 		window_start TIMESTAMP NOT NULL,
@@ -245,9 +219,6 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_delivery_batches_due ON delivery_batches(state, window_ends_at);
 	CREATE INDEX IF NOT EXISTS idx_delivery_batches_subscription ON delivery_batches(subscription_id, state);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_batch ON triggers(batch_id) WHERE batch_id IS NOT NULL AND batch_id != '';
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_requests_operation ON ask_requests(caller_session_id, operation_id) WHERE operation_id != '';
-	CREATE INDEX IF NOT EXISTS idx_ask_requests_correlation ON ask_requests(app_id, correlation_id);
-	CREATE INDEX IF NOT EXISTS idx_ask_requests_caller ON ask_requests(caller_session_id, status);
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the

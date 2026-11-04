@@ -32,9 +32,6 @@ func main() {
 			ID:     "sdkprobe",
 			Name:   "SDK Probe",
 			Schema: probeSchema,
-			// Declared only by the handshake: the manifest has no ask, so the
-			// published catalog proves where the capability came from.
-			Ask: &model.AppAsk{AnswerType: "probe.event"},
 			Delivery: model.AppDelivery{
 				Modes:         []string{model.SubscriptionModeInSession},
 				DefaultMode:   model.SubscriptionModeInSession,
@@ -56,9 +53,6 @@ func main() {
 				factsTool(),
 			},
 		}},
-		Ask: func(_ context.Context, _ model.AppContext, _ string, _ model.AskRequest) (model.AskReceipt, error) {
-			return model.AskReceipt{MessageID: "probe-message", SentAt: time.Now().UTC()}, nil
-		},
 	}
 	if err := plugin.Serve(handlers); err != nil {
 		fmt.Fprintf(os.Stderr, "sdkprobe: %v\n", err)
