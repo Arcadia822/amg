@@ -51,6 +51,9 @@ type App struct {
 	// never publish or subscribe recursively.
 	Normalize NormalizeFunc
 
+	// OnEventRead receives committed Agent reads of this App's events.
+	OnEventRead func(context.Context, model.Event) error
+
 	// OnActivate starts this App's background workers. The context is
 	// canceled when the gateway deactivates or stops the plugin. The
 	// AppContext it receives can Publish and use the Store, never Subscribe:

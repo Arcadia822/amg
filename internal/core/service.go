@@ -3605,15 +3605,21 @@ func (s *Service) receivedEventsLocked(ctx context.Context, subscriberID, appID,
 }
 
 func (s *Service) Detail(ctx context.Context, subscriberID string, eventID string, markSeen bool) (model.EventDetail, error) {
+	var evt model.Event
+	readCommitted := false
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		s.mu.Unlock()
+		if readCommitted {
+			s.notifyEventRead(ctx, evt)
+		}
+	}()
 	if s.closed {
 		return model.EventDetail{}, ErrClosed
 	}
 
 	cutoff := s.retentionCutoff()
 
-	var evt model.Event
 	var summaryJSON, sourceJSON string
 	var jsSeq uint64
 	err := s.db.QueryRowContext(ctx, `
@@ -3705,6 +3711,7 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		if err := tx.Commit(); err != nil {
 			return model.EventDetail{}, fmt.Errorf("failed to commit mark seen tx: %w", err)
 		}
+		readCommitted = true
 	}
 
 	// The runtime identity of every trigger is part of the detail: the execution

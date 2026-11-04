@@ -267,6 +267,7 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 | :--- | :--- | :--- | :--- | :--- |
 | host→plugin | `initialize` | `{protocol_version, plugin_id}` | `{protocol_version, capabilities}` | 启动握手；`capabilities.cancel` 表示接受 `ctx.cancel` 通知 |
 | host→plugin | `apps` | `null` | `[]model.App`（含 `schema` 与公开 `resources`） | 启动时一次性获取并缓存 |
+| host→plugin | `event.read` | `{app_id, event}` | `{}` | Core 成功提交 Agent 的已读状态后，通知声明 `read_receipts` 的来源 App；失败只记录，不撤销读取 |
 | host→plugin | `recognize` | `{headers, body}` | `{recognized, event?}` | 通用 Webhook 识别 |
 | host→plugin | `normalize` | `{app_id, event}` | `{event}` | 概要/去重/合并键加工；无 capability scope，不能反向发布/订阅 |
 | host→plugin | `dispatch` | `BehaviorEvent` | `{}` | 下游行为（真实副作用） |
@@ -294,6 +295,8 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 ## 7.1 App 通用扩展接口与鉴权（唯一权威来自公开包 `pkg/model`）
 
 文档不新建第二套数据或接口权威。第三方插件只 import `github.com/arcadia/amg/pkg/model` 与 `pkg/plugin`，不依赖任何 `internal/` 包；`internal/model` 已整体迁入 `pkg/model`，不存在 alias 或平行类型。依据 `pkg/model` 落地声明：
+
+来源 App 可通过 `pkg/plugin.App.OnEventRead func(context.Context, model.Event) error` 观察 Agent 的已读事实；SDK 的 `apps` 响应据此声明 `read_receipts: true`，插件清单也须声明该字段。Core 通过可选 `model.AppEventReadObserver` 向来源 App 转发，不识别平台协议。普通详情查询、通知注入和清除红点不触发该回调；重复 `amg_open` 可能再次报告相同事件，App 必须幂等处理。回调有独立的 2 秒预算，平台写入应交给 App worker；失败不能改变已提交的 `seen` 或工具结果。
 
 ```go
 // model.AccessContext 定义标准请求鉴权上下文

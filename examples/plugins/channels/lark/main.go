@@ -1,13 +1,12 @@
 // Command lark is the Feishu channel App for AMG. It receives Feishu events over
 // the official SDK's long connection - outbound only, no public ingress - turns
-// each platform message into exactly one AMG event, and owns the one platform write
-// a channel needs: the per-session thread lark_thread_open opens in the owner's
-// direct conversation.
+// each platform message into exactly one AMG event, opens a per-session thread in
+// the owner's direct conversation, and marks received/read human source messages.
 //
-// Everything else a channel could write - arbitrary replies, reactions, group
-// administration - stays outside AMG: an agent performs those through lark-cli or
-// the MCP tools. Declaring no behaviors and this one tool is what keeps that
-// boundary visible in the catalog rather than only in this file.
+// Arbitrary replies, reactions and group administration stay outside AMG: an
+// agent performs those through lark-cli or the MCP tools. The App owns only its
+// automatic receipt reactions and the lark_thread_open tool; it declares no
+// downstream behaviors.
 package main
 
 import (
@@ -92,8 +91,10 @@ type bridge struct {
 	tokens     *tokenSource
 	identity   *botIdentity
 
-	mu    sync.Mutex
-	scope model.AppContext
+	mu          sync.Mutex
+	scope       model.AppContext
+	receiptMu   sync.Mutex
+	receiptWake chan struct{}
 }
 
 func main() {
@@ -150,6 +151,7 @@ func run(logger *channel.Logger) error {
 				BodyTemplate:    b.app.BodyTemplate,
 				Tools:           []plugin.Tool{b.threadTool()},
 				OnActivate:      b.activate,
+				OnEventRead:     b.eventRead,
 			},
 		},
 	})

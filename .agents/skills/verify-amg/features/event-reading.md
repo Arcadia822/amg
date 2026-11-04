@@ -11,6 +11,8 @@ People inspect summaries and details without changing an Agent's unread state. A
 - `projection-paging` returns requested fields with Unicode character pagination.
 - `cursor-pagination` `amg_app` with `scope=retained` pages through retained original events using `next_cursor` without auto-injecting missed notifications.
 - `alternate-entry` opens details from both application rows and notification cards when notifications exist.
+- `source-read-receipt` optionally reports a committed Agent read to the source App. Lark renders human source messages as `OneSecond` on receipt and `CheckMark` after `amg_open`; human detail queries, notification delivery and badge clearing do not invoke the source callback.
+
 ## How to get to it (user POV)
 
 Choose 订阅, Verify receiver, then the Inbox tile (`[data-open-app="inbox"]`) and the message row. The removed Agent 消息 App has no live surface: its history is reachable only as the read-only `historical` archive. Notification-enabled events also open from the Pad notification centre, reached with `[data-pull]`. Agents call `amg_app` and `amg_open` through CLI, HTTP, MCP or a Harness extension.
@@ -30,6 +32,18 @@ Preconditions:
 - For notification-card entry, first create a notification-enabled address subscription as described in subscriptions.md, for example `$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify yes`. Click `[data-pull]`, observe the current notification card's `[data-open-event]` handle, open it, and assert `seen=false` until Agent `amg_open`.
 - For clear targets verification, name the event you are proving. `$H clear --run skill-proof --session verify-receiver --target badges --app unrecognized --id <event id>` records `detail_before_seen` and `detail_after_seen` read from the production detail route for **that** event and session (the helper falls back to the seeded fixture only when the scope is the receiver's own Inbox with no event filter); require `detail_before_seen=false`, `detail_after_seen=true` and badge count 0 while notifications stay intact. Separately invoke the same command with `--target notifications` and require the notification cards gone, `detail_after_seen` unchanged from its recorded before value and the event still readable. `amg_clear` is the only entry point here: reading the same event's detail afterwards is the independent effect check, and without a concrete event id the helper records no seen claim at all.
 - For payload paging and retained cursor pagination, run only the groups these checks belong to: `go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/verify-amg/event-paging --scenario detail.readonly,clear.targets,inbox.protected_app`. Without `--scenario` the suite runs every group and adds Runtime/model prerequisites unrelated to this feature. Require `open.projection_and_character_paging`, `detail.readonly_versus_amg_open`, `clear.targets_separated` and `inbox.history_cursor_pages_with_key` to pass. `clear.targets_separated` needs an event with both a badge and a notification (a GitHub-shaped payload the suite stages itself); the silent Inbox seed message has no notification card and cannot satisfy it.
+
+## Lark source receipts
+
+Use an owned test message and an exclusive test bot when proving fresh long-connection delivery. Do not open a second consumer on a user's active bot: Feishu can distribute its events between consumers. Replaying an existing source message can verify platform permissions and Reaction conversion without opening a websocket; report that narrower scope explicitly.
+
+1. Observe the human source message after successful AMG admission. Query `lark-cli im reactions list --as bot --message-id <message_id> --page-all`; require this App's `OneSecond`, identified by `operator_type=app` and its exact App ID.
+2. Query the event's ordinary detail and receive its notification. Require `seen=false` and the same platform marker.
+3. Call the real `amg_open` tool, then independently query Core detail and platform reactions. Require committed `seen=true`, this App's `CheckMark`, and removal of only its own `OneSecond`. Keep other operators' reactions.
+4. Repeat the open and replay the incoming message: the marker remains read. Also exercise the fast-read ordering where the read callback precedes the receive record.
+5. At the external platform boundary, refuse Reaction writes and verify `amg_open` still succeeds with committed `seen`; after restoring the platform, pending writes converge. A bot's own messages and card callbacks acquire no human receipt.
+
+The channels module's `TestAgentOpenChangesOnlyTheSourceMessagesReceipt` drives the real gateway, stdio plugin and official SDK against the fake platform. The focused Lark receipt tests cover monotonicity and recovery; Core's `TestReadReceiptFailureDoesNotRollBackCommittedRead` proves callback error isolation. Keep separate evidence for these tests and real platform writes: message/event IDs, source App identity, before/after Reaction queries and actual verification scope. No platform or deployed-gateway claim follows from a fake-platform pass.
 
 ## Gotchas
 

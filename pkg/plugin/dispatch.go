@@ -50,6 +50,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"icon":             app.Icon,
 				"protected":        app.Protected,
 				"retained_history": app.RetainedHistory,
+				"read_receipts":    app.OnEventRead != nil,
 				"delivery":         app.Delivery,
 				"schema":           app.Schema,
 				"templates":        app.Templates,
@@ -112,6 +113,28 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 			return
 		}
 		c.respond(id, map[string]any{"event": normalized}, nil)
+
+	case "event.read":
+		var params struct {
+			AppID string      `json:"app_id"`
+			Event model.Event `json:"event"`
+		}
+		if err := json.Unmarshal(frame.Params, &params); err != nil {
+			c.respond(id, nil, invalidParams(err))
+			return
+		}
+		app := c.appByID(params.AppID)
+		if app == nil || params.Event.AppID != params.AppID {
+			c.respond(id, nil, invalidParams(fmt.Errorf("event App does not match its read receipt destination")))
+			return
+		}
+		if app.OnEventRead != nil {
+			if err := app.OnEventRead(ctx, params.Event); err != nil {
+				c.respond(id, nil, WireErrorFrom(err))
+				return
+			}
+		}
+		c.respond(id, map[string]any{}, nil)
 
 	case "dispatch":
 		if c.handlers.Dispatch == nil {

@@ -95,6 +95,10 @@ type Server struct {
 	tokens         int
 	botCalls       int
 	seq            int
+	appID          string
+	reactions      []Reaction
+	reactionSeq    int
+	reactionError  bool
 
 	tokenMode    SendMode
 	sendMode     SendMode
@@ -231,6 +235,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveToken(w, r)
 	case r.URL.Path == "/open-apis/bot/v3/info":
 		s.serveBotInfo(w, r)
+	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.Contains(r.URL.Path, "/reactions"):
+		s.serveReactions(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages":
 		s.serveListMessages(w, r)
 	case r.URL.Path == "/open-apis/im/v1/messages":
@@ -263,8 +269,13 @@ func (s *Server) serveBootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
+	var credentials struct {
+		AppID string `json:"app_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&credentials)
 	s.mu.Lock()
 	s.tokens++
+	s.appID = credentials.AppID
 	mode := s.tokenMode
 	s.mu.Unlock()
 
