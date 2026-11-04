@@ -290,16 +290,20 @@ export interface LocalCapabilitiesReport {
 
 export function buildLocalCapabilitiesReport(
 	hasContextHook: boolean,
-	hasNotificationPoll: boolean,
+	notificationDelivery: "aside" | "followUp" | null,
 ): LocalCapabilitiesReport {
 	return {
 		query: "active (amg_apps and tool discovery available)",
 		hint: hasContextHook
 			? "active (context hook attached, 60s background check, 120s freshness, 10m throttle)"
 			: "unsupported",
-		notification: hasNotificationPoll
-			? "active (background amg_wait long-poll listening, followUp delivery)"
-			: "inactive",
+		// The stream is an endpoint the process holds, not a poll, and the delivery
+		// class is the harness's own: naming the one in use keeps the report honest
+		// across harnesses whose sendMessage options differ.
+		notification:
+			notificationDelivery === null
+				? "inactive"
+				: `active (endpoint stream attached, ${notificationDelivery} injection)`,
 	};
 }
 

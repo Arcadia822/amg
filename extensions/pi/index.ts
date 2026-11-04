@@ -33,13 +33,18 @@
  *    summary (title/body) plus its Event ID, and is sent into the live session with
  *    pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true }): an idle
  *    session starts a turn, a busy session queues the message behind the running one.
+ *    This SDK (0.84.1) offers only `steer`, `followUp` and `nextTurn`: there is no
+ *    non-interrupting wake, so a message that arrives while the turn blocks a tool
+ *    cannot reach the model before that tool returns. The OMP extension can use
+ *    `aside` for exactly that case; Pi cannot, and the queue is not replayed.
  *    sendMessage returns void, so host acceptance is not observable from the
  *    extension: every event is recorded as attempted before the send, a synchronous
  *    failure and the receipt-less unknown outcome are logged truthfully, and neither
  *    is ever resent automatically. It runs for every session, including one hosted
  *    by a Runtime adapter, and never depends on the gateway injecting notifications
- *    over RPC. It never calls amg_open/amg_clear. The amg_wait tool stays available
- *    for an agent that wants to block on the next notification itself.
+ *    over RPC. It never calls amg_open/amg_clear. It removes amg_wait from the
+ *    registered surface: in an extension-managed session this stream is the only
+ *    wake path, and there is no pull call for the agent to make.
  *
  * Tool ABI (pi, dist/core/extensions/types.d.ts): registerTool takes ToolDefinition with
  * a required `label` and `execute(toolCallId, params, signal, onUpdate, ctx)`. `toolCallId`
@@ -538,6 +543,9 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 					display: true,
 					details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
 				},
+				// followUp is the strongest option this SDK exposes: 0.84.1 has no
+				// aside, so nothing here can end a tool that is still running. The
+				// message waits for the turn's next yield and is not replayed.
 				{ deliverAs: "followUp", triggerTurn: true },
 			);
 			// The send returned without throwing, which is not acceptance: the SDK
@@ -662,7 +670,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 
 		startEndpoint(activeSessionId, sessionGeneration);
 		startBadgeChecker(activeSessionId, sessionGeneration);
-		const report = buildLocalCapabilitiesReport(true, true);
+		const report = buildLocalCapabilitiesReport(true, "followUp");
 		console.log(
 			`[AMG-Pi] session ${activeSessionId} connected: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
 		);

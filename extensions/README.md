@@ -106,23 +106,29 @@ process holds the stream, and Core records it as `endpoint_online` on the sessio
 it offline together with the time it was last seen — it is never an end, and a Hub restart resets the
 observation instead of trusting it. One endpoint exists per session: a new attach replaces the previous
 stream and the old handler exits. Attaching never replays history, so a reconnect carries only the
-signals that arrive after it; the durable notification rows stay readable through the tools. `amg_wait`
-remains available as an agent tool for a turn that wants to block itself.
+signals that arrive after it; the durable notification rows stay readable through the tools. The
+extension removes `amg_wait` from the session's registered surface: while the stream is attached it is
+the only wake path, and a process that runs without the extension is the one that pulls with the tool.
 
 Delivery semantics:
 
 - Each notification frame is injected into the live session via
-  `pi.sendMessage(..., { deliverAs: "followUp", triggerTurn: true })`: an idle session starts a turn,
-  while a session in the middle of a turn queues the message behind the running one instead of
-  interrupting it. A keepalive never starts a turn.
+  `pi.sendMessage(..., { deliverAs, triggerTurn: true })`. The delivery class is the harness's own:
+  - **OMP uses `aside`.** An idle session starts a turn; a session in the middle of a turn keeps every
+    foreground tool running and receives the message at its next step boundary; a running interruptible
+    `wait` is ended instead of staying blocked. `wait` races only owned jobs, IRC, services and its own
+    30-minute cap, so a `followUp` queued behind it could sit unseen for the whole cap. Only `wait` and
+    `vibe` declare `interruptible`, so no other tool is cut short. A keepalive never starts a turn.
+  - **Pi (0.84.1) uses `followUp`.** That SDK exposes only `steer`, `followUp` and `nextTurn`: an idle
+    session starts a turn and a busy one queues the message until the turn's next yield. Nothing there
+    ends a running tool, and the queue is not replayed.
 - It never calls `amg_open`/`amg_clear`, so it never marks an event seen and never clears a badge,
   and silent subscriptions stay silent.
 - Every frame is identity-guarded (`sessionGeneration` plus the session id) before injection, so a frame
   from a departed generation is dropped instead of steering whichever session is live now, and a dropped
   frame is never replayed.
-- Deduplication uses one shared `event_id` attempt ledger covering both endpoint frames and the agent's
-  own `amg_wait` results, so a notification is never sent twice and the endpoint never echoes a wait
-  the agent already consumed.
+- Deduplication uses one shared `event_id` attempt ledger covering endpoint frames and any notification
+  the same process already consumed through `amg_wait`, so a notification is never delivered twice.
 - The SDK's `sendMessage` returns void, so there is no receipt and host acceptance is not observable
   from the extension. An event is recorded as attempted when the send is made; a synchronous send
   failure and the receipt-less unknown outcome are each logged truthfully as a one-line event-ID

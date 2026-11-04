@@ -31,8 +31,8 @@ The gateway's own tool catalog is authoritative. Discover it with ` + "`amg_apps
 ## Wait
 
 - Do not poll ` + "`amg_apps`" + ` or ` + "`amg_app`" + ` in a loop.
-- When this session already has an AMG extension or notification stream, do not call ` + "`amg_wait`" + `; the stream wakes the turn.
-- Otherwise one bounded ` + "`amg_wait`" + ` is the pull path. Missed notifications are not replayed.
+- With the AMG extension installed, there is nothing to call: it does not register ` + "`amg_wait`" + `. A notification starts an idle turn, and a session that is still working receives it at its next step boundary (the OMP extension also ends a blocking ` + "`wait`" + `). Keep working or let the turn end.
+- Without the extension (CLI or MCP only), one bounded ` + "`amg_wait`" + ` is the pull path. Missed notifications are not replayed.
 
 ## Send and subscribe
 

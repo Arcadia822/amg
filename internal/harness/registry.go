@@ -26,7 +26,7 @@ var integrations = []Integration{
 			},
 			NotificationInject: CapabilityInfo{
 				Status: CapabilitySupported,
-				Detail: "Extension context injection during session_start and amg_wait notifications mid-turn",
+				Detail: "Endpoint SSE injection with deliverAs aside: an idle session starts a turn, a busy one receives the notification at its next step boundary and a blocking wait is ended instead of staying blocked",
 			},
 			BadgePrompt: CapabilityInfo{
 				Status: CapabilitySupported,
@@ -141,7 +141,7 @@ var integrations = []Integration{
 			},
 			NotificationInject: CapabilityInfo{
 				Status: CapabilityUnverified,
-				Detail: "Extension context supported; manager-managed mid-turn RPC injection unverified",
+				Detail: "Endpoint SSE injection with deliverAs followUp: an idle session starts a turn, while a busy one defers the notification to the turn's next yield because SDK 0.84.1 exposes no non-interrupting wake",
 			},
 			BadgePrompt: CapabilityInfo{
 				Status: CapabilitySupported,
