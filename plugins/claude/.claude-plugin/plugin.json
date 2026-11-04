@@ -1,6 +1,6 @@
 {
   "name": "amg",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "AMG Agent Message Gateway for Claude Code: registers the session with the gateway, shows one unread status line at session start, attaches throttled unread hints on normal turns, and exposes the gateway's own MCP tool surface.",
   "author": {
     "name": "AMG"
