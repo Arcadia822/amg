@@ -97,7 +97,7 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 
 默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
 
-渠道提问（2026-10-26 新增，场景组 `channel.ask`）：`ask.answer_chain_wait_open`、`ask.operation_replay_and_conflict`、`ask.refusal_cleans_up`、`ask.expired_readable_fact`、`ask.unknown_outcome_never_resent`。这组检查安装仓库内的 owned 渠道进程（`internal/plugin/testdata/askchannel`，`pkg/plugin` SDK 的 App.Ask 处理器 + 受控目录里的 fake platform transport），因此问题送达、答案回传、拒绝、到期与未知结局全部可从网关外部观察；`amg_ask` 也列入 MCP 工具集断言（`canonicalTools`）。
+渠道提问工具与 `channel.ask` 场景已于 2026-11-04 移除（FAC-390）。飞书对话使用 `lark_thread_open`；线程与平台事件行为由 `make check-channels` 验证。
 
 入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>` 与裸 session ID 被拒、裸 ID 的拒绝信息给出 `session.<id>`。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
 
@@ -312,7 +312,9 @@ fac-41 delivery proof: 20 pass / 0 fail
 ### 继承断言修正：`inbox.history_cursor_pages_with_key`（2026-10-26）
 
 该检查自 FAC-22 功能提交 `3ca3987` 起就失败（在 `f9170df` 与合并后 HEAD 上实测一致，非本轮修复引入）：它要求“无 token 的 retained 读取必须 401”，而 FAC-22 的默认地址契约规定已登记会话无需 token 即可读自己规则覆盖的地址与其 owner 关系范围。现按契约拆成两条断言：直接路由在**没有任何调用方凭证**时仍必须 401；已登记会话的无 token 读取返回 200，但**不得**读到具名 Inbox 的事件（该资源仍只认自己的 token）。更新后 `inbox.protected_app` 场景 **14 pass / 0 fail / 0 skip**（证据 `/tmp/amg-merged-fixed/smoke-results.json`，`no_key_status=401`、`reader_no_key_status=200`、`reader_no_key_leak=[]`），聚焦 `inbox.default_addresses` 仍 **3 pass / 0 fail / 0 skip**；`go test ./internal/core ./internal/api ./internal/plugin` 通过。
-### 本轮聚焦验证：渠道提问 amg_ask（2026-10-26，合入 FAC-31 `56bbe0f` 与 fac-21 `9463237` 后复跑）
+### 历史记录：渠道提问验证（2026-10-26，能力已于 2026-11-04 移除）
+
+以下为 FAC-42 当时的历史验收记录，相关命令、测试与场景现已退役，不属于当前支持面。
 
 场景组 `channel.ask` 用真实网关与真实子进程渠道 App 驱动完整提问链路。渠道是仓库内的 owned 渠道进程 `internal/plugin/testdata/askchannel`（基于 `pkg/plugin` SDK：App 声明 ask 能力并由 Handlers.Ask 交付问题，SDK 负责 stdio JSON-RPC 与结果不明语义；平台传输换成受控目录，每个问题记录 `asked_<n>.json`，答案由测试写入 `go_<n>` 后经该 App 的后台 scope 发布），因此每一步都能从网关外部观察，没有任何 mock 注入进程内部。
 

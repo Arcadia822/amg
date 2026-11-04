@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/arcadia/amg/examples/plugins/channels/internal/fakelark"
 	"github.com/arcadia/amg/internal/core"
@@ -142,224 +141,6 @@ func TestMentionOfThisBotLaunchesOneRegisteredSession(t *testing.T) {
 	}
 }
 
-// TestAskCardAndThreadReplyBothReachCore drives the whole question path through the
-// real plugin: Core mints the question, the channel sends exactly one interactive
-// card whose correlation is the platform idempotency key, a button click validates
-// against the recorded question and becomes question.answered, a thread reply that
-// does not select a declared option stays an ordinary reply, and a matching one
-// answers the question with the responder recorded.
-func TestAskCardAndThreadReplyBothReachCore(t *testing.T) {
-	e := newEnv(t)
-	listener := e.listener(t)
-	asker := e.session(t, "sess_asker_card")
-
-	state := e.ask(t, asker, "chat:oc_group", "Ship the release?",
-		model.AskOption{ID: "yes", Label: "Yes"}, model.AskOption{ID: "no", Label: "No"})
-	if state.Status != model.AskStatusSent || state.MessageID == "" || state.CorrelationID == "" {
-		t.Fatalf("a delivered question must be stored as sent with a platform id, got %+v", state)
-	}
-
-	sends := e.fake.Sends()
-	if len(sends) != 1 {
-		t.Fatalf("one question must reach the platform exactly once, got %d sends", len(sends))
-	}
-	send := sends[0]
-	if send.Kind != "create" || send.ReceiveID != "oc_group" || send.ReceiveType != "chat_id" || send.MsgType != "interactive" {
-		t.Fatalf("a chat question must be one interactive card sent to the conversation, got %+v", send)
-	}
-	if send.UUID != state.CorrelationID {
-		t.Fatalf("the platform idempotency key must be the question correlation, got %q want %q", send.UUID, state.CorrelationID)
-	}
-	if send.InThread {
-		t.Fatalf("a chat question is not a threaded reply, got %+v", send)
-	}
-	if !strings.Contains(send.Content, state.CorrelationID) || !strings.Contains(send.Content, `"opt":"yes"`) {
-		t.Fatalf("the card button must carry the correlation and the option id, got %s", send.Content)
-	}
-	if state.MessageID != "om_sent_1" {
-		t.Fatalf("the stored platform id must be the one the platform returned, got %q", state.MessageID)
-	}
-
-	e.pushCard(t, state.MessageID, "oc_group", "ou_bob", cardValue(state.CorrelationID, "yes"))
-	answered := e.waitAskStatus(t, asker, state.CorrelationID, model.AskStatusAnswered)
-	if answered.AnswerEventID == "" {
-		t.Fatalf("an answered question must reference its answer event, got %+v", answered)
-	}
-	answerDetail := e.detail(t, asker, answered.AnswerEventID)
-	if answerDetail.Event.Type != "question.answered" || answerDetail.Event.CorrelationID != state.CorrelationID {
-		t.Fatalf("the answer event must be question.answered with the correlation, got %q / %q",
-			answerDetail.Event.Type, answerDetail.Event.CorrelationID)
-	}
-	answerData := decodeData(t, answerDetail)
-	if answerData.Answer == nil ||
-		answerData.Answer.OptionID != "yes" || answerData.Answer.Text != "Yes" ||
-		answerData.Answer.Via != "card" || answerData.Answer.Responder != "ou_bob" {
-		t.Fatalf("the answer must record the option, the label, the path and the responder, got %+v", answerData.Answer)
-	}
-	if answerData.MessageID != state.MessageID {
-		t.Fatalf("an answer must name the card it was clicked on, got %q want %q", answerData.MessageID, state.MessageID)
-	}
-	waitFor(t, "the asking session to be notified of its answer", func() bool {
-		for _, notification := range e.notifications(t, asker) {
-			if notification.EventID == answered.AnswerEventID {
-				return true
-			}
-		}
-		return false
-	})
-
-	// A question asked inside a thread is a reply to the named message.
-	asker2 := e.session(t, "sess_asker_thread")
-	threadState := e.ask(t, asker2, "thread:om_card_root", "Where do we deploy?",
-		model.AskOption{ID: "done", Label: "Done"}, model.AskOption{ID: "later", Label: "Later"})
-	sends = e.fake.Sends()
-	reply := sends[len(sends)-1]
-	if reply.Kind != "reply" || reply.MessageID != "om_card_root" || !reply.InThread {
-		t.Fatalf("a thread question must reply inside the named thread, got %+v", reply)
-	}
-	if reply.UUID != threadState.CorrelationID {
-		t.Fatalf("the thread reply must carry the correlation as its idempotency key, got %q", reply.UUID)
-	}
-	if threadState.MessageID != "om_reply_2" {
-		t.Fatalf("the thread reply's platform id must be recorded, got %q", threadState.MessageID)
-	}
-
-	// A reply that does not select a declared option is an ordinary thread reply.
-	acks := len(e.fake.Acks())
-	e.pushMessage(t, fakelark.Message{
-		MessageID: "om_t1", ChatID: "oc_group", ChatType: "group",
-		RootID: threadState.MessageID, ParentID: threadState.MessageID,
-		SenderID: "ou_carol", Text: "no idea",
-	})
-	e.awaitAck(t, acks)
-	notAnswer := e.waitEventForMessage(t, listener, "om_t1")
-	if notAnswer.Event.Type != "thread.reply" {
-		t.Fatalf("a reply that selects no option must stay a thread reply, got %q", notAnswer.Event.Type)
-	}
-	if got := e.askState(t, asker2, threadState.CorrelationID); got.Status != model.AskStatusSent {
-		t.Fatalf("an unselective reply must not answer the question, got %+v", got)
-	}
-
-	// The matching reply answers it, and the responder is recorded.
-	acks = len(e.fake.Acks())
-	e.pushMessage(t, fakelark.Message{
-		MessageID: "om_t2", ChatID: "oc_group", ChatType: "group",
-		RootID: threadState.MessageID, ParentID: threadState.MessageID,
-		SenderID: "ou_carol", Text: "done",
-	})
-	e.awaitAck(t, acks)
-	threadAnswered := e.waitAskStatus(t, asker2, threadState.CorrelationID, model.AskStatusAnswered)
-	threadDetail := e.detail(t, asker2, threadAnswered.AnswerEventID)
-	threadData := decodeData(t, threadDetail)
-	if threadDetail.Event.Type != "question.answered" || threadData.Answer == nil {
-		t.Fatalf("a matching thread reply must answer the question, got %q %+v", threadDetail.Event.Type, threadData.Answer)
-	}
-	if threadData.Answer.Via != "thread_reply" || threadData.Answer.OptionID != "done" ||
-		threadData.Answer.Text != "Done" || threadData.Answer.Responder != "ou_carol" {
-		t.Fatalf("the thread answer must record the option, the label, the path and the responder, got %+v", threadData.Answer)
-	}
-}
-
-// TestMismatchedAnswersAreRefused proves every correlation check the channel owns: a
-// click that names an unknown question, another conversation, another card, or an
-// option the question never declared is stored as a plain card.action with no
-// correlation, so Core can never resolve a question from it - and the question stays
-// answerable until its own click arrives.
-func TestMismatchedAnswersAreRefused(t *testing.T) {
-	e := newEnv(t)
-	listener := e.listener(t)
-	asker := e.session(t, "sess_asker_refuse")
-
-	state := e.ask(t, asker, "chat:oc_group", "Choose a window",
-		model.AskOption{ID: "now", Label: "Now"}, model.AskOption{ID: "later", Label: "Later"})
-
-	cases := []struct {
-		name      string
-		messageID string
-		chatID    string
-		value     map[string]any
-	}{
-		{"an unknown correlation", state.MessageID, "oc_group", cardValue("cor_unknown", "now")},
-		{"another conversation", state.MessageID, "oc_other_chat", cardValue(state.CorrelationID, "now")},
-		{"another card", "om_other_card", "oc_group", cardValue(state.CorrelationID, "now")},
-		{"an option the question never declared", state.MessageID, "oc_group", cardValue(state.CorrelationID, "maybe")},
-	}
-	for _, tc := range cases {
-		before := e.countEvents(t, listener, func(row model.EventRow) bool { return row.Type == "card.action" })
-		e.pushCard(t, tc.messageID, tc.chatID, "ou_mallory", tc.value)
-		waitFor(t, tc.name+" to be stored as a card action", func() bool {
-			return e.countEvents(t, listener, func(row model.EventRow) bool { return row.Type == "card.action" }) > before
-		})
-		rows := e.events(t, listener)
-		if len(rows) == 0 || rows[0].Type != "card.action" {
-			t.Fatalf("%s: expected the click to be the newest stored event, got %+v", tc.name, rows)
-		}
-		detail := e.detail(t, listener, rows[0].ID)
-		if detail.Event.Type != "card.action" {
-			t.Fatalf("%s: a refused click must stay a card action, got %q", tc.name, detail.Event.Type)
-		}
-		if detail.Event.CorrelationID != "" {
-			t.Fatalf("%s: a refused click must carry no correlation, got %q", tc.name, detail.Event.CorrelationID)
-		}
-		if got := e.askState(t, asker, state.CorrelationID); got.Status != model.AskStatusSent {
-			t.Fatalf("%s: the question must stay open, got %+v", tc.name, got)
-		}
-	}
-
-	if got := e.countEvents(t, asker, func(row model.EventRow) bool { return row.Type == "question.answered" }); got != 0 {
-		t.Fatalf("no refused click may produce an answer, got %d answer events", got)
-	}
-
-	e.pushCard(t, state.MessageID, "oc_group", "ou_alice", cardValue(state.CorrelationID, "now"))
-	answered := e.waitAskStatus(t, asker, state.CorrelationID, model.AskStatusAnswered)
-	if data := decodeData(t, e.detail(t, asker, answered.AnswerEventID)); data.Answer == nil || data.Answer.OptionID != "now" {
-		t.Fatalf("the question must remain answerable by its own click, got %+v", data.Answer)
-	}
-}
-
-// TestUnknownSendOutcomeIsNeverResent proves the delivery rule from the outside: when
-// the platform reads the request and then answers nothing, the question is recorded as
-// unknown rather than refused - and neither the channel nor Core writes a second
-// message request, because the first one may already have reached a human.
-func TestUnknownSendOutcomeIsNeverResent(t *testing.T) {
-	e := newEnv(t)
-	asker := e.session(t, "sess_asker_unknown")
-	e.fake.SetSendMode(fakelark.SendDropAfterRead)
-
-	state, err := e.callAsk(t, asker, map[string]any{
-		"app": channelAppID, "target": "chat:oc_group", "question": "Did the deploy finish?",
-		"options": []model.AskOption{{ID: "yes", Label: "Yes"}, {ID: "no", Label: "No"}},
-	})
-	if err != nil {
-		t.Fatalf("a send whose outcome is unknown must be recorded, not reported as a clean refusal: %v", err)
-	}
-	if state.Status != model.AskStatusUnknown {
-		t.Fatalf("a written request with no answer must be unknown, got %+v", state)
-	}
-
-	// The retry window Core would use is bounded by the caller, not the channel, so
-	// the assertion is that no second request appears at all.
-	sendsForQuestion := func() int {
-		count := 0
-		for _, send := range e.fake.Sends() {
-			if send.UUID == state.CorrelationID {
-				count++
-			}
-		}
-		return count
-	}
-	if got := sendsForQuestion(); got != 1 {
-		t.Fatalf("exactly one message request must be written, got %d", got)
-	}
-	time.Sleep(600 * time.Millisecond)
-	if got := sendsForQuestion(); got != 1 {
-		t.Fatalf("an unknown outcome must never be resent, got %d requests", got)
-	}
-	if got := e.askState(t, asker, state.CorrelationID); got.Status != model.AskStatusUnknown {
-		t.Fatalf("the unknown outcome must stay readable, got %+v", got)
-	}
-}
-
 // TestPluginStreamsStayProtocolOnlyAndSecretFree reads the streams the gateway
 // actually saw: every line on standard output is a protocol frame, and no line on
 // either stream carries the App secret. The tap sits between the gateway and the real
@@ -367,7 +148,6 @@ func TestUnknownSendOutcomeIsNeverResent(t *testing.T) {
 func TestPluginStreamsStayProtocolOnlyAndSecretFree(t *testing.T) {
 	e := newEnv(t)
 	listener := e.listener(t)
-	asker := e.session(t, "sess_asker_streams")
 
 	acks := len(e.fake.Acks())
 	e.pushMessage(t, fakelark.Message{
@@ -377,10 +157,9 @@ func TestPluginStreamsStayProtocolOnlyAndSecretFree(t *testing.T) {
 	})
 	e.awaitAck(t, acks)
 
-	state := e.ask(t, asker, "chat:oc_group", "Proceed?",
-		model.AskOption{ID: "yes", Label: "Yes"}, model.AskOption{ID: "no", Label: "No"})
-	e.pushCard(t, state.MessageID, "oc_group", "ou_bob", cardValue(state.CorrelationID, "yes"))
-	e.waitAskStatus(t, asker, state.CorrelationID, model.AskStatusAnswered)
+	acks = len(e.fake.Acks())
+	e.pushCard(t, "om_card_streams", "oc_group", "ou_bob", map[string]any{"action": "confirm"})
+	e.awaitAck(t, acks)
 
 	// Every payload the gateway stored, plus every platform request the channel made:
 	// the secret must be absent from what an operator or the platform can see.

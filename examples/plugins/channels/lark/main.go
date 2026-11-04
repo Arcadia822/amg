@@ -1,8 +1,8 @@
 // Command lark is the Feishu channel App for AMG. It receives Feishu events over
 // the official SDK's long connection - outbound only, no public ingress - turns
-// each platform message into exactly one AMG event, and owns the two platform
-// writes a channel needs: the question card Core asks it to deliver, and the
-// per-session thread lark_thread_open opens in the owner's direct conversation.
+// each platform message into exactly one AMG event, and owns the one platform write
+// a channel needs: the per-session thread lark_thread_open opens in the owner's
+// direct conversation.
 //
 // Everything else a channel could write - arbitrary replies, reactions, group
 // administration - stays outside AMG: an agent performs those through lark-cli or
@@ -11,7 +11,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -41,9 +40,8 @@ const (
 	// acknowledgement window. A publish that overruns it is not retried locally:
 	// the platform redelivers, and the message id dedup key absorbs the duplicate.
 	publishBudget = 2 * time.Second
-	// askBudget bounds one question delivery. Core waits 15s for the whole call,
-	// so the platform send must finish well inside that.
-	askBudget = 8 * time.Second
+	// sendBudget bounds platform writes made by the thread tool and status worker.
+	sendBudget = 8 * time.Second
 )
 
 // config is the whole environment this process reads. app_secret is read exactly
@@ -126,12 +124,12 @@ func run(logger *channel.Logger) error {
 		lark.WithOpenBaseUrl(cfg.domain),
 		lark.WithLogger(logger),
 		lark.WithLogLevel(larkcore.LogLevelInfo),
-		lark.WithReqTimeout(askBudget),
+		lark.WithReqTimeout(sendBudget),
 		lark.WithSource("amg-lark-channel"),
 	)
 	// The credential is fetched explicitly before every send, so a token failure is
 	// a provable non-send instead of an ambiguous transport error.
-	client := &http.Client{Timeout: askBudget}
+	client := &http.Client{Timeout: sendBudget}
 	b.tokens = newTokenSource(client, cfg.domain, cfg.appID, cfg.appSecret)
 	b.identity = newBotIdentity(cfg, b.tokens, client, logger)
 	b.dispatcher = newEventDispatcher(logger)
@@ -150,12 +148,10 @@ func run(logger *channel.Logger) error {
 				Templates:       b.app.Templates,
 				TitleTemplate:   b.app.TitleTemplate,
 				BodyTemplate:    b.app.BodyTemplate,
-				Ask:             b.app.Ask,
 				Tools:           []plugin.Tool{b.threadTool()},
 				OnActivate:      b.activate,
 			},
 		},
-		Ask: b.ask,
 	})
 }
 
@@ -202,18 +198,4 @@ func (b *bridge) scopeOf() (model.AppContext, error) {
 		return nil, fmt.Errorf("lark App has no activated background scope")
 	}
 	return b.scope, nil
-}
-
-// pendingBook binds the outstanding-question store to one App scope. It is built
-// per use rather than cached so it can never outlive the scope it reads through.
-func pendingBook(app model.AppContext) *channel.PendingBook {
-	return channel.NewPendingBook(app.Store())
-}
-
-// ask delivers one question through the Feishu card transport. It is the only
-// platform write this App performs, and it exists because Core needs the platform
-// message id and the difference between "certainly not sent" and "outcome
-// unknown", neither of which a CLI send could prove.
-func (b *bridge) ask(ctx context.Context, app model.AppContext, caller string, req model.AskRequest) (model.AskReceipt, error) {
-	return b.deliverQuestion(ctx, app, caller, req)
 }

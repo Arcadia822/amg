@@ -182,7 +182,7 @@ type Event struct {
 	DedupKey string `json:"dedup_key,omitempty"`
 	MergeKey string `json:"merge_key,omitempty"`
 	// CorrelationID links a reply or receipt back to the request it answers; it is
-	// filled by the tools that own that relationship (Task, amg_ask), never by a
+	// filled by the tools that own that relationship (Task), never by a
 	// message sender.
 	CorrelationID string `json:"correlation_id,omitempty"`
 	// ReplyTo is the address an answer reaches the sender at. Core stamps it from
@@ -1089,25 +1089,21 @@ const (
 )
 
 type App struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Icon            string `json:"icon,omitempty"`
-	PluginID        string `json:"plugin_id"`
-	Enabled         bool   `json:"enabled"`
-	Protected       bool   `json:"protected,omitempty"`
-	RetainedHistory bool   `json:"retained_history,omitempty"`
-	// Ask declares the channel's question capability: the App accepts questions
-	// from Core's ask tool and emits exactly that answer event type back. Only a
-	// channel App declares it; Core refuses every other App.
-	Ask           *AppAsk         `json:"ask,omitempty"`
-	Delivery      AppDelivery     `json:"delivery"`
-	Schema        json.RawMessage `json:"schema"`
-	EventTypes    []string        `json:"event_types"`
-	Fields        []Field         `json:"fields"`
-	Templates     []RuleTemplate  `json:"templates"`
-	TitleTemplate string          `json:"title_template,omitempty"`
-	BodyTemplate  string          `json:"body_template,omitempty"`
-	Resources     []AppResource   `json:"resources,omitempty"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	Icon            string          `json:"icon,omitempty"`
+	PluginID        string          `json:"plugin_id"`
+	Enabled         bool            `json:"enabled"`
+	Protected       bool            `json:"protected,omitempty"`
+	RetainedHistory bool            `json:"retained_history,omitempty"`
+	Delivery        AppDelivery     `json:"delivery"`
+	Schema          json.RawMessage `json:"schema"`
+	EventTypes      []string        `json:"event_types"`
+	Fields          []Field         `json:"fields"`
+	Templates       []RuleTemplate  `json:"templates"`
+	TitleTemplate   string          `json:"title_template,omitempty"`
+	BodyTemplate    string          `json:"body_template,omitempty"`
+	Resources       []AppResource   `json:"resources,omitempty"`
 	// Credentials and Settings are the values this App needs from the vault. They are
 	// declared per App, never per plugin, so a value belongs to exactly one App and is
 	// only ever injected into a process for the plugin that declares that App. A

@@ -103,7 +103,7 @@ func (b *bridge) patchLaneCard(ctx context.Context, token string, lane channel.L
 	if err != nil {
 		return err
 	}
-	patchCtx, cancel := context.WithTimeout(ctx, askBudget)
+	patchCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
 	resp, err := b.api.Im.Message.Patch(patchCtx,
 		larkim.NewPatchMessageReqBuilder().

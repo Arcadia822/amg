@@ -71,6 +71,6 @@ NATS JetStream 已选定并落地为内嵌 Broker：Limits 保留策略、年龄
 
 `new-session` 订阅与单次 Session 的生命周期彼此独立：任何 Session 结束只会使该 Session 自己所创建的 `in-session` 订阅失效，不会取消或停用 `new-session` 订阅。`new-session` 订阅的停用与取消由创建它的 Agent 会话（或同一稳定身份的后续会话）经工具，或人经配置文件/CLI 执行，且仅影响未来到达事件的触发，不终止已启动的会话。默认每个新匹配事件对同一条启用中的 `new-session` 订阅触发创建一次新 Session，同一事件重复投递不重复触发同一订阅。当 Runtime 不可用、订阅快照无效或创建会话失败时，AMG 保留原始事件并记录触发失败状态，绝不伪报成功；系统不引入自动重试框架或复杂并发控制。
 
-MCP、CLI 或适配器断连不等于会话结束。当前持久状态为 active 与 ended；Harness 显式 end 或 Runtime 报告退出置 ended，旧 ID 再登记被拒，历史按保存期保留。集中问答由系统工具 `amg_ask` 与渠道 App 的 Ask 能力实现（FAC-42），答案经 `correlation_id` 回传；回答仍不能以启动新 Session 冒充原会话接续，Mac 回答入口尚未实现。系统不承诺 Agent 恰好执行一次。
+MCP、CLI 或适配器断连不等于会话结束。当前持久状态为 active 与 ended；Harness 显式 end 或 Runtime 报告退出置 ended，旧 ID 再登记被拒，历史按保存期保留。飞书对话通过 `lark_thread_open` 建立线程并由普通订阅接续原会话。系统不承诺 Agent 恰好执行一次。
 
 相关：[接口语义](interfaces.md)、[数据模型](data-model.md)、[Roadmap](Roadmap.md)。

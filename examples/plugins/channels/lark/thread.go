@@ -335,7 +335,7 @@ func (b *bridge) appendToLane(ctx context.Context, lane channel.Lane, content st
 	if err != nil {
 		return fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, err)
 	}
-	sendCtx, cancel := context.WithTimeout(ctx, askBudget)
+	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
 	resp, err := b.api.Im.Message.Reply(sendCtx,
 		larkim.NewReplyMessageReqBuilder().
@@ -366,7 +366,7 @@ func (b *bridge) appendToLane(ctx context.Context, lane channel.Lane, content st
 // sendLaneRoot creates the conversation the thread lives in: one plain text
 // message in the owner's direct conversation with this bot.
 func (b *bridge) sendLaneRoot(ctx context.Context, token, owner, content, key string) (messageID, chatID string, err error) {
-	sendCtx, cancel := context.WithTimeout(ctx, askBudget)
+	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
 	resp, err := b.api.Im.Message.Create(sendCtx,
 		larkim.NewCreateMessageReqBuilder().
@@ -395,7 +395,7 @@ func (b *bridge) sendLaneRoot(ctx context.Context, token, owner, content, key st
 		return "", "", err
 	}
 	if result.messageID == "" {
-		return "", "", channel.MissingReceipt()
+		return "", "", missingReceipt("create the thread message")
 	}
 	return result.messageID, result.chatID, nil
 }
@@ -403,7 +403,7 @@ func (b *bridge) sendLaneRoot(ctx context.Context, token, owner, content, key st
 // sendLaneCard replies the status card into the thread the root message opened
 // and reports the platform identities of that thread.
 func (b *bridge) sendLaneCard(ctx context.Context, token, rootID, card, key string) (messageID, threadID, chatID string, err error) {
-	sendCtx, cancel := context.WithTimeout(ctx, askBudget)
+	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
 	resp, err := b.api.Im.Message.Reply(sendCtx,
 		larkim.NewReplyMessageReqBuilder().
@@ -432,7 +432,7 @@ func (b *bridge) sendLaneCard(ctx context.Context, token, rootID, card, key stri
 		return "", "", "", err
 	}
 	if result.messageID == "" {
-		return "", "", "", channel.MissingReceipt()
+		return "", "", "", missingReceipt("reply the status card")
 	}
 	return result.messageID, replyThreadIDOf(resp.Data), result.chatID, nil
 }

@@ -1100,35 +1100,6 @@ func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req m
 	}
 }
 
-// Ask delivers one question to the channel App that declared the ask capability.
-// The declaration is the authority: an App without it, or one whose plugin is not
-// running, refuses the question instead of inventing a second delivery path.
-func (r *Registry) Ask(ctx context.Context, app, caller string, req model.AskRequest) (model.AskReceipt, error) {
-	r.mu.RLock()
-	c, known := r.compiled[app]
-	var host *ExternalPluginHost
-	if known {
-		host = r.hosts[c.App.PluginID]
-	}
-	r.mu.RUnlock()
-	if !known || !c.App.Enabled {
-		return model.AskReceipt{}, fmt.Errorf("app %q does not accept questions: %w", app, model.ErrForbidden)
-	}
-	if c.App.Ask == nil || strings.TrimSpace(c.App.Ask.AnswerType) == "" {
-		return model.AskReceipt{}, &model.AskError{
-			Code:    "unsupported",
-			Message: fmt.Sprintf("app %q does not accept questions", app),
-		}
-	}
-	if host == nil {
-		return model.AskReceipt{}, &model.AskError{
-			Code:    "channel_unavailable",
-			Message: fmt.Sprintf("app %q has no plugin transport", app),
-		}
-	}
-	return host.Ask(ctx, app, caller, req)
-}
-
 // Normalize processes event summaries, dedup keys, and merge keys for enabled apps only.
 func (r *Registry) Normalize(appID string, event model.Event) (model.Event, error) {
 	r.mu.RLock()

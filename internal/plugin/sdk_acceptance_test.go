@@ -686,23 +686,6 @@ func TestSDKProbeBuiltinToolCollisionRefused(t *testing.T) {
 	}
 }
 
-// TestSDKProbeAskDeclaredByHandshake proves the published catalog carries the
-// App capabilities the process declared at initialize, not a stale manifest
-// copy: the fixture's manifest has no ask declaration.
-func TestSDKProbeAskDeclaredByHandshake(t *testing.T) {
-	env := newSDKEnv(t)
-	for _, app := range env.registry.Apps() {
-		if app.ID != "sdkprobe" {
-			continue
-		}
-		if app.Ask == nil || app.Ask.AnswerType != "probe.event" {
-			t.Fatalf("expected the handshake ask declaration in the catalog, got %+v", app.Ask)
-		}
-		return
-	}
-	t.Fatal("the probe App was not published")
-}
-
 // TestSDKProbeShutdownExitsWithStdinOpen proves a real plugin process ends
 // itself after answering shutdown even though the gateway keeps stdin open.
 func TestSDKProbeShutdownExitsWithStdinOpen(t *testing.T) {
@@ -814,9 +797,6 @@ func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
 	if published.Name != "SDK Probe" {
 		t.Fatalf("expected the handshake name, got %q", published.Name)
 	}
-	if published.Ask == nil || published.Ask.AnswerType != "probe.event" {
-		t.Fatalf("expected the handshake ask declaration, got %+v", published.Ask)
-	}
 	if !published.Delivery.DefaultNotify {
 		t.Fatalf("expected the handshake delivery declaration, got %+v", published.Delivery)
 	}
@@ -825,178 +805,9 @@ func TestSDKProbeRestoreUsesHandshakeDeclarations(t *testing.T) {
 		if info.ID != "sdkprobe" {
 			continue
 		}
-		if len(info.Apps) != 1 || info.Apps[0].Name != published.Name || info.Apps[0].Ask == nil {
+		if len(info.Apps) != 1 || info.Apps[0].Name != published.Name {
 			t.Fatalf("Plugins() and Apps() disagree after restore: %+v vs %+v", info.Apps, published)
 		}
-	}
-}
-
-// TestSDKAskHandlerSemantics drives the public SDK ask entry with a real
-// subprocess: the receipt names the platform message, and every failure that
-// cannot prove the question never left is reported as an unknown outcome
-// (dispatched=true), so Core never clears resources on a guess.
-func TestSDKAskHandlerSemantics(t *testing.T) {
-	moduleDir := t.TempDir()
-	root := repoRoot(t)
-	goMod := fmt.Sprintf("module example.com/askprobe\n\ngo 1.27.0\n\nrequire github.com/arcadia/amg v0.0.0\n\nreplace github.com/arcadia/amg => %s\n", root)
-	if err := os.WriteFile(filepath.Join(moduleDir, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatalf("write go.mod: %v", err)
-	}
-	const mainSrc = `package main
-
-import (
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"time"
-
-	"github.com/arcadia/amg/pkg/model"
-	"github.com/arcadia/amg/pkg/plugin"
-)
-
-var schema = json.RawMessage(` + "`" + `{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AskEvent",
-  "type": "object",
-  "properties": {"type": {"type": "string", "enum": ["question.answered"]}}
-}` + "`" + `)
-
-func main() {
-	h := &plugin.Handlers{
-		Apps: []plugin.App{{
-			ID: "channel", Name: "Channel", Schema: schema,
-			Ask: &model.AppAsk{AnswerType: "question.answered"},
-			Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeInSession}, DefaultMode: model.SubscriptionModeInSession},
-		}},
-		Ask: func(_ context.Context, _ model.AppContext, _ string, req model.AskRequest) (model.AskReceipt, error) {
-			switch req.Question {
-			case "report":
-				return model.AskReceipt{MessageID: "msg-1", SentAt: time.Now().UTC()}, nil
-			case "no-id":
-				return model.AskReceipt{}, nil
-			case "fail-unknown":
-				return model.AskReceipt{}, errors.New("platform timeout after write")
-			case "fail-certain":
-				return model.AskReceipt{}, &model.AskError{Code: "invalid_target", Message: "bad target", Dispatched: false}
-			case "panic":
-				panic("handler exploded")
-			}
-			return model.AskReceipt{}, fmt.Errorf("unknown question %q", req.Question)
-		},
-	}
-	if err := plugin.Serve(h); err != nil {
-		fmt.Fprintf(os.Stderr, "askprobe: %v\n", err)
-		os.Exit(1)
-	}
-}
-`
-	if err := os.WriteFile(filepath.Join(moduleDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
-		t.Fatalf("write main.go: %v", err)
-	}
-	bin := filepath.Join(t.TempDir(), "askprobe")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	build.Dir = moduleDir
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build ask plugin: %v\n%s", err, out)
-	}
-
-	cmd := exec.Command(bin)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatalf("stdin pipe: %v", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("stdout pipe: %v", err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start ask plugin: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-		}
-	})
-	reader := bufio.NewReader(stdout)
-	send := func(frame string) {
-		t.Helper()
-		if _, err := stdin.Write([]byte(frame + "\n")); err != nil {
-			t.Fatalf("write frame: %v", err)
-		}
-	}
-	type reply struct {
-		ID     *int64 `json:"id"`
-		Result struct {
-			Receipt struct {
-				MessageID string `json:"message_id"`
-			} `json:"receipt"`
-		} `json:"result"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-			Data    struct {
-				Kind   string `json:"kind"`
-				Detail struct {
-					Code       string `json:"code"`
-					Dispatched bool   `json:"dispatched"`
-				} `json:"detail"`
-			} `json:"data"`
-		} `json:"error"`
-	}
-	read := func() reply {
-		t.Helper()
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read frame: %v", err)
-		}
-		var r reply
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			t.Fatalf("decode frame %q: %v", line, err)
-		}
-		return r
-	}
-	ask := func(id int, question string) reply {
-		t.Helper()
-		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ask","params":{"app_id":"channel","caller":"sess-1","request":{"correlation_id":"cor-%d","target":"chat:1","question":%q}}}`, id, id, question))
-		r := read()
-		if r.ID == nil || *r.ID != int64(id) {
-			t.Fatalf("expected answer for id %d, got %+v", id, r)
-		}
-		return r
-	}
-
-	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}`)
-	if r := read(); r.Error != nil {
-		t.Fatalf("initialize failed: %v", r.Error)
-	}
-	send(`{"jsonrpc":"2.0","id":2,"method":"ctx.activate","params":{"app_id":"channel","scope_id":"bg-1"}}`)
-	if r := read(); r.Error != nil {
-		t.Fatalf("activate failed: %v", r.Error)
-	}
-
-	// 1. Success carries the platform message id the gateway records as sent.
-	if r := ask(10, "report"); r.Error != nil || r.Result.Receipt.MessageID != "msg-1" {
-		t.Fatalf("expected a receipt with msg-1, got %+v", r)
-	}
-	// 2. A transport failure with no classification is an unknown outcome.
-	if r := ask(11, "fail-unknown"); r.Error == nil || r.Error.Data.Kind != "ask" || !r.Error.Data.Detail.Dispatched {
-		t.Fatalf("expected an unknown ask outcome, got %+v", r)
-	}
-	// 3. Only an explicit classification may say "certainly not sent".
-	if r := ask(12, "fail-certain"); r.Error == nil || r.Error.Data.Detail.Dispatched || r.Error.Data.Detail.Code != "invalid_target" {
-		t.Fatalf("expected a definite failure, got %+v", r)
-	}
-	// 4. A panic is unknown, never a definite failure.
-	if r := ask(13, "panic"); r.Error == nil || !r.Error.Data.Detail.Dispatched {
-		t.Fatalf("expected a panic to be unknown, got %+v", r)
-	}
-	// A success without a platform id also cannot prove delivery.
-	if r := ask(14, "no-id"); r.Error == nil || !r.Error.Data.Detail.Dispatched || r.Error.Data.Detail.Code != "invalid_receipt" {
-		t.Fatalf("expected invalid_receipt as unknown, got %+v", r)
 	}
 }
 

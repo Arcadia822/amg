@@ -1,7 +1,6 @@
 // Package channel holds the part of a chat-channel App that is a fact about the AMG
 // contract rather than about one platform: the subscribable data fields, the
-// one-event-per-message type rule, the thread key a notification merges on, the
-// pending-question store, the delivery fact a platform send must prove, and the
+// one-event-per-message type rule, the thread key a notification merges on, and the
 // stderr logger a plugin process needs because its stdout is the JSON-RPC channel.
 //
 // It deliberately declares no platform interface. A channel App implements its own
@@ -13,11 +12,10 @@ package channel
 // event, chosen by the priority Classify applies; a channel therefore never names a
 // type of its own, and a subscriber's filter means the same thing on every platform.
 const (
-	TypeMessageMention   = "message.mention"
-	TypeMessageReceived  = "message.received"
-	TypeThreadReply      = "thread.reply"
-	TypeCardAction       = "card.action"
-	TypeQuestionAnswered = "question.answered"
+	TypeMessageMention  = "message.mention"
+	TypeMessageReceived = "message.received"
+	TypeThreadReply     = "thread.reply"
+	TypeCardAction      = "card.action"
 )
 
 // The data fields the channel contract makes subscribable. They are declared as

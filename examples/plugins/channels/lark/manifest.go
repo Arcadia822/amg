@@ -46,8 +46,5 @@ func loadApp() (model.App, error) {
 	if len(app.Schema) == 0 {
 		return model.App{}, fmt.Errorf("embedded plugin.json app %q declares no event schema", app.ID)
 	}
-	if app.Ask == nil || app.Ask.AnswerType == "" {
-		return model.App{}, fmt.Errorf("embedded plugin.json app %q must declare the ask capability and its answer event type", app.ID)
-	}
 	return app, nil
 }
