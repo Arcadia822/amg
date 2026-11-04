@@ -62,6 +62,10 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 
 移除 `amg_ask`、渠道 Ask 能力、问题状态机和强制作答订阅。飞书交流通过 `lark_thread_open` 建立会话线程，回复作为普通消息事件按订阅送回原会话。Task 的关联回执继续保留。
 
+### 2026-11-04 飞书消息回执（FAC-392）
+
+真人消息成功进入 AMG 后，Lark App 在原消息添加 `OneSecond`（⏳）；Agent `amg_open` 提交已读后，Core 通过可选来源 App 回调触发 `CheckMark`（✅）替换。平台失败不撤销读取，快读、重推和重复回调不回退已读。真实网关／插件／SDK 的假平台旅程和真实飞书 Reaction API 转换分别验证；当前网关未部署本变更，新消息完整长连接旅程仍未覆盖。协议与边界见 [Plugin SDK](docs/development/plugin-sdk.md) 和 [飞书渠道](examples/plugins/channels/lark/README.md)。
+
 ### 2026-10-27 里程碑收口（M5–M10）与规划入口
 
 - 规划正本：[M5 至 M10 规划](docs/research/2026-10-25-app-roadmap.md)；实施契约：[App ctx 与 Plugin SDK](docs/development/app-context-contract.md)、[Task](docs/development/task-contract.md)、[App 存储](docs/development/app-storage-contract.md)。规划与契约记录目标行为与边界，当前能力以实现和已执行验收为准。

@@ -10,6 +10,7 @@
     {
       "id": "lark",
       "name": "Feishu",
+      "read_receipts": true,
       "delivery": {
         "modes": ["in-session", "new-session"],
         "default_mode": "in-session",

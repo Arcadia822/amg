@@ -79,6 +79,9 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	if err := b.publish(ctx, app, out.event); err != nil {
 		return err
 	}
+	if err := b.noteReceipt(ctx, app, out.event, receiptUnread); err != nil {
+		b.logger.Warnf("record received message receipt: %v", err)
+	}
 	return nil
 }
 

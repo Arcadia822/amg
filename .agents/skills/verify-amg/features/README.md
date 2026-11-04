@@ -28,7 +28,7 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 
 | Feature | Entry points | Map |
 |---|---|---|
-| Progressive event reading | Pad app/event rows, notification cards, CLI/HTTP/MCP tools | [Event reading](event-reading.md) |
+| Progressive event reading and source receipts | Pad app/event rows, notification cards, CLI/HTTP/MCP tools; Lark receive/read Reactions | [Event reading](event-reading.md) |
 | Unified subscriptions, notifications and ownership | Session tools, durable CLI/config rows, read-only Pad rules/notifications, per-turn `<amg-active-subscriptions>` extension projection | [Subscriptions](subscriptions.md) |
 | Direct messages to Inbox default addresses | Agent send tools (`session.<id>` / `agent.<owner>`), Inbox in Pad; bare session ids and `channel:<name>` are refused | [Messages](messages.md) |
 | Sources, unclaimed inbound staging, schema, plugin lifecycle and downstream behavior results | 来源 page, CLI/API plugin management, catalog/validate tools, `/webhook` staging under Unrecognized, read-only `historical` archive, event details and subscriber behavior-results API | [Sources](sources.md) |

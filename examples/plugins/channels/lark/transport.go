@@ -37,6 +37,7 @@ func (b *bridge) activate(ctx context.Context, app model.AppContext) {
 	// session state moved. It stops with the same context the connection uses, so
 	// a deactivated App leaves no goroutine behind.
 	go b.watchLanes(ctx, app)
+	go b.watchReceipts(ctx, app)
 
 	// Resolve this App's own bot identity before messages arrive. A group mention
 	// names a bot by kind, not by which bot it is, so the only evidence that a

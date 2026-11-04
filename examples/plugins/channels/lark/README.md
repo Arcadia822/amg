@@ -1,6 +1,6 @@
 # 飞书渠道 App（FAC-43）
 
-把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件，并为每个 Session 在人类单聊里开一条线程（`lark_thread_open`）及维护状态卡片。任意回复和群管理由 Agent 使用 lark-cli 或 MCP 工具完成。
+把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件，为每个 Session 在人类单聊里开一条线程（`lark_thread_open`）及维护状态卡片，并在真人原消息上显示接收／已读 Reaction。任意回复和群管理由 Agent 使用 lark-cli 或 MCP 工具完成。
 
 ## 目录与模块边界
 
@@ -55,6 +55,14 @@ amg plugin install examples/plugins/channels/lark --url http://127.0.0.1:17890
 - 频道（`channel`）：真人在线程里的消息带 `thread.<thread_id>`（该 Session 的 lane 频道，见下节）；机器人自己的消息、卡片回调、线程外消息不带频道。
 - `chat_type` 只取 `p2p` / `group`，两种都不是时（例如卡片回调只带会话 ID、或平台给出未识别的取值）该字段**缺席**，而不是填一个 schema 不收的值。
 
+## 接收与已读回执（FAC-392）
+
+真人消息成功发布到 AMG 后，插件在原消息添加 `OneSecond`（⏳）；Agent 调用 `amg_open`、Core 提交 `seen` 后，来源 App 的 `event.read` 回调把目标状态推进为 `read`，worker 添加 `CheckMark`（✅）并删除本应用的 `OneSecond`。普通详情查询、宿主收到通知、清除红点和业务完成不推进平台回执；机器人自身消息与卡片按钮事件不标记。
+
+目标状态和已渲染状态保存在 App 私有文档 `message.receipts`，采用 CAS 提交。worker 在变更时唤醒，并每 5 秒对账；平台失败只记日志，目标状态保留待重试。已读不可回退，快读早于接收记录、重复读取、重推或本地记录压缩均不能把 ✅ 改回 ⏳。平台 Reaction 查询按应用身份区分，只删除本应用的未读标记。
+
+文档最多保留 512 条记录，新记录优先淘汰最旧的已完成已读记录；全部仍待处理时拒绝新增回执记录并记录错误，消息准入与读取结果不受影响。App 停用期间不更新平台；Core 无法联系来源 App 时只记录回调错误，不保证补发该次回调。
+
 ## 会话线程（`lane.records`）
 
 目标是让任何一个 Session 都能通过一次机器人单聊找到人类：一个 Session 一条线程，人在线程里回一句，消息就回到那个 Session；状态卡片说清这个 Session 现在能不能收到。
@@ -106,6 +114,7 @@ amg plugin install examples/plugins/channels/lark --url http://127.0.0.1:17890
 - 事件订阅方式：**长连接**；订阅事件 `im.message.receive_v1`、回调 `card.action.trigger`，并已发版。
 - 权限：`im:message`（发送/回复/更新卡片）、`im:message.p2p_msg:readonly`、群 @ 读取；旁听另需 `im:message.group_msg`（审批）。
 - 应用已启用机器人，并被拉进测试群；`bot/v3/info` 需要 tenant_access_token（`im:chat` 相关基础权限随应用默认即可）。
+- 自动回执需要平台 Reaction 查询、创建、删除权限（`im:message.reactions:read`、`im:message.reactions:write_only`）；机器人须能访问原消息所在会话。
 - `lark_thread_open` 要往**人类单聊**里发消息：`lark/owner_open_id` 指向的人必须在应用可用范围内（否则发送以业务码被拒，工具明确报错），并且应用具备单聊发送能力。
 
 ## 验收状态
@@ -126,10 +135,12 @@ cd ../.. && make check                                  # 根检查，含 check-
 - 真实插件进程的 stdout 逐行都是 JSON-RPC 2.0 帧，stdout/stderr、落库事件、发往平台的卡片里 App Secret 命中 0 次。
 - `lark_thread_open`（单元 + 假平台，本轮新增）：首调 = 一条文本 + 一张线程内状态卡片 + lane 落盘 + `in-session` 订阅（频道为该线程）；再调 = 追加到线程且 `reused=true`，不开第二条；无 owner、空 content、记录已满（`lane_store_full`）都在写平台前拒绝；事实读不到时卡片渲染 `unknown`；
 - 状态看护：状态变化才 patch M1 并写 `rendered`，未变化不重复 patch；patch 被拒后 `rendered` 不变、下一轮成功才落盘；`ended` 先 patch 再关 lane；真人线程回复携带线程频道。
+- 回执：真实网关 → stdio 插件 → 官方 SDK → 假平台，覆盖接收 ⏳、普通详情不变、`amg_open` 后 ✅、平台拒绝仍提交 `seen`、重复读取不重复写入；单元测试覆盖快读、重推、平台失败恢复与记录压缩后的已读单调性。
+- 真实飞书 Reaction API（2026-11-04）：回放用户已有原消息，独立 CLI 查询确认无标记 → `OneSecond` → 仅 `CheckMark`，应用身份归属匹配。证据保留在 `.amg/logs/verify-amg/fac392-receipts/live-reactions.json`；临时探针已删除。该验证覆盖真实权限、Reaction 类型和转换，不覆盖新消息的长连接投递，不代表用户当前网关已部署本改动。
 
 **未验证（不得当成通过）**：
 
-- **真实飞书平台（L2）：blocked**。需要专用企业自建应用（app_id/app_secret）、上述权限审批、含该 bot 的测试群与真人点卡片/线程回复，且该应用上没有其他消费者。这些都不具备，本轮没有连过真实租户。
+- **真实飞书完整接收链路（L2）仍未验证**。本次仅通过已有原消息回放验证真实 Reaction API；需要独占应用的长连接与真人新消息，才能证明本版本接收至已读的完整生产链路。当前网关未重启。
 - 断线重连后的行为只由 SDK 保证，本轮验收未构造「断线期间事件」；平台本身也不补发。
 - 打包形态（预编译二进制）未做；当前安装走 `go run .`。
 - `lark_thread_open` 与状态卡片的**真实平台行为**（`reply_in_thread` 返回的 `thread_id`、`PATCH /im/v1/messages/{id}` 的权限与 30KB 上限）只在假平台验证过；L2 未连通前不得认为真实租户可用。
