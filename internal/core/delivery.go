@@ -79,12 +79,14 @@ type deliveryBatch struct {
 
 // deliveryEventFact is one original event as a wake summary needs it.
 type deliveryEventFact struct {
-	ID         string
-	AppID      string
-	Type       string
-	Channel    string
-	Summary    model.Summary
-	ReceivedAt time.Time
+	ID           string
+	AppID        string
+	Type         string
+	Channel      string
+	Summary      model.Summary
+	ReceivedAt   time.Time
+	AudienceMode string
+	AudienceKey  string
 }
 
 // normalizeDeliveryPolicy validates one requested policy and canonicalizes what
@@ -577,6 +579,15 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 	if err != nil {
 		return nil, err
 	}
+	// A profile binding may land while a window is still collecting. The binding
+	// removes the reader's EventState and notification for that Inbox, so the
+	// aggregate that closes the window must not recreate either for an Event the
+	// reader no longer authorizes: it drops those Events and blocks the window when
+	// nothing authorized is left. The remaining Events keep aggregate order.
+	events, err = audienceVisibleEventsTx(ctx, tx, ownerID, events)
+	if err != nil {
+		return nil, err
+	}
 	if len(events) == 0 {
 		return nil, blockDeliveryBatchTx(ctx, tx, batchID, deliveryExpiredReason, now)
 	}
@@ -837,7 +848,7 @@ func deliveryBatchEventsTx(ctx context.Context, tx *sql.Tx, ids []string) ([]del
 		args = append(args, id)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, app_id, type, COALESCE(channel, ''), summary_json, received_at
+		SELECT id, app_id, type, COALESCE(channel, ''), summary_json, received_at, audience_mode, audience_key
 		FROM events WHERE id IN (`+placeholders+`)
 	`, args...)
 	if err != nil {
@@ -848,7 +859,7 @@ func deliveryBatchEventsTx(ctx context.Context, tx *sql.Tx, ids []string) ([]del
 	for rows.Next() {
 		var fact deliveryEventFact
 		var summaryJSON string
-		if err := rows.Scan(&fact.ID, &fact.AppID, &fact.Type, &fact.Channel, &summaryJSON, &fact.ReceivedAt); err != nil {
+		if err := rows.Scan(&fact.ID, &fact.AppID, &fact.Type, &fact.Channel, &summaryJSON, &fact.ReceivedAt, &fact.AudienceMode, &fact.AudienceKey); err != nil {
 			return nil, fmt.Errorf("failed to scan window event: %w", err)
 		}
 		_ = json.Unmarshal([]byte(summaryJSON), &fact.Summary)

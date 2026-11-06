@@ -49,8 +49,14 @@ func WithOperationID(ctx context.Context, opID string) context.Context {
 type AppAccessCaller struct {
 	SessionID    string   `json:"session_id,omitempty"`
 	OwnerID      string   `json:"owner_id,omitempty"`
+	Harness      string   `json:"harness,omitempty"`
+	Workspace    string   `json:"workspace,omitempty"`
 	Registered   bool     `json:"registered,omitempty"`
 	RuleChannels []string `json:"rule_channels,omitempty"`
+	// LegacyReadChannels are the pre-cutover default Inbox addresses this caller
+	// may still read from retained history. They create no subscription, badge,
+	// notification or publish right.
+	LegacyReadChannels []string `json:"legacy_read_channels,omitempty"`
 }
 
 // SameOwnerSessions is the owner relation an authorized scope may carry: the
@@ -91,6 +97,12 @@ type AppAccessScope struct {
 	// SameOwnerSessions extends Channels to the session addresses the owner
 	// relation resolves; an empty Owner carries no such history.
 	SameOwnerSessions SameOwnerSessions `json:"same_owner_sessions"`
+	// BindInboxID/BindProfile carry one idempotent profile-binding request from
+	// the Inbox authorizer to Core. The Inbox file records the binding first; Core
+	// stamps the retained Events and suppresses incompatible reader state under
+	// the same request authorization, so a publish and a bind are wholly ordered.
+	BindInboxID string         `json:"bind_inbox_id,omitempty"`
+	BindProfile SessionProfile `json:"-"`
 }
 
 type AppAuthorizer interface {
@@ -194,6 +206,12 @@ type Event struct {
 	Summary    Summary         `json:"summary"`
 	Data       json.RawMessage `json:"data"`
 	Source     Source          `json:"source"`
+	// AudienceMode/AudienceKey bind a profile-scoped Event to one immutable
+	// owner/Harness/workspace digest. They travel with the Event so recovery
+	// re-indexes and re-dispatches it with the same audience instead of falling
+	// back to App-wide matching. Detail reads never expose them.
+	AudienceMode string `json:"audience_mode,omitempty"`
+	AudienceKey  string `json:"audience_key,omitempty"`
 }
 
 // AgentSettings is one Agent identity's default launch configuration: the execution
@@ -1183,6 +1201,11 @@ type RuntimeSpec struct {
 	Online          bool       `json:"online"`
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 	Error           string     `json:"error,omitempty"`
+	// RegistrationRevision is the stable digest of the immutable declaration that
+	// claimed this runtime id. It is filled by the directory, changes only when
+	// the declaration itself changes, and never moves on a reconnect, heartbeat
+	// or online/offline transition.
+	RegistrationRevision string `json:"registration_revision,omitempty"`
 }
 
 // RuntimeEvent is the event summary a creation request carries. It never carries

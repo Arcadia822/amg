@@ -168,15 +168,20 @@ const endpointNotificationBuffer = 8
 // closed channel, and close is idempotent because replacement, detach, end and
 // shutdown may all reach the same generation.
 type sessionEndpoint struct {
-	notifications chan *model.Notification
-	done          chan struct{}
-	once          sync.Once
+	frames     chan model.EndpointFrame
+	done       chan struct{}
+	once       sync.Once
+	generation string
+	// reserved counts buffer capacity promised to one in-flight admission. It is
+	// guarded by Service.endpointsMu, together with the map itself.
+	reserved int
 }
 
-func newSessionEndpoint() *sessionEndpoint {
+func newSessionEndpoint(generation string) *sessionEndpoint {
 	return &sessionEndpoint{
-		notifications: make(chan *model.Notification, endpointNotificationBuffer),
-		done:          make(chan struct{}),
+		frames:     make(chan model.EndpointFrame, endpointNotificationBuffer),
+		done:       make(chan struct{}),
+		generation: generation,
 	}
 }
 
@@ -190,10 +195,11 @@ func (e *sessionEndpoint) close() {
 // Core owns both channels: a handler only reads them and hands the value back to
 // DetachEndpoint, which removes exactly that generation and nothing else.
 type EndpointStream struct {
-	SessionID     string
-	Notifications <-chan *model.Notification
-	Done          <-chan struct{}
-	endpoint      *sessionEndpoint
+	SessionID  string
+	Generation string
+	Frames     <-chan model.EndpointFrame
+	Done       <-chan struct{}
+	endpoint   *sessionEndpoint
 }
 
 // generateID builds a prefixed identifier. It is the one place an identifier is
@@ -584,7 +590,7 @@ func (s *Service) Close() error {
 // on a long-poll also being registered. Both sends are non-blocking: a full
 // mailbox drops the frame, and the notification row stays durable.
 func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) {
-	s.pushEndpoint(subscriberID, notif)
+	s.pushEndpoint(subscriberID, model.EndpointFrame{Kind: model.EndpointFrameNotification, Notification: notif})
 
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
@@ -664,27 +670,15 @@ func (s *Service) releaseEndpoint(sessionID string) {
 	}
 }
 
-// pushEndpoint hands one notification to the session's attached endpoint, if
-// any. It is non-blocking and called on the committing goroutine: a full
-// endpoint mailbox drops the frame instead of delaying the caller, and the
-// notification row remains the durable record.
-func (s *Service) pushEndpoint(sessionID string, notif *model.Notification) {
+// pushEndpoint hands one frame to the session's attached endpoint, if any. It
+// is non-blocking and called on the committing goroutine: a full endpoint
+// mailbox drops the frame instead of delaying the caller, and the durable row
+// remains the record. It never consumes capacity an in-flight message admission
+// reserved, so a promised live frame is not displaced by a notification.
+func (s *Service) pushEndpoint(sessionID string, frame model.EndpointFrame) bool {
 	s.endpointsMu.Lock()
-	ep := s.endpoints[sessionID]
-	s.endpointsMu.Unlock()
-	if ep == nil {
-		return
-	}
-	select {
-	case <-ep.done:
-		return
-	default:
-	}
-	select {
-	case ep.notifications <- notif:
-	case <-ep.done:
-	default:
-	}
+	defer s.endpointsMu.Unlock()
+	return pushFrameLocked(s.endpoints[sessionID], frame, false)
 }
 
 // closeEndpoints closes every attached endpoint exactly once.
@@ -801,6 +795,22 @@ func (s *Service) purgeExpiredEvents() {
 		DELETE FROM delivery_batches
 		WHERE state IN (?, ?, ?) AND window_ends_at < ?;
 	`, model.DeliveryBatchDispatched, model.DeliveryBatchBlocked, model.DeliveryBatchDispatching, cutoff)
+	if err != nil {
+		return
+	}
+	// A targeted admission row is the durable identity of one Event, so it ages
+	// with the Event it describes: once the horizon that would retry it is past,
+	// keeping its serialized envelope only extends the privacy surface. The
+	// audience rows of the same Event age out with it.
+	_, err = tx.Exec(`
+		DELETE FROM targeted_event_admissions WHERE updated_at < ?;
+	`, cutoff)
+	if err != nil {
+		return
+	}
+	_, err = tx.Exec(`
+		DELETE FROM event_audience WHERE event_id IN (SELECT id FROM events WHERE received_at < ?);
+	`, cutoff)
 	if err != nil {
 		return
 	}

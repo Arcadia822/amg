@@ -73,85 +73,88 @@
 import { readFileSync } from "node:fs";
 import { Type } from "@sinclair/typebox";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { createInitialAttentionState,
-	selectUnreadHint,
-	canAttachUnreadContext,
-	attachContextBlocks,
-	parseAppsBadgeResult,
-	applyBadgeResult,
-	handleToolAttentionEffects,
-	invalidateAttentionBadges,
-	resetAttentionOnSessionChange,
-	buildLocalCapabilitiesReport,
-	CHECK_INTERVAL_MS,
-	BADGE_QUERY_TIMEOUT_MS, normalizeGatewayUrl,
-	createInitialSubscriptionContext,
-	resetSubscriptionContextOnSessionChange,
-	applySubscriptionList,
-	failSubscriptionContext,
-	selectSubscriptionContext,
-	parseSubscriptionRecords,
-	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
-	SubscriptionRefresher } from "../shared/hints.js";
+import {
+  createInitialAttentionState,
+  selectUnreadHint,
+  canAttachUnreadContext,
+  attachContextBlocks,
+  parseAppsBadgeResult,
+  applyBadgeResult,
+  handleToolAttentionEffects,
+  invalidateAttentionBadges,
+  resetAttentionOnSessionChange,
+  buildLocalCapabilitiesReport,
+  CHECK_INTERVAL_MS,
+  BADGE_QUERY_TIMEOUT_MS,
+  normalizeGatewayUrl,
+  createInitialSubscriptionContext,
+  resetSubscriptionContextOnSessionChange,
+  applySubscriptionList,
+  failSubscriptionContext,
+  selectSubscriptionContext,
+  parseSubscriptionRecords,
+  SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
+  SubscriptionRefresher,
+} from "../shared/hints.js";
 import { runSessionEndpoint } from "../shared/endpoint.js";
 
 interface ToolSchemaItem {
-	name: string;
-	description: string;
-	inputSchema: Record<string, unknown>;
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
 }
 
 interface AmgNotificationSummary {
-	title?: string;
-	body?: string;
+  title?: string;
+  body?: string;
 }
 
 interface AmgNotification {
-	id?: string;
-	event_id: string;
-	app_id: string;
-	summary?: AmgNotificationSummary;
+  id?: string;
+  event_id: string;
+  app_id: string;
+  summary?: AmgNotificationSummary;
 }
 
 function isNotification(value: unknown): value is AmgNotification {
-	if (!value || typeof value !== "object" || !("event_id" in value)) {
-		return false;
-	}
-	const ev = value.event_id;
-	return typeof ev === "string" && ev.length > 0;
+  if (!value || typeof value !== "object" || !("event_id" in value)) {
+    return false;
+  }
+  const ev = value.event_id;
+  return typeof ev === "string" && ev.length > 0;
 }
 
 function notificationText(notif: AmgNotification): string {
-	const summaryParts: string[] = [];
-	if (notif.summary?.title) {
-		summaryParts.push(notif.summary.title);
-	}
-	if (notif.summary?.body) {
-		summaryParts.push(notif.summary.body);
-	}
-	const summaryText = summaryParts.join(" - ");
-	if (summaryText) {
-		return `[AMG] ${notif.app_id} notification: ${summaryText}. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
-	}
-	return `[AMG] ${notif.app_id} notification. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
+  const summaryParts: string[] = [];
+  if (notif.summary?.title) {
+    summaryParts.push(notif.summary.title);
+  }
+  if (notif.summary?.body) {
+    summaryParts.push(notif.summary.body);
+  }
+  const summaryText = summaryParts.join(" - ");
+  if (summaryText) {
+    return `[AMG] ${notif.app_id} notification: ${summaryText}. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
+  }
+  return `[AMG] ${notif.app_id} notification. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	if (signal?.aborted) {
-		resolve();
-		return promise;
-	}
-	const timer = setTimeout(resolve, ms);
-	signal?.addEventListener(
-		"abort",
-		() => {
-			clearTimeout(timer);
-			resolve();
-		},
-		{ once: true },
-	);
-	return promise;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  if (signal?.aborted) {
+    resolve();
+    return promise;
+  }
+  const timer = setTimeout(resolve, ms);
+  signal?.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(timer);
+      resolve();
+    },
+    { once: true },
+  );
+  return promise;
 }
 
 // The transport credential for every AMG request. AMG_TOKEN_FILE holds the configured
@@ -162,26 +165,30 @@ let adoptedCredential = "";
 let notifyEndpointRestart: (() => void) | null = null;
 
 function configuredCredential(): string {
-	const path = process.env.AMG_TOKEN_FILE || "";
-	if (!path) {
-		return "";
-	}
-	try {
-		return readFileSync(path, "utf8").trim();
-	} catch (err) {
-		throw new Error(`[AMG] AMG_TOKEN_FILE "${path}" could not be read: ${String(err)}`);
-	}
+  const path = process.env.AMG_TOKEN_FILE || "";
+  if (!path) {
+    return "";
+  }
+  try {
+    return readFileSync(path, "utf8").trim();
+  } catch (err) {
+    throw new Error(
+      `[AMG] AMG_TOKEN_FILE "${path}" could not be read: ${String(err)}`,
+    );
+  }
 }
 
 // Every request — tool call, registration, session end, endpoint attempt — carries the same
 // standard bearer: the configured AMG_TOKEN_FILE value when there is one, otherwise
 // the credential this process adopted from an Inbox creation result.
 function authHeader(): Record<string, string> {
-	if (process.env.AMG_TOKEN_FILE) {
-		const token = configuredCredential();
-		return token ? { Authorization: `Bearer ${token}` } : {};
-	}
-	return adoptedCredential ? { Authorization: `Bearer ${adoptedCredential}` } : {};
+  if (process.env.AMG_TOKEN_FILE) {
+    const token = configuredCredential();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+  return adoptedCredential
+    ? { Authorization: `Bearer ${adoptedCredential}` }
+    : {};
 }
 
 // The creation result carries the Inbox receiver token. The client adopts it for its
@@ -189,25 +196,27 @@ function authHeader(): Record<string, string> {
 // wins, and an already-adopted credential is never silently replaced by a different
 // one: a second token stays the caller's to configure explicitly.
 function adoptCredentialFromResult(result: unknown): void {
-	if (process.env.AMG_TOKEN_FILE) {
-		return;
-	}
-	if (!result || typeof result !== "object" || !("token" in result)) {
-		return;
-	}
-	const raw = result.token;
-	if (typeof raw !== "string" || raw.trim() === "") {
-		return;
-	}
-	const token = raw.trim();
-	if (adoptedCredential === "") {
-		adoptedCredential = token;
-		notifyEndpointRestart?.();
-		return;
-	}
-	if (adoptedCredential !== token) {
-		console.error("[AMG] a second Inbox credential was returned; this session keeps the credential it already adopted. Set AMG_TOKEN_FILE to select the bearer explicitly.");
-	}
+  if (process.env.AMG_TOKEN_FILE) {
+    return;
+  }
+  if (!result || typeof result !== "object" || !("token" in result)) {
+    return;
+  }
+  const raw = result.token;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return;
+  }
+  const token = raw.trim();
+  if (adoptedCredential === "") {
+    adoptedCredential = token;
+    notifyEndpointRestart?.();
+    return;
+  }
+  if (adoptedCredential !== token) {
+    console.error(
+      "[AMG] a second Inbox credential was returned; this session keeps the credential it already adopted. Set AMG_TOKEN_FILE to select the bearer explicitly.",
+    );
+  }
 }
 
 // This session registers with launch_bound: true, so a new-session launch takes its
@@ -218,719 +227,1176 @@ function adoptCredentialFromResult(result: unknown): void {
 // the field stays visible and the gateway requires it for every newly created
 // new-session subscription. A session whose process runs under AMG_RUNTIME_ID inherits
 // that runtime from its registration, so the field is dropped like harness/workspace.
-function stripSetupObject(setup: Record<string, unknown>): Record<string, unknown> {
-	const out: Record<string, unknown> = { ...setup };
-	const props = out.properties;
-	const boundKeys = ["harness", "workspace"];
-	if (process.env.AMG_RUNTIME_ID) {
-		boundKeys.push("runtime");
-	}
-	if (typeof props === "object" && props !== null && !Array.isArray(props)) {
-		const kept: Record<string, unknown> = { ...(props as Record<string, unknown>) };
-		for (const key of boundKeys) {
-			delete kept[key];
-		}
-		out.properties = kept;
-	}
-	if (Array.isArray(out.required)) {
-		out.required = out.required.filter(entry => !boundKeys.includes(entry));
-	}
-	return out;
+function stripSetupObject(
+  setup: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...setup };
+  const props = out.properties;
+  const boundKeys = ["harness", "workspace"];
+  if (process.env.AMG_RUNTIME_ID) {
+    boundKeys.push("runtime");
+  }
+  if (typeof props === "object" && props !== null && !Array.isArray(props)) {
+    const kept: Record<string, unknown> = {
+      ...(props as Record<string, unknown>),
+    };
+    for (const key of boundKeys) {
+      delete kept[key];
+    }
+    out.properties = kept;
+  }
+  if (Array.isArray(out.required)) {
+    out.required = out.required.filter((entry) => !boundKeys.includes(entry));
+  }
+  return out;
 }
 
 function stripBoundLaunchFields(node: unknown): unknown {
-	if (Array.isArray(node)) {
-		return node.map(stripBoundLaunchFields);
-	}
-	if (typeof node !== "object" || node === null) {
-		return node;
-	}
-	const out: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-		if (key === "new-session-setup" && typeof value === "object" && value !== null && !Array.isArray(value)) {
-			out[key] = stripSetupObject(value as Record<string, unknown>);
-			continue;
-		}
-		out[key] = stripBoundLaunchFields(value);
-	}
-	return out;
+  if (Array.isArray(node)) {
+    return node.map(stripBoundLaunchFields);
+  }
+  if (typeof node !== "object" || node === null) {
+    return node;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (
+      key === "new-session-setup" &&
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      out[key] = stripSetupObject(value as Record<string, unknown>);
+      continue;
+    }
+    out[key] = stripBoundLaunchFields(value);
+  }
+  return out;
 }
 
 async function callAmgTool(
-	gatewayUrl: string,
-	sessionId: string,
-	toolName: string,
-	params: Record<string, unknown>,
-	signal?: AbortSignal,
-	operationId?: string,
+  gatewayUrl: string,
+  sessionId: string,
+  toolName: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+  operationId?: string,
 ): Promise<string> {
-	const headers: Record<string, string> = {
-		"Content-Type": "application/json",
-		"X-AMG-Session-ID": sessionId,
-		...authHeader(),
-	};
-	if (operationId) {
-		headers["Idempotency-Key"] = operationId;
-	}
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-AMG-Session-ID": sessionId,
+    ...authHeader(),
+  };
+  if (operationId) {
+    headers["Idempotency-Key"] = operationId;
+  }
 
-	const res = await fetch(`${gatewayUrl}/api/v1/tools/${toolName}`, {
-		method: "POST",
-		headers,
-		body: JSON.stringify(params ?? {}),
-		signal,
-	});
+  const res = await fetch(`${gatewayUrl}/api/v1/tools/${toolName}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(params ?? {}),
+    signal,
+  });
 
-	if (!res.ok) {
-		const rawText = await res.text().catch(() => "");
-		throw new Error(`AMG tool ${toolName} failed (${res.status}): ${rawText}`);
-	}
+  if (!res.ok) {
+    const rawText = await res.text().catch(() => "");
+    throw new Error(`AMG tool ${toolName} failed (${res.status}): ${rawText}`);
+  }
 
-	return await res.text();
+  return await res.text();
 }
 
 export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
-	const rawGatewayUrl = process.env.AMG_URL;
-	if (!rawGatewayUrl) {
-		return;
-	}
+  const rawGatewayUrl = process.env.AMG_URL;
+  if (!rawGatewayUrl) {
+    return;
+  }
 
-	const gatewayUrl = normalizeGatewayUrl(rawGatewayUrl) ?? rawGatewayUrl.replace(/\/+$/, "");
-	// The behavior skill is installed by `amg setup` directly in
-	// <agentDir>/skills, the directory this host scans. Nothing is registered
-	// here: `resources_discover` is declared by the host but never emitted.
-	const triggerId = process.env.AMG_TRIGGER_ID || "";
-	// Stable Agent identity for this process. Seeded from AMG_AGENT_ID when
-	// present, and captured from the gateway's authoritative registration
-	// response on initial session_start (where the trigger or launch context
-	// resolves the owner). Reused for every subsequent registration (/new, fork,
-	// resume) so identity switches keep the exact same owner across the process.
-	let resolvedOwnerId = process.env.AMG_AGENT_ID || "";
+  const gatewayUrl =
+    normalizeGatewayUrl(rawGatewayUrl) ?? rawGatewayUrl.replace(/\/+$/, "");
+  // The behavior skill is installed by `amg setup` directly in
+  // <agentDir>/skills, the directory this host scans. Nothing is registered
+  // here: `resources_discover` is declared by the host but never emitted.
+  const triggerId = process.env.AMG_TRIGGER_ID || "";
+  // Stable Agent identity for this process. Seeded from AMG_AGENT_ID when
+  // present, and captured from the gateway's authoritative registration
+  // response on initial session_start (where the trigger or launch context
+  // resolves the owner). Reused for every subsequent registration (/new, fork,
+  // resume) so identity switches keep the exact same owner across the process.
+  let resolvedOwnerId = process.env.AMG_AGENT_ID || "";
 
-	let activeSessionId = "";
-	let endpointStopped = false;
-	let endpointRunning = false;
-	let currentEndpointAbort: AbortController | null = null;
-	// Monotonic attempt epoch. Every start is its own attempt, so a draining
-	// attempt can never clear the running flag of the one that replaced it, even
-	// within the same session generation.
-	let endpointEpoch = 0;
-	const shutdownAbort = new AbortController();
-	// Generation of the process's AMG identity. Bumped on session_before_switch,
-	// session_switch and session_shutdown; every async artifact (a registration
-	// result, an endpoint frame, a notification send) records the generation it
-	// belongs to and is dropped once the process has moved to a newer one.
-	let sessionGeneration = 0;
-	// The generation and session the running endpoint serves, so a repeated start
-	// for the same identity is a no-op instead of a second stream.
-	let endpointGeneration = -1;
-	let endpointSessionId = "";
-	// The most recent lifecycle ExtensionContext. The runner binds every context to
-	// its one live SessionManager, so reading the session id through it at send
-	// time reports the session that is actually current — the authoritative guard
-	// before pi.sendMessage, which always targets the session current at send time.
-	let liveCtx: ExtensionContext | null = null;
-	// Attempt ledger shared by the endpoint and the agent's own amg_wait results, so
-	// a notification is never attempted twice and the endpoint never echoes a wait
-	// the agent already consumed. It records attempts, not host acceptance: the
-	// SDK's sendMessage returns void, so acceptance is not observable here.
-	const attemptedEventIDs = new Set<string>();
+  let activeSessionId = "";
+  let endpointStopped = false;
+  let endpointRunning = false;
+  let currentEndpointAbort: AbortController | null = null;
+  // Monotonic attempt epoch. Every start is its own attempt, so a draining
+  // attempt can never clear the running flag of the one that replaced it, even
+  // within the same session generation.
+  let endpointEpoch = 0;
+  const shutdownAbort = new AbortController();
+  // Generation of the process's AMG identity. Bumped on session_before_switch,
+  // session_switch and session_shutdown; every async artifact (a registration
+  // result, an endpoint frame, a notification send) records the generation it
+  // belongs to and is dropped once the process has moved to a newer one.
+  let sessionGeneration = 0;
+  // The generation and session the running endpoint serves, so a repeated start
+  // for the same identity is a no-op instead of a second stream.
+  let endpointGeneration = -1;
+  let endpointSessionId = "";
+  // The most recent lifecycle ExtensionContext. The runner binds every context to
+  // its one live SessionManager, so reading the session id through it at send
+  // time reports the session that is actually current — the authoritative guard
+  // before pi.sendMessage, which always targets the session current at send time.
+  let liveCtx: ExtensionContext | null = null;
+  // Attempt ledger shared by the endpoint and the agent's own amg_wait results, so
+  // a notification is never attempted twice and the endpoint never echoes a wait
+  // the agent already consumed. It records attempts, not host acceptance: the
+  // SDK's sendMessage returns void, so acceptance is not observable here.
+  const attemptedEventIDs = new Set<string>();
 
-	// Attention and unread hints state
-	const attentionState = createInitialAttentionState();
-	let currentBadgeAbort: AbortController | null = null;
-	let badgeCheckerGeneration = -1;
-	let badgeCheckerStopped = false;
+  // Attention and unread hints state
+  const attentionState = createInitialAttentionState();
+  let currentBadgeAbort: AbortController | null = null;
+  let badgeCheckerGeneration = -1;
+  let badgeCheckerStopped = false;
 
-	// Subscription responses remain bound to the session that requested them.
-	const subscriptionState = createInitialSubscriptionContext();
-	const subscriptionRefresher = new SubscriptionRefresher();
+  // Subscription responses remain bound to the session that requested them.
+  const subscriptionState = createInitialSubscriptionContext();
+  const subscriptionRefresher = new SubscriptionRefresher();
 
-	const queryBadges = async (sessionId: string, gen: number): Promise<void> => {
-		if (
-			endpointStopped ||
-			badgeCheckerStopped ||
-			!sessionId ||
-			gen !== sessionGeneration ||
-			shutdownAbort.signal.aborted
-		) {
-			return;
-		}
-		if (currentBadgeAbort) {
-			currentBadgeAbort.abort("superseded");
-			currentBadgeAbort = null;
-		}
-		const badgeAbort = new AbortController();
-		currentBadgeAbort = badgeAbort;
-		const reqBadgeGen = attentionState.badgeGeneration;
+  const queryBadges = async (sessionId: string, gen: number): Promise<void> => {
+    if (
+      endpointStopped ||
+      badgeCheckerStopped ||
+      !sessionId ||
+      gen !== sessionGeneration ||
+      shutdownAbort.signal.aborted
+    ) {
+      return;
+    }
+    if (currentBadgeAbort) {
+      currentBadgeAbort.abort("superseded");
+      currentBadgeAbort = null;
+    }
+    const badgeAbort = new AbortController();
+    currentBadgeAbort = badgeAbort;
+    const reqBadgeGen = attentionState.badgeGeneration;
 
-		try {
-			const timeoutSignal = AbortSignal.timeout(BADGE_QUERY_TIMEOUT_MS);
-			const combinedSignal = AbortSignal.any([
-				badgeAbort.signal,
-				shutdownAbort.signal,
-				timeoutSignal,
-			]);
-			const rawText = await callAmgTool(
-				gatewayUrl,
-				sessionId,
-				"amg_apps",
-				{},
-				combinedSignal,
-			);
-			if (currentBadgeAbort === badgeAbort) {
-				currentBadgeAbort = null;
-			}
-			const parsed = parseAppsBadgeResult(rawText);
-			applyBadgeResult(
-				attentionState,
-				{ sessionId, sessionGeneration: gen, badgeGeneration: reqBadgeGen },
-				{
-					activeSessionId,
-					sessionGeneration,
-					aborted: badgeAbort.signal.aborted || shutdownAbort.signal.aborted,
-				},
-				parsed,
-				Date.now(),
-			);
-		} catch (err) {
-			if (currentBadgeAbort === badgeAbort) {
-				currentBadgeAbort = null;
-			}
-			if (badgeAbort.signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
-				return;
-			}
-			if (
-				sessionId !== activeSessionId ||
-				gen !== sessionGeneration ||
-				reqBadgeGen !== attentionState.badgeGeneration
-			) {
-				return;
-			}
-			attentionState.snapshot = null;
-			attentionState.badgeGeneration++;
-			console.error(`[AMG] badge check failed, cleared snapshot: ${String(err)}`);
-		}
-	};
+    try {
+      const timeoutSignal = AbortSignal.timeout(BADGE_QUERY_TIMEOUT_MS);
+      const combinedSignal = AbortSignal.any([
+        badgeAbort.signal,
+        shutdownAbort.signal,
+        timeoutSignal,
+      ]);
+      const rawText = await callAmgTool(
+        gatewayUrl,
+        sessionId,
+        "amg_apps",
+        {},
+        combinedSignal,
+      );
+      if (currentBadgeAbort === badgeAbort) {
+        currentBadgeAbort = null;
+      }
+      const parsed = parseAppsBadgeResult(rawText);
+      applyBadgeResult(
+        attentionState,
+        { sessionId, sessionGeneration: gen, badgeGeneration: reqBadgeGen },
+        {
+          activeSessionId,
+          sessionGeneration,
+          aborted: badgeAbort.signal.aborted || shutdownAbort.signal.aborted,
+        },
+        parsed,
+        Date.now(),
+      );
+    } catch (err) {
+      if (currentBadgeAbort === badgeAbort) {
+        currentBadgeAbort = null;
+      }
+      if (
+        badgeAbort.signal.aborted ||
+        endpointStopped ||
+        badgeCheckerStopped ||
+        shutdownAbort.signal.aborted
+      ) {
+        return;
+      }
+      if (
+        sessionId !== activeSessionId ||
+        gen !== sessionGeneration ||
+        reqBadgeGen !== attentionState.badgeGeneration
+      ) {
+        return;
+      }
+      attentionState.snapshot = null;
+      attentionState.badgeGeneration++;
+      console.error(
+        `[AMG] badge check failed, cleared snapshot: ${String(err)}`,
+      );
+    }
+  };
 
-	// Read stored subscriptions within a bounded turn budget. Two context hooks
-	// that describe the same session, generation and context generation share one
-	// read instead of aborting each other, so neither can project the previous
-	// list while the newest one is still in flight.
-	const querySubscriptions = async (
-		sessionId: string,
-		gen: number,
-		timeoutMs: number = BADGE_QUERY_TIMEOUT_MS,
-	): Promise<void> => {
-		if (
-			endpointStopped ||
-			badgeCheckerStopped ||
-			!sessionId ||
-			gen !== sessionGeneration ||
-			shutdownAbort.signal.aborted
-		) {
-			return;
-		}
-		const request = {
-			sessionId,
-			sessionGeneration: gen,
-			contextGeneration: subscriptionState.contextGeneration,
-		};
-		const read = subscriptionRefresher.run(request, async signal => {
-			const liveState = (): { activeSessionId: string; sessionGeneration: number; aborted: boolean } => ({
-				activeSessionId,
-				sessionGeneration,
-				aborted: signal.aborted || shutdownAbort.signal.aborted,
-			});
-			try {
-				const combinedSignal = AbortSignal.any([
-					signal,
-					shutdownAbort.signal,
-					AbortSignal.timeout(timeoutMs),
-				]);
-				const rawText = await callAmgTool(gatewayUrl, sessionId, "amg_subscriptions", {}, combinedSignal);
-				const records = parseSubscriptionRecords(rawText);
-				if (records === null) {
-					if (failSubscriptionContext(subscriptionState, request, liveState(), "invalid subscription list")) {
-						console.error("[AMG] subscription check failed: amg_subscriptions returned an invalid list");
-					}
-					return;
-				}
-				applySubscriptionList(subscriptionState, request, liveState(), records);
-			} catch (err) {
-				if (signal.aborted || endpointStopped || badgeCheckerStopped || shutdownAbort.signal.aborted) {
-					return;
-				}
-				if (failSubscriptionContext(subscriptionState, request, liveState(), String(err))) {
-					console.error(`[AMG] subscription check failed: ${String(err)}`);
-				}
-			}
-		});
-		await read.refresh.promise;
-	};
+  // Read stored subscriptions within a bounded turn budget. Two context hooks
+  // that describe the same session, generation and context generation share one
+  // read instead of aborting each other, so neither can project the previous
+  // list while the newest one is still in flight.
+  const querySubscriptions = async (
+    sessionId: string,
+    gen: number,
+    timeoutMs: number = BADGE_QUERY_TIMEOUT_MS,
+  ): Promise<void> => {
+    if (
+      endpointStopped ||
+      badgeCheckerStopped ||
+      !sessionId ||
+      gen !== sessionGeneration ||
+      shutdownAbort.signal.aborted
+    ) {
+      return;
+    }
+    const request = {
+      sessionId,
+      sessionGeneration: gen,
+      contextGeneration: subscriptionState.contextGeneration,
+    };
+    const read = subscriptionRefresher.run(request, async (signal) => {
+      const liveState = (): {
+        activeSessionId: string;
+        sessionGeneration: number;
+        aborted: boolean;
+      } => ({
+        activeSessionId,
+        sessionGeneration,
+        aborted: signal.aborted || shutdownAbort.signal.aborted,
+      });
+      try {
+        const combinedSignal = AbortSignal.any([
+          signal,
+          shutdownAbort.signal,
+          AbortSignal.timeout(timeoutMs),
+        ]);
+        const rawText = await callAmgTool(
+          gatewayUrl,
+          sessionId,
+          "amg_subscriptions",
+          {},
+          combinedSignal,
+        );
+        const records = parseSubscriptionRecords(rawText);
+        if (records === null) {
+          if (
+            failSubscriptionContext(
+              subscriptionState,
+              request,
+              liveState(),
+              "invalid subscription list",
+            )
+          ) {
+            console.error(
+              "[AMG] subscription check failed: amg_subscriptions returned an invalid list",
+            );
+          }
+          return;
+        }
+        applySubscriptionList(subscriptionState, request, liveState(), records);
+      } catch (err) {
+        if (
+          signal.aborted ||
+          endpointStopped ||
+          badgeCheckerStopped ||
+          shutdownAbort.signal.aborted
+        ) {
+          return;
+        }
+        if (
+          failSubscriptionContext(
+            subscriptionState,
+            request,
+            liveState(),
+            String(err),
+          )
+        ) {
+          console.error(`[AMG] subscription check failed: ${String(err)}`);
+        }
+      }
+    });
+    await read.refresh.promise;
+  };
 
-	const startBadgeChecker = (sessionId: string, gen: number): void => {
-		if (endpointStopped || badgeCheckerStopped || !sessionId || gen !== sessionGeneration) {
-			return;
-		}
-		if (badgeCheckerGeneration === gen) {
-			return;
-		}
-		badgeCheckerGeneration = gen;
-		void (async () => {
-			while (
-				!endpointStopped &&
-				!badgeCheckerStopped &&
-				!shutdownAbort.signal.aborted &&
-				gen === sessionGeneration &&
-				sessionId === activeSessionId
-			) {
-				try {
-					await queryBadges(sessionId, gen);
-				} catch {
-				}
-				if (
-					endpointStopped ||
-					badgeCheckerStopped ||
-					shutdownAbort.signal.aborted ||
-					gen !== sessionGeneration ||
-					sessionId !== activeSessionId
-				) {
-					break;
-				}
-				try {
-					await delay(CHECK_INTERVAL_MS, shutdownAbort.signal);
-				} catch {
-					break;
-				}
-			}
-		})().catch(() => {});
-	};
-	const restartEndpoint = (): void => {
-		if (endpointStopped || !activeSessionId) {
-			return;
-		}
-		// A newly adopted credential must reach the stream, so the live attempt is
-		// replaced instead of being left with the headers it started with.
-		startEndpoint(activeSessionId, sessionGeneration, true);
-	};
-	notifyEndpointRestart = restartEndpoint;
+  const startBadgeChecker = (sessionId: string, gen: number): void => {
+    if (
+      endpointStopped ||
+      badgeCheckerStopped ||
+      !sessionId ||
+      gen !== sessionGeneration
+    ) {
+      return;
+    }
+    if (badgeCheckerGeneration === gen) {
+      return;
+    }
+    badgeCheckerGeneration = gen;
+    void (async () => {
+      while (
+        !endpointStopped &&
+        !badgeCheckerStopped &&
+        !shutdownAbort.signal.aborted &&
+        gen === sessionGeneration &&
+        sessionId === activeSessionId
+      ) {
+        try {
+          await queryBadges(sessionId, gen);
+        } catch {}
+        if (
+          endpointStopped ||
+          badgeCheckerStopped ||
+          shutdownAbort.signal.aborted ||
+          gen !== sessionGeneration ||
+          sessionId !== activeSessionId
+        ) {
+          break;
+        }
+        try {
+          await delay(CHECK_INTERVAL_MS, shutdownAbort.signal);
+        } catch {
+          break;
+        }
+      }
+    })().catch(() => {});
+  };
+  const restartEndpoint = (): void => {
+    if (endpointStopped || !activeSessionId) {
+      return;
+    }
+    // A newly adopted credential must reach the stream, so the live attempt is
+    // replaced instead of being left with the headers it started with.
+    startEndpoint(activeSessionId, sessionGeneration, true);
+  };
+  notifyEndpointRestart = restartEndpoint;
 
-	const injectNotification = (notif: AmgNotification, sessionId: string, gen: number): void => {
-		// Identity guard: pi.sendMessage targets the session current at send time, so
-		// a send is only attempted while the notification's generation is still
-		// current, its session is still the registered identity, and the live session
-		// manager still reports that session. Any mismatch — including the window
-		// between the host's internal session swap and the session_switch event —
-		// drops the event instead of injecting one session's signal into another
-		// session's conversation. A dropped event is never replayed.
-		if (gen !== sessionGeneration || sessionId !== activeSessionId) {
-			return;
-		}
-		if (!liveCtx || liveCtx.sessionManager.getSessionId() !== sessionId) {
-			return;
-		}
-		// Best effort: the event is recorded as attempted up front. pi.sendMessage
-		// returns void, so there is no receipt — the host accepts, queues or drops the
-		// message asynchronously and none of that is observable here. A failed or
-		// unknown attempt is never resent automatically.
-		attemptedEventIDs.add(notif.event_id);
-		try {
-			pi.sendMessage(
-				{
-					customType: "amg-notification",
-					content: notificationText(notif),
-					display: true,
-					details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
-				},
-				// aside, not followUp: a follow-up only drains where the turn yields,
-				// so a notification arriving while this session blocks a job in `wait`
-				// would sit unseen for the wait's whole 30-minute cap. An aside is
-				// delivered at the next step boundary and ends a running interruptible
-				// tool (only `wait` and `vibe` declare that), leaving every other
-				// foreground tool untouched; an idle session still starts a turn.
-				{ deliverAs: "aside", triggerTurn: true },
-			);
-			// The send returned without throwing, which is not acceptance: the SDK
-			// exposes no receipt, so the outcome stays unknown.
-			console.log(
-				`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`,
-			);
-		} catch (err) {
-			console.error(`[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
-		}
-	};
+  const injectNotification = (
+    notif: AmgNotification,
+    sessionId: string,
+    gen: number,
+  ): void => {
+    // Identity guard: pi.sendMessage targets the session current at send time, so
+    // a send is only attempted while the notification's generation is still
+    // current, its session is still the registered identity, and the live session
+    // manager still reports that session. Any mismatch — including the window
+    // between the host's internal session swap and the session_switch event —
+    // drops the event instead of injecting one session's signal into another
+    // session's conversation. A dropped event is never replayed.
+    if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+      return;
+    }
+    if (!liveCtx || liveCtx.sessionManager.getSessionId() !== sessionId) {
+      return;
+    }
+    // Best effort: the event is recorded as attempted up front. pi.sendMessage
+    // returns void, so there is no receipt — the host accepts, queues or drops the
+    // message asynchronously and none of that is observable here. A failed or
+    // unknown attempt is never resent automatically.
+    attemptedEventIDs.add(notif.event_id);
+    try {
+      pi.sendMessage(
+        {
+          customType: "amg-notification",
+          content: notificationText(notif),
+          display: true,
+          details: {
+            event_id: notif.event_id,
+            app_id: notif.app_id,
+            ...(notif.summary ? { summary: notif.summary } : {}),
+          },
+        },
+        // aside, not followUp: a follow-up only drains where the turn yields,
+        // so a notification arriving while this session blocks a job in `wait`
+        // would sit unseen for the wait's whole 30-minute cap. An aside is
+        // delivered at the next step boundary and ends a running interruptible
+        // tool (only `wait` and `vibe` declare that), leaving every other
+        // foreground tool untouched; an idle session still starts a turn.
+        { deliverAs: "aside", triggerTurn: true },
+      );
+      // The send returned without throwing, which is not acceptance: the SDK
+      // exposes no receipt, so the outcome stays unknown.
+      console.log(
+        `[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`,
+      );
+    } catch (err) {
+      console.error(
+        `[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`,
+      );
+    }
+  };
 
-	const startEndpoint = (sessionId: string, gen: number, force = false): void => {
-		if (endpointStopped || !sessionId || gen !== sessionGeneration) {
-			return;
-		}
-		if (!force && endpointRunning && endpointGeneration === gen && endpointSessionId === sessionId) {
-			return;
-		}
-		// One session owns one endpoint: any attempt still running is aborted
-		// before the new one starts, so a departed generation or a superseded
-		// attempt never shares the stream with its replacement.
-		if (currentEndpointAbort) {
-			currentEndpointAbort.abort("superseded");
-		}
-		const epoch = ++endpointEpoch;
-		const abort = new AbortController();
-		currentEndpointAbort = abort;
-		endpointGeneration = gen;
-		endpointSessionId = sessionId;
-		endpointRunning = true;
-		// The shutdown signal joins every attempt, so a shutdown stops a live
-		// stream and a pending retry alike.
-		const signal = AbortSignal.any([abort.signal, shutdownAbort.signal]);
-		void (async () => {
-			try {
-				const result = await runSessionEndpoint({
-					gatewayUrl,
-					sessionId,
-					// Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
-					// Inbox credential reaches the reconnect without a restart.
-					headers: authHeader,
-					signal,
-					onNotification: (notification) => {
-						// A frame from a departed generation is dropped here, never
-						// replayed into whichever session is live now.
-						if (gen !== sessionGeneration || sessionId !== activeSessionId) {
-							return;
-						}
-						if (isNotification(notification)) {
-							injectNotification(notification, sessionId, gen);
-						}
-					},
-					log: (message) => console.log(`[AMG] ${message}`),
-				});
-				if (result.reason === "rejected" && !endpointStopped && gen === sessionGeneration) {
-					console.error(`[AMG] notification endpoint rejected (${result.status ?? "unknown"}), stopping`);
-				}
-			} catch (err) {
-				if (endpointStopped || gen !== sessionGeneration || shutdownAbort.signal.aborted) {
-					return;
-				}
-				console.error(`[AMG] notification endpoint failed: ${String(err)}`);
-			} finally {
-				// Only the newest attempt may clear the running flag; a draining
-				// predecessor must leave its replacement's state alone.
-				if (endpointEpoch === epoch) {
-					endpointRunning = false;
-					if (currentEndpointAbort === abort) {
-						currentEndpointAbort = null;
-					}
-				}
-			}
-		})();
-	};
+  const acknowledgeHeartbeat = (
+    heartbeat: unknown,
+    sessionId: string,
+    gen: number,
+  ): void => {
+    if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+      return;
+    }
+    if (!heartbeat || typeof heartbeat !== "object") {
+      return;
+    }
+    const hb = heartbeat as { generation?: unknown; challenge_id?: unknown };
+    if (
+      typeof hb.generation !== "string" ||
+      typeof hb.challenge_id !== "string"
+    ) {
+      return;
+    }
+    void fetch(
+      `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint/heartbeat`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AMG-Session-ID": sessionId,
+          ...authHeader(),
+        },
+        body: JSON.stringify({
+          generation: hb.generation,
+          challenge_id: hb.challenge_id,
+        }),
+        signal: shutdownAbort.signal,
+      },
+    )
+      .then((res) => {
+        if (res.ok) {
+          return;
+        }
+        // The lease behind this stream is gone (an expired challenge or a
+        // superseded generation). Nothing this stream receives can reach the
+        // gateway again, so it is replaced by a fresh attach instead of being
+        // left open and permanently unreachable for Task messages.
+        console.error(
+          `[AMG] endpoint heartbeat rejected (${res.status}), reattaching`,
+        );
+        if (!endpointStopped && gen === sessionGeneration) {
+          startEndpoint(sessionId, gen, true);
+        }
+      })
+      .catch((err) => {
+        console.error(
+          `[AMG] endpoint heartbeat acknowledgement failed: ${String(err)}`,
+        );
+      });
+  };
 
-	// Registration plus listener start for the identity that is current now. The
-	// launch facts are identical for every identity this process hosts; only the
-	// session UUID changes. The one-shot trigger association (AMG_TRIGGER_ID) is
-	// sent by the initial session's registration only: the gateway binds it to
-	// that first authoritative session, so a session_switch re-registration —
-	// including a resume of the initial session — must never resend it or replace
-	// the existing fact.
-	const registerAndListen = async (ctx: ExtensionContext, isInitial: boolean): Promise<void> => {
-		liveCtx = ctx;
-		const sessionId = ctx.sessionManager.getSessionId();
-		const gen = sessionGeneration;
-		activeSessionId = sessionId;
-		const cwd = process.env.AMG_WORKSPACE || ctx.cwd || process.cwd();
+  const injectTaskMessage = (
+    message: unknown,
+    sessionId: string,
+    gen: number,
+  ): void => {
+    if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+      return;
+    }
+    if (!liveCtx || liveCtx.sessionManager.getSessionId() !== sessionId) {
+      return;
+    }
+    if (!message || typeof message !== "object") {
+      return;
+    }
+    const frame = message as {
+      event_id?: unknown;
+      task_id?: unknown;
+      from?: unknown;
+      reply_to?: unknown;
+      content?: unknown;
+    };
+    if (
+      typeof frame.event_id !== "string" ||
+      typeof frame.content !== "string"
+    ) {
+      return;
+    }
+    attemptedEventIDs.add(frame.event_id);
+    const from =
+      typeof frame.from === "string" ? frame.from : "unknown participant";
+    const reply =
+      typeof frame.reply_to === "string"
+        ? frame.reply_to
+        : "agent://@amg/unknown";
+    // Full content, not a summary: the durable frame is the message. It is
+    // injected as an aside at the next step boundary; the send carries no host
+    // receipt, so success here never claims the model read it.
+    try {
+      pi.sendMessage(
+        {
+          customType: "amg-task-message",
+          content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${frame.content}`,
+          display: true,
+          details: {
+            event_id: frame.event_id,
+            task_id: frame.task_id,
+            from: frame.from,
+            reply_to: frame.reply_to,
+          },
+        },
+        { deliverAs: "aside", triggerTurn: true },
+      );
+    } catch (err) {
+      console.error(
+        `[AMG] task message injection failed for event ${frame.event_id}: ${String(err)} (never resent)`,
+      );
+    }
+  };
 
-		try {
-			const res = await fetch(`${gatewayUrl}/api/v1/sessions`, {
-				method: "POST",
-				headers: { "Content-Type": "application/json", ...authHeader() },
-				body: JSON.stringify({
-					id: sessionId,
-					kind: "session",
-					title: `OMP Session ${sessionId.slice(0, 8)}`,
-					harness: "omp",
-					workspace: cwd,
-					status: "active",
-					connected: true,
-					trigger_id: isInitial ? triggerId || undefined : undefined,
-					owner_id: resolvedOwnerId || undefined,
-					launch_settings: {
-						harness: "omp",
-						workspace: cwd,
-						...(process.env.AMG_RUNTIME_ID ? { runtime: process.env.AMG_RUNTIME_ID } : {}),
-					},
-					launch_bound: true,
-				}),
-			});
-			if (!res.ok) {
-				const body = await res.text().catch(() => "");
-				if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
-					return;
-				}
-				console.error(`[AMG] Failed to register session: ${res.status} ${body}`);
-				return;
-			}
-			const payload: unknown = await res.json().catch(() => null);
-			if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
-				return;
-			}
-			if (payload && typeof payload === "object" && "owner_id" in payload) {
-				const rawOwner = payload.owner_id;
-				if (typeof rawOwner === "string" && rawOwner.trim() !== "") {
-					resolvedOwnerId = rawOwner.trim();
-				}
-			}
-		} catch (err) {
-			if (gen !== sessionGeneration || sessionId !== ctx.sessionManager.getSessionId()) {
-				return;
-			}
-			console.error(`[AMG] Error during session registration: ${String(err)}`);
-			return;
-		}
+  const injectControl = (
+    control: unknown,
+    sessionId: string,
+    gen: number,
+  ): void => {
+    if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+      return;
+    }
+    if (!control || typeof control !== "object") {
+      return;
+    }
+    const frame = control as { task_id?: unknown; kind?: unknown };
+    if (frame.kind !== "task_cancelled") {
+      return;
+    }
+    try {
+      pi.sendMessage(
+        {
+          customType: "amg-task-control",
+          content: `[AMG] task ${String(frame.task_id)} was cancelled by its initiator. Stop work on it; this is a cooperative cancellation, not a process kill.`,
+          display: true,
+          details: { task_id: frame.task_id, kind: frame.kind },
+        },
+        { deliverAs: "aside", triggerTurn: true },
+      );
+    } catch (err) {
+      console.error(`[AMG] task control injection failed: ${String(err)}`);
+    }
+  };
 
-		startEndpoint(sessionId, gen);
-		startBadgeChecker(sessionId, gen);
-		const report = buildLocalCapabilitiesReport(true, "aside");
-		console.log(
-			`[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
-		);
-	};
+  const startEndpoint = (
+    sessionId: string,
+    gen: number,
+    force = false,
+  ): void => {
+    if (endpointStopped || !sessionId || gen !== sessionGeneration) {
+      return;
+    }
+    if (
+      !force &&
+      endpointRunning &&
+      endpointGeneration === gen &&
+      endpointSessionId === sessionId
+    ) {
+      return;
+    }
+    // One session owns one endpoint: any attempt still running is aborted
+    // before the new one starts, so a departed generation or a superseded
+    // attempt never shares the stream with its replacement.
+    if (currentEndpointAbort) {
+      currentEndpointAbort.abort("superseded");
+    }
+    const epoch = ++endpointEpoch;
+    const abort = new AbortController();
+    currentEndpointAbort = abort;
+    endpointGeneration = gen;
+    endpointSessionId = sessionId;
+    endpointRunning = true;
+    // The shutdown signal joins every attempt, so a shutdown stops a live
+    // stream and a pending retry alike.
+    const signal = AbortSignal.any([abort.signal, shutdownAbort.signal]);
+    void (async () => {
+      try {
+        const result = await runSessionEndpoint({
+          gatewayUrl,
+          sessionId,
+          // Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
+          // Inbox credential reaches the reconnect without a restart.
+          headers: authHeader,
+          signal,
+          onNotification: (notification) => {
+            // A frame from a departed generation is dropped here, never
+            // replayed into whichever session is live now.
+            if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+              return;
+            }
+            if (isNotification(notification)) {
+              injectNotification(notification, sessionId, gen);
+            }
+          },
+          onTaskMessage: (message) =>
+            injectTaskMessage(message, sessionId, gen),
+          onControl: (control) => injectControl(control, sessionId, gen),
+          onHeartbeat: (heartbeat) =>
+            acknowledgeHeartbeat(heartbeat, sessionId, gen),
+          log: (message) => console.log(`[AMG] ${message}`),
+        });
+        if (
+          result.reason === "rejected" &&
+          !endpointStopped &&
+          gen === sessionGeneration
+        ) {
+          console.error(
+            `[AMG] notification endpoint rejected (${result.status ?? "unknown"}), stopping`,
+          );
+        }
+      } catch (err) {
+        if (
+          endpointStopped ||
+          gen !== sessionGeneration ||
+          shutdownAbort.signal.aborted
+        ) {
+          return;
+        }
+        console.error(`[AMG] notification endpoint failed: ${String(err)}`);
+      } finally {
+        // Only the newest attempt may clear the running flag; a draining
+        // predecessor must leave its replacement's state alone.
+        if (endpointEpoch === epoch) {
+          endpointRunning = false;
+          if (currentEndpointAbort === abort) {
+            currentEndpointAbort = null;
+          }
+        }
+      }
+    })();
+  };
 
-	// 1. Session Start Hook — first registration of the process's initial identity.
-	// This is the only registration that carries the one-shot trigger association.
-	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-		await registerAndListen(ctx, true);
-	});
+  // Registration plus listener start for the identity that is current now. The
+  // launch facts are identical for every identity this process hosts; only the
+  // session UUID changes. The one-shot trigger association (AMG_TRIGGER_ID) is
+  // sent by the initial session's registration only: the gateway binds it to
+  // that first authoritative session, so a session_switch re-registration —
+  // including a resume of the initial session — must never resend it or replace
+  // the existing fact.
+  const registerAndListen = async (
+    ctx: ExtensionContext,
+    isInitial: boolean,
+  ): Promise<void> => {
+    liveCtx = ctx;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const gen = sessionGeneration;
+    activeSessionId = sessionId;
+    const cwd = process.env.AMG_WORKSPACE || ctx.cwd || process.cwd();
 
-	// Identity switch, phase 1: detach the departing identity's endpoint before the
-	// host swaps its session file. The generation bump makes every in-flight frame
-	// and registration result of the departing identity drop instead of being
-	// replayed into the incoming one, and the stream abort stops the request early.
-	// The departing session is never ended here: /new, fork and resume all keep it
-	// resumable, so switching away only disconnects it. The endpoint restarts at
-	// once for the same, still-current identity so a switch some handler cancels
-	// leaves the notification path alive; if the switch proceeds, the send-time
-	// identity guard and the session_switch handler supersede it.
-	pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
-		sessionGeneration++;
-		resetAttentionOnSessionChange(attentionState);
-		resetSubscriptionContextOnSessionChange(subscriptionState);
-		const sessionId = ctx.sessionManager.getSessionId();
-		const gen = sessionGeneration;
-		if (currentBadgeAbort) {
-			currentBadgeAbort.abort("session_before_switch");
-			currentBadgeAbort = null;
-		}
-		subscriptionRefresher.abort("session_before_switch");
-		if (currentEndpointAbort) {
-			currentEndpointAbort.abort("session_before_switch");
-		}
-		startEndpoint(sessionId, gen);
-		startBadgeChecker(sessionId, gen);
-	});
+    try {
+      const res = await fetch(`${gatewayUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeader() },
+        body: JSON.stringify({
+          id: sessionId,
+          kind: "session",
+          title: `OMP Session ${sessionId.slice(0, 8)}`,
+          harness: "omp",
+          workspace: cwd,
+          status: "active",
+          connected: true,
+          trigger_id: isInitial ? triggerId || undefined : undefined,
+          owner_id: resolvedOwnerId || undefined,
+          launch_settings: {
+            harness: "omp",
+            workspace: cwd,
+            ...(process.env.AMG_RUNTIME_ID
+              ? { runtime: process.env.AMG_RUNTIME_ID }
+              : {}),
+          },
+          launch_bound: true,
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        if (
+          gen !== sessionGeneration ||
+          sessionId !== ctx.sessionManager.getSessionId()
+        ) {
+          return;
+        }
+        console.error(
+          `[AMG] Failed to register session: ${res.status} ${body}`,
+        );
+        return;
+      }
+      const payload: unknown = await res.json().catch(() => null);
+      if (
+        gen !== sessionGeneration ||
+        sessionId !== ctx.sessionManager.getSessionId()
+      ) {
+        return;
+      }
+      if (payload && typeof payload === "object" && "owner_id" in payload) {
+        const rawOwner = payload.owner_id;
+        if (typeof rawOwner === "string" && rawOwner.trim() !== "") {
+          resolvedOwnerId = rawOwner.trim();
+        }
+      }
+    } catch (err) {
+      if (
+        gen !== sessionGeneration ||
+        sessionId !== ctx.sessionManager.getSessionId()
+      ) {
+        return;
+      }
+      console.error(`[AMG] Error during session registration: ${String(err)}`);
+      return;
+    }
 
-	// Identity switch, phase 2: the host completed the swap (reason "new", "fork"
-	// or "resume" — session_start is never re-fired for an identity switch).
-	// Rebind: register the now-current session under the same immutable launch
-	// facts (runtime, harness, workspace, owner) and start only its endpoint; any
-	// attempt still serving a departed generation exits on this bump. Old signals
-	// are not replayed: the shared attempt ledger keeps every event this process
-	// already consumed, the stream carries no cursor, and the trigger association
-	// is never resent.
-	pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
-		sessionGeneration++;
-		resetAttentionOnSessionChange(attentionState);
-		resetSubscriptionContextOnSessionChange(subscriptionState);
-		if (currentBadgeAbort) {
-			currentBadgeAbort.abort("session_switch");
-			currentBadgeAbort = null;
-		}
-		subscriptionRefresher.abort("session_switch");
-		// The departing identity's endpoint must stop even when registering the
-		// incoming session fails or hangs; otherwise its reconnects keep a
-		// switched-away session looking reachable.
-		if (currentEndpointAbort) {
-			currentEndpointAbort.abort("session_switch");
-			currentEndpointAbort = null;
-		}
-		await registerAndListen(ctx, false);
-	});
+    startEndpoint(sessionId, gen);
+    startBadgeChecker(sessionId, gen);
+    const report = buildLocalCapabilitiesReport(true, "aside");
+    console.log(
+      `[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
+    );
+  };
 
-	// 2. Session Shutdown Hook — process end only, never fired by a switch. Ends
-	// exactly the session that is current now; a session switched away from keeps
-	// its registration and can legitimately be resumed later.
-	pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
-		liveCtx = ctx;
-		endpointStopped = true;
-		badgeCheckerStopped = true;
-		sessionGeneration++;
-		resetAttentionOnSessionChange(attentionState);
-		resetSubscriptionContextOnSessionChange(subscriptionState);
-		shutdownAbort.abort();
-		if (currentBadgeAbort) {
-			currentBadgeAbort.abort("shutdown");
-			currentBadgeAbort = null;
-		}
-		subscriptionRefresher.abort("shutdown");
-		if (currentEndpointAbort) {
-			currentEndpointAbort.abort("shutdown");
-		}
-		const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
-		if (!sessionId) {
-			return;
-		}
-		try {
-			await fetch(`${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`, {
-				method: "POST",
-				headers: { "Content-Type": "application/json", ...authHeader() },
-				body: JSON.stringify({}),
-			});
-		} catch (err) {
-			console.error(`[AMG] Error reporting session end: ${String(err)}`);
-		}
-	});
-	pi.on("context", async (event, ctx: ExtensionContext) => {
-		liveCtx = ctx;
-		if (ctx.sessionManager.getSessionId() !== activeSessionId) {
-			return;
-		}
-		if (!canAttachUnreadContext(event.messages)) {
-			return;
-		}
-		const contextSessionId = activeSessionId;
-		const contextSessionGeneration = sessionGeneration;
-		await querySubscriptions(contextSessionId, contextSessionGeneration, SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS);
-		if (
-			activeSessionId !== contextSessionId ||
-			sessionGeneration !== contextSessionGeneration ||
-			ctx.sessionManager.getSessionId() !== contextSessionId
-		) {
-			return;
-		}
-		const blocks: string[] = [];
-		const hint = selectUnreadHint(attentionState, Date.now());
-		if (hint) {
-			blocks.push(hint);
-		}
-		// The subscription block is not throttled like the weak unread hint: it is
-		// the turn's starting picture of what this session is watching. An empty
-		// projection adds nothing; a failed one adds the unavailable notice.
-		const subscriptions = selectSubscriptionContext(
-			subscriptionState,
-			activeSessionId,
-			sessionGeneration,
-			Date.now(),
-		);
-		if (subscriptions) {
-			blocks.push(subscriptions);
-		}
-		if (blocks.length === 0) {
-			return;
-		}
-		return {
-			messages: attachContextBlocks(event.messages, blocks),
-		};
-	});
+  // 1. Session Start Hook — first registration of the process's initial identity.
+  // This is the only registration that carries the one-shot trigger association.
+  pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+    await registerAndListen(ctx, true);
+    installNativeWrappers();
+  });
 
+  // Identity switch, phase 1: detach the departing identity's endpoint before the
+  // host swaps its session file. The generation bump makes every in-flight frame
+  // and registration result of the departing identity drop instead of being
+  // replayed into the incoming one, and the stream abort stops the request early.
+  // The departing session is never ended here: /new, fork and resume all keep it
+  // resumable, so switching away only disconnects it. The endpoint restarts at
+  // once for the same, still-current identity so a switch some handler cancels
+  // leaves the notification path alive; if the switch proceeds, the send-time
+  // identity guard and the session_switch handler supersede it.
+  pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
+    sessionGeneration++;
+    resetAttentionOnSessionChange(attentionState);
+    resetSubscriptionContextOnSessionChange(subscriptionState);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const gen = sessionGeneration;
+    if (currentBadgeAbort) {
+      currentBadgeAbort.abort("session_before_switch");
+      currentBadgeAbort = null;
+    }
+    subscriptionRefresher.abort("session_before_switch");
+    if (currentEndpointAbort) {
+      currentEndpointAbort.abort("session_before_switch");
+    }
+    startEndpoint(sessionId, gen);
+    startBadgeChecker(sessionId, gen);
+  });
 
-	// 3. Dynamic Tool Schemas Registration
-	// GET /api/v1/tool-schemas is the single source of tool definitions: the registered
-	// surface is exactly what the gateway declares, with no local spec table behind it.
-	// Unreachable, non-OK, malformed or empty discovery fails initialization instead of
-	// offering the session a tool surface the gateway never defined.
-	const schemaUrl = `${gatewayUrl}/api/v1/tool-schemas`;
-	let toolSpecs: ToolSchemaItem[];
-	try {
-		const schemaRes = await fetch(schemaUrl, { signal: AbortSignal.timeout(1500) });
-		if (!schemaRes.ok) {
-			throw new Error(`HTTP ${schemaRes.status}`);
-		}
-		const fetched: unknown = await schemaRes.json();
-		if (!Array.isArray(fetched) || fetched.length === 0) {
-			throw new Error("the endpoint returned no tool definitions");
-		}
-		toolSpecs = (fetched as ToolSchemaItem[])
-			.filter(spec => spec.name !== "amg_wait")
-			.map(spec => spec.name === "amg_subscribe"
-				? { ...spec, inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<string, unknown> }
-				: spec);
-	} catch (err) {
-		throw new Error(
-			`[AMG] tool schema discovery failed (${schemaUrl}): ${err instanceof Error ? err.message : String(err)}`,
-		);
-	}
+  // Identity switch, phase 2: the host completed the swap (reason "new", "fork"
+  // or "resume" — session_start is never re-fired for an identity switch).
+  // Rebind: register the now-current session under the same immutable launch
+  // facts (runtime, harness, workspace, owner) and start only its endpoint; any
+  // attempt still serving a departed generation exits on this bump. Old signals
+  // are not replayed: the shared attempt ledger keeps every event this process
+  // already consumed, the stream carries no cursor, and the trigger association
+  // is never resent.
+  pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
+    sessionGeneration++;
+    resetAttentionOnSessionChange(attentionState);
+    resetSubscriptionContextOnSessionChange(subscriptionState);
+    if (currentBadgeAbort) {
+      currentBadgeAbort.abort("session_switch");
+      currentBadgeAbort = null;
+    }
+    subscriptionRefresher.abort("session_switch");
+    // The departing identity's endpoint must stop even when registering the
+    // incoming session fails or hangs; otherwise its reconnects keep a
+    // switched-away session looking reachable.
+    if (currentEndpointAbort) {
+      currentEndpointAbort.abort("session_switch");
+      currentEndpointAbort = null;
+    }
+    await registerAndListen(ctx, false);
+  });
 
-	for (const spec of toolSpecs) {
-		pi.registerTool({
-			name: spec.name,
-			label: spec.name,
-			description: spec.description,
-			parameters: Type.Unsafe(spec.inputSchema),
-			// Tool ABI: (toolCallId, params, signal, onUpdate, ctx). `params` is the
-			// tool arguments object. `toolCallId` travels upstream via Idempotency-Key header.
-			async execute(toolCallId, params, signal, _onUpdate, ctx) {
-				// Schema validation already ran; the SDK hands the validated argument
-				// object here as the second parameter, and it is forwarded to the gateway
-				// unchanged: a new-session snapshot resolves harness/workspace from this
-				// session's registration, so an override is rejected there, not scrubbed.
-				// Identity: capture the invoking session's id once from the live context
-				// and use it for the whole call. The gateway request therefore always
-				// carries the identity of the session that invoked the tool, consistently
-				// across the await — a switch mid-call cannot retarget it at another
-				// session, and no mutable id is re-read after the fact.
-				const sessionId = ctx.sessionManager.getSessionId();
-				const callGen = sessionGeneration;
-				const callSessionId = sessionId;
-				try {
-					const rawText = await callAmgTool(
-						gatewayUrl,
-						sessionId,
-						spec.name,
-						params as Record<string, unknown>,
-						signal,
-						toolCallId,
-					);
-					let parsed: unknown = null;
-					try {
-						parsed = JSON.parse(rawText);
-					} catch {}
-					// Record ids the agent consumed through its own wait, so the
-					// endpoint does not attempt to inject the same notification again.
-					if (spec.name === "amg_wait" && isNotification(parsed)) {
-						attemptedEventIDs.add(parsed.event_id);
-					}
-					// The Inbox creation result carries the receiver token; adopt it
-					// privately for this process's own requests.
-					if (spec.name === "amg_inbox_create") {
-						adoptCredentialFromResult(parsed);
-					}
-					const effects = handleToolAttentionEffects(
-						attentionState,
-						spec.name,
-						params,
-						callGen,
-						sessionGeneration,
-						callSessionId,
-						activeSessionId,
-					);
-					if (effects.shouldRefreshBadges) {
-						void queryBadges(callSessionId, sessionGeneration);
-					}
-					return {
-						content: [
-							{
-								type: "text" as const,
-								text: rawText,
-							},
-						],
-						details: { tool: spec.name, ok: true },
-					};
-				} catch (err) {
-					return {
-						content: [{ type: "text" as const, text: String(err) }],
-						details: { tool: spec.name, ok: false },
-						isError: true,
-					};
-				}
-			},
-		});
-	}
+  // 2. Session Shutdown Hook — process end only, never fired by a switch. Ends
+  // exactly the session that is current now; a session switched away from keeps
+  // its registration and can legitimately be resumed later.
+  pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
+    liveCtx = ctx;
+    endpointStopped = true;
+    badgeCheckerStopped = true;
+    sessionGeneration++;
+    resetAttentionOnSessionChange(attentionState);
+    resetSubscriptionContextOnSessionChange(subscriptionState);
+    shutdownAbort.abort();
+    if (currentBadgeAbort) {
+      currentBadgeAbort.abort("shutdown");
+      currentBadgeAbort = null;
+    }
+    subscriptionRefresher.abort("shutdown");
+    if (currentEndpointAbort) {
+      currentEndpointAbort.abort("shutdown");
+    }
+    const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
+    if (!sessionId) {
+      return;
+    }
+    try {
+      await fetch(
+        `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeader() },
+          body: JSON.stringify({}),
+        },
+      );
+    } catch (err) {
+      console.error(`[AMG] Error reporting session end: ${String(err)}`);
+    }
+  });
+  pi.on("context", async (event, ctx: ExtensionContext) => {
+    liveCtx = ctx;
+    if (ctx.sessionManager.getSessionId() !== activeSessionId) {
+      return;
+    }
+    if (!canAttachUnreadContext(event.messages)) {
+      return;
+    }
+    const contextSessionId = activeSessionId;
+    const contextSessionGeneration = sessionGeneration;
+    await querySubscriptions(
+      contextSessionId,
+      contextSessionGeneration,
+      SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
+    );
+    if (
+      activeSessionId !== contextSessionId ||
+      sessionGeneration !== contextSessionGeneration ||
+      ctx.sessionManager.getSessionId() !== contextSessionId
+    ) {
+      return;
+    }
+    const blocks: string[] = [];
+    const hint = selectUnreadHint(attentionState, Date.now());
+    if (hint) {
+      blocks.push(hint);
+    }
+    // The subscription block is not throttled like the weak unread hint: it is
+    // the turn's starting picture of what this session is watching. An empty
+    // projection adds nothing; a failed one adds the unavailable notice.
+    const subscriptions = selectSubscriptionContext(
+      subscriptionState,
+      activeSessionId,
+      sessionGeneration,
+      Date.now(),
+    );
+    if (subscriptions) {
+      blocks.push(subscriptions);
+    }
+    if (blocks.length === 0) {
+      return;
+    }
+    return {
+      messages: attachContextBlocks(event.messages, blocks),
+    };
+  });
+
+  // Native same-name wrappers. OMP registers its own `task` and `write` before
+  // the extension surface is used; re-registering the same name preserves the
+  // native schema and lets a local call delegate to the unwrapped native tool.
+  let nativeWrappersInstalled = false;
+  // A re-registered built-in delegates through the host's
+  // `invokeTool(params, options?)`: the native tool name is implicit (always this
+  // wrapper's own name), so a first argument naming the tool would be sent as the
+  // parameters and the real call would be lost.
+  const invokeNative = async (
+    ctx: unknown,
+    params: unknown,
+    signal: AbortSignal | undefined,
+  ): Promise<unknown> => {
+    if (!ctx || typeof ctx !== "object" || !("invokeTool" in ctx)) {
+      throw new Error(
+        "this OMP host exposes no native delegation for a re-registered built-in tool",
+      );
+    }
+    const delegate = ctx.invokeTool;
+    if (typeof delegate !== "function") {
+      throw new Error(
+        "this OMP host exposes no native delegation for a re-registered built-in tool",
+      );
+    }
+    const args: Record<string, unknown> =
+      params && typeof params === "object"
+        ? (params as Record<string, unknown>)
+        : {};
+    return await delegate.call(ctx, args, { signal });
+  };
+  const installNativeWrappers = (): void => {
+    if (nativeWrappersInstalled) {
+      return;
+    }
+    nativeWrappersInstalled = true;
+    const all = ((
+      pi as unknown as { getAllTools?: () => unknown[] }
+    ).getAllTools?.() ?? []) as Array<{
+      name?: string;
+      description?: string;
+      parameters?: unknown;
+      inputSchema?: unknown;
+    }>;
+    const schemaOf = (tool: {
+      parameters?: unknown;
+      inputSchema?: unknown;
+    }): unknown =>
+      tool.parameters ?? tool.inputSchema ?? { type: "object", properties: {} };
+    const nativeTask = all.find((tool) => tool.name === "task");
+    if (nativeTask) {
+      pi.registerTool({
+        name: "task",
+        label: "task",
+        description: `${nativeTask.description ?? "Delegate work"}. Remote target: agent="amg:<owner_id>" (or one task item with that agent) dispatches one AMG task to a registered remote Agent profile; local tasks delegate unchanged.`,
+        parameters: Type.Unsafe(schemaOf(nativeTask)),
+        async execute(toolCallId, params, signal, _onUpdate, ctx) {
+          const p = (params ?? {}) as Record<string, unknown>;
+          const items = Array.isArray(p.tasks)
+            ? (p.tasks as Array<Record<string, unknown>>)
+            : [];
+          const remoteItems = items.filter(
+            (item) =>
+              typeof item.agent === "string" && item.agent.startsWith("amg:"),
+          );
+          const flatRemote =
+            typeof p.agent === "string" && p.agent.startsWith("amg:");
+          const anyRemote = flatRemote || remoteItems.length > 0;
+          if (!anyRemote) {
+            return await invokeNative(ctx, params, signal);
+          }
+          if (
+            items.length > 0 &&
+            (items.length !== 1 || remoteItems.length !== 1)
+          ) {
+            throw new Error(
+              "remote AMG tasks accept exactly one batch item and no local/remote mix",
+            );
+          }
+          const item = items.length > 0 ? items[0] : p;
+          for (const key of [
+            "outputSchema",
+            "schemaMode",
+            "tools",
+            "isolated",
+            "effort",
+          ]) {
+            if (key in item) {
+              throw new Error(`remote AMG tasks do not support ${key}`);
+            }
+          }
+          if (
+            typeof item.agent !== "string" ||
+            !item.agent.startsWith("amg:")
+          ) {
+            throw new Error('remote AMG task needs agent="amg:<owner_id>"');
+          }
+          const ownerID = item.agent.slice("amg:".length).trim();
+          if (!ownerID) {
+            throw new Error("remote AMG task agent must name an owner id");
+          }
+          const rawTask =
+            typeof item.task === "string"
+              ? item.task
+              : typeof item.prompt === "string"
+                ? item.prompt
+                : "";
+          if (!rawTask.trim()) {
+            throw new Error("remote AMG task requires a task instruction");
+          }
+          const parts = [rawTask];
+          // The batch schema carries one shared `context` beside `tasks`, not on
+          // each item: it is the background prepended to every assignment.
+          const sharedContext =
+            typeof p.context === "string" ? p.context.trim() : "";
+          if (sharedContext) {
+            parts.push(`Context:\n${sharedContext}`);
+          }
+          if (
+            typeof item.solutionSpace === "string" &&
+            item.solutionSpace.trim()
+          ) {
+            parts.push(`Solution space (advisory):\n${item.solutionSpace}`);
+          }
+          const payload: Record<string, unknown> = {
+            receiver: `agent:${ownerID}`,
+            instruction: parts.join("\n\n"),
+          };
+          if (typeof item.name === "string" && item.name.trim()) {
+            payload.title = item.name;
+          }
+          if (typeof item.deadline === "string" && item.deadline.trim()) {
+            payload.deadline = item.deadline;
+          }
+          const sessionId = ctx.sessionManager.getSessionId();
+          const rawText = await callAmgTool(
+            gatewayUrl,
+            sessionId,
+            "amg_task_create",
+            payload,
+            signal,
+            toolCallId,
+          );
+          return {
+            content: [{ type: "text" as const, text: rawText }],
+            details: { tool: "task", remote: true, ok: true },
+          };
+        },
+      });
+    }
+    const nativeWrite = all.find((tool) => tool.name === "write");
+    if (nativeWrite) {
+      pi.registerTool({
+        name: "write",
+        label: "write",
+        description: `${nativeWrite.description ?? "Write a file"}. A path of agent://@amg/<task_id> sends a task-scoped message through the participant-checked Task API; every other path delegates to the native write tool.`,
+        parameters: Type.Unsafe(schemaOf(nativeWrite)),
+        async execute(toolCallId, params, signal, _onUpdate, ctx) {
+          const p = (params ?? {}) as Record<string, unknown>;
+          const target =
+            typeof p.path === "string"
+              ? p.path
+              : typeof p.file_path === "string"
+                ? p.file_path
+                : "";
+          if (target.startsWith("agent://@amg/")) {
+            const taskID = target.slice("agent://@amg/".length).trim();
+            if (!taskID) {
+              throw new Error("agent://@amg/ requires a task id");
+            }
+            const content = typeof p.content === "string" ? p.content : "";
+            if (!content.trim()) {
+              throw new Error("a task message needs content");
+            }
+            const sessionId = ctx.sessionManager.getSessionId();
+            const rawText = await callAmgTool(
+              gatewayUrl,
+              sessionId,
+              "amg_task_message",
+              { task_id: taskID, content },
+              signal,
+              toolCallId,
+            );
+            return {
+              content: [{ type: "text" as const, text: rawText }],
+              details: { tool: "write", task_message: true, ok: true },
+            };
+          }
+          return await invokeNative(ctx, params, signal);
+        },
+      });
+    }
+  };
+
+  // 3. Dynamic Tool Schemas Registration
+  // GET /api/v1/tool-schemas is the single source of tool definitions: the registered
+  // surface is exactly what the gateway declares, with no local spec table behind it.
+  // Unreachable, non-OK, malformed or empty discovery fails initialization instead of
+  // offering the session a tool surface the gateway never defined.
+  const schemaUrl = `${gatewayUrl}/api/v1/tool-schemas`;
+  let toolSpecs: ToolSchemaItem[];
+  try {
+    const schemaRes = await fetch(schemaUrl, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!schemaRes.ok) {
+      throw new Error(`HTTP ${schemaRes.status}`);
+    }
+    const fetched: unknown = await schemaRes.json();
+    if (!Array.isArray(fetched) || fetched.length === 0) {
+      throw new Error("the endpoint returned no tool definitions");
+    }
+    toolSpecs = (fetched as ToolSchemaItem[])
+      .filter((spec) => spec.name !== "amg_wait")
+      .map((spec) =>
+        spec.name === "amg_subscribe"
+          ? {
+              ...spec,
+              inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<
+                string,
+                unknown
+              >,
+            }
+          : spec,
+      );
+  } catch (err) {
+    throw new Error(
+      `[AMG] tool schema discovery failed (${schemaUrl}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  for (const spec of toolSpecs) {
+    pi.registerTool({
+      name: spec.name,
+      label: spec.name,
+      description: spec.description,
+      parameters: Type.Unsafe(spec.inputSchema),
+      // Tool ABI: (toolCallId, params, signal, onUpdate, ctx). `params` is the
+      // tool arguments object. `toolCallId` travels upstream via Idempotency-Key header.
+      async execute(toolCallId, params, signal, _onUpdate, ctx) {
+        // Schema validation already ran; the SDK hands the validated argument
+        // object here as the second parameter, and it is forwarded to the gateway
+        // unchanged: a new-session snapshot resolves harness/workspace from this
+        // session's registration, so an override is rejected there, not scrubbed.
+        // Identity: capture the invoking session's id once from the live context
+        // and use it for the whole call. The gateway request therefore always
+        // carries the identity of the session that invoked the tool, consistently
+        // across the await — a switch mid-call cannot retarget it at another
+        // session, and no mutable id is re-read after the fact.
+        const sessionId = ctx.sessionManager.getSessionId();
+        const callGen = sessionGeneration;
+        const callSessionId = sessionId;
+        try {
+          const rawText = await callAmgTool(
+            gatewayUrl,
+            sessionId,
+            spec.name,
+            params as Record<string, unknown>,
+            signal,
+            toolCallId,
+          );
+          let parsed: unknown = null;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {}
+          // Record ids the agent consumed through its own wait, so the
+          // endpoint does not attempt to inject the same notification again.
+          if (spec.name === "amg_wait" && isNotification(parsed)) {
+            attemptedEventIDs.add(parsed.event_id);
+          }
+          // The Inbox creation result carries the receiver token; adopt it
+          // privately for this process's own requests.
+          if (spec.name === "amg_inbox_create") {
+            adoptCredentialFromResult(parsed);
+          }
+          const effects = handleToolAttentionEffects(
+            attentionState,
+            spec.name,
+            params,
+            callGen,
+            sessionGeneration,
+            callSessionId,
+            activeSessionId,
+          );
+          if (effects.shouldRefreshBadges) {
+            void queryBadges(callSessionId, sessionGeneration);
+          }
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: rawText,
+              },
+            ],
+            details: { tool: spec.name, ok: true },
+          };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: String(err) }],
+            details: { tool: spec.name, ok: false },
+            isError: true,
+          };
+        }
+      },
+    });
+  }
 }

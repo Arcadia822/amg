@@ -34,6 +34,33 @@ function hangingResponse(signal: AbortSignal): Response {
 function statusResponse(status: number): Response {
 	return new Response("{}", { status, headers: { "Content-Type": "application/json" } });
 }
+/**
+ * A 200 event-stream response that writes its chunks at once and then stays
+ * open, like a live gateway stream, until the caller aborts. Aborting closes it
+ * after the queued chunks, so the client still reads what the gateway sent
+ * before the stream ended.
+ */
+function heldResponse(chunks: string[], signal: AbortSignal): Response {
+	const encoder = new TextEncoder();
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of chunks) {
+				controller.enqueue(encoder.encode(chunk));
+			}
+			signal.addEventListener("abort", () => controller.close(), { once: true });
+		},
+	});
+	return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+}
+
+/** Read one string field from an unknown frame payload. */
+function stringField(value: unknown, key: string): string {
+	if (!value || typeof value !== "object") {
+		return "";
+	}
+	const field = (value as Record<string, unknown>)[key];
+	return typeof field === "string" ? field : "";
+}
 
 describe("AMG session endpoint client", () => {
 	it("delivers notification frames and reattaches after the stream ends", async () => {
@@ -190,6 +217,124 @@ describe("AMG session endpoint client", () => {
 		controller.abort("shutdown");
 		const result = await run;
 		assert.equal(result.reason, "aborted");
+	});
+
+	it("ends a stale-heartbeat attach and forwards each fresh task frame once", async () => {
+		// A rejected acknowledgement says the gateway no longer holds this
+		// stream's lease: nothing it receives can reach the Task's route any more.
+		// The client's part of that contract is that the heartbeat reaches
+		// `onHeartbeat`, the stopped attach ends at once, and the replacement
+		// attach forwards each frame it receives exactly once — no replay of what
+		// the departed stream already delivered.
+		const acks: Array<{ generation: string; challenge_id: string }> = [];
+		const taskMessages: unknown[] = [];
+		const controls: unknown[] = [];
+		const attempts: string[] = [];
+		const secondMessage = Promise.withResolvers<void>();
+
+
+		// The gateway's answer to an acknowledgement: only the outstanding
+		// challenge of the current generation renews; a superseded one is a 400,
+		// and the caller then replaces the attach it can no longer use.
+		const acknowledge = (heartbeat: unknown, stop: AbortController): void => {
+			const generation = stringField(heartbeat, "generation");
+			const challenge = stringField(heartbeat, "challenge_id");
+			acks.push({ generation, challenge_id: challenge });
+			const current =
+				generation === "ep_current" && challenge === "chal_current";
+			if (!current) {
+				stop.abort("heartbeat rejected");
+			}
+		};
+
+		const fetchImpl: EndpointFetch = async (url, init) => {
+			assert.match(url, /\/api\/v1\/sessions\/sess_task\/endpoint$/);
+			// The client builds `init` itself, so these two are exactly the session
+			// header it was given and the signal it must honour.
+			const headers = init.headers as Record<string, string>;
+			const signal = init.signal as AbortSignal;
+			assert.equal(headers["X-AMG-Session-ID"], "sess_task");
+			if (attempts.length === 0) {
+				attempts.push("stale");
+				return heldResponse(
+					[
+						"event: ready\ndata: {}\n\n",
+						'event: heartbeat\ndata: {"generation":"ep_stale","challenge_id":"chal_stale","lease_seconds":45,"challenge_every_seconds":15}\n\n',
+						'event: task_message\ndata: {"format":"amg.task.message.v1","event_id":"evt_m1","task_id":"tsk_1","from":"session.sess_parent","reply_to":"agent://@amg/tsk_1","content":"first question","data":{}}\n\n',
+						'event: control\ndata: {"format":"amg.task.control.v1","task_id":"tsk_1","kind":"task_cancelled"}\n\n',
+					],
+					signal,
+				);
+			}
+			attempts.push("current");
+			return heldResponse(
+				[
+					"event: ready\ndata: {}\n\n",
+					'event: heartbeat\ndata: {"generation":"ep_current","challenge_id":"chal_current","lease_seconds":45,"challenge_every_seconds":15}\n\n',
+					'event: task_message\ndata: {"format":"amg.task.message.v1","event_id":"evt_m2","task_id":"tsk_1","from":"session.sess_parent","reply_to":"agent://@amg/tsk_1","content":"second question","data":{}}\n\n',
+				],
+				signal,
+			);
+		};
+
+		const stale = new AbortController();
+		const first = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "sess_task",
+			headers: () => ({ Authorization: "Bearer test" }),
+			signal: stale.signal,
+			onNotification: () => assert.fail("no notification frame was sent"),
+			onTaskMessage: (message) => taskMessages.push(message),
+			onControl: (control) => controls.push(control),
+			onHeartbeat: (heartbeat) => acknowledge(heartbeat, stale),
+			retryDelayMs: 1,
+			fetchImpl,
+		});
+		assert.equal(first.reason, "aborted");
+		// The stale generation delivered its frames exactly once before the attach
+		// was replaced, and that acknowledgement is never repeated.
+		assert.deepEqual(acks, [
+			{ generation: "ep_stale", challenge_id: "chal_stale" },
+		]);
+		assert.deepEqual(
+			taskMessages.map((message) => stringField(message, "event_id")),
+			["evt_m1"],
+		);
+		assert.equal(controls.length, 1);
+		assert.equal(stringField(controls[0], "kind"), "task_cancelled");
+		assert.equal(stringField(controls[0], "task_id"), "tsk_1");
+
+		const current = new AbortController();
+		const second = runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "sess_task",
+			headers: () => ({ Authorization: "Bearer test" }),
+			signal: current.signal,
+			onNotification: () => assert.fail("no notification frame was sent"),
+			onTaskMessage: (message) => {
+				taskMessages.push(message);
+				secondMessage.resolve();
+			},
+			onControl: (control) => controls.push(control),
+			onHeartbeat: (heartbeat) => acknowledge(heartbeat, current),
+			retryDelayMs: 1,
+			fetchImpl,
+		});
+		// The fresh attach's frame is the awaited signal: no guessed delay.
+		await secondMessage.promise;
+		current.abort("shutdown");
+		assert.equal((await second).reason, "aborted");
+		assert.deepEqual(
+			taskMessages.map((message) => stringField(message, "event_id")),
+			["evt_m1", "evt_m2"],
+		);
+		// A control frame is a one-shot live signal: it is never replayed.
+		assert.equal(controls.length, 1);
+		assert.deepEqual(acks, [
+			{ generation: "ep_stale", challenge_id: "chal_stale" },
+			{ generation: "ep_current", challenge_id: "chal_current" },
+		]);
+		assert.deepEqual(attempts, ["stale", "current"]);
 	});
 
 	it("targets the session endpoint path and encodes the session id", async () => {

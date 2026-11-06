@@ -106,14 +106,14 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 				},
 				"additionalProperties": false,
 			},
-			"channel":   str("作用域地址：App 声明的 canonical channel（Inbox 为 session.<id>/agent.<owner>/inbox.<id> 地址）；仅 in-session"),
+			"channel":   str("作用域地址：App 声明的 canonical channel（具名 Inbox 只接受 inbox.<id>；session.<id>/agent.<owner> 默认地址已停用）；仅 in-session"),
 			"behaviors": stringsArray("订阅命中时执行的行为标识；仅 in-session"),
 		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送消息，target 决定接收目标（session.<id>、agent.<owner>、inbox.<id> 或注册 App 资源 ID）。回复地址 reply_to 由网关按发送会话自动填写，不能自报。", map[string]any{
+		{"amg_send", "发送消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
 			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
-			"target":  str("目标地址：session.<id>（该会话默认地址）、agent.<owner>（owner 默认地址，无 resident 会话时保留待补取）、inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox）。裸 session ID 与 channel:<name> 已随 agent_message 移除，不再接受"),
+			"target":  str("目标地址：inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox），或注册 App 资源 ID。session.<id>、agent.<owner> 默认地址与裸 session ID 已停用"),
 			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要"},
 			"content": str("消息正文"),
 			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
@@ -771,7 +771,7 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err != nil {
 			return nil, err
 		}
-		return publishAdmission(t.Catalog, ctx, event), nil
+		return publishAdmission(t.Core, ctx, event), nil
 	case "amg_catalog":
 		var p struct {
 			AppID string `json:"app_id"`
@@ -992,8 +992,9 @@ func NewMCP(call func(context.Context, *mcp.CallToolRequest, string, json.RawMes
 // offered to clients as the live catalog instead of the startup definitions.
 // DefaultMCPInstructions is the unified instructions string provided in mcp.ServerOptions.
 const DefaultMCPInstructions = "AMG (Agent Message Gateway) provides cross-agent and inbox messaging.\n" +
-	"Default message reception: agents receive messages at their Inbox default addresses - session.<id> for one registered session, agent.<owner> for an owner identity - through the subscriptions registration creates for them.\n" +
+	"Message reception: create or discover a named Inbox, then subscribe using its bearer token and matching registered owner/Harness/workspace profile. Registration creates no Inbox subscriptions; session.<id> and agent.<owner> destinations are retired.\n" +
 	"Viewing messages: use amg_open to view full event details and mark them as seen for the current session; use amg_notifications to check unread notification summaries.\n" +
+	"Task collaboration: use amg_task_create for one receiver, amg_task_update for lifecycle, and amg_task_message for the exact initiating and accepting sessions while the Task is accepted.\n" +
 	"Read semantics: amg_open marks events as seen; amg_clear clears badges or notifications without deleting events.\n" +
 	"Timely notifications: use amg_subscribe with enable-notify=true and amg_wait to receive real-time notifications."
 

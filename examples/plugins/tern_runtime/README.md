@@ -150,7 +150,7 @@ All configuration is this plugin's own environment. Nothing here is a Core setti
 | `AMG_TERN_TARGET_ENV_{LOCAL,HOST_C1,BOX_C1}` | extra process environment for the launched Harness on that target, `KEY=VALUE` separated by newlines or `;`; it is exported inside this run's private launch script, never passed as an argument | empty |
 | `AMG_REMOTE_GATEWAY_URL` | gateway URL for every remote target | empty |
 | `AMG_GATEWAY_URL_HOST_C1`, `AMG_GATEWAY_URL_BOX_C1` | per-target gateway URL override | `AMG_REMOTE_GATEWAY_URL` |
-| `AMG_OMP_EXTENSION_PATH` | explicit OMP extension file to deploy | the repository's `extensions/omp/index.ts` |
+| `AMG_OMP_EXTENSION_PATH` | explicit OMP extension entrypoint to deploy; its sibling `../shared` must hold `hints.ts`, `endpoint.ts` and `sse.ts` | the repository's `extensions/omp/index.ts` |
 
 `AMG_TERN_TARGET_ENV_*` is how a target-local need that only exists as process environment
 travels — for example an egress proxy on a host whose outbound network requires one. OMP
@@ -222,10 +222,10 @@ the trigger to `started` only when the booted OMP agent registers itself with
 - **Rejection** means no session create was dispatched for this request: validation, an
   unknown target, an unsupported Harness, a blank or relative workspace, an unreachable
   target, an unreachable remote gateway, a session name that is already taken (see below),
-  an unreadable extension, an initial input above the provider's own bound, a failure while
-  deploying this run's own launch material, or a write-ahead record that could not be made
-  durable. Nothing is claimed for it, and a session that already carries this request's name
-  is somebody else's.
+  an unreadable or incomplete extension bundle, an initial input above the provider's own
+  bound, a failure while deploying this run's own launch material, or a write-ahead record
+  that could not be made durable. Nothing is claimed for it, and a session that already
+  carries this request's name is somebody else's.
 - **Created** is recorded only from observed native facts: the session is present under the
   chosen name, its native id and block id are the ones this request already knows (from its
   creation reply, or from its own record), and that block is a live pane in the target's pane
@@ -307,9 +307,19 @@ Creation, per target (exactly one argv; remote targets run the same command line
   authority for a Codex session, because Codex 0.163.0 never dispatches `SessionEnd` on a TUI
   quit (see [Codex harness](#codex-harness-tern-local)).
 - Files live in this run's owned directory on the target,
-  `<home>/.amg/extensions/tern_runtime/<session name>/`: `omp/index.ts` (the deployed extension),
-  `shared/hints.ts` (the shared hints dependency), `amg-session.yaml` (the overlay),
-  `initial-input.md` (`0600`, the instruction) and `launch.sh` (`0600`, this run's environment and launch command).
+  `<home>/.amg/extensions/tern_runtime/<session name>/`: the extension bundle —
+  `omp/index.ts` (the deployed entrypoint), `shared/hints.ts`, `shared/endpoint.ts` and
+  `shared/sse.ts`, every module the entrypoint imports, at the specifier it imports it by —
+  plus `amg-session.yaml` (the overlay), `initial-input.md` (`0600`, the instruction) and
+  `launch.sh` (`0600`, this run's environment and launch command).
+
+The extension is deployed as one complete bundle: the entrypoint plus every shared module it
+imports (`shared/hints.ts`, `shared/endpoint.ts`, `shared/sse.ts`), all four required. Both
+loading and deployment refuse an incomplete bundle before anything is written, so a missing
+dependency can never reach the target as a `Cannot find module '../shared/endpoint.js'`
+failure inside the Harness. What the SDKs provide — `@sinclair/typebox` and
+`@oh-my-pi/pi-coding-agent` — is never copied: those imports stay external and are
+satisfied by the installed Harness.
 
 Read-only verification (no target argument: `inspect` takes none, and its tree is filtered
 by the native ids it reports):

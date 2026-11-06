@@ -49,6 +49,52 @@ func (c *protectedCatalog) AuthorizeApp(ctx context.Context, req model.AppAccess
 	}
 }
 
+// catalogAuthority answers the publish-response read question from a bare
+// catalog, without a Core service: a public App is readable by anyone, and a
+// protected App only with the credential the request actually presented. Core
+// passes itself in production, which adds the caller facts an Agent credential
+// is resolved against.
+type catalogAuthority struct{ catalog model.Catalog }
+
+func (a catalogAuthority) MayReadEvent(ctx context.Context, appID, channel string) bool {
+	if !appProtected(a.catalog, appID) {
+		return true
+	}
+	authorizer, ok := a.catalog.(model.AppAuthorizer)
+	if !ok || authorizer == nil {
+		return false
+	}
+	scope, err := authorizer.AuthorizeApp(ctx, model.AppAccessRequest{App: appID, Operation: appReadOperation, Channel: channel})
+	if err != nil {
+		return false
+	}
+	if scope.App != appID {
+		return false
+	}
+	if scope.Unrestricted {
+		return true
+	}
+	for _, allowed := range scope.Channels {
+		if allowed == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// appProtected reports whether the catalog declares one App as credential-protected.
+func appProtected(catalog model.Catalog, appID string) bool {
+	if catalog == nil {
+		return false
+	}
+	for _, app := range catalog.Apps() {
+		if app.ID == appID {
+			return app.Protected
+		}
+	}
+	return false
+}
+
 func protectedEvent() model.Event {
 	return model.Event{
 		ID:       "evt_sealed",
@@ -92,9 +138,9 @@ func TestPublishAdmissionWithholdsProtectedContent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := model.WithAccessContext(context.Background(), tc.scope)
-			receipt, ok := publishAdmission(catalog, ctx, event).(map[string]any)
+			receipt, ok := publishAdmission(catalogAuthority{catalog}, ctx, event).(map[string]any)
 			if !ok {
-				t.Fatalf("expected an admission receipt, got %#v", publishAdmission(catalog, ctx, event))
+				t.Fatalf("expected an admission receipt, got %#v", publishAdmission(catalogAuthority{catalog}, ctx, event))
 			}
 			if receipt["admitted"] != true || receipt["id"] != event.ID {
 				t.Fatalf("expected the admitted event id, got %#v", receipt)
@@ -120,19 +166,19 @@ func TestPublishAdmissionWithholdsProtectedContent(t *testing.T) {
 	}
 
 	authorized := model.WithAccessContext(context.Background(), model.AccessContext{Token: "receiver-token"})
-	if got, ok := publishAdmission(catalog, authorized, event).(model.Event); !ok || got.ID != event.ID {
-		t.Fatalf("a credential that may read the App must receive the admitted event, got %#v", publishAdmission(catalog, authorized, event))
+	if got, ok := publishAdmission(catalogAuthority{catalog}, authorized, event).(model.Event); !ok || got.ID != event.ID {
+		t.Fatalf("a credential that may read the App must receive the admitted event, got %#v", publishAdmission(catalogAuthority{catalog}, authorized, event))
 	}
 
 	// A public App keeps the existing response: its events are already readable
 	// without a credential, so an echo discloses nothing new.
 	public := catalogFixture()
 	anonymous := model.WithAccessContext(context.Background(), model.AccessContext{})
-	if _, ok := publishAdmission(public, anonymous, protectedEvent()).(model.Event); !ok {
+	if _, ok := publishAdmission(catalogAuthority{public}, anonymous, protectedEvent()).(model.Event); !ok {
 		t.Fatalf("an App this catalog does not declare must not be treated as protected")
 	}
-	if got, ok := publishAdmission(public, anonymous, model.Event{ID: "evt_public", AppID: "github"}).(model.Event); !ok || got.ID != "evt_public" {
-		t.Fatalf("a public App must keep the full response, got %#v", publishAdmission(public, anonymous, model.Event{ID: "evt_public", AppID: "github"}))
+	if got, ok := publishAdmission(catalogAuthority{public}, anonymous, model.Event{ID: "evt_public", AppID: "github"}).(model.Event); !ok || got.ID != "evt_public" {
+		t.Fatalf("a public App must keep the full response, got %#v", publishAdmission(catalogAuthority{public}, anonymous, model.Event{ID: "evt_public", AppID: "github"}))
 	}
 }
 
@@ -168,6 +214,7 @@ func TestDuplicatePublicPublishWithholdsStoredOriginal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create the core service: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_probe", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
 	if err != nil {
@@ -294,6 +341,7 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 	if err != nil {
 		t.Fatalf("failed to create the core service: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 	publisher, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_pub_across", Title: "Publisher", Harness: "omp", Workspace: "/tmp/pub-ws"})
 	if err != nil {
@@ -328,7 +376,7 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 	}
 	handler := server.Handler()
 
-	publish := func(token string, content string) map[string]any {
+	publish := func(token string, session string, content string) map[string]any {
 		t.Helper()
 		body, err := json.Marshal(map[string]any{
 			"app_id":    "inbox",
@@ -351,6 +399,9 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
+		if session != "" {
+			req.Header.Set("X-AMG-Session-ID", session)
+		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -364,14 +415,14 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 	}
 
 	// The original payload lands on Inbox B from an independent, credential-less sender.
-	original := publish("", "original B payload")
+	original := publish("", "", "original B payload")
 	if original["admitted"] != true {
 		t.Fatalf("a credential-less publisher must receive an admission receipt, got %s", original)
 	}
 
 	// A valid Inbox A credential is scoped to A's channel: it must not disclose the
 	// stored original of Inbox B, and still gets the admission facts only.
-	cross := publish(tokenA, "changed body")
+	cross := publish(tokenA, "", "changed body")
 	if cross["admitted"] != true {
 		t.Fatalf("an Inbox A credential must not receive Inbox B's stored original, got %s", cross)
 	}
@@ -395,7 +446,9 @@ func TestDuplicatePublishAcrossInboxesRequiresEventChannelAuthority(t *testing.T
 
 	// The same duplicate publication with Inbox B's credential keeps the readable
 	// response: the stored original is B's earliest event, not the new payload.
-	fullBody, err := json.Marshal(publish(tokenB, "changed body"))
+	// The authorized duplicate names the publisher's own session, which is the
+	// profile the Inbox is bound to; a token alone is not a readable identity.
+	fullBody, err := json.Marshal(publish(tokenB, "sess_pub_across", "changed body"))
 	if err != nil {
 		t.Fatalf("failed to encode the authorized response: %v", err)
 	}

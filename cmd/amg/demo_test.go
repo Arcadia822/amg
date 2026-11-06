@@ -60,6 +60,10 @@ func newDemoGateway(t *testing.T) *demoGateway {
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
+	// Production binds the registry to Core before serving: that is what resolves
+	// a caller's immutable profile tuple, so an Inbox created here is bound like
+	// one created by the real gateway.
+	reg.Activate(svc)
 	t.Cleanup(func() { _ = svc.Close() })
 	server, err := api.New(svc, reg, api.WithHostDirectory(runtimes))
 	if err != nil {
@@ -336,9 +340,8 @@ func TestDemoTokenWriteFailureStillCleansOwnedInbox(t *testing.T) {
 }
 
 // TestDemoSessionFileBindsHostOwnSession proves the coordination a host whose
-// session id only exists at host start needs: the run creates its own resources
-// first, then binds the host's authoritative id from the session file, and the
-// roundtrip runs on that id - it never ends that session, only its own.
+// session id only exists at host start needs: the run waits for that id, creates
+// its Inboxes under it so they bind to the host's own profile, and never ends it.
 func TestDemoSessionFileBindsHostOwnSession(t *testing.T) {
 	gw := newDemoGateway(t)
 	stateDir := t.TempDir()
@@ -352,15 +355,7 @@ func TestDemoSessionFileBindsHostOwnSession(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- d.execute(false) }()
 
-	prepared := waitForState(t, stateDir, demoStateConfigurationReady, 3*time.Second)
-	if prepared.RunSession == "" {
-		t.Fatalf("a run without a named session must own a creator session for its Inboxes")
-	}
-	if prepared.Session != "" {
-		t.Fatalf("no host session may be bound before the host registers, got %q", prepared.Session)
-	}
-
-	// The host registers its own id; only then does the run bind it.
+	// The host registers its own id, then publishes it in the session file.
 	status, body := gw.request(t, http.MethodPost, "/api/v1/sessions", mustJSON(t, map[string]any{
 		"id": hostSession, "kind": "session", "title": "host", "harness": "omp", "workspace": t.TempDir(),
 	}), nil)
@@ -398,12 +393,6 @@ func TestDemoSessionFileBindsHostOwnSession(t *testing.T) {
 	}
 	if final.Cleanup == nil || !final.Cleanup.Complete {
 		t.Fatalf("cleanup must complete: %+v", final.Cleanup)
-	}
-	if final.Cleanup.EndedSession != final.RunSession {
-		t.Fatalf("cleanup must end the run-owned session %q, got %q", final.RunSession, final.Cleanup.EndedSession)
-	}
-	if got := gw.sessionStatus(t, final.RunSession); got != "ended" {
-		t.Fatalf("the run-owned session must be ended, got %q", got)
 	}
 	if got := gw.sessionStatus(t, hostSession); got == "ended" {
 		t.Fatalf("the session under test must never be ended by the demo")

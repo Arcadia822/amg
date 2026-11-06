@@ -93,10 +93,9 @@ type demoCleanup struct {
 	Detail                string   `json:"detail,omitempty"`
 }
 
-// demoCreatorSessionID names the run-owned session a run without a pre-known host
-// session registers so it can create its Inboxes. It is ended by cleanup: the
-// demo owns it, so ending it is allowed, unlike the host session under test.
-func demoCreatorSessionID(runID string) string { return "demo-run-" + runID }
+// A demo Inbox belongs to the receiving profile, so the run creates its Inboxes
+// under the host session itself. It never registers a stand-in creator session:
+// an Inbox bound to another profile could never be read by the host.
 
 // demoRun is the persisted run state. It is the single source for the expected
 // nonce, so a status read and a resumed run both see the same value.
@@ -107,7 +106,6 @@ type demoRun struct {
 	Harness         string       `json:"harness,omitempty"`
 	URL             string       `json:"url"`
 	StateDir        string       `json:"state_dir"`
-	RunSession      string       `json:"run_session,omitempty"`
 	State           string       `json:"state"`
 	Detail          string       `json:"detail,omitempty"`
 	StartedAt       time.Time    `json:"started_at"`
@@ -134,8 +132,6 @@ type demoReport struct {
 	State           string       `json:"state"`
 	Detail          string       `json:"detail,omitempty"`
 	Session         string       `json:"session"`
-	URL             string       `json:"url"`
-	RunSession      string       `json:"run_session,omitempty"`
 	StateDir        string       `json:"state_dir"`
 	ExpectedNonce   string       `json:"expected_nonce"`
 	VerifiedNonce   string       `json:"verified_nonce,omitempty"`
@@ -336,11 +332,14 @@ func (d *demoDriver) execute(jsonOut bool) error {
 			d.finish(demoStateFailed, "configuration is not ready: see the failed checks")
 			return d.reportOutcome(jsonOut, nil)
 		}
-		if err := d.prepareRunResources(); err != nil {
+		// The receiving session is resolved first: an Inbox binds to the exact
+		// owner/Harness/workspace profile of the session that creates it, so the run
+		// creates its Inboxes only once the host session is known.
+		if err := d.resolveTargetSession(); err != nil {
 			d.finish(demoStateFailed, err.Error())
 			return d.reportOutcome(jsonOut, err)
 		}
-		if err := d.resolveTargetSession(); err != nil {
+		if err := d.prepareRunResources(); err != nil {
 			d.finish(demoStateFailed, err.Error())
 			return d.reportOutcome(jsonOut, err)
 		}
@@ -533,9 +532,7 @@ func (d *demoDriver) resolveTargetSession() error {
 		if err == nil {
 			id := strings.TrimSpace(string(data))
 			if id != "" {
-				if id == d.run.RunSession {
-					return errors.New("the session file names the run's own creator session, not the host session under test")
-				}
+
 				d.session = id
 				d.run.Session = id
 				d.persist()
@@ -627,22 +624,14 @@ func (d *demoDriver) prepareRunResources() error {
 	return nil
 }
 
-// creatorIdentity returns the identity the run creates its resources under. A
-// caller-named session is used directly. When the host's id is only known after the
-// host starts, the run registers its own session (which it owns and will end) so
-// Inbox creation is authorized without inventing the host's identity.
+// creatorIdentity returns the identity the run creates its resources under: the
+// session under test. An Inbox binds to its creator's profile, so a stand-in
+// identity would produce an Inbox the host can never read.
 func (d *demoDriver) creatorIdentity() (string, error) {
-	if d.session != "" {
-		return d.session, nil
+	if d.session == "" {
+		return "", errors.New("the run has no resolved host session to create its Inboxes")
 	}
-	if d.run.RunSession == "" {
-		d.run.RunSession = demoCreatorSessionID(d.run.RunID)
-		d.persist()
-	}
-	if err := d.registerSessionAs(d.run.RunSession, "amg-demo"); err != nil {
-		return "", fmt.Errorf("register the run-owned session: %w", err)
-	}
-	return d.run.RunSession, nil
+	return d.session, nil
 }
 
 // createInbox creates one run-owned Inbox through the App tool, and writes its
@@ -895,7 +884,7 @@ func (d *demoDriver) deliverySeen() (bool, error) {
 		return false, err
 	}
 	path := fmt.Sprintf("/api/v1/subscribers/%s/events/%s", d.session, d.run.DeliveryEventID)
-	status, body, err := d.do(http.MethodGet, path, nil, map[string]string{"Authorization": "Bearer " + token})
+	status, body, err := d.do(http.MethodGet, path, nil, d.readerHeaders(token))
 	if err != nil {
 		return false, err
 	}
@@ -911,6 +900,17 @@ func (d *demoDriver) deliverySeen() (bool, error) {
 		return false, err
 	}
 	return detail.State.Seen, nil
+}
+
+// readerHeaders is the exact authentication a profile-bound Inbox read needs:
+// the bearer proves possession of the instance, and the session header is the
+// registered profile the binding is compared against. A token alone cannot say
+// which profile is reading.
+func (d *demoDriver) readerHeaders(token string) map[string]string {
+	return map[string]string{
+		"Authorization":    "Bearer " + token,
+		"X-AMG-Session-ID": d.session,
+	}
 }
 
 // demoReply is one message found in the receipt Inbox.
@@ -937,7 +937,7 @@ func (d *demoDriver) findVerifiedReply() (*demoReply, error) {
 	// delivery address), and this token's scope already restricts the page to the
 	// receipt channel, so no row of another Inbox can appear here.
 	path := fmt.Sprintf("/api/v1/subscribers/%s/apps/inbox/events?scope=retained&limit=100", d.session)
-	status, body, err := d.do(http.MethodGet, path, nil, map[string]string{"Authorization": "Bearer " + token})
+	status, body, err := d.do(http.MethodGet, path, nil, d.readerHeaders(token))
 	if err != nil {
 		return nil, err
 	}
@@ -954,7 +954,7 @@ func (d *demoDriver) findVerifiedReply() (*demoReply, error) {
 	}
 	for _, row := range page.Events {
 		detailPath := fmt.Sprintf("/api/v1/subscribers/%s/events/%s", d.session, row.ID)
-		status, detailBody, err := d.do(http.MethodGet, detailPath, nil, map[string]string{"Authorization": "Bearer " + token})
+		status, detailBody, err := d.do(http.MethodGet, detailPath, nil, d.readerHeaders(token))
 		if err != nil {
 			return nil, err
 		}
@@ -1082,19 +1082,7 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 			failures = append(failures, fmt.Sprintf("Inbox %s is still not confirmed closed", inbox.ID))
 		}
 	}
-	if run.RunSession != "" {
-		// The run registered this session itself, so ending it is allowed. The
-		// session under test is never touched here.
-		status, body, err := d.do(http.MethodPost, "/api/v1/sessions/"+run.RunSession+"/end", []byte("{}"), nil)
-		switch {
-		case err != nil:
-			failures = append(failures, "end the run-owned session: "+err.Error())
-		case status >= 300 && !strings.Contains(string(body), "not found"):
-			failures = append(failures, fmt.Sprintf("end the run-owned session -> %d %s", status, strings.TrimSpace(string(body))))
-		default:
-			cleanup.EndedSession = run.RunSession
-		}
-	}
+
 	for _, tokenFile := range []string{run.Delivery.TokenFile, run.Receipt.TokenFile} {
 		if tokenFile == "" {
 			continue
@@ -1113,8 +1101,6 @@ func (d *demoDriver) cleanup(run *demoRun) *demoCleanup {
 	cleanup.Archive = archivePath
 	archive := map[string]any{
 		"run_id":            run.RunID,
-		"session":           run.Session,
-		"run_session":       run.RunSession,
 		"state":             run.State,
 		"expected_nonce":    run.Nonce,
 		"delivery_inbox":    run.Delivery.ID,
@@ -1249,8 +1235,6 @@ func (run *demoRun) report(command string) demoReport {
 		State:           run.State,
 		Detail:          run.Detail,
 		Session:         run.Session,
-		URL:             run.URL,
-		RunSession:      run.RunSession,
 		StateDir:        run.StateDir,
 		ExpectedNonce:   run.Nonce,
 		VerifiedNonce:   run.VerifiedNonce,

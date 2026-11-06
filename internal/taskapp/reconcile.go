@@ -25,7 +25,7 @@ func (a *App) Sweep(ctx context.Context) error {
 	}
 	var sweepErrs []error
 	for _, id := range sortedTaskIDs(s) {
-		if err := a.sweepTask(ctx, a.bg, id); err != nil {
+		if err := a.sweepTaskGated(ctx, id); err != nil {
 			// One task's failure (for example a full effect list refusing the
 			// expiry event) is reported, never disguised as success, and the rest
 			// of the store is still reconciled.
@@ -143,7 +143,27 @@ func (a *App) sweepTask(ctx context.Context, scope model.AppContext, taskID stri
 			}
 		}
 	}
+	// A terminal Task has no message route. The sweep and the deadline callback own
+	// the transition, so they close the grant exactly like a tool-driven terminal
+	// update does; the call is idempotent and a failure leaves the flag unset for
+	// the next pass.
+	if after, readErr := a.read(ctx, scope); readErr == nil {
+		if t := after.Tasks[taskID]; t != nil && isTerminal(t.Status) && !t.ParticipantGrantClosed {
+			if closeErr := a.closeParticipantGrant(ctx, scope, taskID); closeErr != nil {
+				return closeErr
+			}
+		}
+	}
 	return a.publishPending(ctx, scope, []string{taskID})
+}
+
+// sweepTaskGated reconciles one task while holding its operation gate, so a
+// deadline expiry or an orphan transition can never interleave with a message
+// admission on the same task.
+func (a *App) sweepTaskGated(ctx context.Context, taskID string) error {
+	return a.withTaskGate(taskID, func() error {
+		return a.sweepTask(ctx, a.bg, taskID)
+	})
 }
 
 // applyOrphan records the one orphaned terminal fact an explicitly ended
@@ -206,7 +226,7 @@ func (a *App) HandleDeadlineFire(ctx context.Context, fire model.ScheduleFire) {
 	if err != nil || found == "" {
 		return
 	}
-	_ = a.sweepTask(ctx, a.bg, found)
+	_ = a.sweepTaskGated(ctx, found)
 }
 
 // HandleSessionFact reacts to one committed lifecycle transition. It is only a
@@ -230,7 +250,7 @@ func (a *App) HandleSessionFact(ctx context.Context, update model.SessionFactUpd
 			bound = t.Accept.SessionID
 		}
 		if bound == update.Fact.SessionID {
-			_ = a.sweepTask(ctx, a.bg, id)
+			_ = a.sweepTaskGated(ctx, id)
 		}
 	}
 }

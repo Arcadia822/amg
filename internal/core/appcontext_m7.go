@@ -138,7 +138,8 @@ func (c *appContext) MatchReceiverRules(ctx context.Context, target model.Receiv
 		appClause = "(rv.app_id = ? OR rv.app_id = '')"
 	}
 	rows, err := c.svc.db.QueryContext(ctx, `
-		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, COALESCE(rv.channel, ''), rv.enabled
+		SELECT rv.subscription_id, rv.owner_id, rv.filters_json, COALESCE(rv.channel, ''), rv.enabled, rv.revision,
+		       COALESCE(rv.setup_json, ''), COALESCE(rv.budget_json, ''), COALESCE(rv.delivery_json, '')
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -160,13 +161,17 @@ func (c *appContext) MatchReceiverRules(ctx context.Context, target model.Receiv
 	var facts []model.ReceiverRuleFact
 	for rows.Next() {
 		var (
-			subID      string
-			ruleOwner  string
-			filtersRaw string
-			channel    string
-			enabledInt int
+			subID        string
+			ruleOwner    string
+			filtersRaw   string
+			channel      string
+			enabledInt   int
+			revision     uint64
+			setupJSON    string
+			budgetJSON   string
+			deliveryJSON string
 		)
-		if err := rows.Scan(&subID, &ruleOwner, &filtersRaw, &channel, &enabledInt); err != nil {
+		if err := rows.Scan(&subID, &ruleOwner, &filtersRaw, &channel, &enabledInt, &revision, &setupJSON, &budgetJSON, &deliveryJSON); err != nil {
 			return nil, fmt.Errorf("failed to scan receiver rule: %w", err)
 		}
 		if !matchChannel(channel, event.Channel) {
@@ -180,12 +185,39 @@ func (c *appContext) MatchReceiverRules(ctx context.Context, target model.Receiv
 		if matchErr != nil || !matched {
 			continue
 		}
-		facts = append(facts, model.ReceiverRuleFact{
-			SubscriptionID: subID,
-			OwnerID:        ruleOwner,
-			Mode:           mode,
-			Enabled:        enabledInt != 0,
-		})
+		var setup model.NewSessionSetup
+		if setupJSON != "" {
+			_ = json.Unmarshal([]byte(setupJSON), &setup)
+		}
+		var budget *model.LaunchBudget
+		if budgetJSON != "" {
+			var parsed model.LaunchBudget
+			if json.Unmarshal([]byte(budgetJSON), &parsed) == nil {
+				budget = &parsed
+			}
+		}
+		var policy *model.DeliveryPolicy
+		if strings.TrimSpace(deliveryJSON) != "" {
+			var parsed model.DeliveryPolicy
+			if json.Unmarshal([]byte(deliveryJSON), &parsed) == nil {
+				policy = &parsed
+			}
+		}
+		fact := model.ReceiverRuleFact{
+			SubscriptionID:    subID,
+			OwnerID:           ruleOwner,
+			Mode:              mode,
+			Enabled:           enabledInt != 0,
+			Revision:          revision,
+			ProfileGeneration: receiverProfileGeneration(ruleOwner, setup, budget, c.svc.runtimeRegistrationRevision(setup.Runtime)),
+			Delivery:          policy,
+		}
+		if mode == model.SubscriptionModeInSession {
+			// A session rule delivers into its own owner; that is the exact session
+			// the caller pins in the Task's receiver route.
+			fact.TargetSessionID = ruleOwner
+		}
+		facts = append(facts, fact)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("receiver rule rows error: %w", err)
@@ -263,6 +295,53 @@ func (c *appContext) Deliveries(ctx context.Context, dedupKey string, target mod
 		})
 	}
 	return facts, nil
+}
+
+// DeliveryReceivers lists every dispatch Core recorded for one admitted Event of
+// this App, except the exact parent receipt subscription. A trigger whose launch
+// never resolved is listed too: the absence of a Session is an unresolved
+// receiver, not an absent one.
+func (c *appContext) DeliveryReceivers(ctx context.Context, dedupKey, receiptSubscriptionID string) ([]model.DeliveryLaunch, error) {
+	dedupKey = strings.TrimSpace(dedupKey)
+	if dedupKey == "" {
+		return nil, fmt.Errorf("%w: a dedup key is required", ErrInvalid)
+	}
+	var eventID string
+	err := c.svc.db.QueryRowContext(ctx,
+		`SELECT id FROM events WHERE app_id = ? AND dedup_key = ? ORDER BY seq DESC LIMIT 1`,
+		c.appID, dedupKey,
+	).Scan(&eventID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query the admitted event: %w", err)
+	}
+	rows, err := c.svc.db.QueryContext(ctx, `
+		SELECT id, rule_id, agent_id, COALESCE(session_id, ''), COALESCE(runtime_session_ref, ''), status
+		FROM triggers WHERE event_id = ? ORDER BY created_at
+	`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query dispatch triggers: %w", err)
+	}
+	defer rows.Close()
+	var launches []model.DeliveryLaunch
+	for rows.Next() {
+		var launch model.DeliveryLaunch
+		if err := rows.Scan(&launch.TriggerID, &launch.SubscriptionID, &launch.AgentID, &launch.SessionID, &launch.RuntimeRef, &launch.Status); err != nil {
+			return nil, fmt.Errorf("failed to scan dispatch trigger: %w", err)
+		}
+		// The parent receipt is a read subscription, never an execution receiver:
+		// it is the one dispatch the classification must not count.
+		if receiptSubscriptionID != "" && launch.SubscriptionID == receiptSubscriptionID {
+			continue
+		}
+		launches = append(launches, launch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("dispatch trigger rows error: %w", err)
+	}
+	return launches, nil
 }
 
 // Cleanup cancels one preparative resource through its opaque ref. The ref's

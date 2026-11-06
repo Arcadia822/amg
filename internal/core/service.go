@@ -455,6 +455,15 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
+	// A targeted Event is never matched App-wide, including when recovery indexes
+	// it. Its durable admission row is the authority for which kind it is and
+	// which exact audience and receipt it selected; the classification is exact,
+	// so a kind this build does not know still fails closed into index-only.
+	admission, err := s.targetedAdmissionByEventTx(ctx, tx, event.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	summaryBytes, err := json.Marshal(event.Summary)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to marshal summary: %w", err)
@@ -464,11 +473,20 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		return nil, nil, nil, fmt.Errorf("failed to marshal source: %w", err)
 	}
 
+	audienceMode := event.AudienceMode
+	audienceKey := event.AudienceKey
+	if admission != nil {
+		// The stored admission is the only source of a targeted Event's private
+		// audience: an envelope is a payload, never an authorization.
+		audienceMode = admission.AudienceMode
+		audienceKey = admission.AudienceKey
+	}
+
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO events (js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO events (js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key, correlation_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, jsSeq, event.ID, event.AppID, event.Type, event.Channel, event.DedupKey, event.MergeKey,
-		event.OccurredAt, event.ReceivedAt, string(summaryBytes), string(sourceBytes))
+		event.OccurredAt, event.ReceivedAt, string(summaryBytes), string(sourceBytes), audienceMode, audienceKey, event.CorrelationID)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to insert event: %w", err)
 	}
@@ -476,18 +494,45 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	if err := advanceCheckpoint(ctx, tx, jsSeq); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to advance checkpoint: %w", err)
 	}
+	if admission != nil {
+		switch admission.DispatchKind {
+		case model.TargetedKindTaskAssigned, model.TargetedKindTaskLifecycle, model.TargetedKindTaskMessage:
+			// A Task Event is never matched App-wide, including during recovery: its
+			// stored audience and receipt facts are the only dispatch it ever had.
+			if err := s.recoverTargetedIndexTx(ctx, tx, jsSeq, event, admission); err != nil {
+				return nil, nil, nil, err
+			}
+			return nil, nil, nil, nil
+		case model.TargetedKindInboxProfile:
+			// A profile-bound Inbox Event is not a Task route. Its admission row is
+			// the durable identity that proves recovery owns the same Event; the
+			// ordinary profile-gated pipeline below creates exactly the read state,
+			// notification and endpoint push the live admission would have.
+		default:
+			// An admission kind this build does not recognize is not ordinary
+			// traffic: fail closed into index-only instead of guessing a route.
+			return nil, nil, nil, nil
+		}
+	} else if isPrivateAudienceApp(event.AppID) {
+		// A private App Event with no admission cannot prove its participants, so
+		// it is retained but never distributed. This is the v1 ambiguity rule.
+		return nil, nil, nil, nil
+	}
 
 	type sessionRow struct {
-		id string
+		id        string
+		owner     string
+		harness   string
+		workspace string
 	}
-	sessRows, err := tx.QueryContext(ctx, `SELECT id FROM subscribers WHERE kind = 'session' AND status != 'ended' AND created_at <= ?`, event.ReceivedAt)
+	sessRows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(owner_id, ''), harness, workspace FROM subscribers WHERE kind = 'session' AND status != 'ended' AND created_at <= ?`, event.ReceivedAt)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to query active sessions: %w", err)
 	}
 	var sessions []sessionRow
 	for sessRows.Next() {
 		var row sessionRow
-		if err := sessRows.Scan(&row.id); err != nil {
+		if err := sessRows.Scan(&row.id, &row.owner, &row.harness, &row.workspace); err != nil {
 			sessRows.Close()
 			return nil, nil, nil, fmt.Errorf("failed to scan session row: %w", err)
 		}
@@ -518,6 +563,16 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	dispatchNow := time.Now().UTC()
 
 	for _, sess := range sessions {
+		// A profile-bound Event reaches only a reader whose immutable profile is
+		// exactly the bound one. The check runs before any subscription match, so
+		// no EventState, notification, unread badge or endpoint frame is created
+		// for an incompatible reader.
+		if event.AudienceMode == model.AudienceModeProfile {
+			profile := model.NewSessionProfile(sess.owner, sess.harness, sess.workspace)
+			if !profile.Matches(event.AudienceKey) {
+				continue
+			}
+		}
 		// Match the subscription revision that was in effect when the event was
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
@@ -734,9 +789,28 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	// source, and no inbound boundary does: it is a recorded fact, never a launch
 	// precondition. A deployment that wants such a gate belongs at its own
 	// admission entry, not here.
-	runtimeTasks, err := s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+	var runtimeTasks []runtimeTask
+	if event.AudienceMode != model.AudienceModeProfile {
+		// A profile-bound Event belongs to one exact profile; only the in-session
+		// rules of a matching reader may serve it. A new-session launch would
+		// create a fresh Session whose profile the event never authorized.
+		runtimeTasks, err = s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+	}
 	if err != nil {
 		return nil, nil, nil, err
+	}
+
+	if admission != nil && admission.DispatchKind == model.TargetedKindInboxProfile {
+		// The Event, its reader state and its admission outcome commit together, so
+		// a restored Event never leaves a prepared row that a later retry mistakes
+		// for unfinished work.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE targeted_event_admissions
+			SET admission_state = ?, result = ?, updated_at = ?
+			WHERE event_id = ? AND dispatch_kind = ?
+		`, model.TargetedAdmissionCommitted, model.TargetedResultConfirmed, time.Now().UTC(), event.ID, model.TargetedKindInboxProfile); err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to record inbox profile admission: %w", err)
+		}
 	}
 
 	return notifyTasks, dispatchTasks, runtimeTasks, nil
@@ -1277,6 +1351,21 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		}
 		event = rebound
 	}
+	// The Task App is not an ordinary publisher. Its Events carry private
+	// audiences and exact delivery facts that only the Task-App-scoped targeted
+	// surface can compute, so a raw publication into it is refused here instead of
+	// becoming a schema-valid Event no one could authorize.
+	if strings.EqualFold(strings.TrimSpace(event.AppID), taskAppID) {
+		return event, nil, fmt.Errorf("%w: Task App events are published only through the Task-App-scoped targeted surface", ErrAdmissionRejected)
+	}
+	// A profile-bound Event gets its private audience from the App's own binding
+	// state before authorization, deduplication or append. A sender can never
+	// choose it, and a publication the binding refuses never becomes an Event.
+	if audienceEvent, err := s.resolveInboxAudience(ctx, event); err != nil {
+		return event, nil, err
+	} else {
+		event = audienceEvent
+	}
 
 	// The publication itself is authorized before anything is deduplicated, published
 	// or stored: the App that owns the target decides whether this caller may put an
@@ -1364,6 +1453,16 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 			return existing, nil, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
+		}
+	}
+
+	// The durable profile admission is written only for an Event that survived
+	// authorization, schema admission and deduplication, under its final stable
+	// Event ID: a repeated attempt therefore stores one row instead of one per
+	// try, and a deduplicated publication creates none.
+	if event.AudienceMode == model.AudienceModeProfile && event.AppID == "inbox" {
+		if err := s.ensureInboxProfileAdmission(ctx, event); err != nil {
+			return event, nil, err
 		}
 	}
 
@@ -1528,12 +1627,12 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 	var storedKind, storedStatus, storedHarness, storedTitle, storedWorkspace string
 	var storedCreatedAt time.Time
 	var storedTriggerID, storedOwnerID, storedLaunchJSON sql.NullString
-	var storedLaunchBound, storedInboxDefaultsDone int
+	var storedLaunchBound int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound, inbox_defaults_done
+		SELECT kind, status, harness, title, workspace, created_at, trigger_id, owner_id, launch_settings_json, launch_bound
 		FROM subscribers WHERE id = ?
 	`, sub.ID).Scan(&storedKind, &storedStatus, &storedHarness, &storedTitle, &storedWorkspace, &storedCreatedAt,
-		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound, &storedInboxDefaultsDone)
+		&storedTriggerID, &storedOwnerID, &storedLaunchJSON, &storedLaunchBound)
 
 	var storedLaunch *model.AgentSettings
 	if storedLaunchJSON.Valid && storedLaunchJSON.String != "" {
@@ -1543,12 +1642,9 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		}
 	}
 
-	// Whether the implicit Inbox rules still owe registration is decided by the
-	// durable completion marker read above, never by whether this call is the
-	// first: a completed registration never repeats, so a rule its owner
-	// cancelled stays cancelled, while an initialization that failed resumes.
-	// Only a freshly created row is a new lifecycle fact. A reconnect updates the
-	// existing session and publishes nothing.
+	// Only a freshly created row is a new lifecycle fact; registration creates no
+	// Inbox rules since the cutover. A reconnect updates the existing session and
+	// publishes nothing.
 	var created bool
 	switch {
 	case err == nil:
@@ -1691,6 +1787,17 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 				`, sub.ID, linkedID); err != nil {
 					return sub, fmt.Errorf("failed to link event state to triggered session: %w", err)
 				}
+				// A Session created by a trigger is the one reader the triggering
+				// Event's private audience was waiting for: a targeted assignment
+				// names its initiating Session, and this is the exact child the same
+				// admission launched. An ordinary Event carries no audience mode and
+				// is untouched.
+				if _, err := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO event_audience (event_id, session_id)
+					SELECT id, ? FROM events WHERE id = ? AND audience_mode = ?
+				`, sub.ID, linkedID, model.AudienceModeExplicitSessions); err != nil {
+					return sub, fmt.Errorf("failed to grant the launched session the event audience: %w", err)
+				}
 			}
 			if announce != 0 && associated == 1 {
 				// enable-notify on a new-session subscription announces the trigger
@@ -1770,82 +1877,7 @@ func (s *Service) RegisterSession(ctx context.Context, sub model.Subscriber) (mo
 		})
 	}
 
-	// A registration completes the session's Inbox identity: its own default
-	// address and, when it has one, its owner's. Both rules are visible,
-	// cancellable in-session subscriptions owned by this session, so dispatch
-	// reaches the session through them and the end of the session removes them with
-	// everything else it owned. They are subscriptions into a protected App, which
-	// only an authorizer can admit, so a gateway wired without one has no implicit
-	// addresses rather than an unguarded Inbox.
-	//
-	// The session row commits first because the App authorizer reads it as the
-	// registration fact behind the address; the rules themselves then register
-	// and record their own completion. A failure here returns the error with the
-	// marker still unset, so the next registration - first call or reconnect -
-	// resumes the remaining rules instead of trusting this call's outcome.
-	if s.apps != nil && storedInboxDefaultsDone == 0 {
-		if err := s.ensureDefaultInboxRulesLocked(ctx, sub); err != nil {
-			return sub, err
-		}
-	}
-
 	return sub, nil
-}
-
-// ensureDefaultInboxRulesLocked completes the implicit Inbox rules a session
-// still owes. A rule is the whole authority for a default address: dispatch
-// matches events against it and Inbox checks read scope against it, so a rule
-// the session's owner cancelled is never recreated. It runs whenever the
-// session's durable completion marker is unset - a first registration or a
-// retry after a failed one - and records completion at the end, so a finished
-// initialization never runs again for a reconnect. The caller must hold s.mu.
-func (s *Service) ensureDefaultInboxRulesLocked(ctx context.Context, sub model.Subscriber) error {
-	addresses := []string{model.SessionAddress(sub.ID)}
-	if sub.OwnerID != "" {
-		addresses = append(addresses, model.AgentAddress(sub.OwnerID))
-	}
-	ruleCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: sub.ID})
-	for _, address := range addresses {
-		var existing string
-		// Any stored row - enabled or left over - is the App's record for this
-		// address; only an absent one is created here.
-		err := s.db.QueryRowContext(ctx, `
-			SELECT id FROM subscriptions
-			WHERE mode = ? AND owner_id = ? AND app_id = ? AND channel = ?
-			LIMIT 1
-		`, model.SubscriptionModeInSession, sub.ID, "inbox", address).Scan(&existing)
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("failed to read the default Inbox rule for %s: %w", address, err)
-		}
-		if _, err := s.createSubscriptionLocked(ruleCtx, model.Subscription{
-			Mode:               model.SubscriptionModeInSession,
-			OwnerID:            sub.ID,
-			CreatedBySessionID: sub.ID,
-			App:                "inbox",
-			Channel:            address,
-			Enabled:            true,
-		}, nil); err != nil {
-			// The App's own answer is authoritative: a gateway whose Inbox is
-			// disabled, uninstalled or protected without an authorizer keeps the
-			// session and simply serves no implicit address here.
-			if errors.Is(err, model.ErrForbidden) || errors.Is(err, model.ErrUnauthorized) {
-				continue
-			}
-			return fmt.Errorf("failed to create the default Inbox rule for %s: %w", address, err)
-		}
-	}
-	// Every address the App admitted is now registered. Recording that point
-	// durably is what separates a failed initialization - resumed by the next
-	// registration - from a completed one, whose cancelled rules stay cancelled.
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE subscribers SET inbox_defaults_done = 1 WHERE id = ?
-	`, sub.ID); err != nil {
-		return fmt.Errorf("failed to record default Inbox rule initialization for %s: %w", sub.ID, err)
-	}
-	return nil
 }
 
 // triggerLaunchLocked reads the launch configuration a trigger froze when it was
@@ -2122,8 +2154,15 @@ func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*Endpoi
 	// fallible operations happen while the previous endpoint is still the live
 	// one, so a cancellation can never leave a replaced stream gone while the
 	// row still claims it is reachable.
+	generation := generateID("ep")
 	seenAt := time.Now().UTC()
-	if _, err := s.db.ExecContext(ctx, `UPDATE subscribers SET endpoint_online = 1, endpoint_seen_at = ? WHERE id = ?`, seenAt, sessionID); err != nil {
+	expiresAt := seenAt.Add(endpointLeaseDuration)
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE subscribers
+		SET endpoint_online = 1, endpoint_seen_at = ?, endpoint_generation = ?, endpoint_challenge = '',
+		    endpoint_challenge_at = NULL, endpoint_lease_expires_at = ?
+		WHERE id = ?
+	`, seenAt, generation, expiresAt, sessionID); err != nil {
 		return nil, fmt.Errorf("failed to record the endpoint attach of %s: %w", sessionID, err)
 	}
 	fact, err := s.sessionFactLocked(ctx, sessionID)
@@ -2131,17 +2170,18 @@ func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*Endpoi
 		s.clearEndpointObservation(sessionID)
 		return nil, err
 	}
-	ep := newSessionEndpoint()
+	ep := newSessionEndpoint(generation)
 	if !s.addEndpoint(sessionID, ep) {
 		s.clearEndpointObservation(sessionID)
 		return nil, ErrClosed
 	}
 	s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventEndpointOnline, Fact: fact})
 	return &EndpointStream{
-		SessionID:     sessionID,
-		Notifications: ep.notifications,
-		Done:          ep.done,
-		endpoint:      ep,
+		SessionID:  sessionID,
+		Generation: ep.generation,
+		Frames:     ep.frames,
+		Done:       ep.done,
+		endpoint:   ep,
 	}, nil
 }
 
@@ -2268,6 +2308,13 @@ func (s *Service) CreateSubscription(ctx context.Context, sub model.Subscription
 // cleanly inside the writer lock without ever being held while an external App
 // decides, and Release has a single linearization point against acceptance.
 func (s *Service) createSubscription(ctx context.Context, sub model.Subscription, accept func() (func(), error)) (model.Subscription, error) {
+	// Profile binding and publication share the admission gate. Always acquire it
+	// before mu, as targeted publication does, so a bind cannot split resolution
+	// of an Inbox audience from its append and index transaction.
+	if strings.TrimSpace(sub.App) == "inbox" {
+		s.pipelineMu.Lock()
+		defer s.pipelineMu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -2333,6 +2380,26 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 			return sub, err
 		}
 	}
+	// The caller's eligibility is decided before authorization, because
+	// authorization may have a durable side effect: an Inbox profile binding is
+	// applied under the same request that authorizes it. An ended or non-session
+	// caller that could never own the record must be refused first, so a rejected
+	// subscription can neither claim a legacy Inbox nor suppress another profile's
+	// retained state.
+	var session *model.Subscriber
+	if sub.CreatedBySessionID != "" {
+		loaded, err := s.subscriberLocked(ctx, sub.CreatedBySessionID)
+		if err != nil {
+			return sub, err
+		}
+		if loaded.Kind != "session" {
+			return sub, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sub.CreatedBySessionID, loaded.Kind)
+		}
+		if loaded.Status == "ended" {
+			return sub, fmt.Errorf("%w: session %s has ended and can no longer create subscriptions", ErrAlreadyEnded, sub.CreatedBySessionID)
+		}
+		session = &loaded
+	}
 	// Authorization is per request and per App, and it happens before any row is
 	// written. The canonical channel the authorizer returns is what an in-session
 	// record is stored with, so future dispatch follows the authorized resource and
@@ -2347,21 +2414,6 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	}
 	if sub.Mode == model.SubscriptionModeInSession {
 		sub.Channel = canonicalChannel
-	}
-
-	var session *model.Subscriber
-	if sub.CreatedBySessionID != "" {
-		loaded, err := s.subscriberLocked(ctx, sub.CreatedBySessionID)
-		if err != nil {
-			return sub, err
-		}
-		if loaded.Kind != "session" {
-			return sub, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sub.CreatedBySessionID, loaded.Kind)
-		}
-		if loaded.Status == "ended" {
-			return sub, fmt.Errorf("%w: session %s has ended and can no longer create subscriptions", ErrAlreadyEnded, sub.CreatedBySessionID)
-		}
-		session = &loaded
 	}
 	// write performs the record write behind the caller's lifecycle guard. The
 	// guard's final check and the commit are one acceptance: a scope that ended
@@ -3375,13 +3427,18 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 // exceed what the same credential may read. The caller must hold s.mu.
 func (s *Service) unreadCountLocked(ctx context.Context, subscriberID, appID string, cutoff time.Time, scope model.AppAccessScope) (int, error) {
 	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
+	audienceClause, audienceArgs, err := audiencePredicate(ctx, s.db, subscriberID, "e")
+	if err != nil {
+		return 0, err
+	}
 	query := `
 		SELECT count(*)
 		FROM event_states es
 		JOIN events e ON es.event_id = e.id
-		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?` + channelPredicate + `
+		WHERE es.subscriber_id = ? AND e.app_id = ? AND es.seen = 0 AND e.received_at >= ?` + channelPredicate + audienceClause + `
 	`
 	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
+	args = append(args, audienceArgs...)
 	var unread int
 	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&unread); err != nil {
 		return 0, fmt.Errorf("failed to count unread for app %s: %w", appID, err)
@@ -3441,8 +3498,12 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 	// page can never contain an event from a resource the request does not hold.
 	channelPredicate, channelArgs := scopeChannelPredicate(scope, "e")
 
+	audienceClause, audienceArgs, err := audiencePredicate(ctx, s.db, subscriberID, "e")
+	if err != nil {
+		return model.EventPage{}, err
+	}
 	if !retained {
-		return s.receivedEventsLocked(ctx, subscriberID, appID, cursor, limit, cutoff, channelPredicate, channelArgs)
+		return s.receivedEventsLocked(ctx, subscriberID, appID, cursor, limit, cutoff, channelPredicate+audienceClause, append(channelArgs, audienceArgs...))
 	}
 
 	// A retained read is the App's own history in index order. Its cursor is the
@@ -3477,11 +3538,12 @@ func (s *Service) eventsPage(ctx context.Context, subscriberID string, appID str
 		       es.seen, es.notification_cleared, es.notification_replaced, es.notify
 		FROM events e
 		LEFT JOIN event_states es ON e.id = es.event_id AND es.subscriber_id = ?
-		WHERE e.app_id = ? AND e.received_at >= ?` + channelPredicate + `
+		WHERE e.app_id = ? AND e.received_at >= ?` + channelPredicate + audienceClause + `
 		  AND e.seq > ?
 		ORDER BY e.seq ASC LIMIT ?
 	`
 	args := append([]any{subscriberID, appID, cutoff}, channelArgs...)
+	args = append(args, audienceArgs...)
 	args = append(args, cursorSeq, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -3623,14 +3685,23 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 	var summaryJSON, sourceJSON string
 	var jsSeq uint64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json
+		SELECT js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key
 		FROM events
 		WHERE id = ? AND received_at >= ?
 	`, eventID, cutoff).Scan(
 		&jsSeq, &evt.ID, &evt.AppID, &evt.Type, &evt.Channel, &evt.DedupKey, &evt.MergeKey,
-		&evt.OccurredAt, &evt.ReceivedAt, &summaryJSON, &sourceJSON,
+		&evt.OccurredAt, &evt.ReceivedAt, &summaryJSON, &sourceJSON, &evt.AudienceMode, &evt.AudienceKey,
 	)
 	if err == nil {
+		allowed, audienceErr := eventAudienceAllows(ctx, s.db, evt.AppID, subscriberID, evt.ID, evt.AudienceMode, evt.AudienceKey)
+		if audienceErr != nil {
+			return model.EventDetail{}, audienceErr
+		}
+		if !allowed {
+			// An unauthorized audience is reported exactly like an unknown Event:
+			// the refusal creates no EventState and reveals no existence.
+			return model.EventDetail{}, ErrNotFound
+		}
 		// The App that owns this event decides whether the request may read it. A
 		// protected App whose canonical channel the request does not authorize is
 		// refused before the body is fetched from JetStream and before any seen
@@ -3660,6 +3731,9 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 	evt.Data = fullEvent.Data
 	evt.CorrelationID = fullEvent.CorrelationID
 	evt.ReplyTo = fullEvent.ReplyTo
+	// Private audience is enforcement state, never detail content.
+	evt.AudienceMode = ""
+	evt.AudienceKey = ""
 
 	var state model.EventState
 	var seen, notifClr, notifRep, notify int
@@ -3780,15 +3854,19 @@ func (s *Service) Notifications(ctx context.Context, subscriberID string) ([]mod
 	if scopePredicate != "" {
 		scopeClause = " AND (" + scopePredicate + ")"
 	}
+	audienceClause, audienceArgs, err := audiencePredicate(ctx, s.db, subscriberID, "e")
+	if err != nil {
+		return nil, err
+	}
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT n.id, n.event_id, n.app_id, n.summary_json, n.received_at
 		FROM notifications n
 		JOIN event_states es ON n.subscriber_id = es.subscriber_id AND n.event_id = es.event_id
 		JOIN events e ON n.event_id = e.id
-		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?`+scopeClause+`
+		WHERE n.subscriber_id = ? AND es.notification_cleared = 0 AND es.notification_replaced = 0 AND e.received_at >= ?`+scopeClause+audienceClause+`
 		ORDER BY n.received_at DESC
-	`, append([]any{subscriberID, cutoff}, scopeArgs...)...)
+	`, append(append([]any{subscriberID, cutoff}, scopeArgs...), audienceArgs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query notifications: %w", err)
 	}
@@ -4059,7 +4137,7 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
 	}
 	if strings.HasPrefix(target, "channel:") {
-		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; address the receiver directly with session.<id>, agent.<owner> or an inbox.<id>", ErrInvalid)
+		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; send to a named Inbox or a registered app resource", ErrInvalid)
 	}
 
 	app := ""
@@ -4087,47 +4165,15 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		app = "inbox"
 	}
 	if app == "" {
-		// A bare session id was the removed agent_message direct path; the same
-		// receiver is reached through its default address.
+		// A bare session id was the removed agent_message direct path. Default
+		// addresses are retired Inbox routes too, so a registered session or owner
+		// id is not a destination by itself: it is reached through a named Inbox it
+		// subscribed to, or through the Task message API.
 		hint := ""
 		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
-			hint = fmt.Sprintf("; %q is a registered session - use %s", target, model.SessionAddress(target))
+			hint = fmt.Sprintf("; %q is a registered session, which is reached through a named Inbox it subscribed to", target)
 		}
-		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use session.<id>, agent.<owner> or an inbox.<id> address%s", ErrInvalid, target, hint)
-	}
-
-	// A session default address must name the Session the gateway registered: an
-	// Agent row behind the same prefix would take the message into an address no
-	// Session can ever claim, so the wrong kind is refused. An owner without a
-	// resident session keeps its agent address instead - that address needs no
-	// row, because it holds the message for later pickup - and an ended Session's
-	// address still accepts delivery: its rules died with it, so the message
-	// waits in retained history for a replacement of that owner.
-	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
-		targetSub, err := s.Subscriber(ctx, id)
-		if err != nil {
-			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
-		}
-		if targetSub.Kind != "session" {
-			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
-		}
-	}
-
-	// A session default address must name the Session the gateway registered: an
-	// Agent row behind the same prefix would take the message into an address no
-	// Session can ever claim, so the wrong kind is refused. An owner without a
-	// resident session keeps its agent address instead - that address needs no
-	// row, because it holds the message for later pickup - and an ended Session's
-	// address still accepts delivery: its rules died with it, so the message
-	// waits in retained history for a replacement of that owner.
-	if kind, id, ok := model.DefaultAddressParts(target); ok && kind == "session" {
-		targetSub, err := s.Subscriber(ctx, id)
-		if err != nil {
-			return model.Event{}, fmt.Errorf("%w: target session %q not found: %v", ErrInvalid, id, err)
-		}
-		if targetSub.Kind != "session" {
-			return model.Event{}, fmt.Errorf("%w: target %q is a %s, not a session", ErrInvalid, target, targetSub.Kind)
-		}
+		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use a named inbox.<id> or a registered app resource%s", ErrInvalid, target, hint)
 	}
 
 	s.mu.Lock()
@@ -4146,12 +4192,10 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		return model.Event{}, err
 	}
 
-	// The reply address is the registered sender's own default Inbox address. Core
-	// derives it from the session it already validated, so neither the model's
-	// arguments nor the composing App can aim a reply anywhere else. Correlation
-	// ids stay empty here: the tools that own a request-and-answer relationship
-	// (Task) fill them on the events they publish.
-	composed.ReplyTo = model.SessionAddress(sessionID)
+	// A send is one-way: the retired default addresses provide no routable reply
+	// target, so reply_to stays empty for every App. Task messages are the only
+	// route with an explicit reply address, and they use agent://@amg/<task_id>
+	// through the participant-checked Task message API.
 
 	accessCtx := model.AccessContextFrom(ctx)
 	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {

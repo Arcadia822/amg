@@ -18,7 +18,7 @@ title: 数据模型与 Schema 边界
 | 事件触发记录（Trigger） | `new-session` 订阅匹配事件并向 Runtime 请求创建 Session 的记录 | 保存稳定 request ID、Runtime、事件和订阅引用、冻结启动配置、概要与指令、真实会话引用和入口；状态取值分别为 `pending`（索引恢复时保留触发意图、不执行交付）、`launching`、`started`、`failed` 与 `unknown`，交付尝试、创建回执与 Harness 已开始是不同事实；同一事件对同一订阅不重复创建 |
 | 会话（Session） | Agent 在 Harness 中的一次工作上下文 | 人可直接启动；订阅触发的新会话由指定 Runtime 托管。Core 不运行 Harness；会话结束时仅使其自身的 `in-session` 订阅失效 |
 | 会话事件状态 | 某条事件对某个会话的独立关注和通知状态 | `seen`、通知已清除、通知已替换分别保存；红点由未看状态派生，运行期不再维护独立 `badge_cleared`。新 Session 关联事件时初始未看，Agent 打开或清红点后已看 |
-| Channel | Agent 消息应用里的逻辑地址 | 无需显式创建，支持精确名称与层级通配 |
+| Channel | App 声明的 canonical 作用域地址 | 由 App 在资源或授权结果里声明，不是模型可自报的自由标签：Inbox 为具名 `inbox.<id>`，Task 的 `task.message` 不按频道交付而按精确参与者受众（`event_audience`）投递。`session.<id>` / `agent.<owner>` 默认地址已随 FAC-52 停用，`channel:<name>` 与层级通配随 FAC-23 删除 |
 | App 资源（AppResource） | App 拥有的公开资源元数据 | 包含稳定 ID、名称、channel、状态、创建时间和投递信息；Inbox 是首个使用方，token 留在 App 私有存储，公开发现不含凭据，Core 不增加 Inbox 绑定表 |
 | Runtime | 插件声明的执行目标 | 声明 ID、支持的 Harness 与环境约束；仅所属插件报告状态和创建结果。最后成功心跳、真实创建回执和 Harness 开始执行是不同事实 |
 | 调度条目（app_schedules） | App 经上下文 API 登记、持久化在 SQLite 的定时 | 单次（`at`/`in`）、固定周期（`interval`）与标准 cron 三种形态；停机期间错过的触发在恢复后只补发一次并标 `late: true`；每个 owner 有条目数与最小间隔上限；cron 按标准 crontab 语义在该表达式时区（`CRON_TZ=<zone>` 前缀，缺省为本地时区）的墙钟上求值，其下限不只按表达式字段集算出的墙钟间隔，还按真实 `Next` 走一遍未来两年的触发序列得到实测相邻间隔：注册据此拒绝低于下限的表达式并报出实测间隔（退钟重复的墙钟时间会把一天一次的间隔缩到退钟时长，进钟跳过的时刻会拉长），派发每次推进再按与上一次触发的实际间隔复核、跳过退钟重复的那次，因此时区数据后来变化也不会产生低于下限的相邻触发；工具调用 scope 只能登记单次，长期调度仅限后台 App scope，App 上下文已取消时拒绝开始登记；取消把条目留作 tombstone：停止未来触发、释放活跃配额，但保留 id 与 operation 身份，旧请求重放只返回原回执、不重新装定时；operation 幂等按请求身份判定（同 owner、同 operation 的 kind、提交时的时间字段与 payload 原始字节必须一致，payload 按提交字节取哈希，空白不同的同一份 JSON 属于不同请求；相对 `in` 不因重试时刻重算而失配），同键不同请求返回冲突，身份匹配先于时间校验，已过期的绝对 deadline 重试仍恢复原回执，身份随条目保留到数据保留期；触发历史保留最近若干次与迟到标记。到期回调是 at-most-once 的 claim：调度器在回调前持久推进状态，claim 只证明该 occurrence 已交付，不证明 App 已提交任何业务结果；回调内崩溃即丢这一次投递，漏掉的到期事实由 App/Task 按自身持久 deadline 与未终结状态对账补齐 |
@@ -27,7 +27,7 @@ title: 数据模型与 Schema 边界
 
 取消只停止未来触发。Core 目前没有 App 可用的退订面，`amg_timer_cancel` 的回执因此带 `subscription_retained=true`：`timer.sub.<timer_id>` 订阅行仍会出现在 `amg_subscriptions` 中，只是不会再收到该 timer 的事件，创建会话结束后才随 `in-session` 订阅一起失效。不新增退订 API，也不把该行伪装成已退订。
 
-Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `correlation_id`（由拥有请求-回答关系的工具填写）/ `reply_to`（Core 按已登记发送会话填成 `session.<sender_id>`）/ `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
+Event 需要表达来源、任务关联与发生时间，使 Agent 能核对结果是否仍适用。平台事件按原正文提取提交、仓库、触发者等实际信息。任务回报分别表达完成、失败、turn 结束和进程退出，不能把一次回复或退出自动解释为任务完成。实现中的信封字段为 `id` / `app_id` / `type` / `channel` / `dedup_key` / `merge_key` / `correlation_id`（由拥有请求-回答关系的工具填写）/ `reply_to`（只由 Core 或拥有请求-回答关系的 App 填写：投递到具名 Inbox 时为空，Task 消息为 `agent://@amg/<task_id>`，不再合成 `session.<sender_id>`）/ `occurred_at` / `received_at` / `summary{title,body}` / `data`（原始 JSON 原样保留）/ `source{platform,verified,headers}`。在多沙盒集中向人提问（Ask User Question）目标能力中，人作为接收者，Question 是需回答的结构化 Event，待设计概念包含持久问题标识、原提问 Session 关联、问题概要与选项/详情分层结构，以及未回答、已回答、返回失败状态（回答只回传原提问 Session，不混入 `new-session` 订阅启动规则；原 Session 结束或不可达时记为返回失败，不伪报成功，也不自动替换为新 Session），不能用普通单向通知代替；该能力尚未实现，本轮不新增问答机器 Schema。
 
 Event 是应用归属和内容的唯一全局记录，会话事件状态与事件触发记录是接收与触发视角。实现方式是：事件正文唯一保存在内嵌 JetStream 流中，SQLite 的 `events` 表只保存信封索引（含 `js_seq` 与概要/来源元数据），不为每个接收会话或新启动的 Session 复制全局事件；`event_states`、`triggers`、`behavior_results`、`notifications` 分别保存各会话的消费状态、触发关联与失败原因、行为执行结果与通知列表。订阅、迁移前的持久订阅规则及其修订在迁移时按事务与幂等要求合并为一张统一订阅表，保留 ID、启用与创建（含生效）时间、owner 归属与 `trigger.rule_id` 引用及唯一性；迁移代码可以解析旧列，但不保留旧的导出运行期类型或长期兼容层。
 
@@ -90,9 +90,9 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 任务等待时长不影响保存期，因为结果到达前事件尚未进入网关。事件发生时间和 AMG 接收时间语义不同，不能用补读或转发时间重置保留期限。
 
-订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。Inbox 的同 owner 会话地址按 owner 关系这一登记事实授权（Core 在会话表上以通用事实查询判定，不物化、也不截断 sibling 列表），因此已知旧事件与保存期内的同 owner 历史都可补取。
+订阅默认只处理建立或启用之后到达的事件。`amg_app` 的默认 `received` 范围查看当前 Session 已接收事件，沿用新到旧分页；App 显式允许的 `retained` 范围按本次请求授权 channel 读取保留历史，索引升序分页，游标绑定 App、资源范围和位置，超出保留范围报告历史缺口。补取不生成历史红点、不补触发新 Session，也不注入旧通知。停用后的 `session.<id>` 历史只在迁移时写入的 `legacy_inbox_read_grants` 与同 owner 关系范围内只读可补取，不再由任何默认规则产生新投递。
 
-`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。默认地址规则的登记属于 Session 初始化：会话行先提交，规则随后逐条经 App 授权写入，完成时在会话行留下持久完成标记；写入失败返回错误并在下次登记时补齐，已完成的初始化不再重跑，重连不复活已取消的规则。
+`in-session` 随创建它的 Session 显式结束而失效；连接断开保留订阅与状态，恢复监听只接收之后的新实时信号。`new-session` 归属稳定身份，创建者结束后仍可由同身份后续会话发现和取消。取消只停止未来动作，不终止已启动会话。事件继续遵循保留期，同一应用按接收顺序处理，不承诺跨应用全局顺序。**FAC-52 起 Session 登记不再初始化任何默认 Inbox 地址规则**：`subscribers.inbox_defaults_done` 与对应初始化步骤已退役，登记只提交会话行，不写订阅；旧数据库的 `session.<id>` / `agent.<owner>` 规则由一次性 cutover 以新修订停用，保留其只读历史授权与已保存事件，重连不会复活。
 
 ## 来源与授权
 
@@ -100,9 +100,13 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 
 退役 App 的历史（`agent_message` 的 `direct`/`channel` 事件与旧 `webhook` 事件）由一次性迁移重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、`summary`、`source` 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息，索引行与流检查点在同一事务内切换；`event_states`、triggers 与更早的检查点进度不变。归档没有 catalog 条目，只授予读权限（未看徽标、按原 ID `amg_open`、`scope=retained` 分页），拒绝发布、订阅与规范化。`mentions` 专用参数与提醒特配已彻底移除，业务提及值按普通业务 KV 在原载荷内保留。
 
-Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。
+Inbox 的权限由 App 的通用 `AppAuthorizer` 验证，Core 仅使用验证后的 App/channel 范围。请求上下文携带当前 Session 与 Bearer token；管理面依赖受信任网络边界，不使用全局管理密钥。token 不持久化为 Session 权限，不进入订阅快照、通知、事件 Source 或日志。普通订阅保存非秘密的规范 channel，读取概要、未看、通知、详情与清除时重新验证本次权限，已有 `event_states` 不构成授权。**FAC-52 起**，已绑定命名 Inbox 的 Agent 读取与订阅同时要求该 Inbox 的 token 与精确 `(owner_id, harness, canonical workspace)` tuple；`legacy_unbound` 只有 token-only 历史读取，第一次携带完整 profile 的有效订阅原子绑定，读取本身永不绑定。受众按 `audience_mode` 区分：命名 Inbox Event 为 `profile`（绑定 tuple 的摘要键），`task.message` 为 `explicit_sessions`（不可变的 `event_audience` 参与者行）。
 
-Inbox 实例文件由 App 在私有目录内原子保存为 0600。创建返回 token 且不自动订阅；名称可重复，ID 和地址稳定。关闭拒绝新发布与新订阅，但合法 token 仍可补取保存期内历史。人的凭据查看与关闭在受信任网络边界下的管理面直接执行（`GET .../credential`、`POST .../close`，无全局管理密钥门禁）；该管理面操作不能替代 Inbox token 创建接收订阅。
+Inbox 实例文件由 App 在私有目录内原子保存为 0600。版本 2 记录私有 `creator_session_id`、harness、workspace 与绑定状态，公开 `OwnerID` 改写为稳定 owner，token 不公开。创建返回 token 且不自动订阅；创建结果带 `credential_saved=false` 与 `save{inbox_id, token, how}`，提示把凭据存进该长期配置的私有存储（`AMG_TOKEN_FILE`），AMG 不代写 Harness 原生配置。名称可重复，ID 和地址稳定。关闭拒绝新发布与新订阅，但合法 token 仍可补取保存期内历史。人的凭据查看与关闭在受信任网络边界下的管理面直接执行（`GET .../credential`、`POST .../close`，无全局管理密钥门禁）；该管理面操作不能替代 Inbox token 与 profile tuple 创建接收订阅。
+
+## 定向投递、私有受众与 Inbox 迁移（FAC-52）
+
+Core 在追加任何 Task 定向事件或绑定 profile 的 Inbox 事件前，先写入 `targeted_event_admissions`：operation 与 payload 摘要、稳定 Event ID、`dispatch_kind`（`task_receiver` / `task_receipt` / `task_live_message` / `inbox_profile`）、Task/effect 或 Inbox 身份、pinned receiver 的 `subscription_id` / `revision` / `profile_generation`、父回执订阅、受众（`explicit_sessions` / `profile` / legacy grant）以及分离的 admission 与 live-delivery 状态。`event_audience(event_id, session_id)` 保存 `task.message` 的精确参与者；`task_participant_grants` 绑定父回执 Session 与被接受子 Session，Task 终态关闭；`legacy_inbox_read_grants` 保存 cutover 前的只读历史授权；`core_migrations` 记录 `inbox.default_routes.v1` 与逐 Inbox 的 profile 绑定。TaskStore v2 持久化 receiver route、participant grant 与 `legacy_fanout` 分类；Inbox 文件版本 2 保存私有 creator session 与 profile tuple。启动顺序为 Inbox 文件 v2、Core cutover 与定向表迁移、TaskStore v2、TaskApp 恢复；任一步失败都保持定向派活禁用，不回退到默认地址。
 
 ## Schema 的维护方式
 
@@ -111,3 +115,4 @@ Inbox 实例文件由 App 在私有目录内原子保存为 0600。创建返回 
 仍未定稿：会话结束时未看事件的呈现与保留、集中问答（Question）结构与回传、对外线协议的冻结与版本兼容、插件权限边界。平台 OAuth 尚未实现，来源授权不成立。
 
 相关：[接口语义](interfaces.md)、[整体架构](Architecture.md)。
+

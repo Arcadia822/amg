@@ -21,7 +21,11 @@ const DocName = model.DocName("tasks")
 
 // storeFormat versions the payload. The App owns its domain schema; Core owns
 // the persistence envelope, so this string only ever guards Task's own bytes.
-const storeFormat = "amg.task.store.v1"
+const storeFormat = "amg.task.store.v2"
+
+// storeFormatV1 is the pre-FAC-52 aggregate. It is accepted only so the startup
+// migration can upgrade it in place; a migrated store is written as v2.
+const storeFormatV1 = "amg.task.store.v1"
 
 // Task lifecycle states. TaskRecord.Status is the single business truth;
 // progress is an event, not a state.
@@ -189,25 +193,34 @@ type OpRecord struct {
 
 // TaskRecord is one task's complete domain record.
 type TaskRecord struct {
-	ID          string          `json:"id"`
-	Rev         uint64          `json:"rev"`
-	Status      string          `json:"status"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
-	Caller      CallerFacts     `json:"caller"`
-	Assignee    Assignee        `json:"assignee"`
-	Title       string          `json:"title,omitempty"`
-	Instruction string          `json:"instruction"`
-	Data        json.RawMessage `json:"data,omitempty"`
-	DeadlineAt  *time.Time      `json:"deadline_at,omitempty"`
-	Prepare     PrepareState    `json:"prepare"`
-	Delivery    DeliveryFacts   `json:"delivery"`
-	Accept      *AcceptState    `json:"accept,omitempty"`
-	Progress    *ProgressState  `json:"progress,omitempty"`
-	Result      *ResultState    `json:"result,omitempty"`
-	Error       *ErrorState     `json:"error,omitempty"`
-	Effects     []*Effect       `json:"effects,omitempty"`
-	TerminalAt  *time.Time      `json:"terminal_at,omitempty"`
+	ID     string `json:"id"`
+	Rev    uint64 `json:"rev"`
+	Status string `json:"status"`
+	// Receiver pins the one new-session rule this Task dispatches to, and
+	// ParticipantGrantID is the immutable participant grant minted on acceptance.
+	Receiver               model.ReceiverRoute `json:"receiver,omitempty"`
+	ParticipantGrantID     string              `json:"participant_grant_id,omitempty"`
+	ParticipantGrantClosed bool                `json:"participant_grant_closed,omitempty"`
+	// LegacyFanout marks a v1 Task whose admitted dispatch cannot be proven to
+	// have reached exactly one execution receiver. Task messages are denied; the
+	// stored effect is never republished.
+	LegacyFanout bool            `json:"legacy_fanout,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+	Caller       CallerFacts     `json:"caller"`
+	Assignee     Assignee        `json:"assignee"`
+	Title        string          `json:"title,omitempty"`
+	Instruction  string          `json:"instruction"`
+	Data         json.RawMessage `json:"data,omitempty"`
+	DeadlineAt   *time.Time      `json:"deadline_at,omitempty"`
+	Prepare      PrepareState    `json:"prepare"`
+	Delivery     DeliveryFacts   `json:"delivery"`
+	Accept       *AcceptState    `json:"accept,omitempty"`
+	Progress     *ProgressState  `json:"progress,omitempty"`
+	Result       *ResultState    `json:"result,omitempty"`
+	Error        *ErrorState     `json:"error,omitempty"`
+	Effects      []*Effect       `json:"effects,omitempty"`
+	TerminalAt   *time.Time      `json:"terminal_at,omitempty"`
 }
 
 // store is the whole aggregate document.
@@ -233,7 +246,7 @@ func decodeStore(raw json.RawMessage) (*store, error) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("task store payload is unreadable: %w", err)
 	}
-	if s.Format != storeFormat {
+	if s.Format != storeFormat && s.Format != storeFormatV1 {
 		return nil, fmt.Errorf("task store payload has unknown format %q", s.Format)
 	}
 	if s.Tasks == nil {

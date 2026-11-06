@@ -10,8 +10,9 @@ import (
 // Tool names. The pair is the entire model surface: initiating a task and
 // updating one. Reads go through the retained task events, not a third tool.
 const (
-	ToolCreate = "amg_task_create"
-	ToolUpdate = "amg_task_update"
+	ToolCreate  = "amg_task_create"
+	ToolUpdate  = "amg_task_update"
+	ToolMessage = "amg_task_message"
 )
 
 // ToolDefinitions returns the two task tools with their input schemas. No tool
@@ -48,6 +49,21 @@ func ToolDefinitions() []model.AppToolDefinition {
 					},
 				},
 				"required": []string{"receiver", "instruction"},
+			},
+		},
+		{
+			Name:        ToolMessage,
+			Description: "Send a task-scoped message to the other participant of an accepted task. The sender and recipient derive from the Task record; the reply address is agent://@amg/<task_id>.",
+			App:         AppID,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string", "description": "已接受任务标识"},
+					"content": map[string]any{"type": "string", "minLength": 1, "description": "消息正文"},
+					"data":    map[string]any{"type": "object", "description": "可选结构化业务数据", "additionalProperties": true},
+				},
+				"required":             []string{"task_id", "content"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -103,6 +119,8 @@ func (a *App) Call(ctx context.Context, name string, scope model.ToolCallScope, 
 		return a.Create(ctx, scope, args)
 	case ToolUpdate:
 		return a.Update(ctx, scope, args)
+	case ToolMessage:
+		return a.SendTaskMessage(ctx, scope, args)
 	default:
 		return nil, errf(CodeInvalidArgument, "unknown task tool %q", name)
 	}

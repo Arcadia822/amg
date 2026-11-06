@@ -41,3 +41,14 @@ Preconditions: an owned run with `launch`, `doctor`, `seed`, and a real local mo
 ## Gotchas
 
 `receiver` uses `session:<id>` / `agent:<id>`; the message address form `session.<id>` is refused here. Admission is decided against the target's own current rules, so a cancelled receiver rule blocks new dispatches even though the App exists. `publish` is the fact to record — a dispatch whose event never published must not be read as delivered, and `publish=pending` also blocks acceptance until the delivery fact lands. `amg_open` marks the event seen; the retained read does not. Task and Timer have no `scripts/smoke.go` scenario group, so `go test ./internal/taskapp ./internal/api -run Task` is source evidence only and never replaces the live run.
+
+
+## Task-scoped messages (FAC-52)
+
+- `message` is `amg_task_message {task_id, content, data?}`; no sender, recipient or reply address is accepted. The Task App derives both participants from its record (initiating Session and the exact accepting Session) and `reply_to` is `agent://@amg/<task_id>`. OMP maps `write agent://@amg/<task_id>` to the same call; every other `agent://` path still uses native `write`.
+- `message-admission` requires `status=accepted` plus an open `TaskParticipantGrant`. A progress or completion call does not need the endpoint; a message does, so the recipient must be attached and its endpoint lease fresh.
+- `refusals` with no Event: wrong task, wrong participant, terminal or expired Task, `legacy_fanout` Task, detached/ended recipient, expired lease and a full frame buffer. Record the returned error text; do not infer delivery from a tool response alone.
+- `delivery` is one full `amg.task.message.v1` frame (`event_id`, `task_id`, `from`, `reply_to`, `content`, `data`) injected into the recipient's live conversation and never replayed after a reconnect. The ordinary notification stays a summary.
+- `terminal` closes the grant on completion, failure, cancellation, expiry or orphaning; messages after that fail, and already accepted messages stay readable by the two participants only.
+- `cancellation` commits the terminal state and the pending parent effect first, closes the grant, then sends at most one ephemeral `task_cancelled` control frame. It is cooperative: never record it as a remote process kill.
+- `dispatch` goes only to the receiver pinned at admission (`subscription_id`, revision, profile generation). Editing, disabling or rebinding that rule before admission fails visibly; a broad matching `new-session` Task subscription receives nothing. A v1 Task store migrates before dispatch and an admitted effect is never republished.

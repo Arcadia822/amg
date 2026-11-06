@@ -297,3 +297,45 @@ func TestParseConfigScenario(t *testing.T) {
 		t.Errorf("expected error for unknown scenario, got nil")
 	}
 }
+
+// TestNamedInboxEvidenceIsRedacted pins the report contract: evidence names the
+// address a scenario used and never the receiver token that authorizes reading
+// it, so a published smoke report can be shared as-is.
+func TestNamedInboxEvidenceIsRedacted(t *testing.T) {
+	const token = "amg_inb_secret_value"
+	inbox := namedInbox{ID: "inb_1", Channel: "inbox.inb_1", Name: "Smoke", Token: token}
+	raw, err := json.Marshal(inbox.evidence())
+	if err != nil {
+		t.Fatalf("marshal evidence: %v", err)
+	}
+	if strings.Contains(string(raw), token) {
+		t.Fatalf("evidence disclosed the receiver token: %s", raw)
+	}
+	if !strings.Contains(string(raw), tokenFingerprint(token)) {
+		t.Fatalf("evidence does not carry the token fingerprint: %s", raw)
+	}
+	if !strings.Contains(string(raw), inbox.Channel) {
+		t.Fatalf("evidence does not name the Inbox channel: %s", raw)
+	}
+}
+
+// TestIsRetiredInboxAddress pins which channels the Inbox cutover retired: the
+// session.<id> and agent.<owner> default addresses, and nothing a named Inbox
+// owns.
+func TestIsRetiredInboxAddress(t *testing.T) {
+	cases := []struct {
+		channel string
+		want    bool
+	}{
+		{"session.smoke-sess-a", true},
+		{"agent.smoke-owner", true},
+		{"inbox.inb_1", false},
+		{"direct", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := isRetiredInboxAddress(c.channel); got != c.want {
+			t.Errorf("isRetiredInboxAddress(%q) = %v; want %v", c.channel, got, c.want)
+		}
+	}
+}

@@ -44,12 +44,20 @@ type ReceiverTarget struct {
 // ReceiverRuleFact is one receiver rule of the bound App that the draft event
 // would actually match for the named target. Zero facts means no configured
 // receiver; more than one is an ambiguity the caller must reject instead of
-// resolving by first acceptance.
+// resolving by first acceptance. Revision and ProfileGeneration are the exact
+// immutable facts a Task pins for its one dispatch: Core revalidates both under
+// the admission transaction and never falls back to another rule. A session
+// rule names the target Session it routes into; Delivery carries the rule's own
+// wake policy so a caller can refuse a policy it cannot honour.
 type ReceiverRuleFact struct {
-	SubscriptionID string `json:"subscription_id"`
-	OwnerID        string `json:"owner_id"`
-	Mode           string `json:"mode"`
-	Enabled        bool   `json:"enabled"`
+	SubscriptionID    string          `json:"subscription_id"`
+	OwnerID           string          `json:"owner_id"`
+	Mode              string          `json:"mode"`
+	Enabled           bool            `json:"enabled"`
+	Revision          uint64          `json:"revision"`
+	ProfileGeneration string          `json:"profile_generation"`
+	TargetSessionID   string          `json:"target_session_id,omitempty"`
+	Delivery          *DeliveryPolicy `json:"delivery,omitempty"`
 }
 
 // DeliveryLaunch is one recorded delivery of the effect event: a launch trigger
@@ -59,6 +67,7 @@ type ReceiverRuleFact struct {
 type DeliveryLaunch struct {
 	TriggerID      string `json:"trigger_id,omitempty"`
 	SubscriptionID string `json:"subscription_id,omitempty"`
+	AgentID        string `json:"agent_id,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	RuntimeRef     string `json:"runtime_ref,omitempty"`
 	Status         string `json:"status"`

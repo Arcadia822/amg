@@ -272,16 +272,19 @@ func TestTaskJourneyClaudeToCodexRetainedReceipt(t *testing.T) {
 		t.Fatalf("the task document must hold the task: %s", raw)
 	}
 
-	// T3 cross-session receipt: a later session of the same stable owner reads
-	// the same original events, without reviving the initiator or replaying a
-	// notification into it.
+	// A new session with the same owner is not a Task participant. Retained
+	// lifecycle receipts remain private to the exact initiating session.
 	successor, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_claude_2", Title: "Claude Code (new)", Harness: "omp", Workspace: "/tmp/claude-ws", OwnerID: initiator.OwnerID})
 	if err != nil {
 		t.Fatalf("failed to register the successor session: %v", err)
 	}
 	successorEvents := retainedTaskEvents(t, svc, successor.ID)
-	if len(successorEvents) != len(events) {
-		t.Fatalf("the successor must read the same retained chain: got %d, want %d (%v)", len(successorEvents), len(events), eventTypes(successorEvents))
+	if len(successorEvents) != 0 {
+		t.Fatalf("a sibling session must not read private Task receipts: %v", eventTypes(successorEvents))
+	}
+	successorCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: successor.ID})
+	if _, err := svc.Detail(successorCtx, successor.ID, detail.Event.ID, false); err == nil {
+		t.Fatal("a sibling session must not open a private Task receipt")
 	}
 	if _, err := svc.Subscriber(ctx, initiator.ID); err != nil {
 		t.Fatalf("reading retained history must not drop the original session: %v", err)

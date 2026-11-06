@@ -58,7 +58,7 @@ panes are never touched. For smoke runs, select a unique name such as
 ### Outcome classification
 - Pre-flight failures with no side effect (unknown target, unsupported harness, missing
   request id, blank workspace, unreachable target, unreachable remote gateway,
-  unavailable extension) are definite rejections.
+  unavailable or incomplete extension bundle) are definite rejections.
 - Failures after a native mutation was dispatched are settled by native evidence:
   a confirmed present agent is recorded as created, a confirmed absence
   (`agent_not_found`) as rejected, and an inconclusive lookup as **unknown**.
@@ -114,11 +114,20 @@ The real OMP extension is loaded from `AMG_OMP_EXTENSION_PATH` when set, otherwi
 the shipped repository path resolved relative to the plugin directory
 (`../../../extensions/omp/index.ts`). There is no embedded or partial fallback and no
 search of unrelated working directories: an unreadable extension is an explicit
-creation failure. On a remote target the extension is written to an owned,
-session-scoped directory (`<remote home>/.amg/extensions/herdr_runtime/<session>/omp/index.ts`)
-with its dependency at `<session>/shared/hints.ts`,
-using its resolved absolute path, which is then passed to the agent. No user extension
-file is ever overwritten.
+creation failure.
+
+The entrypoint imports its shared modules by relative path, so the bundle is exactly four
+files and all of them are required: `omp/index.ts`, `shared/hints.ts`,
+`shared/endpoint.ts` and `shared/sse.ts`. Loading and deployment both refuse an incomplete
+bundle before anything is written, so a missing dependency can never reach the target as a
+`Cannot find module '../shared/endpoint.js'` failure inside the Harness. What the SDKs
+provide — `@sinclair/typebox` and `@oh-my-pi/pi-coding-agent` — stays external and is never
+copied.
+
+On a remote target the bundle is written to an owned, session-scoped directory
+(`<remote home>/.amg/extensions/herdr_runtime/<session>/omp/index.ts` with its dependencies
+under `<session>/shared/`), and the entrypoint's resolved absolute path is what the agent
+loads. No user extension file is ever overwritten.
 
 The provider passes `-e <extension path>` explicitly, which loads it regardless of
 extension discovery flags, and adds no mode gate: nothing in this provider disables the
@@ -235,7 +244,7 @@ explicit workspace; neither is defaulted:
 | `AMG_REMOTE_GATEWAY_URL` | unset | Reachable gateway URL for all remote targets |
 | `AMG_GATEWAY_URL_HOST_C1` | unset | Reachable gateway URL for `host-c1` |
 | `AMG_GATEWAY_URL_BOX_C1` | unset | Reachable gateway URL for `box-c1` |
-| `AMG_OMP_EXTENSION_PATH` | unset (shipped repo path used) | Explicit path to `extensions/omp/index.ts` |
+| `AMG_OMP_EXTENSION_PATH` | unset (shipped repo path used) | Explicit path to the extension entrypoint; its sibling `../shared` must hold `hints.ts`, `endpoint.ts` and `sse.ts` |
 
 ## Native Observed Response Shapes
 

@@ -751,6 +751,12 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "hints.ts"), []byte("export const TEST = 1;\n"), 0o644); err != nil {
 		t.Fatalf("write the shared hints fixture: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "endpoint.ts"), []byte("export const TEST_ENDPOINT = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write the shared endpoint fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "sse.ts"), []byte("export const TEST_SSE = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write the shared sse fixture: %v", err)
+	}
 
 	const sessionName = "amg-create-isolation"
 	client := startProvider(t, buildProvider(t),
@@ -873,11 +879,13 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 	if string(overlay) != "autoResume: false\n" {
 		t.Errorf("overlay content = %q, want %q", string(overlay), "autoResume: false\n")
 	}
-	if _, err := os.Stat(filepath.Join(ownedDir, "omp", "index.ts")); err != nil {
-		t.Errorf("the deployed extension is not beside the overlay: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(ownedDir, "shared", "hints.ts")); err != nil {
-		t.Errorf("the deployed shared hints is not beside the overlay: %v", err)
+
+	// The complete bundle is beside the overlay: the entrypoint and every shared
+	// module it imports, at the specifiers it imports them by.
+	for _, rel := range []string{"omp/index.ts", "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts"} {
+		if _, err := os.Stat(filepath.Join(ownedDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("the deployed bundle is missing %s beside the overlay: %v", rel, err)
+		}
 	}
 
 	// The native start must carry the flags it needs and then this run's input file

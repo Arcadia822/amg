@@ -56,6 +56,25 @@ func parseUpdateInput(args json.RawMessage) (updateInput, error) {
 // its committed result; a different operation on a terminal task conflicts and
 // reads the winner instead of rewriting history.
 func (a *App) Update(ctx context.Context, scope model.ToolCallScope, args json.RawMessage) (any, error) {
+	in, err := parseUpdateInput(args)
+	if err != nil {
+		return nil, err
+	}
+	// Every transition holds the Task's gate, not only the terminal ones: the
+	// reconciliation this call performs may itself commit a terminal fact, and a
+	// concurrent message admission must never interleave with either.
+	var out any
+	var updateErr error
+	if gateErr := a.withTaskGate(in.TaskID, func() error {
+		out, updateErr = a.updateUnlocked(ctx, scope, args)
+		return updateErr
+	}); gateErr != nil {
+		return nil, gateErr
+	}
+	return out, nil
+}
+
+func (a *App) updateUnlocked(ctx context.Context, scope model.ToolCallScope, args json.RawMessage) (any, error) {
 	caller := scope.Caller()
 	sessionID := strings.TrimSpace(caller.SessionID)
 	if sessionID == "" {
@@ -244,7 +263,35 @@ func (a *App) Update(ctx context.Context, scope model.ToolCallScope, args json.R
 		return nil, err
 	}
 
-	_ = a.publishPending(ctx, scope, []string{in.TaskID})
+	// Acceptance mints the immutable participant grant after the CAS commit: the
+	// exact parent receipt Session and the Session this transition accepted.
+	if in.Status == StatusAccepted {
+		if err := a.ensureParticipantGrant(ctx, scope, in.TaskID); err != nil {
+			return nil, err
+		}
+	}
+	// A terminal Task closes its message route before any live control frame is
+	// attempted. The committed state already owns the terminal fact, so a failed
+	// closure suppresses the frame and is retried by recovery instead.
+	if isTerminal(in.Status) {
+		if err := a.closeParticipantGrant(ctx, scope, in.TaskID); err != nil {
+			if in.Status == StatusCancelled {
+				return nil, err
+			}
+		}
+		if in.Status == StatusCancelled {
+			if err := a.sendCancellationFrame(ctx, scope, in.TaskID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if isTerminal(in.Status) {
+		// The caller already holds this Task's gate.
+		_ = a.publishTaskPending(ctx, scope, in.TaskID)
+	} else {
+		_ = a.publishPending(ctx, scope, []string{in.TaskID})
+	}
 
 	s, err = a.read(ctx, scope)
 	if err != nil {

@@ -53,3 +53,7 @@ Preconditions: an owned run with `launch`, `doctor`, `seed`. `scripts/fixtures/a
 A conflict is a normal concurrency outcome, not an error to retry blindly: read again, merge, and commit against the new revision. The engine's revision is Core's; an App must not invent its own. Reading a document is never a business outcome, and the probe's payload is opaque test data - do not read Task's `tasks` document as if it were the Task API; use `amg_task_*` and the retained events. The on-disk encoding is Core-internal and may change with the envelope version; assert on `v`, `rev`, `sum` and payload content, never on the file name grammar beyond locating the file.
 
 The on-disk name is derived from both the App id and the document name, so a document called `journal.json` is not a file called `journal.json`: encode both components before locating anything, and never assume a caller-supplied name reaches the filesystem unchanged.
+
+## Targeted admission tables (FAC-52)
+
+Core now owns `targeted_event_admissions`, `event_audience`, `task_participant_grants`, `legacy_inbox_read_grants` and `core_migrations` in addition to the Task aggregate document. TaskStore v2 adds the pinned receiver route and participant grant ID; the Inbox file is version 2 with private `creator_session_id`, harness, workspace and binding state.

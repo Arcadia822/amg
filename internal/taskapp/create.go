@@ -132,6 +132,7 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 	// Replay fast path: an already committed operation returns to its own task
 	// without re-running admission, which may legitimately have changed since.
 	taskID := ""
+	var receiver model.ReceiverRoute
 	s, err := a.read(ctx, scope)
 	if err != nil {
 		return nil, err
@@ -158,6 +159,18 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 			return nil, errf(CodeTargetNotSubscribed, "no enabled Task receiver rule matches %s", target.Kind+":"+target.ID)
 		case len(rules) > 1:
 			return nil, errf(CodeAmbiguousReceiver, "%d receiver rules match %s; refusing an ambiguous dispatch", len(rules), target.Kind+":"+target.ID)
+		}
+		// A Task assignment is immediate. A window or a quiet period belongs to
+		// that rule's own wake policy, which this dispatch never applies, so an
+		// unsupported policy is refused here instead of being silently bypassed.
+		if policy := rules[0].Delivery; policy != nil && (policy.WindowSeconds > 0 || policy.DND != nil) {
+			return nil, errf(CodeInvalidArgument, "receiver rule %s uses a delivery window or quiet period; a Task assignment needs an immediate receiver", rules[0].SubscriptionID)
+		}
+		receiver = model.ReceiverRoute{
+			SubscriptionID:    rules[0].SubscriptionID,
+			Revision:          rules[0].Revision,
+			ProfileGeneration: rules[0].ProfileGeneration,
+			TargetSessionID:   rules[0].TargetSessionID,
 		}
 		taskID = newID("tsk")
 		createdAt := a.now()
@@ -189,6 +202,7 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 				Instruction: in.Instruction,
 				Data:        in.Data,
 				DeadlineAt:  deadline,
+				Receiver:    receiver,
 			}
 			s.Tasks[taskID] = task
 			if opKey != "" {
@@ -466,6 +480,8 @@ func publishState(t *TaskRecord) string {
 			return "confirmed"
 		case EffectUnknown:
 			return "unknown"
+		case EffectFailed:
+			return "rejected"
 		default:
 			return "pending"
 		}
@@ -476,6 +492,8 @@ func publishState(t *TaskRecord) string {
 			return "confirmed"
 		case EffectUnknown:
 			return "unknown"
+		case EffectFailed:
+			return "rejected"
 		}
 	}
 	return "pending"

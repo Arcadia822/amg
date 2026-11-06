@@ -215,80 +215,6 @@ func pluginInfoByID(reg *Registry, id string) (model.PluginInfo, bool) {
 	return model.PluginInfo{}, false
 }
 
-// TestComposeInboxDefaultAddressAndRefusedTargets pins the cutover's send
-// contract: a request naming no App resolves through the Inbox App, so a
-// default address yields the inbox envelope with the address as its channel,
-// while the removed agent_message targets (a bare session id and a
-// channel:<name> broadcast) resolve to nothing and are refused instead of
-// being reinterpreted.
-func TestComposeInboxDefaultAddressAndRefusedTargets(t *testing.T) {
-	reg := newRegistry(t)
-	ctx := context.Background()
-	req := model.SendRequest{
-		Format:  "amg.message.v1",
-		Target:  "session.sess_target",
-		Title:   "Direct Greeting",
-		Content: "hello",
-		Data:    json.RawMessage(`{"opaque":true}`),
-	}
-
-	composed, err := reg.ComposeMessage(ctx, "", "sess_sender", req)
-	if err != nil {
-		t.Fatalf("compose without an app: %v", err)
-	}
-	var env InboxMessageEnvelope
-	if err := json.Unmarshal(composed.Data, &env); err != nil {
-		t.Fatalf("unmarshal composed data: %v", err)
-	}
-	if env.Format != "amg.message.v1" {
-		t.Errorf("expected format amg.message.v1, got %v", env.Format)
-	}
-	if env.From != "sess_sender" {
-		t.Errorf("expected data.from to name the sender, got %v", env.From)
-	}
-	if env.InboxID != "session.sess_target" {
-		t.Errorf("expected data.inbox_id to name the default address, got %v", env.InboxID)
-	}
-	if env.Message.Content != "hello" {
-		t.Errorf("expected data.message.content to carry the message, got %v", env.Message.Content)
-	}
-	var msgData map[string]any
-	if err := json.Unmarshal(env.Message.Data, &msgData); err != nil || msgData["opaque"] != true {
-		t.Errorf("expected message data to preserve caller opaque data, got %v", msgData)
-	}
-	if composed.AppID != InboxAppID {
-		t.Errorf("expected app inbox, got %q", composed.AppID)
-	}
-	if composed.Type != InboxEventType {
-		t.Errorf("expected inbox message type, got %q", composed.Type)
-	}
-	if composed.Channel != "session.sess_target" {
-		t.Errorf("expected the default address channel, got %q", composed.Channel)
-	}
-	if composed.Source.Platform != InboxAppID || !composed.Source.Verified {
-		t.Errorf("expected the default inbox source, got %+v", composed.Source)
-	}
-
-	// The removed agent_message targets are refused, not rewritten.
-	for _, target := range []string{"channel:ops", "sess_target"} {
-		if _, err := reg.ComposeMessage(ctx, "", "sess_sender", model.SendRequest{Format: "amg.message.v1", Target: target, Content: "x"}); err == nil {
-			t.Errorf("expected target %q to be refused", target)
-		}
-	}
-	// Naming the removed App is refused as well.
-	if _, err := reg.ComposeMessage(ctx, "agent_message", "sess_sender", req); err == nil {
-		t.Error("expected the removed agent_message App to be refused")
-	}
-	// The managed app keeps refusing unknown apps.
-	if _, err := reg.ComposeMessage(ctx, "no_such_app", "sess_sender", model.SendRequest{Format: "amg.message.v1", Target: "target", Content: "x"}); err == nil {
-		t.Error("expected an unknown app to be refused")
-	}
-}
-
-// TestDisabledAppKeepsHistoryReadable pins the boundary of disabling an App: it
-// stops future processing, but the record the App already holds stays readable -
-// openly for a public App, and for the protected Inbox only with its own valid
-// credential, so disabling never becomes a way around the read boundary.
 func TestDisabledAppKeepsHistoryReadable(t *testing.T) {
 	reg := newRegistry(t)
 	ctx := context.Background()
@@ -309,7 +235,7 @@ func TestDisabledAppKeepsHistoryReadable(t *testing.T) {
 		}
 	}
 
-	instance, token, err := reg.Inbox().CreateInbox("Retained", "sess_owner")
+	instance, token, err := reg.Inbox().CreateInbox("Retained", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_owner")
 	if err != nil {
 		t.Fatalf("create inbox: %v", err)
 	}

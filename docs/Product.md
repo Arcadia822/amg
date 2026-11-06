@@ -32,8 +32,8 @@ AMG 保持 Harness 中立，负责接收事件、按 `new-session` 订阅快照�
 | GitHub CI、Review 与 Linear 反馈 | 既可由 `new-session` 订阅按创建时快照启动新 Session 接续处理，也可匹配已有会话的 `in-session` 订阅（通知唤醒或静默红点）交给 Agent | 首版接入对象 |
 | 临时沙盒 Agent 回报 | 执行方显式发布完成或失败结果、摘要和产物链接，供 `new-session` 订阅拉起新 Session 接手或由已有会话的 `in-session` 订阅处理 | 首版场景，退出与任务完成分别表达 |
 | 多沙盒会话集中向人提问（Ask User Question） | 多个沙盒或后台 Session 经 Mac App 或 IM 统一向人发起提问（含持久问题标识与原提问 Session 关联，按概要→选项/详情渐进披露），人回答后返回原 Session 由 Harness 适配器继续执行 | 目标场景；Mac App 回答入口与 IM 双向适配待设计验证，原 Session 结束/不可达时不伪报成功且不自动替换新 Session，本轮原型尚未覆盖 |
-| 多 Session 互聊 | 同一 Harness 或不同 Harness 的独立会话互发消息、询问进度、交换结果并继续讨论 | 复用内置 Agent 消息的直达与频道能力；收到后怎样回复或行动由各自 Agent 决定，不要求父子会话关系 |
-| Agent 申请命名 Inbox 并接收主动投递 | Inbox 作为内置 App 资源，Agent 仅通过专属工具 `amg_inbox_create` 创建实例（直接下发随机 token），资源目录发现不含私有凭据，独立程序可直接向该地址投递，接收 Session 携带 Bearer token 经 `amg_subscribe` 建立 `in-session` 订阅 | 2026-10-15 已批准实施，2026-10-16 完成集成并通过验收 |
+| 临时 Session 通信与 Orchestrate | 独立即时通信 App 面向当前在线的 Session；需要子 Agent 共同讨论时，可在一次 Orchestrate 内建立临时群组 | 目标语义：点对点发送只接受在线目标，目标离线/无有效心跳时当次发送明确失败，不进入持久 Inbox 排队；群组任一成员的心跳租约过期即关闭通道，不结束 Session、不删除已保存记录。FAC-52 trial 已让 `session.<id>` / `agent.<owner>` 默认地址退役，并把一次 Orchestrate 内的父子通信收敛为 Task 作用域消息；临时群组、广播与通用 SessionChat 仍未实现 |
+| 长期 Agent 收件箱 | 长期 Agent 身份（例如绑定特定 OpenClaw agent 配置与 repo）持有一个稳定 Inbox；创建后须提醒创建者把 Inbox identity 凭据保存进该 Agent 的私有配置，供后续 Session 复用 | 用于跨 Session 的长期接收与补读，不用于临时 Session 对话；命名 Inbox/token、精确 profile tuple 绑定与创建结果里的凭据保存提示（`save`、`credential_saved=false`）随 FAC-52 trial 实施；与 OpenClaw config/repo 的自动生命周期绑定和代写原生配置仍未实现，AMG 不写 Harness 原生配置 |
 | 个人助手转交任务 | 助手发布请求，匹配 `new-session` 订阅按创建时快照启动新 Session（或进入已有本地会话）处理并回报 | 目标场景，专用连接器需验证后决定 |
 | 持续监听与线上告警响应（含无 Monitor Harness 补齐） | `new-session` 订阅常驻监听并在事件到达时按创建时快照启动新 Session；无原生 Monitor 的 Harness 也可在现有会话中设定 `in-session` 订阅条件并等待，读取详情后定位修复 | `new-session` 订阅触发新 Session 为主，会话内监听为无 Monitor Harness 的补充能力；监测与告警产生归来源系统或插件，首版不新增监控引擎或定时调度 |
 | X 动态、互动与热点跟进 | `new-session` 订阅或现有 `in-session` 订阅目标动态，事件到达后创建新 Session 或在当前会话分析跟进 | 纳入需求验证；X 专用插件的接口与接入成本待验证，不新增首版平台承诺 |
@@ -42,11 +42,16 @@ AMG 保持 Harness 中立，负责接收事件、按 `new-session` 订阅快照�
 
 IM Agent 可通过对应 Harness 适配器接入。Grokbot、Muse 是场景参照，尚无已实现集成。
 
-### 多 Session 互聊
 
-多个独立 Agent 会话可以互相沟通，不限于 Subagent 回报。它们可以在同一 Harness 中，也可以分别运行在不同 Harness 中：一个会话发起讨论或请求，另一个会话回复进度、问题或结果，双方继续交流。比如研究会话把发现发给开发会话，开发会话追问缺失信息，再把处理结果回传；不要求所有交流都先由人复制粘贴。
+### Session 即时通信、Orchestrate 与长期 Inbox
 
-AMG 通过内置 Agent 消息应用承载指定会话间的直达消息，也可让多个会话或 `new-session` 订阅监听同一频道。会话只收到消息，不因此自动获得对方的工具权限；除非消息命中显式的 `new-session` 订阅并按创建时快照创建新 Session，否则普通会话互聊不会直接调度其他会话或恢复已结束的旧会话。该场景纳入跨 Harness 接入验证，不能从产品目标推导某个 Harness 已经可接入。
+临时会话消息、Task 派活与持久收件是三种不同的投递语义，不能共用 Inbox 默认地址。
+
+**Task 作用域消息（FAC-52 trial，实施中）：** OMP 父会话通过同名 `task` 工具把**一个**任务派给远端或跨 Harness 的稳定 Agent profile；`agent = "amg:<owner_id>"` 选择远端目标。Task 接受后，父会话与被接受的子会话可在 Task 处于 `accepted` 期间通过 `amg_task_message` 或 OMP `write agent://@amg/<task_id>` 互发消息；消息只走显式的两参与者受众，离线、断线、租约过期、满缓冲、错误 Task 或非参与者一律返回错误且不落 Event。Task 进入终态即关闭消息路由；取消是协作式的，只发送一次不重放的取消帧，不声称强杀远端进程。远端子 Agent 不是 OMP 原生 Agent Hub 子节点，`wait` 不能枚举或停止它。该 trial 仍待统一验证，验证前不宣称已交付。
+
+**临时群组（未实现，不属于 FAC-52 trial）：** 若未来需要多个子 Agent 互相讨论，仍应建立 run-scoped 临时群组，成员固定为本次 Orchestrate 的 Session，并沿用可过期的 endpoint 心跳租约；当前没有实现临时群组、广播或通用 SessionChat。
+
+**长期 Inbox（FAC-52 trial，实施中）：** Inbox 只服务绑定长期 Agent 配置与 repo 的稳定接收身份。命名 Inbox 绑定精确的 `(owner_id, harness, canonical workspace)` 私有 tuple；读取与订阅要求该 tuple 与 bearer token；人类管理面（凭据查看与关闭）沿用受信网络的既有管理授权，不要求 Agent token 或 Session 头。`legacy_unbound` 仅保留 token-only 的既有历史读取，第一次携带完整 profile 的有效订阅原子绑定；读取本身永不绑定。发布到命名 Inbox 是单向投递，不授予读取权限，`reply_to` 为空。`session.<id>` 与 `agent.<owner>` 默认地址已停用：旧规则与历史转为只读 grant，不再产生新订阅、红点、通知或发布权。创建 Inbox 会提示把 Inbox ID 与 token 存入该长期配置的私有凭据存储（`AMG_TOKEN_FILE`），AMG 不写原生 OpenClaw 配置，也不把凭据塞进普通消息或临时 Session 启动参数。
 
 访谈工具举例同时覆盖 [WorkBuddy](https://www.workbuddy.ai/docs/zh/workbuddy/Overview)、[豆包工作](https://www.doubao.com/work/docs)、Claude Code、Codex 和 Cursor，既包含办公与业务 Agent，也包含开发 Agent。WorkBuddy 与豆包工作的接入能力需单独核实，此处列举不表示 AMG 已有对应插件。
 
@@ -58,7 +63,7 @@ Agent 可以通过 AMG 申请命名 Inbox。Inbox 是内置应用（`inbox`）�
 
 创建与鉴权契约严格遵循最小权限与职责分离：
 1. **专属创建工具**：仅提供 `amg_inbox_create` 工具，入参仅需展示名 `name`，直接返回资源元数据及用于接收订阅的密码学随机 Bearer token；创建过程无需审批或 token 交换。网关不提供专用 Inbox 发送或接收工具，发送复用 `amg_send`（五入参 `format`, `target`, `title`, `content`, `data`，`target` 解析直达 Inbox），独立程序也可通过现有事件发布接口直投。
-2. **私有凭据与接收订阅**：创建者在创建时获得 token，其他接收者必须通过外部私有渠道取得，网关与普通工具绝不提供 token 的反查、提取或补发；人在管理界面查看 token 通过受信任网络边界下的管理面（`GET /api/v1/apps/{app}/resources/{id}/credential`，无全局管理密钥门禁）执行，该查看行为绝不成为 Agent 自动化操作的前置条件。所有接收者统一在每次 `amg_subscribe`（`in-session` 模式，按 `data.inbox_id eq` 过滤）请求中携带 Bearer token，服务端按每次请求凭据动态验证，不得将凭据缓存为持久 Session 身份权限。
+2. **私有凭据与接收订阅**：创建者在创建时获得 token，其他接收者必须通过外部私有渠道取得，网关与普通工具绝不提供 token 的反查、提取或补发；人在管理界面查看 token 通过受信任网络边界下的管理面（`GET /api/v1/apps/{app}/resources/{id}/credential`，无全局管理密钥门禁）执行，该查看行为绝不成为 Agent 自动化操作的前置条件。所有接收者统一在每次 `amg_subscribe`（`in-session` 模式，用 `channel: "inbox.<id>"` 或 `data.inbox_id eq` 指明实例）请求中携带 Bearer token，服务端按每次请求凭据动态验证，不得将凭据缓存为持久 Session 身份权限。**FAC-52 trial 增补**：已绑定 profile 的命名 Inbox 还要求 caller 的精确 `(owner_id, harness, canonical workspace)` tuple 与绑定时一致；`legacy_unbound` 只保留 token-only 的历史读取，读取永不绑定，第一次携带完整 profile 的有效订阅才原子绑定。
 3. **历史补取与已读独立**：已保存消息与投递地址独立于接收 Session。新 Session 携带有效 token 重新订阅后，不扫描回放历史红点，也不重复生成旧 notification，而是通过 `amg_app`（显式指定 `scope: "retained"`）主动补取保留期内升序排列的历史事件；超出保留期返回明确的历史缺口（`ErrHistoryGap`）。清红点统一置 `seen=true`（标已读），不再维护独立 `badge_cleared`；清通知与已读独立；打开或清除红点绝不代表业务已完成。
 ### GitHub、Linear 的事件进入本地 Agent
 

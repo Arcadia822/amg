@@ -442,8 +442,8 @@ func TestPublishRecoveryConfirmsFromAdmissionFact(t *testing.T) {
 	app := newTestApp(scope, clk, Options{})
 	scope.setPublishError(errors.New("connection reset"), true) // Core admitted it; only the response was lost
 	created := mustCreate(t, app, scope, createArgs("agent:codex", "work"))
-	if created["publish"] != "pending" {
-		t.Fatalf("an unconfirmed publish must report pending, got %v", created["publish"])
+	if created["publish"] != "unknown" {
+		t.Fatalf("an uncertain targeted admission must report unknown, got %v", created["publish"])
 	}
 	taskID := created["task_id"].(string)
 	eff := readStore(t, scope).Tasks[taskID].dispatchEffect()
@@ -454,11 +454,11 @@ func TestPublishRecoveryConfirmsFromAdmissionFact(t *testing.T) {
 		t.Fatalf("sweep failed: %v", err)
 	}
 	task := readStore(t, scope).Tasks[taskID]
-	if got := task.dispatchEffect().State; got != EffectConfirmed {
-		t.Fatalf("the admission fact must confirm the effect, got %q", got)
+	if got := task.dispatchEffect().State; got != EffectUnknown {
+		t.Fatalf("an uncertain outcome must stay unknown, got %q", got)
 	}
 	if got := len(scope.attempts()); got != 1 {
-		t.Fatalf("an admitted effect must not be published again, got %d attempts", got)
+		t.Fatalf("an unknown effect must not be published again, got %d attempts", got)
 	}
 }
 
@@ -511,8 +511,10 @@ func TestStoreFullRefusesWithoutEviction(t *testing.T) {
 }
 
 // TestAggregateDocRecoversAfterRestart proves the single document enumerates
-// everything a restart needs: pending effects re-publish the identical event,
-// active tasks stay readable and no second subscription is created.
+// everything a restart needs: an unanswered dispatch stays a visible unknown gap
+// with its committed envelope, the active task stays readable, nothing is
+// re-published behind an answer Core never gave, and no second subscription is
+// created.
 func TestAggregateDocRecoversAfterRestart(t *testing.T) {
 	clk := newClock()
 	scope := armedScope("agent:codex")
@@ -520,16 +522,22 @@ func TestAggregateDocRecoversAfterRestart(t *testing.T) {
 	app := newTestApp(scope, clk, Options{})
 	created := mustCreate(t, app, scope, createArgs("agent:codex", "survive"))
 	taskID := created["task_id"].(string)
-	if created["publish"] != "pending" {
-		t.Fatalf("expected a pending dispatch before restart, got %v", created["publish"])
+	// A transport failure is no admission answer at all: the caller is told the
+	// outcome is unknown rather than that the Event was accepted or refused.
+	if created["publish"] != "unknown" {
+		t.Fatalf("expected an unknown dispatch before restart, got %v", created["publish"])
 	}
-	envelope := readStore(t, scope).Tasks[taskID].dispatchEffect().Envelope
+	eff := readStore(t, scope).Tasks[taskID].dispatchEffect()
+	if eff == nil || eff.State != EffectUnknown || len(eff.Envelope) == 0 {
+		t.Fatalf("an unknown effect must keep its envelope as the visible gap: %+v", eff)
+	}
 	var committed model.Event
-	if err := json.Unmarshal(envelope, &committed); err != nil {
+	if err := json.Unmarshal(eff.Envelope, &committed); err != nil {
 		t.Fatalf("committed envelope is unreadable: %v", err)
 	}
 
-	// Restart: a fresh App over the same document, publishing again.
+	// Restart: a fresh App over the same document. An unknown effect is never
+	// re-published, because the earlier attempt may already have been admitted.
 	scope.setPublishError(nil, false)
 	restarted := newTestApp(scope, clk, Options{})
 	if err := restarted.Sweep(context.Background()); err != nil {
@@ -540,16 +548,11 @@ func TestAggregateDocRecoversAfterRestart(t *testing.T) {
 	if task == nil || task.Status != StatusAssigned {
 		t.Fatalf("the aggregate document must enumerate the active task: %+v", task)
 	}
-	eff := task.dispatchEffect()
-	if eff == nil || eff.State != EffectConfirmed {
-		t.Fatalf("the pending effect must be re-published and confirmed: %+v", eff)
+	if eff := task.dispatchEffect(); eff == nil || eff.State != EffectUnknown || eff.EffectID != committed.DedupKey {
+		t.Fatalf("the unknown effect must survive the restart unchanged: %+v", eff)
 	}
-	published := scope.publishedEvents()
-	if len(published) != 1 {
-		t.Fatalf("expected exactly one admitted dispatch event, got %v", scope.publishedTypes())
-	}
-	if published[0].ID != committed.ID || published[0].DedupKey != eff.EffectID {
-		t.Fatalf("the re-publish must reuse the same event id and dedup key: got %s/%s want %s/%s", published[0].ID, published[0].DedupKey, committed.ID, eff.EffectID)
+	if published := scope.publishedEvents(); len(published) != 0 {
+		t.Fatalf("an unknown effect must never be re-published, got %v", scope.publishedTypes())
 	}
 	if scope.subscriptionCount() != 1 {
 		t.Fatalf("a restart must not create a second receipt subscription: %d", scope.subscriptionCount())

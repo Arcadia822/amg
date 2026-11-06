@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,6 +27,8 @@ const (
 	CodeStoreFull           = "task_store_full"
 	CodeInvalidArgument     = "invalid_argument"
 	CodeTaskNotFound        = "task_not_found"
+	CodeUnavailable         = "task_delivery_unavailable"
+	CodeNotAccepted         = "task_not_accepted"
 )
 
 // Error is a typed Task tool failure.
@@ -86,6 +89,55 @@ func DefaultOptions() Options {
 type App struct {
 	bg   model.AppContext
 	opts Options
+	// gates serializes each Task's message admission against its terminal
+	// updates. The map itself is guarded; a per-Task mutex is never evicted while
+	// an operation holds it.
+	gatesMu sync.Mutex
+	gates   map[string]*taskGate
+}
+
+// taskGate is one Task's operation serialization point.
+type taskGate struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// withTaskGate runs fn while holding the named Task's gate. The entry is
+// reference-counted so a long-lived Task accumulates no map entry after its
+// last operation.
+func (a *App) withTaskGate(taskID string, fn func() error) error {
+	a.gatesMu.Lock()
+	if a.gates == nil {
+		a.gates = map[string]*taskGate{}
+	}
+	gate := a.gates[taskID]
+	if gate == nil {
+		gate = &taskGate{}
+		a.gates[taskID] = gate
+	}
+	gate.refs++
+	a.gatesMu.Unlock()
+	defer func() {
+		a.gatesMu.Lock()
+		gate.refs--
+		if gate.refs == 0 {
+			delete(a.gates, taskID)
+		}
+		a.gatesMu.Unlock()
+	}()
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	return fn()
+}
+
+// taskContext asserts the Task-App-scoped Core capability. A host that binds
+// only the ordinary AppContext cannot dispatch targeted Task events.
+func taskContext(scope model.AppContext) (model.TaskAppContext, error) {
+	ctx, ok := scope.(model.TaskAppContext)
+	if !ok || ctx == nil {
+		return nil, errf(CodeUnavailable, "the host provides no targeted Task delivery")
+	}
+	return ctx, nil
 }
 
 // New binds the Task domain to the App's long-lived context. Background work
@@ -139,7 +191,31 @@ func (a *App) Attach(ctx context.Context, scopes model.AppScopeProvider) (model.
 
 // Recover is the startup reconciliation pass: missed deadlines, explicitly
 // ended execution sessions, unverified effects and compaction.
-func (a *App) Recover(ctx context.Context) error { return a.Sweep(ctx) }
+func (a *App) Recover(ctx context.Context) error {
+	scope := a.bg
+	if scope == nil {
+		return errf(CodeUnavailable, "the task app is not attached to a background scope")
+	}
+	if err := a.migrateStore(ctx, scope); err != nil {
+		return err
+	}
+	// A crash between the acceptance commit and the grant mint leaves an accepted
+	// Task with no message route. Every accepted Task is reconciled here, whatever
+	// the store format, before any tool or dispatch is served.
+	if err := a.reconcileGrants(ctx, scope); err != nil {
+		return err
+	}
+	// A Task's retained history is private. A Task whose Events predate the
+	// targeted surface gets the audience its own record and Core's delivery facts
+	// prove; an unprovable participant leaves the history unreadable.
+	if err := a.grantLegacyAudiences(ctx, scope); err != nil {
+		return err
+	}
+	if err := a.reconcileTargetedAssignments(ctx, scope); err != nil {
+		return err
+	}
+	return a.Sweep(ctx)
+}
 
 // BackgroundApp is the host-facing lifecycle this domain implements.
 var _ model.BackgroundApp = (*App)(nil)
@@ -267,14 +343,15 @@ func (a *App) eventEnvelope(t *TaskRecord, eventType, effectID string, occurredA
 		return nil, fmt.Errorf("failed to encode %s payload: %w", eventType, err)
 	}
 	envelope := model.Event{
-		ID:         "evt_" + newID(""),
-		AppID:      AppID,
-		Type:       eventType,
-		DedupKey:   effectID,
-		OccurredAt: occurredAt,
-		Summary:    summary,
-		Data:       rawData,
-		Source:     model.Source{Platform: AppID},
+		ID:            "evt_" + newID(""),
+		AppID:         AppID,
+		Type:          eventType,
+		DedupKey:      effectID,
+		OccurredAt:    occurredAt,
+		CorrelationID: t.ID,
+		Summary:       summary,
+		Data:          rawData,
+		Source:        model.Source{Platform: AppID},
 	}
 	raw, err := json.Marshal(envelope)
 	if err != nil {

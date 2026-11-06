@@ -497,21 +497,31 @@ func (c *TernClient) canonicalWorkspace(ctx context.Context, target TargetConfig
 	return resolved, nil
 }
 
-// DeployExtension writes the real OMP extension into this run's owned,
-// session-scoped bundle directory on the target, deploys the shared hints
-// dependency into shared/hints.ts, and returns the absolute path of the
-// extension entrypoint (omp/index.ts).
-func (c *TernClient) DeployExtension(ctx context.Context, target TargetConfig, sessionName string, extensionContent, sharedContent []byte) (string, error) {
-	if len(extensionContent) == 0 {
-		return "", errors.New("extension content is empty")
+// DeployExtension writes this run's complete extension bundle into the owned,
+// session-scoped directory on the target: the entrypoint and every shared module
+// it imports, at the relative paths it imports them by.
+//
+// It returns the absolute path of the entrypoint (omp/index.ts). An incomplete
+// bundle is refused before anything is written, so no partial tree is ever left
+// behind for a Harness to load.
+func (c *TernClient) DeployExtension(ctx context.Context, target TargetConfig, sessionName string, bundle ExtensionBundle) (string, error) {
+	if err := bundle.validate(); err != nil {
+		return "", err
 	}
-	if len(sharedContent) == 0 {
-		return "", errors.New("shared hints content is empty")
+
+	// The deploy order is fixed and the entrypoint is last, so the Harness never
+	// finds an entrypoint whose dependencies are not there yet.
+	entrypoint := ""
+	for _, file := range bundle.files() {
+		deployed, err := c.deployOwnedFile(ctx, target, sessionName, file.Path, 0o644, file.Content)
+		if err != nil {
+			return "", fmt.Errorf("failed to deploy extension file %s: %w", file.Path, err)
+		}
+		if file.Path == extensionEntrypointPath {
+			entrypoint = deployed
+		}
 	}
-	if _, err := c.deployOwnedFile(ctx, target, sessionName, "shared/hints.ts", 0o644, sharedContent); err != nil {
-		return "", fmt.Errorf("failed to deploy shared hints: %w", err)
-	}
-	return c.deployOwnedFile(ctx, target, sessionName, "omp/index.ts", 0o644, extensionContent)
+	return entrypoint, nil
 }
 
 // DeployConfigOverlay writes this run's private configuration overlay beside the
