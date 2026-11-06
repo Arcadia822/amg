@@ -51,7 +51,7 @@ Task 拥有领域内容，Core 拥有持久引擎。Task 通过 ctx 的 `Documen
 每个任务包含以下权威字段：
 - `id`、`revision` 表示任务身份与状态版本，`correlation_id` 固定等于 task ID。
 - `caller_session_id`、`caller_owner_id`、`reply_to` 从调用会话登记事实生成，模型不能自报覆盖。
-- `assignee` 是类型化目标，区分指定 Session 和稳定 Agent 身份，地址与现有 Inbox 默认地址语义对齐。
+- `assignee` 是类型化目标，区分指定 Session 与稳定 Agent 身份；FAC-52 起它不再复用 Inbox 默认地址语义，而是只用于匹配该目标自己的 Task receiver 规则，准入后由固定的 `receiver{subscription_id, revision, profile_generation}` 决定唯一收件人。
 - `title`、`instruction`、普通 `data` 是任务内容。结果保存概要和产物引用，读取原事件仍走 `amg_open`。
 - `status`、`deadline_at`、创建与转换时间定义业务状态。`progress` 是事件，不新增持久状态枚举。
 - `execution_session_id` 保存 Core 对该次派活的权威 Session 登记，`accepted_session_id` 保存显式接受者，两者都不能取自模型参数。首次接受前若已投递的执行 Session 明确 ended，也必须可产生 `orphaned`。
@@ -79,7 +79,7 @@ Task 拥有领域内容，Core 拥有持久引擎。Task 通过 ctx 的 `Documen
 
 ## 4. 最小工具契约
 
-Task App 向 Agent 暴露两个最小工具，严格隔离发起与接收权限：
+Task App 向 Agent 暴露最小工具集：发起、更新，以及（FAC-52）在已接受 Task 上互发消息，严格隔离发起与接收权限。
 
 ### `amg_task_create`
 
@@ -94,6 +94,15 @@ Task App 向 Agent 暴露两个最小工具，严格隔离发起与接收权限�
 - **待审输入形态**：`task_id`、`status` 必填。可选进度正文、结果概要与产物引用、普通业务 `data`、错误说明。操作身份不进入模型工具 Schema。
 - **状态更新前提**：发起会话或同稳定 owner 的合法登记会话可取消；接收方显式接受后，进度、完成与失败只由绑定的接受 Session 写入。这是 Task 业务状态一致性约束，不建立 AMG 账户认证。
 - **输出**：任务 ID、状态版本、转换时间和当前持久结果。重复操作返回原结果，冲突返回当前状态。
+
+### `amg_task_message`（FAC-52）
+
+Task 参与者之间的定向消息工具。
+- **输入形态**：`task_id`、`content` 必填，`data` 选填且必须是 JSON 对象；不接受 sender、recipient、`reply_to`、`from` 或 `correlation_id`，出现即报 `invalid_argument`。
+- **参与者**：Task App 只从自己的记录派生两个参与者——发起 Session 与显式接受的确切 Session。第三方 Session、错误 task ID 与 v1 `legacy_fanout` 任务都报 `invalid_task_actor` / `not_accepted`，不生成事件。
+- **前提**：Task 必须仍为 `accepted`，且存在未关闭的 `TaskParticipantGrant`。deadline 到期在同一个 gate 内先提交 `expired` 再拒绝消息；任何终态、迁移或 grant 关闭后的消息调用都不会追加事件。
+- **投递**：消息是 `task.message` 事件，`correlation_id=task_id`、`reply_to=agent://@amg/<task_id>`，受众为不可变的 `event_audience(event_id, session_id)` 两行。它只尝试一次实时帧，不落离线队列；接收方离线、断线、endpoint 租约过期、帧缓冲已满都返回错误且不产生事件。
+- **幂等**：同一传输操作身份与同一载荷返回首次提交的结果，不同载荷报 `task_conflict`；同一操作不会追加第二条事件或第二次实时帧。
 
 ### 显式错误定义
 
@@ -172,3 +181,17 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 | 存储崩溃与冲突 | 在 document 提交点注入崩溃，并发更新同一任务 | 一次 `Commit` 保住 task、effects、operations；按[存储契约](app-storage-contract.md)故障矩阵核 revision，无丢失更新 |
 
 后续实施运行仓库 `make check` 和适用的 `make smoke`，保留真实 Runtime 与外部 SDK 证据。FAC-33 的功能验收记录见 `internal/taskapp`、`internal/core/appcontext_m7_test.go` 与 `internal/api/task_journey_test.go`；本文不重复验收输出。
+
+## 10. FAC-52 远程 Task、定向派发与 Task 会话（trial）
+
+FAC-52 在既有 Task App 上收敛了一条 trial 路径，不新增 Task 存储引擎，也不改本地 OMP Task 行为：
+
+- **远程目标**：父会话用 OMP 同名 `task` 包装器发起，`agent="amg:<owner_id>"`（batch 时只能是唯一一项）转成 `amg_task_create(receiver="agent:<owner_id>")`；本地调用与本地 batch 原样委派给原生工具。包装器返回 `amg_task_create` 的真实字段，绝不把 `preparing`、`expired`、`publish=pending|unknown` 渲染成“子会话已启动”。
+- **单接收者**：准入用目标自己的启用规则选出唯一 receiver，并把 `subscription_id`、修订与 profile 代际固定在任务记录；零匹配报 `target_not_subscribed`，多匹配报歧义。派发前在同一事务里重核规则、`task.assigned` 过滤与 profile 代际，任一变化都显式失败，Core 不回退为广播或另选接收者。规则修订号在每次有效编辑后单调递增，在线状态与心跳变化不会使待发派活失效。
+- **受众**：`task.assigned` 只给被选中 receiver 与发起方精确回执订阅；后续生命周期事件只给回执订阅；`task.message` 用不可变参与者行。所有 Task 事件即使开启保留历史也是私有受众，其他 Session 无法枚举或读取。
+- **端点租约**：接收方必须由 Harness 每 15 秒确认一次性挑战，每次确认续 45 秒租约；SSE keepalive 不续租。租约过期或干净断开只阻断 Task 消息，不把 Task 变成终态；同一 Session 以新 generation 重连后可在 Task 仍 `accepted` 时继续收发，替代 Session 不能继承。
+- **取消**：在每 Task 的 gate 下先提交终态与待发父回执 effect，再关闭 `TaskParticipantGrant`，之后才尝试一次 `task_cancelled` 控制帧；提交失败不发帧，发帧失败不回滚终态也不重放。Runtime 没有硬取消能力，因此只承诺协作式取消。
+- **恢复与迁移**：TaskStore v2 持久化 receiver route、grant 与 `legacy_fanout` 分类，且在 `TaskApp.Recover` 或任何待发发布之前完成 CAS 迁移。v1 effect 只在能证明“一个被接受子会话 + 精确父回执”时才补发 grant；多执行 receiver、未决额外启动或无法分类的任务标记 fanout/unknown 并拒绝消息，绝不重新发布已准入 effect。
+- **Harness 映射**：OMP 扩展把 `task_message` 帧以全文 `aside` 注入，把 `control` 帧作为协作取消提示；`write agent://@amg/<task_id>` 映射到 `amg_task_message`，其余 `agent://` 与文件写入仍走原生工具。其他 Harness 直接调用 `amg_task_message`，或显式报告不支持 Task 帧。
+
+该 trial 仍以设计检查点的 Verification plan 为验收清单；统一验证通过前，本文不宣称远程 Task 已交付。

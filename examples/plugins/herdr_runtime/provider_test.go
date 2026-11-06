@@ -157,6 +157,54 @@ func TestResolveGatewayURL(t *testing.T) {
 	}
 }
 
+// Extension bundle fixtures. The shipped entrypoint imports `../shared/hints.js`
+// and `../shared/endpoint.js`, and the endpoint imports `./sse.js`, so a bundle is
+// complete only when all four files are present.
+const (
+	fixtureIndexBody    = "export default async function () {}\n"
+	fixtureHintsBody    = "export const TEST_HINT = 1;\n"
+	fixtureEndpointBody = "export const TEST_ENDPOINT = 1;\n"
+	fixtureSseBody      = "export const TEST_SSE = 1;\n"
+)
+
+// completeExtensionFiles is the full file set of a bundle, keyed by the path each
+// file takes relative to the extensions directory.
+func completeExtensionFiles() map[string]string {
+	return map[string]string{
+		"omp/index.ts":       fixtureIndexBody,
+		"shared/hints.ts":    fixtureHintsBody,
+		"shared/endpoint.ts": fixtureEndpointBody,
+		"shared/sse.ts":      fixtureSseBody,
+	}
+}
+
+// bundleContents keys a bundle's files by the path each one takes, so a test can
+// compare the whole set instead of counting fields.
+func bundleContents(bundle ExtensionBundle) map[string]string {
+	out := map[string]string{}
+	for _, file := range bundle.files() {
+		out[file.Path] = string(file.Content)
+	}
+	return out
+}
+
+// writeExtensionFixture writes the given files under a fresh extensions directory
+// laid out like the shipped one and returns the entrypoint path.
+func writeExtensionFixture(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for rel, content := range files {
+		target := filepath.Join(dir, "extensions", filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			t.Fatalf("failed to create the fixture dir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(target, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write the fixture %s: %v", rel, err)
+		}
+	}
+	return filepath.Join(dir, "extensions", "omp", "index.ts")
+}
+
 func TestLoadExtensionContentFailsClosed(t *testing.T) {
 	// An explicit path that cannot be read must fail instead of silently falling
 	// back to anything else.
@@ -165,111 +213,50 @@ func TestLoadExtensionContentFailsClosed(t *testing.T) {
 		t.Errorf("an unreadable AMG_OMP_EXTENSION_PATH must fail, not fall back")
 	}
 
-	// An explicit path whose shared hints dependency is missing must fail explicitly
-	// without falling back to the repository shipped shared hints.
-	missingSharedDir := t.TempDir()
-	ompOnlyDir := filepath.Join(missingSharedDir, "extensions", "omp")
-	if err := os.MkdirAll(ompOnlyDir, 0755); err != nil {
-		t.Fatalf("failed to create ompOnlyDir: %v", err)
-	}
-	explicitMissingShared := filepath.Join(ompOnlyDir, "index.ts")
-	if err := os.WriteFile(explicitMissingShared, []byte("export default async function () {}\n"), 0644); err != nil {
-		t.Fatalf("failed to write explicit extension: %v", err)
-	}
-	t.Setenv("AMG_OMP_EXTENSION_PATH", explicitMissingShared)
-	if _, err := loadExtensionContent(); err == nil {
-		t.Errorf("an explicit AMG_OMP_EXTENSION_PATH missing shared hints must fail, not fall back to repository version")
+	// Every shared module the entrypoint imports belongs to the bundle. A missing
+	// one must fail here, before a session exists, instead of reaching the target
+	// and surfacing there as `Cannot find module '../shared/endpoint.js'`.
+	for _, missing := range []string{"shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts"} {
+		files := completeExtensionFiles()
+		delete(files, missing)
+		t.Setenv("AMG_OMP_EXTENSION_PATH", writeExtensionFixture(t, files))
+		if _, err := loadExtensionContent(); err == nil {
+			t.Errorf("a bundle without %s must fail, not deploy incomplete", missing)
+		}
 	}
 
-	// An explicit path with an empty shared hints file must also fail.
-	sharedOnlyDir := filepath.Join(missingSharedDir, "extensions", "shared")
-	if err := os.MkdirAll(sharedOnlyDir, 0755); err != nil {
-		t.Fatalf("failed to create sharedOnlyDir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(sharedOnlyDir, "hints.ts"), []byte(""), 0644); err != nil {
-		t.Fatalf("failed to write empty hints: %v", err)
-	}
+	// An empty shared module is as unusable as a missing one.
+	emptySse := completeExtensionFiles()
+	emptySse["shared/sse.ts"] = ""
+	t.Setenv("AMG_OMP_EXTENSION_PATH", writeExtensionFixture(t, emptySse))
 	if _, err := loadExtensionContent(); err == nil {
-		t.Errorf("an explicit AMG_OMP_EXTENSION_PATH with empty shared hints must fail")
+		t.Errorf("a bundle with an empty shared/sse.ts must fail")
 	}
-	// Default shipped resolution succeeds when repository extension and shared dependency exist.
+
+	// The default shipped bundle is the real extension and carries every module it
+	// imports.
 	t.Setenv("AMG_OMP_EXTENSION_PATH", "")
 	shipped, err := loadExtensionContent()
 	if err != nil {
 		t.Fatalf("shipped extension bundle must be readable: %v", err)
 	}
-	if len(shipped.IndexContent) == 0 || len(shipped.SharedContent) == 0 {
-		t.Fatalf("shipped extension bundle must contain non-empty index and shared content")
+	for _, file := range shipped.files() {
+		if len(file.Content) == 0 {
+			t.Errorf("the shipped bundle must carry %s", file.Path)
+		}
 	}
 
-	// A configured path with relative shared dependency is used verbatim.
-	tempDir := t.TempDir()
-	ompDir := filepath.Join(tempDir, "extensions", "omp")
-	sharedDir := filepath.Join(tempDir, "extensions", "shared")
-	if err := os.MkdirAll(ompDir, 0755); err != nil {
-		t.Fatalf("failed to create ompDir: %v", err)
-	}
-	if err := os.MkdirAll(sharedDir, 0755); err != nil {
-		t.Fatalf("failed to create sharedDir: %v", err)
-	}
-	explicit := filepath.Join(ompDir, "index.ts")
-	sharedExplicit := filepath.Join(sharedDir, "hints.ts")
-	const body = "export default async function () {}\n"
-	const sharedBody = "export const TEST_HINT = 1;\n"
-	if err := os.WriteFile(explicit, []byte(body), 0644); err != nil {
-		t.Fatalf("failed to write fixture extension: %v", err)
-	}
-	if err := os.WriteFile(sharedExplicit, []byte(sharedBody), 0644); err != nil {
-		t.Fatalf("failed to write fixture shared hints: %v", err)
-	}
-	t.Setenv("AMG_OMP_EXTENSION_PATH", explicit)
-	data, err := loadExtensionContent()
+	// An explicitly configured bundle is used verbatim, for every file.
+	t.Setenv("AMG_OMP_EXTENSION_PATH", writeExtensionFixture(t, completeExtensionFiles()))
+	explicit, err := loadExtensionContent()
 	if err != nil {
 		t.Fatalf("explicit extension should be read: %v", err)
 	}
-	if string(data.IndexContent) != body {
-		t.Errorf("explicit index content was not used verbatim: got %q, want %q", string(data.IndexContent), body)
-	}
-	if string(data.SharedContent) != sharedBody {
-		t.Errorf("explicit shared content was not used verbatim: got %q, want %q", string(data.SharedContent), sharedBody)
-	}
-}
-
-func TestDeployExtensionPlacesFilesAtRelativePaths(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	client := NewHerdrClient()
-	target := TargetConfig{ID: "local"}
-	const sessionName = "test-session-deploy"
-	const indexData = "export default function() {}\n"
-	const sharedData = "export interface Badge {}\n"
-
-	indexPath, err := client.DeployExtension(context.Background(), target, sessionName, []byte(indexData), []byte(sharedData))
-	if err != nil {
-		t.Fatalf("DeployExtension failed: %v", err)
-	}
-
-	expectedIndex := filepath.Join(home, ".amg/extensions/herdr_runtime", sessionName, "omp", "index.ts")
-	if indexPath != expectedIndex {
-		t.Errorf("expected index path %q, got %q", expectedIndex, indexPath)
-	}
-
-	readIndex, err := os.ReadFile(expectedIndex)
-	if err != nil {
-		t.Fatalf("failed to read deployed index: %v", err)
-	}
-	if string(readIndex) != indexData {
-		t.Errorf("deployed index content mismatch: got %q, want %q", string(readIndex), indexData)
-	}
-
-	expectedShared := filepath.Join(home, ".amg/extensions/herdr_runtime", sessionName, "shared", "hints.ts")
-	readShared, err := os.ReadFile(expectedShared)
-	if err != nil {
-		t.Fatalf("failed to read deployed shared hints: %v", err)
-	}
-	if string(readShared) != sharedData {
-		t.Errorf("deployed shared content mismatch: got %q, want %q", string(readShared), sharedData)
+	got := bundleContents(explicit)
+	for path, want := range completeExtensionFiles() {
+		if got[path] != want {
+			t.Errorf("%s was not used verbatim: got %q, want %q", path, got[path], want)
+		}
 	}
 }
 
@@ -282,42 +269,47 @@ func TestDeployExtensionSessionIsolation(t *testing.T) {
 	const sessionOne = "test-session-1"
 	const sessionTwo = "test-session-2"
 
-	const indexDataOne = "export default function sessionOne() {}\n"
-	const sharedDataOne = "export const VERSION = 'session-1';\n"
-	const indexDataTwo = "export default function sessionTwo() {}\n"
-	const sharedDataTwo = "export const VERSION = 'session-2';\n"
+	first := ExtensionBundle{
+		IndexContent:    []byte("export default function sessionOne() {}\n"),
+		HintsContent:    []byte("export const VERSION = 'session-1';\n"),
+		EndpointContent: []byte("export const VERSION = 'session-1';\n"),
+		SseContent:      []byte("export const VERSION = 'session-1';\n"),
+	}
+	second := ExtensionBundle{
+		IndexContent:    []byte("export default function sessionTwo() {}\n"),
+		HintsContent:    []byte("export const VERSION = 'session-2';\n"),
+		EndpointContent: []byte("export const VERSION = 'session-2';\n"),
+		SseContent:      []byte("export const VERSION = 'session-2';\n"),
+	}
 
-	indexOne, err := client.DeployExtension(context.Background(), target, sessionOne, []byte(indexDataOne), []byte(sharedDataOne))
+	entryOne, err := client.DeployExtension(context.Background(), target, sessionOne, first)
 	if err != nil {
 		t.Fatalf("DeployExtension sessionOne failed: %v", err)
 	}
-
-	indexTwo, err := client.DeployExtension(context.Background(), target, sessionTwo, []byte(indexDataTwo), []byte(sharedDataTwo))
+	entryTwo, err := client.DeployExtension(context.Background(), target, sessionTwo, second)
 	if err != nil {
 		t.Fatalf("DeployExtension sessionTwo failed: %v", err)
 	}
-
-	if indexOne == indexTwo {
-		t.Fatalf("expected different extension paths for distinct sessions, got %q", indexOne)
+	if entryOne == entryTwo {
+		t.Fatalf("expected different extension paths for distinct sessions, got %q", entryOne)
 	}
 
-	expectedSharedOne := filepath.Join(home, ".amg/extensions/herdr_runtime", sessionOne, "shared", "hints.ts")
-	expectedSharedTwo := filepath.Join(home, ".amg/extensions/herdr_runtime", sessionTwo, "shared", "hints.ts")
-
-	readSharedOne, err := os.ReadFile(expectedSharedOne)
-	if err != nil {
-		t.Fatalf("failed to read sessionOne shared hints: %v", err)
-	}
-	if string(readSharedOne) != sharedDataOne {
-		t.Errorf("sessionOne shared hints mismatch: got %q, want %q", string(readSharedOne), sharedDataOne)
-	}
-
-	readSharedTwo, err := os.ReadFile(expectedSharedTwo)
-	if err != nil {
-		t.Fatalf("failed to read sessionTwo shared hints: %v", err)
-	}
-	if string(readSharedTwo) != sharedDataTwo {
-		t.Errorf("sessionTwo shared hints mismatch: got %q, want %q", string(readSharedTwo), sharedDataTwo)
+	// Each session's directory holds that session's own bundle, file by file.
+	for _, run := range []struct {
+		session string
+		bundle  ExtensionBundle
+	}{{sessionOne, first}, {sessionTwo, second}} {
+		for _, file := range run.bundle.files() {
+			deployed := filepath.Join(home, ".amg/extensions/herdr_runtime", run.session, filepath.FromSlash(file.Path))
+			got, err := os.ReadFile(deployed)
+			if err != nil {
+				t.Errorf("session %s: expected the deployed %s: %v", run.session, file.Path, err)
+				continue
+			}
+			if string(got) != string(file.Content) {
+				t.Errorf("session %s: %s holds another session's content: got %q, want %q", run.session, file.Path, got, file.Content)
+			}
+		}
 	}
 
 	legacyShared := filepath.Join(home, ".amg/extensions/herdr_runtime", "shared", "hints.ts")
@@ -349,21 +341,45 @@ func TestDeployOwnedFileDisallowsEscape(t *testing.T) {
 	}
 }
 
-func TestDeployExtensionRejectsEmptyContent(t *testing.T) {
+func TestDeployExtensionRejectsIncompleteBundle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
 	client := NewHerdrClient()
 	target := TargetConfig{ID: "local"}
+	const sessionName = "test-session-incomplete"
 
-	if _, err := client.DeployExtension(context.Background(), target, "s1", nil, []byte("hints")); err == nil {
-		t.Errorf("expected error when extensionContent is nil")
+	complete := ExtensionBundle{
+		IndexContent:    []byte(fixtureIndexBody),
+		HintsContent:    []byte(fixtureHintsBody),
+		EndpointContent: []byte(fixtureEndpointBody),
+		SseContent:      []byte(fixtureSseBody),
 	}
-	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte(""), []byte("hints")); err == nil {
-		t.Errorf("expected error when extensionContent is empty string")
+	for _, incomplete := range []struct {
+		file  string
+		clear func(*ExtensionBundle)
+	}{
+		{file: "omp/index.ts", clear: func(b *ExtensionBundle) { b.IndexContent = nil }},
+		{file: "shared/hints.ts", clear: func(b *ExtensionBundle) { b.HintsContent = nil }},
+		{file: "shared/endpoint.ts", clear: func(b *ExtensionBundle) { b.EndpointContent = nil }},
+		{file: "shared/sse.ts", clear: func(b *ExtensionBundle) { b.SseContent = []byte{} }},
+	} {
+		bundle := complete
+		incomplete.clear(&bundle)
+		if _, err := client.DeployExtension(context.Background(), target, sessionName, bundle); err == nil {
+			t.Errorf("expected a bundle without %s to be refused", incomplete.file)
+		}
 	}
-	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte("index"), nil); err == nil {
-		t.Errorf("expected error when sharedContent is nil")
+
+	// A refused bundle writes nothing: no partial tree is left for a Harness to
+	// load later.
+	if _, err := os.Stat(filepath.Join(home, ".amg/extensions/herdr_runtime", sessionName)); err == nil {
+		t.Errorf("a refused bundle must not create the session directory")
 	}
-	if _, err := client.DeployExtension(context.Background(), target, "s1", []byte("index"), []byte("")); err == nil {
-		t.Errorf("expected error when sharedContent is empty string")
+
+	// The complete bundle is the positive control.
+	if _, err := client.DeployExtension(context.Background(), target, sessionName, complete); err != nil {
+		t.Errorf("the complete bundle must deploy: %v", err)
 	}
 }
 

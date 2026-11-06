@@ -36,7 +36,7 @@ type sseFrame struct {
 
 // newEndpointEnv serves the real gateway surface on an isolated listener and
 // returns its base URL with a plain HTTP call helper.
-func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, body, sessionHeader string) (int, string)) {
+func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, body, sessionHeader string) (int, string), *plugin.Registry) {
 	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -99,7 +99,7 @@ func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, bod
 		}
 		return resp.StatusCode, string(payload)
 	}
-	return baseURL, svc, call
+	return baseURL, svc, call, registry
 }
 
 // openEndpoint opens the session endpoint stream of one session.
@@ -227,7 +227,7 @@ func (c *endpointSSE) readFrame() (sseFrame, error) {
 // missing or different X-AMG-Session-ID never opens a stream, so one session
 // cannot attach to, or silence, another session's endpoint.
 func TestSessionEndpointRouteRequiresTheCallersOwnSession(t *testing.T) {
-	_, _, call := newEndpointEnv(t)
+	_, _, call, _ := newEndpointEnv(t)
 
 	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_endpoint_a","title":"A"}`, "")
 	if status != http.StatusOK {
@@ -258,24 +258,33 @@ func TestSessionEndpointRouteRequiresTheCallersOwnSession(t *testing.T) {
 // notifications, which the session receives with no long-poll registered.
 func TestSessionEndpointStreamsReadyAndNotification(t *testing.T) {
 	ctx := context.Background()
-	baseURL, svc, call := newEndpointEnv(t)
+	baseURL, svc, call, registry := newEndpointEnv(t)
 
 	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_api_endpoint","title":"API Endpoint","harness":"omp","workspace":"/tmp/api-endpoint"}`, "")
 	if status != http.StatusOK {
 		t.Fatalf("session registration failed: HTTP %d %s", status, payload)
 	}
-	channel := model.SessionAddress("sess_api_endpoint")
-	callerCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_api_endpoint"})
+	// A named Inbox is the only Inbox destination: the session subscribes with its
+	// own receiver token and reads only that Inbox's channel.
+	profile, ok, err := svc.SessionProfile(ctx, "sess_api_endpoint")
+	if err != nil || !ok {
+		t.Fatalf("failed to resolve the session profile: %v", err)
+	}
+	inbox, token, err := registry.Inbox().CreateInbox("endpoint-inbox", profile, "sess_api_endpoint")
+	if err != nil {
+		t.Fatalf("failed to create the named inbox: %v", err)
+	}
+	callerCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_api_endpoint", Token: token})
 	if _, err := svc.CreateSubscription(callerCtx, model.Subscription{
 		Mode:               model.SubscriptionModeInSession,
 		OwnerID:            "sess_api_endpoint",
 		CreatedBySessionID: "sess_api_endpoint",
 		App:                "inbox",
-		Channel:            channel,
+		Channel:            inbox.Channel,
 		EnableNotify:       true,
 		Enabled:            true,
 	}); err != nil {
-		t.Fatalf("failed to subscribe the session to its own address: %v", err)
+		t.Fatalf("failed to subscribe the session to its named inbox: %v", err)
 	}
 
 	stream := openEndpoint(t, baseURL, "sess_api_endpoint", "sess_api_endpoint")
@@ -288,7 +297,7 @@ func TestSessionEndpointStreamsReadyAndNotification(t *testing.T) {
 		t.Fatalf("failed to register the sender: %v", err)
 	}
 	admitted, err := svc.Send(ctx, "sess_api_sender", model.SendRequest{
-		Target:  model.SessionAddress("sess_api_endpoint"),
+		Target:  inbox.ID,
 		Content: "hello",
 	})
 	if err != nil {
@@ -323,7 +332,7 @@ func TestSessionEndpointStreamsReadyAndNotification(t *testing.T) {
 // when the handler exits, not when it attaches: a healthy stream can outlive any
 // fixed budget and its disconnect must still be recorded.
 func TestSessionEndpointDisconnectAfterLongStream(t *testing.T) {
-	baseURL, svc, call := newEndpointEnv(t)
+	baseURL, svc, call, _ := newEndpointEnv(t)
 
 	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_api_long","title":"Long"}`, "")
 	if status != http.StatusOK {
@@ -345,7 +354,7 @@ func TestSessionEndpointDisconnectAfterLongStream(t *testing.T) {
 // attach replaces the previous stream (which ends without ending the session),
 // and an explicit end closes the current stream for good.
 func TestSessionEndpointReplacementAndEnd(t *testing.T) {
-	baseURL, svc, call := newEndpointEnv(t)
+	baseURL, svc, call, _ := newEndpointEnv(t)
 
 	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_api_replace","title":"Replace"}`, "")
 	if status != http.StatusOK {

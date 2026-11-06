@@ -318,9 +318,22 @@ def seed(run, state):
             'title': title,
             'launch_settings': {'harness': 'verification-cli', 'workspace': state['scratch']},
         })])
+    # The named Inbox belongs to the receiving profile: create it from the
+    # receiver's own session so Core resolves the exact (owner, harness,
+    # canonical workspace) tuple, and keep the returned token only in a private
+    # 0600 file. Nothing about the seed sends the token as an argument.
+    created = inbox_create(run, state, fixture['receiver'], 'Verify Inbox')
+    inbox = created['inbox'] or {}
+    fixture['inbox_id'] = inbox['id']
+    fixture['channel'] = inbox['channel']
+    fixture['token_file'] = created['token_file']
+    # Reading a named Inbox is explicit: no registration-time address rule
+    # exists, so the receiver subscribes with its own token and names the
+    # instance by its stable channel before the sender publishes.
+    subscribe(run, state, fixture['receiver'], 'inbox', [], fixture['channel'], False, None, fixture['token_file'])
     event = tool(run, state, fixture['sender'], 'amg_send', {
         'format': 'amg.message.v1',
-        'target': 'session.' + fixture['receiver'],
+        'target': fixture['channel'],
         'content': fixture['content'],
     }, operation_id=fixture['operation_id'])
     fixture['event_id'] = event['id']
@@ -674,16 +687,23 @@ def journey_preflight(run):
 
 def inspect(run, state, expected_seen):
     fixture = json.loads((run / 'fixture.json').read_text())
-    # The seeded message now lives at the receiver's default Inbox address, so the
-    # detail read presents the receiver session identity Core uses to authorize it.
-    detail = http(run, state, 'GET', f"/api/v1/subscribers/{fixture['receiver']}/events/{fixture['event_id']}", session=fixture['receiver'])
-    badges = tool(run, state, fixture['receiver'], 'amg_apps', {})
-    notifications = tool(run, state, fixture['receiver'], 'amg_notifications', {})
+    token_path = fixture.get('token_file') or ''
+    token = Path(token_path).read_text().strip() if token_path and Path(token_path).exists() else ''
+    # A bound named Inbox authorizes a read by the receiver's registered profile
+    # plus its own token, so the evidence read presents both and never reuses
+    # the sender's identity.
+    detail = http(run, state, 'GET', f"/api/v1/subscribers/{fixture['receiver']}/events/{fixture['event_id']}",
+                  session=fixture['receiver'], bearer=token)
+    badges = tool(run, state, fixture['receiver'], 'amg_apps', {}, token_path=token_path or None)
+    notifications = tool(run, state, fixture['receiver'], 'amg_notifications', {}, token_path=token_path or None)
     sender_badges = tool(run, state, fixture['sender'], 'amg_apps', {})
     unread = next((entry['unread_count'] for entry in badges if entry['app']['id'] == 'inbox'), 0)
     sender_unread = sum(entry['unread_count'] for entry in sender_badges)
     if detail['state']['seen'] is not expected_seen or unread != (0 if expected_seen else 1):
         raise RuntimeError(f'Unexpected receiver state: seen={detail["state"]["seen"]}, unread={unread}')
+    channel = detail.get('event', {}).get('channel')
+    if channel != fixture['channel']:
+        raise RuntimeError(f'Event channel {channel!r} is not the seeded named Inbox {fixture["channel"]!r}')
     persisted_content = (
         detail.get('event', {}).get('data', {}).get('message', {}).get('content')
         or detail.get('event', {}).get('data', {}).get('content')
@@ -693,9 +713,13 @@ def inspect(run, state, expected_seen):
         raise RuntimeError('Message content or receiver isolation does not match fixture')
     if expected_seen and any(n['event_id'] == fixture['event_id'] for n in (notifications or [])):
         raise RuntimeError('Opened event remains in notifications')
-    result = {'expected_seen': expected_seen, 'detail': detail, 'badges': badges, 'notifications': notifications, 'sender_badges': sender_badges}
+    result = {'expected_seen': expected_seen, 'inbox_id': fixture['inbox_id'], 'channel': channel,
+              'token_file': token_path, 'detail': detail, 'badges': badges,
+              'notifications': notifications, 'sender_badges': sender_badges}
     save(run / ('after-open.json' if expected_seen else 'before-open.json'), result)
-    return {'ok': True, 'event_id': fixture['event_id'], 'seen': expected_seen, 'receiver_unread': unread, 'sender_unread': sender_unread, 'evidence_directory': str(run)}
+    return {'ok': True, 'event_id': fixture['event_id'], 'inbox_id': fixture['inbox_id'], 'channel': channel,
+            'seen': expected_seen, 'receiver_unread': unread, 'sender_unread': sender_unread,
+            'evidence_directory': str(run)}
 
 
 def main():
@@ -714,7 +738,7 @@ def main():
     parser.add_argument('--session')
     parser.add_argument('--app', default='inbox', help='stable App id for the subscription actions')
     parser.add_argument('--filters', default='[]', help='JSON array of strict eq/in filters')
-    parser.add_argument('--channel', help='in-session scope address (Inbox address: session.<id>, agent.<owner> or inbox.<id>)')
+    parser.add_argument('--channel', help='in-session scope address; an Inbox subscription names its instance with inbox.<id> (the retired session.<id>/agent.<owner> defaults are refused)')
     parser.add_argument('--enable-notify', choices=['yes', 'no'], default='no')
     parser.add_argument('--id', help='durable subscription id for subscribe-new-session/unsubscribe')
     parser.add_argument('--owner', help='stable agent identity that owns a durable new-session row')
@@ -759,7 +783,8 @@ def main():
                 result = inspect(run, state, args.expect_seen == 'yes')
             elif args.action == 'open':
                 fixture = json.loads((run / 'fixture.json').read_text())
-                tool(run, state, fixture['receiver'], 'amg_open', {'event_id': fixture['event_id']})
+                tool(run, state, fixture['receiver'], 'amg_open', {'event_id': fixture['event_id']},
+                     token_path=fixture.get('token_file') or None)
                 result = inspect(run, state, True)
             elif args.action == 'subscribe':
                 if not args.session:

@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -46,11 +47,11 @@ var inboxSchema = json.RawMessage(`{
     "type": {
       "type": "string",
       "enum": ["inbox.message"],
-      "description": "Inbox message arrival at a named or default address"
+      "description": "Message arrival at a profile-bound named Inbox"
     },
     "channel": {
       "type": "string",
-      "description": "Destination address: a named Inbox address, or a default session.<id> / agent.<owner>"
+      "description": "Destination address of a named Inbox: inbox.<id>"
     },
     "data": {
       "type": "object",
@@ -58,7 +59,7 @@ var inboxSchema = json.RawMessage(`{
         "format": { "type": "string", "enum": ["amg.message.v1"] },
         "inbox_id": {
           "type": "string",
-          "description": "Stable Inbox identifier, or a default address (session.<id> / agent.<owner>)"
+          "description": "Stable named Inbox resource identifier"
         },
         "from": {
           "type": ["string", "null"],
@@ -101,19 +102,28 @@ func BuildInboxApp() (*CompiledApp, error) {
 	})
 }
 
-// inboxRecord is one stored Inbox: its public instance record and its receiver
-// token. The token is stored because the protected management surface must be able
-// to reveal it to the operating human; the file is written 0600.
+// inboxRecord is one stored Inbox: its public instance record, its receiver
+// token and the private profile binding. Version 2 never derives authorization
+// from the public OwnerID alone.
 type inboxRecord struct {
-	Inbox     model.AppResource `json:"inbox"`
-	Token     string            `json:"token"`
-	CreatedAt time.Time         `json:"created_at"`
+	Inbox            model.AppResource `json:"inbox"`
+	Token            string            `json:"token"`
+	CreatedAt        time.Time         `json:"created_at"`
+	CreatorSessionID string            `json:"creator_session_id,omitempty"`
+	Harness          string            `json:"harness,omitempty"`
+	Workspace        string            `json:"workspace,omitempty"`
+	Bound            bool              `json:"bound,omitempty"`
 }
 
 type inboxFile struct {
 	Version   int           `json:"version"`
 	Instances []inboxRecord `json:"instances"`
 }
+
+const (
+	inboxFileVersionV1 = 1
+	inboxFileVersionV2 = 2
+)
 
 // InboxStore is the app-owned Inbox instance store, persisted under the gateway
 // data directory. An empty data directory keeps it in memory, which is what a
@@ -123,12 +133,15 @@ type InboxStore struct {
 
 	mu        sync.Mutex
 	instances []inboxRecord
+	version   int
 }
 
 // newInboxStore loads the store from the data directory, creating the file's
-// directory but never the file itself.
+// directory but never the file itself. A version-1 file is loaded as written;
+// ResolveBindings later rewrites it to version 2 once Core can resolve the
+// creator Session.
 func newInboxStore(dataDir string) (*InboxStore, error) {
-	store := &InboxStore{}
+	store := &InboxStore{version: inboxFileVersionV2}
 	if dataDir == "" {
 		return store, nil
 	}
@@ -145,6 +158,9 @@ func newInboxStore(dataDir string) (*InboxStore, error) {
 		if err := json.Unmarshal(raw, &file); err != nil {
 			return nil, fmt.Errorf("parse inbox store: %w", err)
 		}
+		if file.Version != inboxFileVersionV1 && file.Version != inboxFileVersionV2 && file.Version != 0 {
+			return nil, fmt.Errorf("unsupported inbox store version %d", file.Version)
+		}
 		for i := range file.Instances {
 			if file.Instances[i].Inbox.Status == "" {
 				file.Instances[i].Inbox.Status = AppResourceStatusActive
@@ -152,8 +168,14 @@ func newInboxStore(dataDir string) (*InboxStore, error) {
 			if file.Instances[i].Inbox.CreatedAt.IsZero() {
 				file.Instances[i].Inbox.CreatedAt = file.Instances[i].CreatedAt
 			}
+			if file.Instances[i].CreatorSessionID == "" && file.Version <= inboxFileVersionV1 {
+				file.Instances[i].CreatorSessionID = file.Instances[i].Inbox.OwnerID
+			}
 		}
 		store.instances = file.Instances
+		if file.Version > 0 {
+			store.version = file.Version
+		}
 		_ = os.Chmod(store.path, 0o600)
 	case os.IsNotExist(err):
 	default:
@@ -243,9 +265,112 @@ func (s *InboxStore) ResourceByToken(token string) (model.AppResource, bool) {
 	return model.AppResource{}, false
 }
 
+// Binding reports the private profile tuple of one Inbox. bound=false is the
+// legacy_unbound state.
+func (s *InboxStore) Binding(inboxID string) (inboxRecord, bool) {
+	inboxID = strings.TrimSpace(inboxID)
+	if inboxID == "" {
+		return inboxRecord{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, record := range s.instances {
+		if record.Inbox.ID == inboxID {
+			return record, true
+		}
+	}
+	return inboxRecord{}, false
+}
+
+// BindProfile atomically records the exact owner/Harness/workspace tuple of a
+// named Inbox. It refuses to overwrite a different existing binding.
+func (s *InboxStore) BindProfile(inboxID string, profile model.SessionProfile) (inboxRecord, bool, error) {
+	inboxID = strings.TrimSpace(inboxID)
+	if inboxID == "" {
+		return inboxRecord{}, false, fmt.Errorf("inbox id is required")
+	}
+	if !profile.Complete() {
+		return inboxRecord{}, false, fmt.Errorf("inbox binding requires owner, harness and workspace")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, record := range s.instances {
+		if record.Inbox.ID != inboxID {
+			continue
+		}
+		if record.Bound {
+			if record.Harness == profile.Harness && record.Workspace == profile.Workspace && record.Inbox.OwnerID == profile.OwnerID {
+				return record, false, nil
+			}
+			return inboxRecord{}, false, fmt.Errorf("inbox %q is bound to another profile", inboxID)
+		}
+		bound := record
+		bound.Bound = true
+		bound.Inbox.OwnerID = profile.OwnerID
+		bound.Harness = profile.Harness
+		bound.Workspace = profile.Workspace
+		if bound.CreatorSessionID == "" {
+			bound.CreatorSessionID = record.Inbox.OwnerID
+		}
+		s.instances[i] = bound
+		if err := s.saveLocked(); err != nil {
+			s.instances[i] = record
+			return inboxRecord{}, false, err
+		}
+		return bound, true, nil
+	}
+	return inboxRecord{}, false, fmt.Errorf("inbox %q not found", inboxID)
+}
+
+// ResolveBindings upgrades a version-1 file to version 2. A resolvable creator
+// Session supplies the private tuple and the public OwnerID is rewritten to the
+// stable owner; an incomplete fact set stays legacy_unbound with its old id,
+// token, close state, history and subscriptions untouched.
+func (s *InboxStore) ResolveBindings(resolve func(context.Context, string) (model.SessionProfile, bool, error), ctx context.Context, bind func(context.Context, string, model.SessionProfile) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.version >= inboxFileVersionV2 {
+		return nil
+	}
+	upgraded := make([]inboxRecord, len(s.instances))
+	copy(upgraded, s.instances)
+	for i := range upgraded {
+		record := upgraded[i]
+		if record.CreatorSessionID == "" {
+			record.CreatorSessionID = record.Inbox.OwnerID
+		}
+		if resolve != nil && record.CreatorSessionID != "" {
+			profile, ok, err := resolve(ctx, record.CreatorSessionID)
+			if err != nil {
+				return err
+			}
+			if ok && profile.Complete() {
+				record.Bound = true
+				record.Inbox.OwnerID = profile.OwnerID
+				record.Harness = profile.Harness
+				record.Workspace = profile.Workspace
+				if bind != nil {
+					if err := bind(ctx, record.Inbox.ID, profile); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		upgraded[i] = record
+	}
+	previous, previousVersion := s.instances, s.version
+	s.instances = upgraded
+	s.version = inboxFileVersionV2
+	if err := s.saveLocked(); err != nil {
+		s.instances, s.version = previous, previousVersion
+		return err
+	}
+	return nil
+}
+
 // CreateInbox issues a new named Inbox and its receiver token. The name is a
 // display label and is deliberately not globally unique.
-func (s *InboxStore) CreateInbox(name, ownerID string) (model.AppResource, string, error) {
+func (s *InboxStore) CreateInbox(name string, profile model.SessionProfile, creatorSessionID string) (model.AppResource, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.AppResource{}, "", fmt.Errorf("inbox name is required")
@@ -260,6 +385,10 @@ func (s *InboxStore) CreateInbox(name, ownerID string) (model.AppResource, strin
 	}
 
 	now := time.Now().UTC()
+	ownerID := strings.TrimSpace(creatorSessionID)
+	if profile.Complete() {
+		ownerID = profile.OwnerID
+	}
 	instance := model.AppResource{
 		ID:        id,
 		Name:      TruncateRunes(name, MaxTitleRunes),
@@ -272,7 +401,15 @@ func (s *InboxStore) CreateInbox(name, ownerID string) (model.AppResource, strin
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	record := inboxRecord{Inbox: instance, Token: token, CreatedAt: now}
+	record := inboxRecord{
+		Inbox:            instance,
+		Token:            token,
+		CreatedAt:        now,
+		CreatorSessionID: creatorSessionID,
+		Harness:          profile.Harness,
+		Workspace:        profile.Workspace,
+		Bound:            profile.Complete(),
+	}
 	s.instances = append(s.instances, record)
 	if err := s.saveLocked(); err != nil {
 		s.instances = s.instances[:len(s.instances)-1]
@@ -330,7 +467,7 @@ func (s *InboxStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(inboxFile{Version: 1, Instances: s.instances}, "", "  ")
+	data, err := json.MarshalIndent(inboxFile{Version: inboxFileVersionV2, Instances: s.instances}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal inbox store: %w", err)
 	}
@@ -506,22 +643,20 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 		return ev, fmt.Errorf("inbox data.inbox_id %q is not a canonical inbox id", inboxID)
 	}
 
-	// A default address is its own resource: session.<id> and agent.<owner> have no
-	// store record, no token and no closure state, while a named instance keeps its
-	// record as the source of its canonical channel and display name.
-	channel := inboxID
-	displayName := inboxID
-	if !model.IsDefaultAddress(inboxID) {
-		instance, ok := store.ResourceByID(inboxID)
-		if !ok {
-			return ev, fmt.Errorf("unknown inbox %q", inboxID)
-		}
-		if instance.Status == AppResourceStatusClosed {
-			return ev, fmt.Errorf("inbox %q is closed", inboxID)
-		}
-		channel = instance.Channel
-		displayName = instance.Name
+	// Only a named Inbox instance is a routable destination. The implicit
+	// session.<id>/agent.<owner> addresses were retired by the Inbox cutover.
+	if model.IsDefaultAddress(inboxID) {
+		return ev, fmt.Errorf("default Inbox address %q was retired; publish to a named inbox.<id>", inboxID)
 	}
+	instance, ok := store.ResourceByID(inboxID)
+	if !ok {
+		return ev, fmt.Errorf("unknown inbox %q", inboxID)
+	}
+	if instance.Status == AppResourceStatusClosed {
+		return ev, fmt.Errorf("inbox %q is closed", inboxID)
+	}
+	channel := instance.Channel
+	displayName := instance.Name
 
 	if ev.Type == "" {
 		ev.Type = InboxEventType
@@ -604,20 +739,17 @@ func ComposeInboxMessage(store *InboxStore, sender string, req model.SendRequest
 		return model.Event{}, fmt.Errorf("inbox target is required")
 	}
 
-	// A named instance must exist and be open; an implicit address was validated by
-	// the routing that resolved it here and stays deliverable whether or not its
-	// session or owner currently has a resident session.
-	channel := target
-	if !model.IsDefaultAddress(target) {
-		instance, ok := store.ResourceByID(target)
-		if !ok {
-			return model.Event{}, fmt.Errorf("unknown inbox %q", target)
-		}
-		if instance.Status == AppResourceStatusClosed {
-			return model.Event{}, fmt.Errorf("inbox %q is closed", target)
-		}
-		channel = instance.Channel
+	// Only a named Inbox instance is a routable destination. The implicit
+	// session.<id>/agent.<owner> addresses were retired by the Inbox cutover and
+	// are refused by normalization, so composition never accepts one.
+	instance, ok := store.ResourceByID(target)
+	if !ok {
+		return model.Event{}, fmt.Errorf("unknown inbox %q", target)
 	}
+	if instance.Status == AppResourceStatusClosed {
+		return model.Event{}, fmt.Errorf("inbox %q is closed", target)
+	}
+	channel := instance.Channel
 
 	msgContent, err := ParseMessageContent(req.Title, req.Content, req.Data)
 	if err != nil {

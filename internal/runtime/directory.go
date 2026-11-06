@@ -3,7 +3,9 @@ package runtime
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -326,7 +328,7 @@ func (d *Directory) ClaimLocal(ownerID string, claims []Claim) error {
 		}
 	}
 	for _, c := range claims {
-		d.claims[c.Spec.ID] = &claim{spec: c.Spec, ownerID: ownerID, kind: kindLocal, backend: c.Backend}
+		d.claims[c.Spec.ID] = &claim{spec: withRegistrationRevision(c.Spec), ownerID: ownerID, kind: kindLocal, backend: c.Backend}
 	}
 	return nil
 }
@@ -589,14 +591,14 @@ func sanitizeSpecs(specs []model.RuntimeSpec) ([]model.RuntimeSpec, error) {
 			return nil, fmt.Errorf("runtime %q is declared twice in one registration", id)
 		}
 		seen[id] = true
-		out = append(out, model.RuntimeSpec{
+		out = append(out, withRegistrationRevision(model.RuntimeSpec{
 			ID:          id,
 			Name:        spec.Name,
 			PluginID:    spec.PluginID,
 			Harnesses:   spec.Harnesses,
 			Description: spec.Description,
 			Enabled:     spec.Enabled,
-		})
+		}))
 	}
 	return out, nil
 }
@@ -604,14 +606,32 @@ func sanitizeSpecs(specs []model.RuntimeSpec) ([]model.RuntimeSpec, error) {
 func persistableSpecs(specs []model.RuntimeSpec) []model.RuntimeSpec {
 	out := make([]model.RuntimeSpec, 0, len(specs))
 	for _, spec := range specs {
-		out = append(out, model.RuntimeSpec{
+		out = append(out, withRegistrationRevision(model.RuntimeSpec{
 			ID:          spec.ID,
 			Name:        spec.Name,
 			PluginID:    spec.PluginID,
 			Harnesses:   spec.Harnesses,
 			Description: spec.Description,
 			Enabled:     spec.Enabled,
-		})
+		}))
 	}
 	return out
+}
+
+// withRegistrationRevision stamps the stable digest of a runtime's immutable
+// declaration. Online state, heartbeats and host reconnects never change it, so
+// a pending Task pinned to this profile survives every liveness transition.
+func withRegistrationRevision(spec model.RuntimeSpec) model.RuntimeSpec {
+	harnesses := append([]string(nil), spec.Harnesses...)
+	sort.Strings(harnesses)
+	parts := []string{
+		strings.TrimSpace(spec.ID),
+		strings.TrimSpace(spec.PluginID),
+		strings.TrimSpace(spec.Name),
+		strings.TrimSpace(spec.Description),
+		strings.Join(harnesses, "\x00"),
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1f")))
+	spec.RegistrationRevision = hex.EncodeToString(sum[:])
+	return spec
 }

@@ -9,6 +9,15 @@ import (
 // appReadOperation is the App access operation a read asks the authorizer for.
 const appReadOperation = "read"
 
+// eventReadAuthority answers whether the request behind a context may read one
+// stored Event of one App and channel. Core implements it with the same
+// authorization the read path runs - including the caller facts an Agent
+// credential is resolved against - so a publish response and a read can never
+// disagree about who may open an Event.
+type eventReadAuthority interface {
+	MayReadEvent(ctx context.Context, appID, channel string) bool
+}
+
 // publishAdmission is what a publish entry point may disclose about the event it
 // admitted.
 //
@@ -25,8 +34,8 @@ const appReadOperation = "read"
 // a credential, so an echo discloses nothing. An App the catalog does not declare
 // keeps it too; Core rejects an event for an App it cannot normalize, so the only
 // successful admission of an undeclared App is a built-in public event type.
-func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Event) any {
-	if appReadable(catalog, ctx, event.AppID, event.Channel) {
+func publishAdmission(authority eventReadAuthority, ctx context.Context, event model.Event) any {
+	if appReadable(authority, ctx, event.AppID, event.Channel) {
 		return event
 	}
 	return map[string]any{
@@ -44,53 +53,11 @@ func publishAdmission(catalog model.Catalog, ctx context.Context, event model.Ev
 }
 
 // appReadable reports whether the request may read an event of one App and
-// channel. Publish admission and the read path ask this one question, so no
-// entry point can disclose more about a stored event than the caller may read.
-func appReadable(catalog model.Catalog, ctx context.Context, appID, channel string) bool {
-	return !appProtected(catalog, appID) || canReadApp(catalog, ctx, model.Event{AppID: appID, Channel: channel})
-}
-
-// appProtected reports whether the catalog declares one App as credential-protected.
-func appProtected(catalog model.Catalog, appID string) bool {
-	if catalog == nil {
+// channel. A missing authority authorizes nothing, so an entry point that cannot
+// ask the question discloses no content.
+func appReadable(authority eventReadAuthority, ctx context.Context, appID, channel string) bool {
+	if authority == nil {
 		return false
 	}
-	for _, app := range catalog.Apps() {
-		if app.ID == appID {
-			return app.Protected
-		}
-	}
-	return false
-}
-
-// canReadApp reports whether the request may read the returned event: a public App
-// is readable by anyone, a protected App only with the credential the request
-// actually presented. It asks the same authorizer Core asks, so the publish
-// response and the read path cannot disagree about who may read what.
-func canReadApp(catalog model.Catalog, ctx context.Context, event model.Event) bool {
-	authorizer, ok := catalog.(model.AppAuthorizer)
-	if !ok || authorizer == nil {
-		return false
-	}
-	// The request names the App and the channel of the event actually returned, so
-	// a credential scoped to one Inbox cannot read another Inbox's stored original.
-	scope, err := authorizer.AuthorizeApp(ctx, model.AppAccessRequest{App: event.AppID, Operation: appReadOperation, Channel: event.Channel})
-	if err != nil {
-		return false
-	}
-	// An authorized scope names the App and either widens to every channel or
-	// covers exactly the channel the event arrived on; a scope naming other
-	// channels is not authority over this event.
-	if scope.App != event.AppID {
-		return false
-	}
-	if scope.Unrestricted {
-		return true
-	}
-	for _, channel := range scope.Channels {
-		if channel == event.Channel {
-			return true
-		}
-	}
-	return false
+	return authority.MayReadEvent(ctx, appID, channel)
 }

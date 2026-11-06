@@ -70,6 +70,7 @@ var canonicalTools = []string{
 	"amg_catalog",
 	"amg_inbox_create",
 	"amg_task_create",
+	"amg_task_message",
 	"amg_task_update",
 	"amg_timer_set",
 	"amg_timer_cancel",
@@ -1105,7 +1106,7 @@ func (e *env) uiEvents(session, appID string, limit int) (wireEventPage, error) 
 // credential, so a protected App's page is read only by a request that may read it.
 func (e *env) uiEventsAuthorized(session, appID string, limit int, bearer string) (wireEventPage, error) {
 	path := fmt.Sprintf("/api/v1/subscribers/%s/apps/%s/events?limit=%d", session, appID, limit)
-	status, body, err := e.getJSON(path, bearerHeaders(bearer))
+	status, body, err := e.getJSON(path, sessionBearerHeaders(session, bearer))
 	if err != nil {
 		return wireEventPage{}, err
 	}
@@ -1120,8 +1121,10 @@ func (e *env) uiEventsAuthorized(session, appID string, limit int, bearer string
 }
 
 // appEvents reads one App's delivered events as the calling session through the
-// agent tool path, which is the read that resolves Inbox default addresses and
-// the staging App (the UI route carries no session identity).
+// agent tool path, which resolves the caller's own registered rules and the
+// staging App (the UI route carries no session identity). A protected App's
+// events still need their own credential, so the Inbox reads use
+// receiveNamedInbox or retainNamedInbox.
 func (e *env) appEvents(session, appID, scope string) (wireEventPage, error) {
 	args := map[string]any{"app_id": appID, "limit": 50}
 	if scope != "" {
@@ -1156,9 +1159,27 @@ func (e *env) openEvent(session, eventID string) (wireEvent, error) {
 	return event, nil
 }
 
+// openEventAuthorized reads one event through amg_open with a receiver
+// credential, which is the only way a protected App's event opens.
+func (e *env) openEventAuthorized(session, eventID, bearer string) (wireEvent, error) {
+	raw, err := e.toolAuthorizedValue(session, "amg_open", map[string]any{"event_id": eventID}, bearer)
+	if err != nil {
+		return wireEvent{}, err
+	}
+	var open wireOpen
+	if err := json.Unmarshal(raw, &open); err != nil {
+		return wireEvent{}, fmt.Errorf("decode amg_open: %w (%s)", err, string(raw))
+	}
+	var event wireEvent
+	if err := json.Unmarshal([]byte(open.Content), &event); err != nil {
+		return wireEvent{}, fmt.Errorf("decode opened event: %w (%s)", err, open.Content)
+	}
+	return event, nil
+}
+
 // appBadges reads the per-App unread counts as the calling session through the
-// agent tool path, so Inbox default addresses are authorized by the caller's
-// own registered rules instead of a UI-route credential.
+// agent tool path, so a badge reflects the events that session's own rules
+// delivered.
 func (e *env) appBadges(session string) ([]wireAppBadge, error) {
 	raw, err := e.tool(session, "amg_apps", nil)
 	if err != nil {
@@ -1175,7 +1196,7 @@ func (e *env) appBadges(session string) ([]wireAppBadge, error) {
 // see: a protected App the request cannot read is absent from the list, never
 // present with a zero count.
 func (e *env) uiBadgesAuthorized(session, bearer string) ([]wireAppBadge, error) {
-	status, body, err := e.getJSON("/api/v1/subscribers/"+session+"/apps", bearerHeaders(bearer))
+	status, body, err := e.getJSON("/api/v1/subscribers/"+session+"/apps", sessionBearerHeaders(session, bearer))
 	if err != nil {
 		return nil, err
 	}
@@ -1196,6 +1217,22 @@ func bearerHeaders(bearer string) map[string]string {
 		return nil
 	}
 	return map[string]string{"Authorization": "Bearer " + bearer}
+}
+
+// sessionBearerHeaders is the authentication one profile-bound read needs: the
+// bearer proves possession of the instance and the session header names the
+// registered profile the binding is compared against. A token alone cannot say
+// which profile is reading.
+func sessionBearerHeaders(session, bearer string) map[string]string {
+	headers := bearerHeaders(bearer)
+	if strings.TrimSpace(session) == "" {
+		return headers
+	}
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headers["X-AMG-Session-ID"] = session
+	return headers
 }
 
 func (e *env) uiDetail(session, eventID string) (wireDetail, error) {
@@ -2286,7 +2323,7 @@ var inboxChecks = []string{
 	"inbox.create_returns_key",
 	"inbox.discovery_secret_free",
 	"inbox.subscribe_requires_bearer",
-	"inbox.address_is_a_filter",
+	"inbox.address_is_the_canonical_channel",
 	"inbox.no_token_tool_parameter",
 	"inbox.external_publish_delivered",
 	"inbox.history_cursor_pages_with_key",
@@ -2320,15 +2357,15 @@ func tokenFingerprint(secret string) string {
 
 // inboxSubscribeArgs builds the standard in-session receive of one Inbox
 // resource. The approved contract locates the resource with a data.inbox_id eq
-// filter; the credential travels in the Authorization header and is never part of
-// these arguments.
+// filter, which is one of its two accepted spellings; the credential travels in
+// the Authorization header and is never part of these arguments.
 func inboxSubscribeArgs(inbox wireAppResource, enableNotify bool) map[string]any {
 	return inSessionArgs("inbox", enableNotify, []any{eqCondition("data.inbox_id", inbox.ID)})
 }
 
 // inboxSubscribeArgsWithChannel restates the authorized canonical channel on the
-// top-level field, which the contract allows only while it agrees with the
-// resource the filter authorizes.
+// top-level field, the other accepted spelling: the contract allows it only while
+// it agrees with the resource the filter authorizes.
 func inboxSubscribeArgsWithChannel(inbox wireAppResource, channel string, enableNotify bool) map[string]any {
 	args := inboxSubscribeArgs(inbox, enableNotify)
 	if channel != "" {
@@ -2463,6 +2500,100 @@ func inboxSubtreeContains(raw []byte, secret string) bool {
 		return false
 	}
 	return strings.Contains(string(subtree), secret)
+}
+
+// namedInbox is one Inbox a scenario created for itself. The receiver token is
+// private runtime state: it travels only as the request's Authorization header,
+// and evidence carries the redacted fingerprint instead.
+type namedInbox struct {
+	ID      string
+	Channel string
+	Name    string
+	Token   string
+}
+
+// evidence reports the Inbox without its credential, so a report can name the
+// address it used and never the secret that authorizes reading it.
+func (b namedInbox) evidence() map[string]any {
+	return map[string]any{
+		"inbox_id": b.ID,
+		"channel":  b.Channel,
+		"name":     b.Name,
+		"token":    tokenFingerprint(b.Token),
+	}
+}
+
+// createNamedInbox creates one named Inbox on behalf of a registered creator and
+// keeps its receiver token in memory only.
+func (r *runner) createNamedInbox(e *env, creator, name string) (namedInbox, error) {
+	raw, err := e.toolAuthorizedValue(creator, "amg_inbox_create", map[string]any{"name": name}, "")
+	if err != nil {
+		return namedInbox{}, err
+	}
+	var created wireInboxCreate
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return namedInbox{}, fmt.Errorf("decode amg_inbox_create: %w", err)
+	}
+	if created.Inbox.ID == "" || created.Inbox.Channel == "" || created.Token == "" {
+		return namedInbox{}, fmt.Errorf("amg_inbox_create returned an incomplete instance (id=%q channel=%q token=%v)",
+			created.Inbox.ID, created.Inbox.Channel, created.Token != "")
+	}
+	return namedInbox{
+		ID:      created.Inbox.ID,
+		Channel: created.Inbox.Channel,
+		Name:    created.Inbox.Name,
+		Token:   created.Token,
+	}, nil
+}
+
+// subscribeNamedInbox subscribes one session to a named Inbox with the Inbox's
+// own token. Owner, Harness and workspace travel as the caller's registered
+// profile, never as a tool argument.
+func (e *env) subscribeNamedInbox(session string, inbox namedInbox, notify bool) (wireSubscription, error) {
+	args := map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: inbox.Channel}
+	if notify {
+		args[subscribeNotifyArg] = true
+	}
+	raw, err := e.toolAuthorizedValue(session, "amg_subscribe", args, inbox.Token)
+	if err != nil {
+		return wireSubscription{}, err
+	}
+	var sub wireSubscription
+	if err := json.Unmarshal(raw, &sub); err != nil {
+		return wireSubscription{}, fmt.Errorf("decode subscription: %w (%s)", err, string(raw))
+	}
+	return sub, nil
+}
+
+// receiveNamedInbox reads the named Inbox's received events as one subscribed
+// session, with the token the receive is authorized by.
+func (e *env) receiveNamedInbox(session string, inbox namedInbox, limit int) (wireEventPage, error) {
+	raw, err := e.toolAuthorizedValue(session, "amg_app",
+		map[string]any{"app_id": "inbox", "limit": limit}, inbox.Token)
+	if err != nil {
+		return wireEventPage{}, err
+	}
+	var page wireEventPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return wireEventPage{}, fmt.Errorf("decode inbox events: %w (%s)", err, string(raw))
+	}
+	return page, nil
+}
+
+// retainNamedInbox reads the named Inbox's retained events under its token: the
+// one read that does not need a subscription, and the read a receiver uses to
+// prove what its address actually holds.
+func (e *env) retainNamedInbox(session string, inbox namedInbox, limit int) (wireEventPage, error) {
+	raw, err := e.toolAuthorizedValue(session, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": limit}, inbox.Token)
+	if err != nil {
+		return wireEventPage{}, err
+	}
+	var page wireEventPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return wireEventPage{}, fmt.Errorf("decode retained inbox events: %w (%s)", err, string(raw))
+	}
+	return page, nil
 }
 
 // openEnvelope decodes the event envelope that amg_open returns as content text.
@@ -2674,45 +2805,68 @@ func (r *runner) checkInbox(e *env) {
 	case len(afterSubs) != len(beforeSubs)+1:
 		r.fail(bearerCheck, fmt.Sprintf("the denied attempts changed the subscription count %d -> %d", len(beforeSubs), len(afterSubs)), bearerEvidence)
 	default:
-		r.pass(bearerCheck, "the creator is not exempt: receive needs the bearer token plus the data.inbox_id filter, a wrong or cross-Inbox token is refused with 403, and the refused attempts created nothing", bearerEvidence)
+		r.pass(bearerCheck, "the creator is not exempt: receive needs the bearer token plus a named Inbox address, a wrong or cross-Inbox token is refused with 403, and the refused attempts created nothing", bearerEvidence)
 	}
 
-	// ---- the address is the resource filter, not the channel field ---------
-	// The approved contract locates an Inbox through a data.inbox_id eq filter. The
-	// canonical channel may be restated on the top-level field, but only while it
-	// agrees with the resource the filter authorizes: the channel field alone is
-	// not an address and grants nothing.
-	const addressCheck = "inbox.address_is_a_filter"
+	// ---- the address is the named Inbox channel ----------------------------
+	// A named Inbox is addressed either by its canonical inbox.<id> channel or by
+	// a data.inbox_id eq filter naming the same resource. Both spellings must be
+	// authorized by that Inbox's token, a disagreement between them is refused, and
+	// no address at all grants nothing.
+	const addressCheck = "inbox.address_is_the_canonical_channel"
 	channelOnly := inSessionArgs("inbox", false, nil)
 	channelOnly[subscribeChannelArg] = ctx.primary.Inbox.Channel
 	channelOnlyStatus, channelOnlyBody, channelOnlyErr := e.toolAuthorized(ctx.creator, "amg_subscribe", channelOnly, ctx.primary.Token)
+	var channelOnlySub wireSubscription
+	channelOnlyDecodeErr := error(nil)
+	if channelOnlyErr == nil && channelOnlyStatus < 300 {
+		channelOnlyDecodeErr = json.Unmarshal(channelOnlyBody, &channelOnlySub)
+	}
 	agreedStatus, agreedBody, agreedErr := e.toolAuthorized(ctx.creator, "amg_subscribe",
 		inboxSubscribeArgsWithChannel(ctx.primary.Inbox, ctx.primary.Inbox.Channel, false), ctx.primary.Token)
 	mismatchStatus, mismatchBody, mismatchErr := e.toolAuthorized(ctx.creator, "amg_subscribe",
-		inboxSubscribeArgsWithChannel(ctx.primary.Inbox, ctx.other.Inbox.Channel, false), ctx.primary.Token)
+		inboxSubscribeArgs(ctx.other.Inbox, false), ctx.primary.Token)
+	foreignChannelStatus, foreignChannelBody, foreignChannelErr := e.toolAuthorized(ctx.creator, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: ctx.other.Inbox.Channel}, ctx.primary.Token)
+	noAddressStatus, noAddressBody, noAddressErr := e.toolAuthorized(ctx.creator, "amg_subscribe",
+		inSessionArgs("inbox", false, nil), ctx.primary.Token)
 	addressEvidence := map[string]any{
-		"channel_only_status": channelOnlyStatus,
-		"channel_only_error":  errorText(channelOnlyBody),
-		"agreed_status":       agreedStatus,
-		"agreed_error":        errorText(agreedBody),
-		"mismatch_status":     mismatchStatus,
-		"mismatch_error":      errorText(mismatchBody),
-		"probe_errors":        errText(channelOnlyErr) + errText(agreedErr) + errText(mismatchErr),
-		"canonical_channel":   ctx.primary.Inbox.Channel,
-		"inbox_id":            ctx.primary.Inbox.ID,
+		"channel_only_status":    channelOnlyStatus,
+		"channel_only_error":     errorText(channelOnlyBody),
+		"channel_only_record":    channelOnlySub,
+		"channel_only_decode":    errText(channelOnlyDecodeErr),
+		"agreed_status":          agreedStatus,
+		"agreed_error":           errorText(agreedBody),
+		"mismatch_status":        mismatchStatus,
+		"mismatch_error":         errorText(mismatchBody),
+		"foreign_channel_status": foreignChannelStatus,
+		"foreign_channel_error":  errorText(foreignChannelBody),
+		"no_address_status":      noAddressStatus,
+		"no_address_error":       errorText(noAddressBody),
+		"probe_errors": errText(channelOnlyErr) + errText(agreedErr) + errText(mismatchErr) +
+			errText(foreignChannelErr) + errText(noAddressErr),
+		"canonical_channel": ctx.primary.Inbox.Channel,
+		"inbox_id":          ctx.primary.Inbox.ID,
 	}
 	switch {
 	case addressEvidence["probe_errors"].(string) != "":
 		r.fail(addressCheck, "an address probe failed at the transport: "+addressEvidence["probe_errors"].(string), addressEvidence)
-	case channelOnlyStatus < 300:
-		r.fail(addressCheck, "app=inbox accepted the top-level channel field as the address without a data.inbox_id filter", addressEvidence)
+	case channelOnlyStatus >= 300 || channelOnlyDecodeErr != nil:
+		r.fail(addressCheck, fmt.Sprintf("the canonical inbox.<id> channel with its token was refused (HTTP %d): %s",
+			channelOnlyStatus, errorText(channelOnlyBody)+errText(channelOnlyDecodeErr)), addressEvidence)
+	case channelOnlySub.Channel != ctx.primary.Inbox.Channel:
+		r.fail(addressCheck, fmt.Sprintf("the channel-addressed record kept channel %q, not %q", channelOnlySub.Channel, ctx.primary.Inbox.Channel), addressEvidence)
 	case agreedStatus >= 300:
 		r.fail(addressCheck, fmt.Sprintf("a data.inbox_id filter with the agreeing canonical channel was refused (HTTP %d): %s",
 			agreedStatus, errorText(agreedBody)), addressEvidence)
 	case mismatchStatus < 300:
-		r.fail(addressCheck, "app=inbox accepted a supplied channel that disagrees with the authorized resource", addressEvidence)
+		r.fail(addressCheck, "app=inbox accepted a filter naming another Inbox under this token", addressEvidence)
+	case foreignChannelStatus < 300:
+		r.fail(addressCheck, "app=inbox accepted another Inbox's canonical channel under this token", addressEvidence)
+	case noAddressStatus < 300:
+		r.fail(addressCheck, "app=inbox accepted an argument set with no Inbox address at all", addressEvidence)
 	default:
-		r.pass(addressCheck, "the address is the data.inbox_id filter: the channel field alone is refused, the agreeing canonical channel is accepted and a disagreeing channel is refused", addressEvidence)
+		r.pass(addressCheck, "a named Inbox is addressed by its canonical inbox.<id> channel or an agreeing data.inbox_id filter, while a mismatched filter, another Inbox's channel and a missing address are all refused", addressEvidence)
 	}
 
 	// ---- no tool parameter can carry the token -----------------------------
@@ -2850,8 +3004,8 @@ func (r *runner) checkInbox(e *env) {
 	const historyCheck = "inbox.history_cursor_pages_with_key"
 	retainedIDs, firstPage := []string{}, []string{}
 	// The only event this named Inbox received before the walk is the externally
-	// published message; the walk's own scope also covers the reader's default
-	// addresses, so the id below is what must never leave this resource.
+	// published message, and the walk's token scope covers that resource alone, so
+	// the id below is what must never leave it.
 	namedInboxIDs := []string{event.ID}
 	readerSeen, found, first := false, false, true
 	pages, cursor, primaryCursor := 0, "", ""
@@ -2894,14 +3048,14 @@ func (r *runner) checkInbox(e *env) {
 	// A retained read is authorized per request. The direct route without any
 	// caller credential holds no scope at all and must be refused...
 	noKeyStatus, noKeyBody, noKeyErr := e.getJSON("/api/v1/subscribers/"+ctx.reader+"/apps/inbox/events?scope=retained", nil)
-	// ...while a registered session reads without a token only the implicit
-	// addresses its own rules cover and its owner relation. That scope never
-	// includes a named Inbox's events, which stay behind that Inbox's token.
+	// ...while a registered session without the token holds no scope at all: the
+	// cutover preserved no default-address rule for it and this run created no
+	// pre-cutover history, so the named Inbox stays behind its own token.
 	readerNoKeyStatus, readerNoKeyBody, readerNoKeyErr := e.toolAuthorized(ctx.reader, "amg_app",
 		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
 	readerNoKeyPage := wireEventPage{}
 	readerNoKeyDecodeErr := error(nil)
-	if readerNoKeyErr == nil {
+	if readerNoKeyErr == nil && readerNoKeyStatus < 300 {
 		readerNoKeyDecodeErr = json.Unmarshal(readerNoKeyBody, &readerNoKeyPage)
 	}
 	readerNoKeyLeak := []string{}
@@ -2990,8 +3144,8 @@ func (r *runner) checkInbox(e *env) {
 		r.fail(historyCheck, fmt.Sprintf("a retained read without any caller credential must be 401, got %d %s", noKeyStatus, errorText(noKeyBody)), historyEvidence)
 	case readerNoKeyErr != nil || readerNoKeyDecodeErr != nil:
 		r.fail(historyCheck, "the registered no-token retained read failed: "+errText(readerNoKeyErr)+errText(readerNoKeyDecodeErr), historyEvidence)
-	case readerNoKeyStatus != http.StatusOK:
-		r.fail(historyCheck, fmt.Sprintf("a registered session's no-token retained read must serve only its default-address scope (200), got %d %s",
+	case readerNoKeyStatus != http.StatusUnauthorized:
+		r.fail(historyCheck, fmt.Sprintf("a registered session's token-less retained read must be refused with 401, got %d %s",
 			readerNoKeyStatus, errorText(readerNoKeyBody)), historyEvidence)
 	case len(readerNoKeyLeak) > 0:
 		r.fail(historyCheck, fmt.Sprintf("a registered session read this named Inbox's retained events without its token: %v", readerNoKeyLeak), historyEvidence)
@@ -3008,8 +3162,7 @@ func (r *runner) checkInbox(e *env) {
 	case !reflect.DeepEqual(cliIDs, firstPage):
 		r.fail(historyCheck, fmt.Sprintf("the CLI token-file read returned %v, the tool route's first page was %v", cliIDs, firstPage), historyEvidence)
 	default:
-		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and a caller without any credential was refused while a registered session's no-token read served only default-address events and none of the named Inbox's %d events",
-			len(retainedIDs), pages, len(namedInboxIDs)), historyEvidence)
+		r.pass(historyCheck, fmt.Sprintf("the authenticated cursor query returned %d retained events over %d page(s) with the reader still unseen, another Inbox's credential saw none of them and could not continue the cursor, the CLI token-file path agreed, and both a caller without any credential and a registered session without the Inbox token were refused", len(retainedIDs), pages), historyEvidence)
 	}
 
 	// ---- full original body through amg_open -------------------------------
@@ -3263,53 +3416,207 @@ func (r *runner) checkInbox(e *env) {
 	}
 }
 
-// checkDefaultInboxAddresses proves the implicit Inbox identities one
-// registration establishes against the isolated gateway: session.<id> and
-// agent.<owner> need no token, a message addressed to session.<receiver> is
-// admitted with the sender's own address as reply_to, the receiver reads the
-// 64-bit integer back verbatim, and a reply to session.<sender> reaches the
-// sender the same way. The rules behind those addresses are visible to the
-// session and never become new-session rules.
-func (r *runner) checkDefaultInboxAddresses(e *env) {
+// isRetiredInboxAddress reports whether one channel spells a retired implicit
+// Inbox destination: the session.<id> and agent.<owner> addresses the cutover
+// removed from publication, target resolution and subscription.
+func isRetiredInboxAddress(channel string) bool {
+	return strings.HasPrefix(channel, "session.") || strings.HasPrefix(channel, "agent.")
+}
+
+// checkInboxCutover proves the Inbox address cutover on the real gateway.
+//
+// Registration creates no Inbox rule, so no session holds an implicit receive: a
+// fresh session lists no Inbox subscription and its published rules route no
+// retired channel. The retired session.<id> and agent.<owner> destinations are
+// refused for amg_send, for the independent event route and for subscription,
+// and a bare session id or channel:<name> broadcast stays refused. The only live
+// Inbox destination is a named instance: publishing to it needs no credential
+// and stamps no reply_to, while subscribing to it and reading it need its
+// receiver token plus the exact owner/Harness/workspace profile it is bound to.
+func (r *runner) checkInboxCutover(e *env) {
 	if !r.group("inbox.default_addresses") {
 		return
 	}
-	const replyCheck = "inbox.default_addresses_and_reply"
-	const ruleCheck = "inbox.default_address_rejects_new_session"
+	const registrationCheck = "inbox.registration_creates_no_inbox_rule"
+	const refusedCheck = "inbox.retired_destinations_refused"
+	const namedCheck = "inbox.named_destination_requires_token_and_profile"
 
-	sender, receiver := "smoke-sess-default-sender", "smoke-sess-default-receiver"
-	senderOwner, receiverOwner := "smoke-owner-default-sender", "smoke-owner-default-receiver"
-	senderAddress, receiverAddress := "session."+sender, "session."+receiver
+	sender, receiver := "smoke-sess-inbox-cutover-sender", "smoke-sess-inbox-cutover-receiver"
+	foreign := "smoke-sess-inbox-cutover-foreign"
+	senderOwner, receiverOwner, foreignOwner := "smoke-owner-inbox-cutover-sender", "smoke-owner-inbox-cutover", "smoke-owner-inbox-cutover-foreign"
+	receiverAddress := "session." + receiver
 	receiverAgentAddress := "agent." + receiverOwner
-	evidence := map[string]any{
-		"sender":           sender,
-		"receiver":         receiver,
-		"sender_owner":     senderOwner,
-		"receiver_owner":   receiverOwner,
-		"sender_address":   senderAddress,
-		"receiver_address": receiverAddress,
+
+	for _, session := range []struct{ id, title, owner string }{
+		{sender, "Smoke Inbox cutover sender", senderOwner},
+		{receiver, "Smoke Inbox cutover receiver", receiverOwner},
+		{foreign, "Smoke Inbox cutover foreign profile", foreignOwner},
+	} {
+		if _, err := e.registerOwnedSession(session.id, session.title, session.owner, "", "", false); err != nil {
+			r.failPrereq(registrationCheck, "register "+session.id+": "+err.Error(),
+				"a registered session supplies the profile every Inbox route authorizes", nil)
+			r.unconfirmedAll("no registered session", refusedCheck, namedCheck)
+			return
+		}
 	}
 
-	// ---- two registrations with distinct owners ----------------------------
-	senderSub, senderErr := e.registerOwnedSession(sender, "Smoke default address sender", senderOwner, "", "", false)
-	receiverSub, receiverErr := e.registerOwnedSession(receiver, "Smoke default address receiver", receiverOwner, "", "", false)
-	evidence["sender_owner_id"] = senderSub.OwnerID
-	evidence["receiver_owner_id"] = receiverSub.OwnerID
-	evidence["register_errors"] = errText(senderErr) + errText(receiverErr)
+	// ---- registration creates no Inbox rule --------------------------------
+	subs, subsErr := e.toolSubscriptions(receiver)
+	inboxRules := []wireSubscription{}
+	for _, sub := range subs {
+		if sub.App == "inbox" {
+			inboxRules = append(inboxRules, sub)
+		}
+	}
+	rulesStatus, rulesBody, rulesErr := e.getJSON("/api/v1/subscribers/"+receiver+"/rules", nil)
+	publishedRules := []map[string]any{}
+	switch {
+	case rulesErr != nil:
+	case rulesStatus >= 300:
+		rulesErr = fmt.Errorf("the rules route answered HTTP %d: %s", rulesStatus, errorText(rulesBody))
+	default:
+		var wrapper struct {
+			Subscriptions []map[string]any `json:"subscriptions"`
+		}
+		if err := json.Unmarshal(rulesBody, &wrapper); err != nil {
+			rulesErr = fmt.Errorf("decode the published rules: %w", err)
+		} else {
+			publishedRules = wrapper.Subscriptions
+		}
+	}
+	retiredRules := []string{}
+	for _, record := range publishedRules {
+		channel, _ := record["channel"].(string)
+		if isRetiredInboxAddress(channel) {
+			retiredRules = append(retiredRules, channel)
+		}
+	}
+	registrationEvidence := map[string]any{
+		"receiver":               receiver,
+		"receiver_address":       receiverAddress,
+		"receiver_agent_address": receiverAgentAddress,
+		"subscriptions":          subscriptionIDs(subs),
+		"inbox_rules":            subscriptionIDs(inboxRules),
+		"published_rules":        len(publishedRules),
+		"retired_rules":          retiredRules,
+		"subscriptions_error":    errText(subsErr),
+		"rules_error":            errText(rulesErr),
+	}
+	switch {
+	case subsErr != nil:
+		r.fail(registrationCheck, "reading the fresh session's subscriptions failed: "+subsErr.Error(), registrationEvidence)
+	case len(inboxRules) > 0:
+		r.fail(registrationCheck, fmt.Sprintf("registration created %d Inbox rule(s) %v", len(inboxRules), subscriptionIDs(inboxRules)), registrationEvidence)
+	case rulesErr != nil:
+		r.fail(registrationCheck, "reading the fresh session's published rules failed: "+rulesErr.Error(), registrationEvidence)
+	case len(retiredRules) > 0:
+		r.fail(registrationCheck, "a published rule still routes a retired Inbox address: "+strings.Join(retiredRules, ", "), registrationEvidence)
+	default:
+		r.pass(registrationCheck, fmt.Sprintf("registering %s created no Inbox rule and no published rule routes session.<id>/agent.<owner>; the session starts with %d subscription(s)",
+			receiver, len(subs)), registrationEvidence)
+	}
 
-	// ---- a message to the receiver's default address -----------------------
+	// ---- the named Inbox both remaining probes use -------------------------
+	inbox, inboxErr := r.createNamedInbox(e, receiver, "Smoke Inbox cutover named destination")
+	if inboxErr != nil {
+		r.failPrereq(namedCheck, "amg_inbox_create failed: "+inboxErr.Error(),
+			"a registered session with a complete owner/Harness/workspace profile creates a named Inbox", nil)
+		r.unconfirmed(refusedCheck, "no named Inbox was created")
+		return
+	}
+
+	// ---- the retired destinations are refused ------------------------------
+	publishProbes := []struct{ label, target string }{
+		{"session address", receiverAddress},
+		{"agent address", receiverAgentAddress},
+		{"bare session id", receiver},
+		{"channel broadcast", "channel:smoke.team"},
+	}
+	publishRefusals := map[string]any{}
+	unrefusedPublish := []string{}
+	for _, probe := range publishProbes {
+		status, body, err := e.toolAuthorized(sender, "amg_send", map[string]any{
+			"format":  "amg.message.v1",
+			"target":  probe.target,
+			"content": "retired destination probe",
+		}, "")
+		publishRefusals[probe.label] = fmt.Sprintf("HTTP %d %s", status, errorText(body))
+		switch {
+		case err != nil:
+			unrefusedPublish = append(unrefusedPublish, probe.label+" (transport: "+err.Error()+")")
+		case status < 400:
+			unrefusedPublish = append(unrefusedPublish, probe.label+" (HTTP "+strconv.Itoa(status)+")")
+		}
+	}
+	// The independent event route is the other way in: an external sender naming a
+	// retired address in data.inbox_id must be refused there too.
+	_, retiredPublishStatus, retiredPublishBody, retiredPublishErr := e.postEvent(
+		inboxEnvelope(receiverAddress, "retired-1", "retired destination probe", "ci-worker"))
+	// A subscription cannot name a retired address either. Both probes present the
+	// Inbox's valid token, so the refusal is the retired address and not a missing
+	// credential; the token-less probe keeps the credential requirement visible.
+	channelStatus, channelBody, channelErr := e.toolAuthorized(receiver, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: receiverAddress}, inbox.Token)
+	filterStatus, filterBody, filterErr := e.toolAuthorized(receiver, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeFiltersArg: []any{eqCondition("data.inbox_id", receiverAgentAddress)}}, inbox.Token)
+	noTokenStatus, noTokenBody, noTokenErr := e.toolAuthorized(receiver, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: receiverAddress}, "")
+	retained, retainedErr := e.retainNamedInbox(receiver, inbox, 100)
+	retiredEvidence := map[string]any{
+		"inbox":              inbox.evidence(),
+		"sender":             sender,
+		"publish_refusals":   publishRefusals,
+		"unrefused_publish":  unrefusedPublish,
+		"fixed_route_status": retiredPublishStatus,
+		"fixed_route_error":  errorText(retiredPublishBody),
+		"channel_status":     channelStatus,
+		"channel_error":      errorText(channelBody),
+		"filter_status":      filterStatus,
+		"filter_error":       errorText(filterBody),
+		"no_token_status":    noTokenStatus,
+		"no_token_error":     errorText(noTokenBody),
+		"retained_rows":      len(retained.Events),
+		"retained_ids":       pageIDs(retained),
+		"retained_error":     errText(retainedErr),
+		"probe_errors":       errText(channelErr) + errText(filterErr) + errText(noTokenErr),
+	}
+	switch {
+	case len(unrefusedPublish) > 0:
+		r.fail(refusedCheck, "amg_send accepted a retired destination: "+strings.Join(unrefusedPublish, ", "), retiredEvidence)
+	case retiredPublishErr == nil || retiredPublishStatus < 400:
+		r.fail(refusedCheck, fmt.Sprintf("the independent event route accepted a retired address (HTTP %d): %s",
+			retiredPublishStatus, errorText(retiredPublishBody)), retiredEvidence)
+	case retiredEvidence["probe_errors"].(string) != "":
+		r.fail(refusedCheck, "a retirement probe failed at the transport: "+retiredEvidence["probe_errors"].(string), retiredEvidence)
+	case channelStatus < 400 || !strings.Contains(errorText(channelBody), receiverAddress):
+		r.fail(refusedCheck, fmt.Sprintf("amg_subscribe with a valid token must refuse the retired channel %s by name (HTTP %d): %s",
+			receiverAddress, channelStatus, errorText(channelBody)), retiredEvidence)
+	case filterStatus < 400 || !strings.Contains(errorText(filterBody), receiverAgentAddress):
+		r.fail(refusedCheck, fmt.Sprintf("amg_subscribe with a valid token must refuse the retired filter %s by name (HTTP %d): %s",
+			receiverAgentAddress, filterStatus, errorText(filterBody)), retiredEvidence)
+	case noTokenStatus != http.StatusUnauthorized:
+		r.fail(refusedCheck, fmt.Sprintf("a token-less Inbox subscription must be refused with 401, got %d %s", noTokenStatus, errorText(noTokenBody)), retiredEvidence)
+	case retainedErr != nil || len(retained.Events) != 0:
+		r.fail(refusedCheck, fmt.Sprintf("the refused publications left %d event(s) in the named Inbox %v", len(retained.Events), errText(retainedErr)), retiredEvidence)
+	default:
+		r.pass(refusedCheck, fmt.Sprintf("%s, %s, a bare session id and channel:<name> are all refused for amg_send, the independent event route refuses a retired address, and a valid Inbox token cannot subscribe to either retired spelling while a token-less subscription stays 401 with nothing admitted",
+			receiverAddress, receiverAgentAddress), retiredEvidence)
+	}
+
+	// ---- the named destination: one-way publish, token + profile to read ----
 	//
 	// The 64-bit integer travels inside data, so every hop has to keep it exact:
 	// a float64 decode anywhere would answer 9007199254740992 instead.
 	const bigOrder = int64(9007199254740993)
+	sub, subErr := e.subscribeNamedInbox(receiver, inbox, false)
 	bigOrderText := strconv.FormatInt(bigOrder, 10)
-	sendRaw, sendErr := e.tool(sender, "amg_send", map[string]any{
+	sendRaw, sendErr := e.toolAuthorizedValue(sender, "amg_send", map[string]any{
 		"format":  "amg.message.v1",
-		"target":  receiverAddress,
-		"title":   "Smoke default address ping",
-		"content": "ping through the default address",
+		"target":  inbox.Channel,
+		"title":   "Smoke named Inbox ping",
+		"content": "ping through the named destination",
 		"data":    map[string]any{"order_id": bigOrder},
-	})
+	}, "")
 	var admission struct {
 		ID      string `json:"id"`
 		AppID   string `json:"app_id"`
@@ -3320,38 +3627,42 @@ func (r *runner) checkDefaultInboxAddresses(e *env) {
 	if sendErr == nil {
 		sendDecodeErr = json.Unmarshal(sendRaw, &admission)
 	}
-	evidence["sent_admission"] = admission
-	evidence["send_errors"] = errText(sendErr) + errText(sendDecodeErr)
-
-	delivered, deliveryProbe := false, "no listing"
+	delivered, deliverDetail := false, "no read"
 	if admission.ID != "" {
-		delivered, deliveryProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
-			raw, err := e.tool(receiver, "amg_app", map[string]any{"app_id": "inbox"})
+		delivered, deliverDetail = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			page, err := e.receiveNamedInbox(receiver, inbox, 50)
 			if err != nil {
-				return false, "amg_app: " + err.Error()
-			}
-			var page wireEventPage
-			if err := json.Unmarshal(raw, &page); err != nil {
-				return false, "decode amg_app: " + err.Error()
+				return false, "read the named Inbox: " + err.Error()
 			}
 			row, ok := findEvent(page, admission.ID)
 			if !ok {
-				return false, "the receiver's Inbox does not list the message yet"
+				return false, "the named Inbox does not list the message yet"
 			}
 			return true, fmt.Sprintf("listed with seen=%v notify=%v", row.State.Seen, row.State.Notify)
 		})
 	}
-
+	// A registered profile without the token reads nothing, and the same token
+	// under another profile reads nothing either.
+	readNoTokenStatus, readNoTokenBody, readNoTokenErr := e.toolAuthorized(receiver, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
+	openNoTokenStatus, openNoTokenBody, openNoTokenErr := e.toolAuthorized(receiver, "amg_open",
+		map[string]any{"event_id": admission.ID}, "")
+	foreignSubStatus, foreignSubBody, foreignSubErr := e.toolAuthorized(foreign, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: inbox.Channel}, inbox.Token)
+	foreignOpenStatus, foreignOpenBody, foreignOpenErr := e.toolAuthorized(foreign, "amg_open",
+		map[string]any{"event_id": admission.ID}, inbox.Token)
 	var opened wireOpen
 	openErr := error(nil)
 	if admission.ID != "" {
-		openRaw, err := e.tool(receiver, "amg_open", map[string]any{"event_id": admission.ID})
+		openRaw, err := e.toolAuthorizedValue(receiver, "amg_open", map[string]any{"event_id": admission.ID}, inbox.Token)
 		if err != nil {
 			openErr = err
 		} else if err := json.Unmarshal(openRaw, &opened); err != nil {
 			openErr = err
 		}
 	}
+	// The channel, reply address and payload are what the receiver sees; the
+	// 64-bit integer is decoded with UseNumber so its lexical form survives.
 	var openData map[string]any
 	openDecodeErr := error(nil)
 	if openErr == nil {
@@ -3359,12 +3670,11 @@ func (r *runner) checkDefaultInboxAddresses(e *env) {
 		decoder.UseNumber()
 		openDecodeErr = decoder.Decode(&openData)
 	}
-	// The reply address and channel are top-level envelope fields; the payload the
-	// sender wrote travels under data.message.data.
 	openReplyTo, _ := openData["reply_to"].(string)
 	openChannel, _ := openData["channel"].(string)
-	openOrder := ""
+	openInboxID, openOrder := "", ""
 	if envelope, ok := openData["data"].(map[string]any); ok {
+		openInboxID, _ = envelope["inbox_id"].(string)
 		if message, ok := envelope["message"].(map[string]any); ok {
 			if inner, ok := message["data"].(map[string]any); ok {
 				if number, ok := inner["order_id"].(json.Number); ok {
@@ -3373,148 +3683,78 @@ func (r *runner) checkDefaultInboxAddresses(e *env) {
 			}
 		}
 	}
-
-	// ---- the receiver answers the sender's own address ---------------------
-	replyRaw, replyErr := e.tool(receiver, "amg_send", map[string]any{
-		"format":  "amg.message.v1",
-		"target":  senderAddress,
-		"title":   "Smoke default address pong",
-		"content": "pong through the default address",
-	})
-	var replyAdmission struct {
-		ID      string `json:"id"`
-		Channel string `json:"channel"`
-		ReplyTo string `json:"reply_to"`
+	namedEvidence := map[string]any{
+		"inbox":                    inbox.evidence(),
+		"sender":                   sender,
+		"receiver":                 receiver,
+		"foreign":                  foreign,
+		"send_error":               errText(sendErr) + errText(sendDecodeErr),
+		"admission":                admission,
+		"subscription_error":       errText(subErr),
+		"subscription":             sub,
+		"delivered":                delivered,
+		"delivery_probe":           deliverDetail,
+		"read_no_token_status":     readNoTokenStatus,
+		"read_no_token_error":      errorText(readNoTokenBody),
+		"open_no_token_status":     openNoTokenStatus,
+		"open_no_token_error":      errorText(openNoTokenBody),
+		"foreign_subscribe_status": foreignSubStatus,
+		"foreign_subscribe_error":  errorText(foreignSubBody),
+		"foreign_open_status":      foreignOpenStatus,
+		"foreign_open_error":       errorText(foreignOpenBody),
+		"open_error":               errText(openErr) + errText(openDecodeErr),
+		"opened_event":             opened.EventID,
+		"open_channel":             openChannel,
+		"open_inbox_id":            openInboxID,
+		"open_reply_to":            openReplyTo,
+		"open_order_id":            openOrder,
+		"expected_order_id":        bigOrderText,
+		"probe_errors": errText(readNoTokenErr) + errText(openNoTokenErr) +
+			errText(foreignSubErr) + errText(foreignOpenErr),
 	}
-	replyDecodeErr := error(nil)
-	if replyErr == nil {
-		replyDecodeErr = json.Unmarshal(replyRaw, &replyAdmission)
-	}
-	replyDelivered, replyProbe := false, "no listing"
-	if replyAdmission.ID != "" {
-		replyDelivered, replyProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
-			raw, err := e.tool(sender, "amg_app", map[string]any{"app_id": "inbox"})
-			if err != nil {
-				return false, "amg_app: " + err.Error()
-			}
-			var page wireEventPage
-			if err := json.Unmarshal(raw, &page); err != nil {
-				return false, "decode amg_app: " + err.Error()
-			}
-			if _, ok := findEvent(page, replyAdmission.ID); !ok {
-				return false, "the sender's Inbox does not list the reply yet"
-			}
-			return true, "listed"
-		})
-	}
-
-	// ---- no model-supplied address or correlation is accepted --------------
-	replyToStatus, replyToBody, replyToErr := e.toolAuthorized(sender, "amg_send", map[string]any{
-		"format":   "amg.message.v1",
-		"target":   receiverAddress,
-		"content":  "must not be admitted",
-		"reply_to": receiverAddress,
-	}, "")
-	correlationStatus, correlationBody, correlationErr := e.toolAuthorized(sender, "amg_send", map[string]any{
-		"format":         "amg.message.v1",
-		"target":         receiverAddress,
-		"content":        "must not be admitted",
-		"correlation_id": "smoke-correlation",
-	}, "")
-
-	evidence["delivered_to_receiver"] = delivered
-	evidence["delivery_probe"] = deliveryProbe
-	evidence["opened_event"] = opened.EventID
-	evidence["opened_content"] = tail(opened.Content, 600)
-	evidence["open_reply_to"] = openReplyTo
-	evidence["open_channel"] = openChannel
-	evidence["open_order_id"] = openOrder
-	evidence["expected_order_id"] = bigOrderText
-	evidence["open_errors"] = errText(openErr) + errText(openDecodeErr)
-	evidence["reply_admission"] = replyAdmission
-	evidence["reply_errors"] = errText(replyErr) + errText(replyDecodeErr)
-	evidence["reply_delivered_to_sender"] = replyDelivered
-	evidence["reply_probe"] = replyProbe
-	evidence["reply_to_parameter_status"] = replyToStatus
-	evidence["reply_to_parameter_error"] = errorText(replyToBody)
-	evidence["correlation_id_parameter_status"] = correlationStatus
-	evidence["correlation_id_parameter_error"] = errorText(correlationBody)
-	evidence["parameter_probe_errors"] = errText(replyToErr) + errText(correlationErr)
-
 	switch {
-	case evidence["register_errors"].(string) != "":
-		r.fail(replyCheck, "registering the sender and receiver failed: "+evidence["register_errors"].(string), evidence)
 	case sendErr != nil || sendDecodeErr != nil || admission.ID == "":
-		r.fail(replyCheck, "amg_send to the receiver's default address failed: "+evidence["send_errors"].(string), evidence)
-	case admission.ReplyTo != senderAddress:
-		r.fail(replyCheck, fmt.Sprintf("the admission carries reply_to=%q, not the sender's own address %q", admission.ReplyTo, senderAddress), evidence)
-	case admission.Channel != receiverAddress:
-		r.fail(replyCheck, fmt.Sprintf("the admission channel is %q, not the addressed default address %q", admission.Channel, receiverAddress), evidence)
+		r.fail(namedCheck, "publishing to the named Inbox without a credential failed: "+namedEvidence["send_error"].(string), namedEvidence)
+	case admission.AppID != "inbox" || admission.Channel != inbox.Channel:
+		r.fail(namedCheck, fmt.Sprintf("the admission is app=%q channel=%q, not the named Inbox %s",
+			admission.AppID, admission.Channel, inbox.Channel), namedEvidence)
+	case admission.ReplyTo != "":
+		r.fail(namedCheck, fmt.Sprintf("a named Inbox delivery is one-way and must stamp no reply_to, got %q", admission.ReplyTo), namedEvidence)
+	case subErr != nil:
+		r.fail(namedCheck, "the token-bearing subscription to the named Inbox failed: "+subErr.Error(), namedEvidence)
+	case sub.App != "inbox" || sub.Mode != modeInSession || sub.Channel != inbox.Channel:
+		r.fail(namedCheck, fmt.Sprintf("the granted record is app=%q mode=%q channel=%q, not the named Inbox %s",
+			sub.App, sub.Mode, sub.Channel, inbox.Channel), namedEvidence)
 	case !delivered:
-		r.fail(replyCheck, "the receiver's Inbox never listed the message: "+deliveryProbe, evidence)
+		r.fail(namedCheck, "the subscribed receiver never listed the message: "+deliverDetail, namedEvidence)
+	case readNoTokenStatus != http.StatusUnauthorized:
+		r.fail(namedCheck, fmt.Sprintf("a named Inbox read without its token must be 401, got %d %s", readNoTokenStatus, errorText(readNoTokenBody)), namedEvidence)
+	case openNoTokenStatus != http.StatusUnauthorized:
+		r.fail(namedCheck, fmt.Sprintf("amg_open on a named Inbox event without its token must be 401, got %d %s", openNoTokenStatus, errorText(openNoTokenBody)), namedEvidence)
+	case foreignSubStatus != http.StatusForbidden:
+		r.fail(namedCheck, fmt.Sprintf("the same token under another owner/Harness/workspace profile must be refused when subscribing, got %d",
+			foreignSubStatus), namedEvidence)
+	case foreignOpenStatus < http.StatusBadRequest:
+		// A detail read answers a caller that cannot see the Event with a refusal
+		// that does not disclose it (the same answer as an unknown event id), so
+		// any 4xx is a refusal here; only content would be a leak.
+		r.fail(namedCheck, fmt.Sprintf("the same token under another profile must not open the Event, got %d %s",
+			foreignOpenStatus, errorText(foreignOpenBody)), namedEvidence)
+	case namedEvidence["probe_errors"].(string) != "":
+		r.fail(namedCheck, "a token/profile probe failed at the transport: "+namedEvidence["probe_errors"].(string), namedEvidence)
 	case openErr != nil || openDecodeErr != nil:
-		r.fail(replyCheck, "amg_open on the default-address message failed: "+evidence["open_errors"].(string), evidence)
-	case openReplyTo != senderAddress || openChannel != receiverAddress:
-		r.fail(replyCheck, fmt.Sprintf("amg_open returned reply_to=%q channel=%q, not %q / %q", openReplyTo, openChannel, senderAddress, receiverAddress), evidence)
+		r.fail(namedCheck, "amg_open with the Inbox token failed: "+namedEvidence["open_error"].(string), namedEvidence)
+	case opened.EventID != admission.ID:
+		r.fail(namedCheck, fmt.Sprintf("amg_open returned event %q for %q", opened.EventID, admission.ID), namedEvidence)
+	case openChannel != inbox.Channel || openInboxID != inbox.ID:
+		r.fail(namedCheck, fmt.Sprintf("the opened envelope is channel=%q inbox_id=%q, not the named Inbox", openChannel, openInboxID), namedEvidence)
+	case openReplyTo != "":
+		r.fail(namedCheck, fmt.Sprintf("the opened envelope carries reply_to=%q, a named Inbox delivery has no reply address", openReplyTo), namedEvidence)
 	case openOrder != bigOrderText:
-		r.fail(replyCheck, fmt.Sprintf("the opened 64-bit integer is %q, not %q", openOrder, bigOrderText), evidence)
-	case replyErr != nil || replyDecodeErr != nil || replyAdmission.ID == "":
-		r.fail(replyCheck, "the reply to the sender's default address failed: "+evidence["reply_errors"].(string), evidence)
-	case replyAdmission.ReplyTo != receiverAddress || replyAdmission.Channel != senderAddress:
-		r.fail(replyCheck, fmt.Sprintf("the reply admission is channel=%q reply_to=%q, not %q / %q",
-			replyAdmission.Channel, replyAdmission.ReplyTo, senderAddress, receiverAddress), evidence)
-	case !replyDelivered:
-		r.fail(replyCheck, "the sender's Inbox never listed the reply: "+replyProbe, evidence)
-	case evidence["parameter_probe_errors"].(string) != "":
-		r.fail(replyCheck, "an address-parameter probe failed at the transport: "+evidence["parameter_probe_errors"].(string), evidence)
-	case replyToStatus < 400:
-		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a reply_to argument (HTTP %d)", replyToStatus), evidence)
-	case correlationStatus < 400:
-		r.fail(replyCheck, fmt.Sprintf("amg_send accepted a correlation_id argument (HTTP %d)", correlationStatus), evidence)
+		r.fail(namedCheck, fmt.Sprintf("the opened 64-bit integer is %q, not %q", openOrder, bigOrderText), namedEvidence)
 	default:
-		r.pass(replyCheck, fmt.Sprintf("session.%s and session.%s exchanged messages without a token: the admission stamped reply_to=%s, amg_open returned the same reply address and the exact 64-bit integer %s, and the reply reached the sender while reply_to/correlation_id arguments were refused",
-			sender, receiver, senderAddress, bigOrderText), evidence)
-	}
-
-	// ---- the rules behind the addresses, and the refused lifecycle ---------
-	subs, subsErr := e.toolSubscriptions(receiver)
-	addresses := []string{}
-	for _, sub := range subs {
-		if sub.App == "inbox" && sub.Mode == modeInSession && sub.Enabled {
-			addresses = append(addresses, sub.Channel)
-		}
-	}
-	newSessionStatus, newSessionBody, newSessionErr := e.toolAuthorized(receiver, "amg_subscribe", map[string]any{
-		subscribeAppArg:     "inbox",
-		subscribeModeArg:    modeNewSession,
-		subscribeFiltersArg: []any{eqCondition("data.inbox_id", receiverAddress)},
-		subscribeNotifyArg:  false,
-		subscribeSetupArg:   setupArg("smoke-default-address-runtime", "omp", e.workspace, "smoke default address probe"),
-	}, "")
-	ruleEvidence := map[string]any{
-		"receiver":               receiver,
-		"receiver_address":       receiverAddress,
-		"receiver_agent_address": receiverAgentAddress,
-		"addresses":              addresses,
-		"subscriptions_error":    errText(subsErr),
-		"new_session_status":     newSessionStatus,
-		"new_session_error":      errorText(newSessionBody),
-		"probe_error":            errText(newSessionErr),
-	}
-	switch {
-	case subsErr != nil:
-		r.fail(ruleCheck, "reading the receiver's subscriptions failed: "+subsErr.Error(), ruleEvidence)
-	case !containsString(addresses, receiverAddress) || !containsString(addresses, receiverAgentAddress):
-		r.fail(ruleCheck, fmt.Sprintf("registration did not create both default rules (%v)", addresses), ruleEvidence)
-	case newSessionErr != nil:
-		r.fail(ruleCheck, "the new-session probe failed at the transport: "+newSessionErr.Error(), ruleEvidence)
-	case newSessionStatus < 400:
-		r.fail(ruleCheck, fmt.Sprintf("amg_subscribe accepted a new-session rule on the default address (HTTP %d)", newSessionStatus), ruleEvidence)
-	case !strings.Contains(errorText(newSessionBody), modeNewSession):
-		r.fail(ruleCheck, "the new-session attempt was refused without naming the unsupported mode: "+errorText(newSessionBody), ruleEvidence)
-	default:
-		r.pass(ruleCheck, fmt.Sprintf("registration created the visible rules %s and %s, and a new-session rule on the default address was refused (HTTP %d)",
-			receiverAddress, receiverAgentAddress, newSessionStatus), ruleEvidence)
+		r.pass(namedCheck, fmt.Sprintf("the named Inbox %s accepted a credential-free one-way publish with no reply_to and exact 64-bit data, the same token plus the bound profile subscribed and read it, and a missing token or another profile was refused",
+			inbox.Channel), namedEvidence)
 	}
 }
 
@@ -3715,7 +3955,7 @@ func (r *runner) run(cfg config) (report, error) {
 	r.checkPlugins(e, f)
 	r.checkCatalogRefresh(e, f)
 	r.checkInbox(e)
-	r.checkDefaultInboxAddresses(e)
+	r.checkInboxCutover(e)
 	r.checkUnifiedSubscriptions(e, f)
 	r.checkTriggerFailure(e, f)
 	r.checkDurableNewSessionLaunch(e, f)
@@ -5367,36 +5607,54 @@ func (r *runner) checkClearSeparation(e *env, f *fixture) {
 }
 
 // ---------------------------------------------------------------------------
-// direct and channel messaging
+// direct messaging
 // ---------------------------------------------------------------------------
+
+// messagingChecks are the caller-visible message guarantees this program
+// asserts. A missing prerequisite fails every one of them by name.
+var messagingChecks = []string{
+	"message.direct_cross_session",
+	"message.removed_targets_refused",
+	"message.schema_strict_refusal",
+	"message.business_kv_and_large_int_lossless",
+	"message.operation_id_dedup_and_repeat",
+	"message.target_inbox_resolution",
+}
 
 func (r *runner) checkMessaging(e *env, f *fixture) {
 	if !r.group("message.transport") {
 		return
 	}
 	if f.sessA == "" || f.sessB == "" {
-		r.unconfirmed("message.direct_cross_session", "sessions are missing")
-		r.unconfirmed("message.removed_targets_refused", "sessions are missing")
-		r.unconfirmed("message.schema_strict_refusal", "sessions are missing")
-		r.unconfirmed("message.business_kv_and_large_int_lossless", "sessions are missing")
-		r.unconfirmed("message.operation_id_dedup_and_repeat", "sessions are missing")
-		r.unconfirmed("message.target_inbox_resolution", "sessions are missing")
+		r.unconfirmedAll("sessions are missing", messagingChecks...)
+		return
+	}
+
+	// A named Inbox is the only live message destination, so the receiving
+	// session creates one and subscribes to it with the Inbox's own token.
+	msgInbox, inboxErr := r.createNamedInbox(e, f.sessB, "Smoke message destination")
+	if inboxErr != nil {
+		r.unconfirmedAll("amg_inbox_create failed: "+inboxErr.Error(), messagingChecks...)
+		return
+	}
+	if _, err := e.subscribeNamedInbox(f.sessB, msgInbox, false); err != nil {
+		r.unconfirmedAll("the receiver could not subscribe to its named Inbox: "+err.Error(), messagingChecks...)
 		return
 	}
 
 	// 1. message.direct_cross_session: the five-parameter send reaches exactly the
-	// receiver's default Inbox address, carrying the gateway-stamped sender
-	// identity and reply address, and nothing is delivered to the sender.
+	// receiver's named Inbox, carrying the gateway-stamped sender identity and no
+	// reply address, and nothing is delivered to the sender.
 	directReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  "session." + f.sessB,
+		"target":  msgInbox.Channel,
 		"title":   "Direct ping",
 		"content": "direct-ping",
 		"data":    map[string]any{"note": "hello"},
 	}
 	raw, err := e.tool(f.sessA, "amg_send", directReq)
 	if err != nil {
-		r.fail("message.direct_cross_session", "amg_send direct failed: "+err.Error(), nil)
+		r.fail("message.direct_cross_session", "amg_send direct failed: "+err.Error(), map[string]any{"inbox": msgInbox.evidence()})
 		return
 	}
 	var direct wireEvent
@@ -5408,19 +5666,18 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.direct_cross_session", "the send returned no event id: "+string(raw), nil)
 		return
 	}
-	bPage, err := e.appEvents(f.sessB, "inbox", "")
+	bPage, err := e.receiveNamedInbox(f.sessB, msgInbox, 50)
 	if err != nil {
-		r.fail("message.direct_cross_session", "read session B events: "+err.Error(), nil)
+		r.fail("message.direct_cross_session", "read the receiving Inbox: "+err.Error(), map[string]any{"inbox": msgInbox.evidence()})
 		return
 	}
-	aPage, err := e.appEvents(f.sessA, "inbox", "")
-	if err != nil {
-		r.fail("message.direct_cross_session", "read session A events: "+err.Error(), nil)
-		return
-	}
+	// The sender holds no credential for the receiver's Inbox, so its own read must
+	// be refused and can never disclose the event it just published.
+	noKeyStatus, noKeyBody, noKeyErr := e.toolAuthorized(f.sessA, "amg_app",
+		map[string]any{"app_id": "inbox", "scope": "retained", "limit": 100}, "")
 	delivered := hasEvent(bPage, direct.ID)
-	leaked := hasEvent(aPage, direct.ID)
-	opened, openErr := e.openEvent(f.sessB, direct.ID)
+	leaked := noKeyErr == nil && noKeyStatus < 300 && strings.Contains(string(noKeyBody), direct.ID)
+	opened, openErr := e.openEventAuthorized(f.sessB, direct.ID, msgInbox.Token)
 	var directData struct {
 		Format  string `json:"format"`
 		InboxID string `json:"inbox_id"`
@@ -5433,50 +5690,57 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	}
 	dataErr := json.Unmarshal(opened.Data, &directData)
 	evidence := map[string]any{
+		"inbox":               msgInbox.evidence(),
 		"event_id":            direct.ID,
 		"app_id":              opened.AppID,
 		"channel":             opened.Channel,
 		"reply_to":            opened.ReplyTo,
 		"delivered_to_b":      delivered,
 		"delivered_to_sender": leaked,
+		"sender_read_status":  noKeyStatus,
+		"sender_read_error":   errorText(noKeyBody),
 		"format":              directData.Format,
 		"from":                directData.From,
 		"inbox_id":            directData.InboxID,
 		"content":             directData.Message.Content,
 		"title":               directData.Message.Title,
-		"open_error":          errText(openErr),
+		"open_error":          errText(openErr) + errText(noKeyErr),
 	}
 	switch {
 	case openErr != nil:
 		r.fail("message.direct_cross_session", "amg_open the delivered event: "+openErr.Error(), evidence)
+	case noKeyErr != nil || noKeyStatus < 300:
+		r.fail("message.direct_cross_session", fmt.Sprintf("a sender without the Inbox token read its events (HTTP %d %s)", noKeyStatus, errorText(noKeyBody)), evidence)
 	case !delivered || leaked:
 		r.fail("message.direct_cross_session", fmt.Sprintf("delivered=%v leaked_to_sender=%v", delivered, leaked), evidence)
 	case dataErr != nil:
 		r.fail("message.direct_cross_session", "decode event.data envelope: "+dataErr.Error(), evidence)
-	case opened.AppID != "inbox" || opened.Channel != "session."+f.sessB:
-		r.fail("message.direct_cross_session", fmt.Sprintf("event headers must name the default address, got app=%q channel=%q", opened.AppID, opened.Channel), evidence)
-	case opened.ReplyTo != "session."+f.sessA:
-		r.fail("message.direct_cross_session", fmt.Sprintf("reply_to must be the sender's default address, got %q", opened.ReplyTo), evidence)
+	case opened.AppID != "inbox" || opened.Channel != msgInbox.Channel:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event headers must name the named Inbox %s, got app=%q channel=%q",
+			msgInbox.Channel, opened.AppID, opened.Channel), evidence)
+	case opened.ReplyTo != "":
+		r.fail("message.direct_cross_session", fmt.Sprintf("a named Inbox delivery is one-way and must carry no reply_to, got %q", opened.ReplyTo), evidence)
 	case directData.Format != "amg.message.v1":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.format must be amg.message.v1, got %q", directData.Format), evidence)
 	case directData.From != f.sessA:
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.from must be authenticated sender %q, got %q", f.sessA, directData.From), evidence)
-	case directData.InboxID != "session."+f.sessB:
-		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.inbox_id must be %q, got %q", "session."+f.sessB, directData.InboxID), evidence)
+	case directData.InboxID != msgInbox.ID:
+		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.inbox_id must be %q, got %q", msgInbox.ID, directData.InboxID), evidence)
 	case directData.Message.Content != "direct-ping":
 		r.fail("message.direct_cross_session", fmt.Sprintf("event.data.message.content mismatch: got %q", directData.Message.Content), evidence)
 	default:
-		r.pass("message.direct_cross_session", "a five-parameter send reached only the receiver's default Inbox address with an immutable system from and reply address", evidence)
+		r.pass("message.direct_cross_session", "a five-parameter send reached only the receiver's named Inbox with an immutable system from and no reply address, and the sender's token-less read was refused", evidence)
 	}
 
-	// 2. message.removed_targets_refused: the channel broadcast and the bare
-	// session id were removed with the agent_message App. Both are refused, and
-	// the bare-id refusal names the address that replaces it.
+	// 2. message.removed_targets_refused: the channel broadcast, the bare session
+	// id and the retired session.<id> Inbox address are all refused as message
+	// destinations. The named Inbox created above is the only live spelling.
 	channelEvidence := map[string]any{}
 	unrefusedChannel := []string{}
 	for _, probe := range []struct{ tag, target string }{
 		{"channel broadcast", "channel:smoke.team"},
 		{"bare session id", f.sessB},
+		{"retired session address", "session." + f.sessB},
 	} {
 		if _, err := e.tool(f.sessB, "amg_send", map[string]any{"format": "amg.message.v1", "target": probe.target, "content": "channel-ping"}); err == nil {
 			unrefusedChannel = append(unrefusedChannel, probe.tag)
@@ -5485,13 +5749,11 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 			channelEvidence[probe.tag] = err.Error()
 		}
 	}
-	if msg, _ := channelEvidence["bare session id"].(string); !strings.Contains(msg, "session."+f.sessB) {
-		unrefusedChannel = append(unrefusedChannel, "bare session id guidance")
-	}
+	channelEvidence["live_address"] = msgInbox.Channel
 	if len(unrefusedChannel) > 0 {
-		r.fail("message.removed_targets_refused", fmt.Sprintf("the removed agent_message targets were not refused as required: %s", strings.Join(unrefusedChannel, ", ")), channelEvidence)
+		r.fail("message.removed_targets_refused", fmt.Sprintf("a removed or retired target was accepted as a message destination: %s", strings.Join(unrefusedChannel, ", ")), channelEvidence)
 	} else {
-		r.pass("message.removed_targets_refused", "channel:<name> and a bare session id are refused, and the bare-id refusal names session.<id> instead", channelEvidence)
+		r.pass("message.removed_targets_refused", "channel:<name>, a bare session id and the retired session.<id> address are all refused; only the named Inbox is a live destination", channelEvidence)
 	}
 
 	// 3. message.schema_strict_refusal: legacy parameters and invalid data are strictly refused
@@ -5500,18 +5762,18 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		tag  string
 		args map[string]any
 	}{
-		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "mentions": []string{f.sessA}}},
-		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "app": "agent_message"}},
-		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "channel": "smoke.team"}},
-		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "dedup_key": "some-key"}},
-		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "from": f.sessA}},
-		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": 123}},
-		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": "not-an-object"}},
-		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB, "content": "ping", "data": []any{1, 2}}},
-		{"missing_format", map[string]any{"target": "session." + f.sessB, "content": "ping"}},
-		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": "session." + f.sessB, "content": "ping"}},
+		{"legacy_mentions", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "mentions": []string{f.sessA}}},
+		{"legacy_app", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "app": "agent_message"}},
+		{"legacy_channel", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "channel": "smoke.team"}},
+		{"legacy_dedup_key", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "dedup_key": "some-key"}},
+		{"legacy_from", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "from": f.sessA}},
+		{"invalid_data_scalar", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "data": 123}},
+		{"invalid_data_string", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "data": "not-an-object"}},
+		{"invalid_data_array", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel, "content": "ping", "data": []any{1, 2}}},
+		{"missing_format", map[string]any{"target": msgInbox.Channel, "content": "ping"}},
+		{"bad_format", map[string]any{"format": "invalid.format.v2", "target": msgInbox.Channel, "content": "ping"}},
 		{"missing_target", map[string]any{"format": "amg.message.v1", "content": "ping"}},
-		{"missing_content", map[string]any{"format": "amg.message.v1", "target": "session." + f.sessB}},
+		{"missing_content", map[string]any{"format": "amg.message.v1", "target": msgInbox.Channel}},
 	}
 	unrefused := []string{}
 	for _, p := range refusalProbes {
@@ -5533,7 +5795,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	const bigIntVal = 9007199254740993 // 2^53 + 1
 	bizReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  "session." + f.sessB,
+		"target":  msgInbox.Channel,
 		"title":   "Lossless KV",
 		"content": "lossless-content",
 		"data": map[string]any{
@@ -5555,7 +5817,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.business_kv_and_large_int_lossless", "decode sent message: "+err.Error(), nil)
 		return
 	}
-	bizOpened, bizOpenErr := e.openEvent(f.sessB, bizEvent.ID)
+	bizOpened, bizOpenErr := e.openEventAuthorized(f.sessB, bizEvent.ID, msgInbox.Token)
 	var rawDataMap map[string]any
 	_ = json.Unmarshal(bizOpened.Data, &rawDataMap)
 	msgMap, _ := rawDataMap["message"].(map[string]any)
@@ -5568,6 +5830,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	bizInboxID, _ := msgDataMap["inbox_id"].(string)
 	hasBigIntString := strings.Contains(string(bizOpened.Data), "9007199254740993")
 	losslessEvidence := map[string]any{
+		"inbox":              msgInbox.evidence(),
 		"event_id":           bizEvent.ID,
 		"system_from":        sysFrom,
 		"system_inbox_id":    sysInboxID,
@@ -5583,8 +5846,8 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 		r.fail("message.business_kv_and_large_int_lossless", "amg_open the business event: "+bizOpenErr.Error(), losslessEvidence)
 	case sysFrom != f.sessA:
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system from was overwritten by business data (got %q, want %q)", sysFrom, f.sessA), losslessEvidence)
-	case sysInboxID != "session."+f.sessB:
-		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system inbox_id was overwritten by business data (got %q, want %q)", sysInboxID, "session."+f.sessB), losslessEvidence)
+	case sysInboxID != msgInbox.ID:
+		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("system inbox_id was overwritten by business data (got %q, want %q)", sysInboxID, msgInbox.ID), losslessEvidence)
 	case bizFrom != "biz-from-custom":
 		r.fail("message.business_kv_and_large_int_lossless", fmt.Sprintf("business from was lost or mangled: got %q", bizFrom), losslessEvidence)
 	case bizTarget != "biz-target-custom":
@@ -5602,7 +5865,7 @@ func (r *runner) checkMessaging(e *env, f *fixture) {
 	opContent := "op-dedup-probe-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	opReq := map[string]any{
 		"format":  "amg.message.v1",
-		"target":  "session." + f.sessB,
+		"target":  msgInbox.Channel,
 		"content": opContent,
 	}
 	evOp1, errOp1 := e.sendMessageWithOp(f.sessA, opReq, "smoke-op-1")
@@ -7072,13 +7335,14 @@ func tail(s string, max int) string {
 // ompInstruction is the controlled instruction for the durable new-session
 // launch. Like the tool-created fixture's instruction it begins with a bounded
 // wait for the release file the runner owns, so the unread badge this launch
-// raises is observed before that session's own read of the event clears it.
-func ompInstruction(targetSession, gate string) string {
+// raises is observed before that session's own read of the event clears it. The
+// acknowledgement target is the named Inbox channel the runner created for it.
+func ompInstruction(targetAddress, gate string) string {
 	return fmt.Sprintf("受控验证：不要修改任何文件、不要写入用户工作区，只做下面三步。"+
 		"第一步先在 Bash 里运行这条有界等待命令，等验证方创建释放文件 %s 之后再继续（最多等 %d 秒，文件出现即继续；如果这条命令无法运行就直接进入第二步）：%s；"+
 		"第二步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；"+
 		"第三步调用 amg_send 工具，format 为 amg.message.v1，content 为 amg-omp-ack，target 为 %s；随后直接结束本轮并停止。",
-		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetSession)
+		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetAddress)
 }
 
 // ---------------------------------------------------------------------------
@@ -7480,20 +7744,26 @@ func (r *runner) checkUnifiedSubscriptions(e *env, f *fixture) {
 	r.checkUnifiedWireShape(e, ctx)
 }
 
-// checkUnifiedDefaults proves the documented defaults: app plus channel alone
-// is a silent in-session subscription owned by the calling session. After the
-// agent_message cutover the channel is the caller's Inbox default address, and
-// the probe is a send from another session to that address.
+// checkUnifiedDefaults proves the documented defaults: app plus channel alone is
+// a silent in-session subscription owned by the calling session. The channel is a
+// named Inbox the caller creates, so the receive carries that Inbox's token while
+// the argument surface stays app plus channel alone; the probe is a one-way send
+// from another session to the same address.
 func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	const name = "subscription.defaults_in_session_silent"
-	address := "session." + ctx.sessOne
-	sub, err := e.subscribe(ctx.sessOne, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: address})
+	inbox, inboxErr := r.createNamedInbox(e, ctx.sessOne, "Unified defaults Inbox")
+	if inboxErr != nil {
+		r.fail(name, "amg_inbox_create for the defaults probe failed: "+inboxErr.Error(), nil)
+		return
+	}
+	address := inbox.Channel
+	sub, err := e.subscribeNamedInbox(ctx.sessOne, inbox, false)
 	if err != nil {
-		r.fail(name, "amg_subscribe with only app and channel failed: "+err.Error(), nil)
+		r.fail(name, "amg_subscribe with only app and channel failed: "+err.Error(), map[string]any{"inbox": inbox.evidence()})
 		return
 	}
 	ctx.inSessionID = sub.ID
-	evidence := map[string]any{"subscription": sub}
+	evidence := map[string]any{"subscription": sub, "inbox": inbox.evidence()}
 	switch {
 	case sub.Mode != modeInSession:
 		r.fail(name, fmt.Sprintf("omitting mode must default to %s, got %q", modeInSession, sub.Mode), evidence)
@@ -7511,23 +7781,40 @@ func (r *runner) checkUnifiedDefaults(e *env, ctx *unifiedContext) {
 	}
 	event, err := e.sendMessage(ctx.sessOther, map[string]any{"format": "amg.message.v1", "target": address, "content": "unified default probe"})
 	if err != nil {
-		r.fail(name, "publish the default-address probe: "+err.Error(), evidence)
+		r.fail(name, "publish the named-Inbox probe: "+err.Error(), evidence)
 		return
 	}
-	page, err := e.appEvents(ctx.sessOne, "inbox", "")
+	delivered, deliveryProbe := false, "no read"
+	if event.ID != "" {
+		_, deliveryProbe = pollUntil(time.Now().Add(20*time.Second), 200*time.Millisecond, func() (bool, string) {
+			page, err := e.receiveNamedInbox(ctx.sessOne, inbox, 50)
+			if err != nil {
+				return false, "read the named Inbox: " + err.Error()
+			}
+			_, ok := findEvent(page, event.ID)
+			if !ok {
+				return false, "the subscription has not delivered the event yet"
+			}
+			return true, "delivered"
+		})
+	}
+	page, pageErr := e.receiveNamedInbox(ctx.sessOne, inbox, 50)
+	delivered = pageErr == nil && hasEvent(page, event.ID)
 	badges, badgeErr := e.appBadges(ctx.sessOne)
 	unread, _ := badgeFor(badges, "inbox")
 	notifications, notifErr := e.uiNotifications(ctx.sessOne)
 	_, notified := notificationFor(notifications, event.ID)
 	evidence["event_id"] = event.ID
+	evidence["delivered"] = delivered
+	evidence["delivery_probe"] = deliveryProbe
 	evidence["unread"] = unread
 	evidence["notified"] = notified
-	evidence["probe_errors"] = errText(err) + errText(badgeErr) + errText(notifErr)
+	evidence["probe_errors"] = errText(pageErr) + errText(badgeErr) + errText(notifErr)
 	switch {
-	case err != nil || badgeErr != nil || notifErr != nil:
+	case evidence["probe_errors"].(string) != "":
 		r.fail(name, "read the receiving session state: "+evidence["probe_errors"].(string), evidence)
-	case !hasEvent(page, event.ID):
-		r.fail(name, "the default in-session subscription did not receive the address event", evidence)
+	case !delivered:
+		r.fail(name, "the default in-session subscription did not receive the named-Inbox event", evidence)
 	case unread != 1:
 		r.fail(name, fmt.Sprintf("a silent subscription must accumulate exactly one unread event, got %d", unread), evidence)
 	case notified:
@@ -7825,7 +8112,9 @@ func (r *runner) checkUnifiedCancel(e *env, ctx *unifiedContext) {
 }
 
 // checkUnifiedEndedCaller proves that an ended session keeps history readable
-// but can neither create nor cancel a subscription.
+// but can neither create nor cancel a subscription. Both live rules belong to
+// named Inboxes: the ended caller receives on one created by a session of its own
+// owner, and the control subscription belongs to a session of another owner.
 func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 	const name = "subscription.ended_caller_cannot_manage"
 	const endedID = "smoke-uni-sess-ended"
@@ -7833,16 +8122,26 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		r.fail(name, "register the session to end: "+err.Error(), nil)
 		return
 	}
-	created, err := e.subscribe(endedID, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
-	if err != nil {
-		r.fail(name, "subscribe before the end: "+err.Error(), nil)
+	endedInbox, inboxErr := r.createNamedInbox(e, ctx.sessOther, "Unified ended caller Inbox")
+	if inboxErr != nil {
+		r.fail(name, "create the ended caller's named Inbox: "+inboxErr.Error(), nil)
 		return
 	}
-	// A control subscription owned by an active sibling session proves that the
-	// id used against the ended caller was valid and cancellable.
-	control, controlErr := e.subscribe(ctx.sessTwo, map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + ctx.sessTwo})
+	created, err := e.subscribeNamedInbox(endedID, endedInbox, false)
+	if err != nil {
+		r.fail(name, "subscribe before the end: "+err.Error(), map[string]any{"inbox": endedInbox.evidence()})
+		return
+	}
+	// A control subscription owned by an active session proves that the id used
+	// against the ended caller was valid and cancellable.
+	controlInbox, controlInboxErr := r.createNamedInbox(e, ctx.sessTwo, "Unified control Inbox")
+	if controlInboxErr != nil {
+		r.fail(name, "create the control named Inbox: "+controlInboxErr.Error(), nil)
+		return
+	}
+	control, controlErr := e.subscribeNamedInbox(ctx.sessTwo, controlInbox, false)
 	if controlErr != nil {
-		r.fail(name, "create the control subscription: "+controlErr.Error(), nil)
+		r.fail(name, "create the control subscription: "+controlErr.Error(), map[string]any{"inbox": controlInbox.evidence()})
 		return
 	}
 	if err := e.endSession(endedID); err != nil {
@@ -7850,28 +8149,39 @@ func (r *runner) checkUnifiedEndedCaller(e *env, ctx *unifiedContext) {
 		return
 	}
 	status := e.sessionStatus(endedID)
-	createText := e.toolErrorText(endedID, "amg_subscribe", map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: "session." + endedID})
-	cancelText := e.toolErrorText(endedID, "amg_unsubscribe", map[string]any{subscribeIDArg: control.ID})
+	// Both refusals present the ended caller's own Inbox token, so the only thing
+	// left to refuse them is the ended session itself.
+	createStatus, createBody, createErr := e.toolAuthorized(endedID, "amg_subscribe",
+		map[string]any{subscribeAppArg: "inbox", subscribeChannelArg: endedInbox.Channel}, endedInbox.Token)
+	cancelStatus, cancelBody, cancelErr := e.toolAuthorized(endedID, "amg_unsubscribe",
+		map[string]any{subscribeIDArg: control.ID}, endedInbox.Token)
 	_, readErr := e.tool(endedID, "amg_apps", nil)
 	_, survivorFound, survivorErr := e.subscriptionByID(created.ID)
 	controlErr = e.unsubscribe(ctx.sessTwo, control.ID)
 	evidence := map[string]any{
 		"status":               status,
-		"create_error":         createText,
-		"cancel_error":         cancelText,
+		"ended_inbox":          endedInbox.evidence(),
+		"control_inbox":        controlInbox.evidence(),
+		"create_status":        createStatus,
+		"create_error":         errorText(createBody),
+		"cancel_status":        cancelStatus,
+		"cancel_error":         errorText(cancelBody),
 		"target_subscription":  control,
 		"history_read_error":   errText(readErr),
 		"subscription_gone":    !survivorFound,
 		"read_error":           errText(survivorErr),
 		"control_cancel_error": errText(controlErr),
+		"probe_errors":         errText(createErr) + errText(cancelErr),
 	}
 	switch {
 	case status != "ended":
 		r.fail(name, fmt.Sprintf("the session did not reach the ended state: %q", status), evidence)
-	case createText == "":
-		r.fail(name, "an ended caller created a subscription", evidence)
-	case cancelText == "":
-		r.fail(name, "an ended caller cancelled an existing subscription", evidence)
+	case evidence["probe_errors"].(string) != "":
+		r.fail(name, "an ended-caller probe failed at the transport: "+evidence["probe_errors"].(string), evidence)
+	case createStatus < 400:
+		r.fail(name, fmt.Sprintf("an ended caller created a subscription (HTTP %d)", createStatus), evidence)
+	case cancelStatus < 400:
+		r.fail(name, fmt.Sprintf("an ended caller cancelled an existing subscription (HTTP %d)", cancelStatus), evidence)
 	case readErr != nil:
 		r.fail(name, "an ended caller could not read its history: "+readErr.Error(), evidence)
 	case survivorErr != nil:
@@ -8265,9 +8575,18 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 		return
 	}
 	// The release file this fixture's launched session waits for, in the very
-	// workspace that session runs in.
+	// workspace that session runs in, and the named Inbox its controlled
+	// acknowledgement is addressed to. The runner creates that Inbox as session A
+	// and reads it with its token; the launched session only publishes to the
+	// address, which needs no credential.
 	gate := notifyGatePath(e.ompWS)
-	instruction := ompInstruction("session."+f.sessA, gate)
+	ackInbox, ackErr := r.createNamedInbox(e, f.sessA, "Smoke OMP acknowledgement inbox")
+	if ackErr != nil {
+		r.fail(launch, "create the acknowledgement Inbox: "+ackErr.Error(), nil)
+		r.unconfirmedAll("no acknowledgement destination", dependents...)
+		return
+	}
+	instruction := ompInstruction(ackInbox.Channel, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke OMP Agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS, "args": []string{}},
@@ -8514,11 +8833,12 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 
 	// The acknowledgement is model-dependent, so it is given a bounded window
 	// before the controlled end. The required evidence stays the amg_open
-	// receipt asserted above.
+	// receipt asserted above. The runner reads the named Inbox with its token:
+	// the launched session published to the address, which needs no credential.
 	replied, replyDetail := false, "no launch"
 	if launched {
 		replied, replyDetail = pollUntil(time.Now().Add(30*time.Second), 2*time.Second, func() (bool, string) {
-			messages, err := e.appEvents(f.sessA, "inbox", "")
+			messages, err := e.retainNamedInbox(f.sessA, ackInbox, 100)
 			if err != nil {
 				return false, "read acknowledgement messages: " + err.Error()
 			}
@@ -8527,13 +8847,13 @@ func (r *runner) checkDurableNewSessionLaunch(e *env, f *fixture) {
 					return true, "acknowledged by " + row.ID
 				}
 			}
-			return false, "no amg-omp-ack message on the target session yet"
+			return false, "no amg-omp-ack message in the acknowledgement Inbox yet"
 		})
 	}
 	if replied {
 		r.pass("trigger.runtime_agent_reply",
 			"the Runtime-hosted session also sent its controlled amg_send acknowledgement",
-			map[string]any{"target": "session." + f.sessA, "probe": replyDetail})
+			map[string]any{"inbox": ackInbox.evidence(), "probe": replyDetail})
 	} else {
 		r.unconfirmed("trigger.runtime_agent_reply",
 			"observed no amg-omp-ack message in the bounded window; the required amg_open receipt is reported separately")
@@ -8631,12 +8951,12 @@ func notifyGateWaitCommand(path string) string {
 // an event clears its unread badge and deletes its notification, so the runner
 // must observe that state before the session's own model is allowed to read the
 // event, and the wait is what keeps those two apart.
-func toolNewSessionInstruction(targetSession, gate string) string {
+func toolNewSessionInstruction(targetAddress, gate string) string {
 	return fmt.Sprintf("受控 tool 新会话验证：不要修改任何文件、不要写入用户工作区，只做下面三步。"+
 		"第一步先在 Bash 里运行这条有界等待命令，等验证方创建释放文件 %s 之后再继续（最多等 %d 秒，文件出现即继续；如果这条命令无法运行就直接进入第二步）：%s；"+
 		"第二步必须真实调用 amg_open 工具，event_id 使用上文给出的 Event ID，并确认返回的 state.seen 为 true；"+
 		"第三步调用 amg_send 工具，format 为 amg.message.v1，content 为 amg-tool-ack，target 为 %s；随后直接结束本轮并停止。",
-		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetSession)
+		gate, int(notifyGateWait.Seconds()), notifyGateWaitCommand(gate), targetAddress)
 }
 
 // checkToolNewSessionLifecycle proves that a new-session subscription created by
@@ -8662,9 +8982,17 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 		return
 	}
 	// The release file this fixture's launched session waits for, in the very
-	// workspace that session runs in.
+	// workspace that session runs in, and the named Inbox its controlled
+	// acknowledgement is addressed to. The launched session publishes to the
+	// address without a credential; the runner reads it with the Inbox token.
 	gate := notifyGatePath(e.ompWS2)
-	instruction := toolNewSessionInstruction("session."+f.sessA, gate)
+	ackInbox, ackErr := r.createNamedInbox(e, f.sessA, "Smoke tool acknowledgement inbox")
+	if ackErr != nil {
+		r.fail(survive, "create the acknowledgement Inbox: "+ackErr.Error(), nil)
+		r.unconfirmedAll("no acknowledgement destination", notifiedCheck, cancelCheck)
+		return
+	}
+	instruction := toolNewSessionInstruction(ackInbox.Channel, gate)
 	settings, marshalErr := json.Marshal(map[string]any{
 		"title":    "Smoke tool-created new-session agent",
 		"settings": map[string]any{"harness": e.runtime.harness, "workspace": e.ompWS2, "args": []string{}},
@@ -8830,9 +9158,10 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 		r.unconfirmed(cancelCheck, "no real session was launched")
 		return
 	}
-	// Optional side evidence: the launched session's own acknowledgement.
+	// Optional side evidence: the launched session's own acknowledgement, read
+	// from the named Inbox with the token only the runner holds.
 	replied, replyDetail := pollUntil(time.Now().Add(20*time.Second), 2*time.Second, func() (bool, string) {
-		messages, err := e.appEvents(f.sessA, "inbox", "")
+		messages, err := e.retainNamedInbox(f.sessA, ackInbox, 100)
 		if err != nil {
 			return false, "read acknowledgement messages: " + err.Error()
 		}
@@ -8841,9 +9170,9 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 				return true, "acknowledged by " + row.ID
 			}
 		}
-		return false, "no amg-tool-ack message on the target session yet"
+		return false, "no amg-tool-ack message in the acknowledgement Inbox yet"
 	})
-	evidence["model_ack"] = map[string]any{"replied": replied, "probe": replyDetail}
+	evidence["model_ack"] = map[string]any{"inbox": ackInbox.evidence(), "replied": replied, "probe": replyDetail}
 
 	// Cancelling from the launched session of the same stable identity must stop
 	// future launches and must not terminate the running session.
@@ -9977,10 +10306,28 @@ func (r *runner) checkHistoricalArchive(e *env) {
 		return
 	}
 	// The event is a real Inbox admission: its row indexes the stream message the
-	// gateway published, which is what the migration republishes.
+	// gateway published, which is what the migration republishes. A named Inbox is
+	// the only live destination, so the archive session creates one and subscribes
+	// to it with its token; the unread fact the restart check follows comes from
+	// that delivery.
+	archiveInbox, inboxErr := r.createNamedInbox(e, session, "Smoke archive Inbox")
+	if inboxErr != nil {
+		r.fail(httpCheck, "create the archive Inbox: "+inboxErr.Error(), nil)
+		r.unconfirmed(envelopeCheck, "no archive Inbox")
+		r.unconfirmed(cliCheck, "no archive Inbox")
+		r.unconfirmed(restartCheck, "no archive Inbox")
+		return
+	}
+	if _, err := e.subscribeNamedInbox(session, archiveInbox, false); err != nil {
+		r.fail(httpCheck, "subscribe the archive session to its Inbox: "+err.Error(), map[string]any{"inbox": archiveInbox.evidence()})
+		r.unconfirmed(envelopeCheck, "no archive subscription")
+		r.unconfirmed(cliCheck, "no archive subscription")
+		r.unconfirmed(restartCheck, "no archive subscription")
+		return
+	}
 	sendRaw, err := e.tool(session, "amg_send", map[string]any{
 		"format":  "amg.message.v1",
-		"target":  "session." + session,
+		"target":  archiveInbox.Channel,
 		"title":   "Legacy archive proof",
 		"content": "legacy-archive-payload",
 		"data":    map[string]any{"order_id": int64(9007199254740993)},

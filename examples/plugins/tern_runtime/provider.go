@@ -322,8 +322,10 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
 		}
 	} else {
-		// Load the real OMP extension. There is no partial fallback: a missing
-		// extension is an explicit failure, not a silently degraded session.
+		// Load the real OMP extension as a complete bundle: the entrypoint and every
+		// shared module it imports. There is no partial fallback: a missing or empty
+		// dependency is an explicit failure here, before any session exists, not a
+		// session that fails later inside the Harness.
 		extensionBundle, err := loadExtensionContent()
 		if err != nil {
 			msg := fmt.Sprintf("omp extension unavailable: %v", err)
@@ -331,7 +333,7 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 			return rejected(msg)
 		}
 
-		extensionPath, err = p.client.DeployExtension(ctx, target, sessionName, extensionBundle.IndexContent, extensionBundle.SharedContent)
+		extensionPath, err = p.client.DeployExtension(ctx, target, sessionName, extensionBundle)
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
 		}
@@ -988,51 +990,123 @@ func composeOperatorMessage(req RuntimeCreateRequest) string {
 	return strings.TrimSpace(b.String())
 }
 
-// ExtensionBundle holds the shipped extension and its shared dependencies.
-type ExtensionBundle struct {
-	IndexContent  []byte
-	SharedContent []byte
+// extensionBundleFile is one file of the deployed OMP extension bundle: the path
+// it takes inside this run's session-owned directory, and its bytes.
+type extensionBundleFile struct {
+	Path    string
+	Content []byte
 }
 
-// loadExtensionContent loads the real shipped OMP extension and its shared dependencies.
-// There is no embedded or partial fallback: either the explicitly configured path or the
-// repository-relative shipped extension and shared dependency are used, or the creation fails.
+const (
+	// extensionEntrypointPath is the file the Harness loads. The paths below it are
+	// the modules that entrypoint imports, at the specifiers it imports them by, so
+	// each one has to land exactly there.
+	extensionEntrypointPath = "omp/index.ts"
+	extensionHintsPath      = "shared/hints.ts"
+	extensionEndpointPath   = "shared/endpoint.ts"
+	extensionSsePath        = "shared/sse.ts"
+)
+
+// ExtensionBundle is the complete set of files the shipped OMP extension needs at
+// its deployed location.
+//
+// The entrypoint imports its shared modules by relative path — `../shared/hints.js`
+// and `../shared/endpoint.js`, and the endpoint imports `./sse.js` — so every one
+// of them has to sit beside it in the same session-owned directory. A bundle
+// missing any of them is incomplete: it is neither deployed nor launched, because
+// the Harness would fail on it exactly as it fails on a missing module.
+type ExtensionBundle struct {
+	IndexContent    []byte
+	HintsContent    []byte
+	EndpointContent []byte
+	SseContent      []byte
+}
+
+// files returns the bundle's files in their fixed deploy order: the shared
+// dependencies first, the entrypoint last, so the entrypoint never appears beside
+// a dependency that was not written.
+func (b ExtensionBundle) files() []extensionBundleFile {
+	return []extensionBundleFile{
+		{Path: extensionHintsPath, Content: b.HintsContent},
+		{Path: extensionEndpointPath, Content: b.EndpointContent},
+		{Path: extensionSsePath, Content: b.SseContent},
+		{Path: extensionEntrypointPath, Content: b.IndexContent},
+	}
+}
+
+// validate reports the first file of the bundle that is missing or empty, so the
+// failure names the file instead of surfacing later as a Harness module
+// resolution error against a deployed directory.
+func (b ExtensionBundle) validate() error {
+	for _, file := range b.files() {
+		if len(file.Content) == 0 {
+			return fmt.Errorf("OMP extension bundle is incomplete: %s has no content", file.Path)
+		}
+	}
+	return nil
+}
+
+// readExtensionFile reads one file of the bundle and reports its absolute path
+// when it cannot be read or is empty, so an operator can act on the failure before
+// any session exists.
+func readExtensionFile(what, file, hint string) ([]byte, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		abs, _ := filepath.Abs(file)
+		return nil, fmt.Errorf("%s %s could not be read (%v); %s", what, abs, err, hint)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%s %s is empty; %s", what, file, hint)
+	}
+	return data, nil
+}
+
+// loadExtensionContent loads the real shipped OMP extension and every shared
+// module it imports.
+//
+// There is no embedded or partial fallback: either the explicitly configured path
+// together with its sibling shared directory, or the repository-relative shipped
+// extension and shared directory, is used — otherwise the creation fails.
 func loadExtensionContent() (ExtensionBundle, error) {
 	const (
 		shippedExtensionPath = "../../../extensions/omp/index.ts"
-		shippedSharedPath    = "../../../extensions/shared/hints.ts"
+		shippedSharedDir     = "../../../extensions/shared"
+
+		entrypointHint = "check AMG_OMP_EXTENSION_PATH"
+		sharedHint     = "the OMP extension imports it by relative path, so it has to sit in the shared directory beside the extension"
 	)
 
-	var indexPath, sharedPath string
+	var indexPath, sharedDir string
 	if explicit := strings.TrimSpace(os.Getenv("AMG_OMP_EXTENSION_PATH")); explicit != "" {
 		indexPath = explicit
-		sharedPath = filepath.Join(filepath.Dir(explicit), "../shared/hints.ts")
+		sharedDir = filepath.Join(filepath.Dir(explicit), "..", "shared")
 	} else {
 		indexPath = shippedExtensionPath
-		sharedPath = shippedSharedPath
+		sharedDir = shippedSharedDir
 	}
 
-	indexData, err := os.ReadFile(indexPath)
+	index, err := readExtensionFile("OMP extension", indexPath, entrypointHint)
 	if err != nil {
-		abs, _ := filepath.Abs(indexPath)
-		return ExtensionBundle{}, fmt.Errorf("OMP extension %s could not be read (%v); set AMG_OMP_EXTENSION_PATH", abs, err)
+		return ExtensionBundle{}, err
 	}
-	if len(indexData) == 0 {
-		return ExtensionBundle{}, fmt.Errorf("OMP extension %s is empty", indexPath)
-	}
-
-	sharedData, err := os.ReadFile(sharedPath)
+	hints, err := readExtensionFile("OMP extension shared dependency", filepath.Join(sharedDir, "hints.ts"), sharedHint)
 	if err != nil {
-		abs, _ := filepath.Abs(sharedPath)
-		return ExtensionBundle{}, fmt.Errorf("OMP extension shared dependency %s could not be read (%v); ensure extensions/shared/hints.ts exists", abs, err)
+		return ExtensionBundle{}, err
 	}
-	if len(sharedData) == 0 {
-		return ExtensionBundle{}, fmt.Errorf("OMP extension shared dependency %s is empty", sharedPath)
+	endpoint, err := readExtensionFile("OMP extension shared dependency", filepath.Join(sharedDir, "endpoint.ts"), sharedHint)
+	if err != nil {
+		return ExtensionBundle{}, err
+	}
+	sse, err := readExtensionFile("OMP extension shared dependency", filepath.Join(sharedDir, "sse.ts"), sharedHint)
+	if err != nil {
+		return ExtensionBundle{}, err
 	}
 
 	return ExtensionBundle{
-		IndexContent:  indexData,
-		SharedContent: sharedData,
+		IndexContent:    index,
+		HintsContent:    hints,
+		EndpointContent: endpoint,
+		SseContent:      sse,
 	}, nil
 }
 

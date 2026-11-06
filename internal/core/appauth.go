@@ -58,6 +58,15 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 		if !scopeGrantsAccess(scope) {
 			return model.AppAccessScope{}, fmt.Errorf("app %q authorized no access: %w", req.App, ErrForbidden)
 		}
+		// A binding intent from the Inbox authorizer is applied before the caller
+		// proceeds: retained Events get the profile audience and incompatible
+		// reader state is suppressed while the request still holds s.mu, so a
+		// concurrent publication is wholly pre- or post-bind.
+		if scope.BindInboxID != "" {
+			if err := s.bindInboxProfileLocked(ctx, scope.BindInboxID, scope.BindProfile); err != nil {
+				return model.AppAccessScope{}, err
+			}
+		}
 		return scope, nil
 	}
 	if app, ok := s.catalogAppLocked(req.App); ok {
@@ -80,14 +89,16 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 // registered caller or a rule scope refuses instead of trusting a self-stated id.
 func (s *Service) appCallerFacts(ctx context.Context, sessionID, appID string) model.AppAccessCaller {
 	facts := model.AppAccessCaller{SessionID: sessionID}
-	var ownerID, status string
+	var ownerID, status, harness, workspace string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT owner_id, status FROM subscribers WHERE id = ? AND kind = 'session'
-	`, sessionID).Scan(&ownerID, &status)
+		SELECT owner_id, status, harness, workspace FROM subscribers WHERE id = ? AND kind = 'session'
+	`, sessionID).Scan(&ownerID, &status, &harness, &workspace)
 	if err != nil {
 		return facts
 	}
 	facts.OwnerID = ownerID
+	facts.Harness = harness
+	facts.Workspace = model.CanonicalWorkspace(workspace)
 	facts.Registered = status != "ended"
 	// The owner's other sessions are not materialized here: a read scope carries
 	// the owner relation instead, which Core resolves in SQL, so same-owner
@@ -107,6 +118,26 @@ func (s *Service) appCallerFacts(ctx context.Context, sessionID, appID string) m
 			return facts
 		}
 		facts.RuleChannels = append(facts.RuleChannels, channel)
+	}
+	// A default-rule grant is keyed by the session that owned the rule, so the
+	// caller's own grants and the grants of every session under the same owner are
+	// both its preserved history. That is the same owner relation a channel-less
+	// read carries, resolved once here.
+	grantArgs := []any{sessionID}
+	grantQuery := `SELECT DISTINCT channel FROM legacy_inbox_read_grants WHERE owner_id IN (` + placeholders(1) + `)`
+	if ownerID != "" {
+		grantQuery += ` OR owner_id IN (SELECT id FROM subscribers WHERE kind = 'session' AND owner_id = ?)`
+		grantArgs = append(grantArgs, ownerID)
+	}
+	grantRows, grantErr := s.db.QueryContext(ctx, grantQuery, grantArgs...)
+	if grantErr == nil {
+		defer grantRows.Close()
+		for grantRows.Next() {
+			var channel string
+			if grantRows.Scan(&channel) == nil {
+				facts.LegacyReadChannels = append(facts.LegacyReadChannels, channel)
+			}
+		}
 	}
 	return facts
 }
@@ -487,6 +518,27 @@ func (s *Service) authorizeRetained(ctx context.Context, appID, channel string, 
 		return model.AppAccessScope{}, fmt.Errorf("app %q does not retain history: %w", appID, ErrForbidden)
 	}
 	return scope, nil
+}
+
+// MayReadEvent reports whether the request behind ctx may read one stored Event of
+// one App and channel. It asks the read path's own authorization, so the publish
+// response can never disclose more about an Event than the caller could already
+// open: the same caller facts, credential, owner relation and audience rules
+// decide both questions.
+func (s *Service) MayReadEvent(ctx context.Context, appID, channel string) bool {
+	if strings.TrimSpace(appID) == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	scope, err := s.authorizeAppRead(ctx, appID, channel, nil)
+	if err != nil || !scopeGrantsAccess(scope) {
+		return false
+	}
+	return s.scopeAllowsChannelLocked(ctx, scope, channel)
 }
 
 // retainedCursor is one page boundary of a retained history read. It is bound to the

@@ -44,6 +44,7 @@ func TestHelloEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 
 	var localNotice, hubNotice string
@@ -149,6 +150,7 @@ func TestResourceManagementWithoutGlobalKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create core service: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 
 	server, err := New(svc, registry)
@@ -181,6 +183,8 @@ func TestResourceManagementWithoutGlobalKey(t *testing.T) {
 	// 1. Reveal credential without any key or token -> 200 OK
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/apps/inbox/resources/"+creation.Inbox.ID+"/credential", nil)
+	req.Header.Set("Authorization", "Bearer "+creation.Token)
+	req.Header.Set("X-AMG-Session-ID", session.ID)
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("credential reveal without key must succeed with 200, got %d: %s", rec.Code, rec.Body.String())
@@ -217,6 +221,7 @@ func TestResourceManagementWithoutGlobalKey(t *testing.T) {
 	get := func(token string, path string) int {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-AMG-Session-ID", session.ID)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -239,6 +244,8 @@ func TestResourceManagementWithoutGlobalKey(t *testing.T) {
 	// 4. Close resource without any key -> 200 OK
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/apps/inbox/resources/"+creation.Inbox.ID+"/close", nil)
+	req.Header.Set("Authorization", "Bearer "+creation.Token)
+	req.Header.Set("X-AMG-Session-ID", session.ID)
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("resource close without key must succeed with 200, got %d: %s", rec.Code, rec.Body.String())

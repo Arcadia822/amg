@@ -253,6 +253,22 @@ func (f *fakeScope) Deliveries(_ context.Context, dedupKey string, target model.
 	return filtered, nil
 }
 
+// DeliveryReceivers mirrors Core's unreceipted dispatch list: every recorded
+// launch of the event except the exact parent receipt subscription.
+func (f *fakeScope) DeliveryReceivers(_ context.Context, dedupKey, receiptSubscriptionID string) ([]model.DeliveryLaunch, error) {
+	f.rec.mu.Lock()
+	defer f.rec.mu.Unlock()
+	facts := f.rec.deliveries[dedupKey]
+	var out []model.DeliveryLaunch
+	for _, launch := range facts.Launches {
+		if receiptSubscriptionID != "" && launch.SubscriptionID == receiptSubscriptionID {
+			continue
+		}
+		out = append(out, launch)
+	}
+	return out, nil
+}
+
 // helpers for assertions and arrangements
 
 func (f *fakeScope) ruleFor(kind, id string, facts ...model.ReceiverRuleFact) {
@@ -471,4 +487,53 @@ func (c *clock) advance(d time.Duration) {
 func newTestApp(scope model.AppContext, clk *clock, opts Options) *App {
 	opts.Now = clk.now
 	return New(scope, opts)
+}
+
+// TaskAppContext: the fake mirrors Core's targeted contract closely enough for
+// the domain tests. A production Core revalidates routes and audiences; the
+// fake records the Event through its ordinary publish hook.
+func (f *fakeScope) PublishToReceivers(ctx context.Context, req model.TargetedPublishRequest) (model.TargetedPublishResult, error) {
+	event, err := f.Publish(ctx, req.Event)
+	if err != nil {
+		// A transport failure is not an admission answer: Core never proves a
+		// rejection this way, so the effect stays open for a later pass.
+		return model.TargetedPublishResult{Status: model.TargetedResultUnknown, EventID: req.Event.ID, Reason: err.Error()}, nil
+	}
+	return model.TargetedPublishResult{Status: model.TargetedResultConfirmed, EventID: event.ID}, nil
+}
+
+func (f *fakeScope) IssueTaskParticipantGrant(_ context.Context, req model.TaskParticipantGrantRequest) (string, error) {
+	return "grant." + req.TaskID, nil
+}
+
+func (f *fakeScope) CloseTaskParticipantGrant(context.Context, string) error { return nil }
+
+func (f *fakeScope) SendTaskMessage(ctx context.Context, req model.TaskMessageRequest) (model.TargetedPublishResult, error) {
+	event, err := f.Publish(ctx, model.Event{
+		ID:      req.EventID,
+		AppID:   AppID,
+		Type:    "task.message",
+		ReplyTo: "agent://@amg/" + req.TaskID,
+		Data:    req.Data,
+		Summary: model.Summary{Title: "Task message", Body: req.Content},
+	})
+	if err != nil {
+		return model.TargetedPublishResult{Status: model.TargetedResultRejected, EventID: req.EventID, Reason: err.Error()}, nil
+	}
+	return model.TargetedPublishResult{Status: model.TargetedResultConfirmed, EventID: event.ID, LiveDelivery: model.TargetedLiveEnqueued}, nil
+}
+
+func (f *fakeScope) SendTaskControl(context.Context, model.TaskControlFrame) error { return nil }
+
+func (f *fakeScope) AuthorizeTargetedAssignment(ctx context.Context, operationID string) (model.TargetedPublishResult, error) {
+	if facts := f.rec.deliveries[operationID]; facts.Admitted {
+		return model.TargetedPublishResult{Status: model.TargetedResultConfirmed, EventID: operationID}, nil
+	}
+	return model.TargetedPublishResult{Status: model.TargetedResultUnknown, EventID: operationID}, nil
+}
+
+func (f *fakeScope) RejectTargetedAssignment(context.Context, string, string) error { return nil }
+
+func (f *fakeScope) GrantTaskEventAudience(context.Context, model.TaskHistoryAudienceRequest) error {
+	return nil
 }

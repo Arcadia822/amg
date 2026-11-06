@@ -2,10 +2,11 @@ package model
 
 import "strings"
 
-// The Inbox App's implicit addresses. Every registered session owns its
-// SessionAddress and every stable owner identity owns its AgentAddress; unlike a
-// named Inbox these need no token, and Core stamps SessionAddress(sender) as the
-// reply address of every message it sends.
+// The retired Inbox default address spellings. The Inbox cutover stopped routing
+// session.<id> and agent.<owner> to Inbox: publishing and subscription to them is
+// refused, and they survive only as the keys of pre-cutover read grants, so a
+// preserved recording of an old address still parses. A named Inbox never carries
+// either prefix.
 const (
 	SessionAddressPrefix = "session."
 	AgentAddressPrefix   = "agent."

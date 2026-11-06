@@ -558,6 +558,109 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		}
 	};
 
+	// Task-scoped frames. The Task App addresses this session because Core recorded
+	// it as a Task participant, so the frames are injected as their own message
+	// kinds with the full content: the durable Event stays the record, and this
+	// injection is a one-shot wake that is never resent.
+	const injectTaskFrame = (
+		value: unknown,
+		sessionId: string,
+		gen: number,
+		kind: "task-message" | "task-control",
+	): void => {
+		if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+			return;
+		}
+		if (!value || typeof value !== "object") {
+			return;
+		}
+		const frame = value as Record<string, unknown>;
+		if (kind === "task-message") {
+			const eventID = typeof frame.event_id === "string" ? frame.event_id : "";
+			const content = typeof frame.content === "string" ? frame.content : "";
+			if (!eventID || !content) {
+				return;
+			}
+			if (attemptedEventIDs.has(eventID)) {
+				return;
+			}
+			attemptedEventIDs.add(eventID);
+			const from = typeof frame.from === "string" ? frame.from : "unknown participant";
+			const reply = typeof frame.reply_to === "string" ? frame.reply_to : "agent://@amg/unknown";
+			try {
+				pi.sendMessage(
+					{
+						customType: "amg-task-message",
+						content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${content}`,
+						display: true,
+						details: { event_id: eventID, task_id: frame.task_id, from: frame.from, reply_to: frame.reply_to },
+					},
+					{ deliverAs: "followUp", triggerTurn: true },
+				);
+			} catch (err) {
+				console.error(`[AMG-Pi] task message injection failed for event ${eventID}: ${String(err)} (never resent)`);
+			}
+			return;
+		}
+		if (frame.kind !== "task_cancelled") {
+			return;
+		}
+		try {
+			pi.sendMessage(
+				{
+					customType: "amg-task-control",
+					content: `[AMG] task ${String(frame.task_id)} was cancelled by its initiator. Stop work on it; this is a cooperative cancellation, not a process kill.`,
+					display: true,
+					details: { task_id: frame.task_id, kind: frame.kind },
+				},
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+		} catch (err) {
+			console.error(`[AMG-Pi] task control injection failed: ${String(err)}`);
+		}
+	};
+
+	// The endpoint lease expires without an acknowledgement, so this client must
+	// answer the gateway's one-use challenge. A rejected acknowledgement means the
+	// stream's generation is dead: the endpoint is replaced with a fresh attach,
+	// otherwise the session stays permanently unreachable for Task messages.
+	const acknowledgeHeartbeat = (
+		heartbeat: unknown,
+		sessionId: string,
+		gen: number,
+	): void => {
+		if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+			return;
+		}
+		if (!heartbeat || typeof heartbeat !== "object") {
+			return;
+		}
+		const hb = heartbeat as Record<string, unknown>;
+		const generation = typeof hb.generation === "string" ? hb.generation : "";
+		const challenge = typeof hb.challenge_id === "string" ? hb.challenge_id : "";
+		if (!generation || !challenge) {
+			return;
+		}
+		void fetch(`${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint/heartbeat`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-AMG-Session-ID": sessionId, ...authHeader() },
+			body: JSON.stringify({ generation, challenge_id: challenge }),
+			signal: shutdownAbort.signal,
+		})
+			.then((res) => {
+				if (res.ok) {
+					return;
+				}
+				console.error(`[AMG-Pi] endpoint heartbeat rejected (${res.status}), reattaching`);
+				if (!endpointStopped && gen === sessionGeneration) {
+					startEndpoint(sessionId, gen, true);
+				}
+			})
+			.catch((err) => {
+				console.error(`[AMG-Pi] endpoint heartbeat acknowledgement failed: ${String(err)}`);
+			});
+	};
+
 	const startEndpoint = (sessionId: string, gen: number, force = false): void => {
 		if (endpointStopped || !sessionId || gen !== sessionGeneration) {
 			return;
@@ -599,6 +702,9 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 							injectNotification(notification, sessionId, gen);
 						}
 					},
+					onTaskMessage: (message) => injectTaskFrame(message, sessionId, gen, "task-message"),
+					onControl: (control) => injectTaskFrame(control, sessionId, gen, "task-control"),
+					onHeartbeat: (heartbeat) => acknowledgeHeartbeat(heartbeat, sessionId, gen),
 					log: (message) => console.log(`[AMG-Pi] ${message}`),
 				});
 				if (result.reason === "rejected" && !endpointStopped && gen === sessionGeneration) {

@@ -4,17 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/arcadia/amg/internal/core"
+	"github.com/arcadia/amg/pkg/model"
 )
 
 const (
 	// endpointKeepaliveInterval is how often an otherwise idle endpoint stream
 	// proves it is still writable. It matches the host command stream's
 	// heartbeat, so one client-side idle rule covers both.
-	endpointKeepaliveInterval = 15 * time.Second
+	endpointChallengeInterval = 15 * time.Second
 	// endpointWriteDeadline bounds one frame write: a peer that stopped reading
 	// must not pin the handler forever.
 	endpointWriteDeadline = 15 * time.Second
@@ -67,8 +71,11 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keepalive := time.NewTicker(endpointKeepaliveInterval)
-	defer keepalive.Stop()
+	heartbeat := time.NewTicker(endpointChallengeInterval)
+	defer heartbeat.Stop()
+	if err := writeHeartbeatFrame(w, flusher, rc, r, s, stream); err != nil {
+		return
+	}
 	for {
 		// Termination wins over a queued frame: a replaced or ended stream must
 		// not write one last notification before it exits.
@@ -86,26 +93,21 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 			// Replaced, ended, or the service is shutting down. The handler that
 			// lost the endpoint stops without writing a frame of its own.
 			return
-		case <-keepalive.C:
-			if err := writeEndpointFrame(w, flusher, rc, "", nil); err != nil {
+		case <-heartbeat.C:
+			if err := writeHeartbeatFrame(w, flusher, rc, r, s, stream); err != nil {
 				return
 			}
-		case notif := <-stream.Notifications:
-			if notif == nil {
-				continue
-			}
+		case frame := <-stream.Frames:
 			select {
 			case <-stream.Done:
 				return
 			default:
 			}
-			payload, err := json.Marshal(notif)
-			if err != nil {
-				// One unencodable notification is dropped; the row stays durable
-				// and the stream keeps serving later ones.
+			event, payload, ok := endpointFramePayload(frame)
+			if !ok {
 				continue
 			}
-			if err := writeEndpointFrame(w, flusher, rc, "notification", payload); err != nil {
+			if err := writeEndpointFrame(w, flusher, rc, event, payload); err != nil {
 				return
 			}
 		}
@@ -139,4 +141,81 @@ func writeEndpointFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.Re
 	}
 	flusher.Flush()
 	return nil
+}
+
+// writeHeartbeatFrame emits the current generation and outstanding one-use
+// challenge. Emitting it never renews the lease; the Harness acknowledges it on
+// a separate request.
+func writeHeartbeatFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.ResponseController, r *http.Request, s *Server, stream *core.EndpointStream) error {
+	hb, err := s.Core.EndpointHeartbeat(r.Context(), stream.SessionID, stream.Generation)
+	if err != nil {
+		// A lease that cannot be read is a dead endpoint: the handler exits and the
+		// deferred detach releases exactly this generation.
+		return err
+	}
+	// An unacknowledged lease expires while the SSE connection stays open. The
+	// stream ends here so the Harness reattaches with a fresh generation; leaving it
+	// open would keep the session permanently unreachable for Task messages.
+	if hb.ExpiresAt.IsZero() || !time.Now().UTC().Before(hb.ExpiresAt) {
+		return fmt.Errorf("endpoint lease for %s expired without an acknowledgement", stream.SessionID)
+	}
+	payload, err := json.Marshal(hb)
+	if err != nil {
+		return err
+	}
+	return writeEndpointFrame(w, flusher, rc, model.EndpointFrameHeartbeat, payload)
+}
+
+// endpointFramePayload maps one typed frame to its SSE event and payload.
+func endpointFramePayload(frame model.EndpointFrame) (string, []byte, bool) {
+	switch frame.Kind {
+	case model.EndpointFrameNotification:
+		if frame.Notification == nil {
+			return "", nil, false
+		}
+		payload, err := json.Marshal(frame.Notification)
+		return model.EndpointFrameNotification, payload, err == nil
+	case model.EndpointFrameTaskMessage:
+		if frame.TaskMessage == nil {
+			return "", nil, false
+		}
+		payload, err := json.Marshal(frame.TaskMessage)
+		return model.EndpointFrameTaskMessage, payload, err == nil
+	case model.EndpointFrameControl:
+		if frame.Control == nil {
+			return "", nil, false
+		}
+		payload, err := json.Marshal(frame.Control)
+		return model.EndpointFrameControl, payload, err == nil
+	default:
+		return "", nil, false
+	}
+}
+
+// sessionEndpointHeartbeat acknowledges one outstanding endpoint challenge. Only
+// the session that holds the stream may acknowledge it, and only the current
+// generation's one-use challenge is accepted.
+func (s *Server) sessionEndpointHeartbeat(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" || strings.TrimSpace(r.Header.Get("X-AMG-Session-ID")) != id {
+		reply(w, nil, errors.New("X-AMG-Session-ID must equal the endpoint's session id"))
+		return
+	}
+	var p struct {
+		Generation  string `json:"generation"`
+		ChallengeID string `json:"challenge_id"`
+	}
+	if err := decode(w, r, &p); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	if strings.TrimSpace(p.Generation) == "" || strings.TrimSpace(p.ChallengeID) == "" {
+		reply(w, nil, errors.New("generation and challenge_id are required"))
+		return
+	}
+	if err := s.Core.AcknowledgeEndpointHeartbeat(r.Context(), id, p.Generation, p.ChallengeID); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	reply(w, map[string]any{"ok": true}, nil)
 }

@@ -26,10 +26,11 @@ const TOOLS = [
   ['amg_subscribe', '统一订阅入口：mode 默认 in-session（随创建会话失效），new-session 按创建时快照拉起新会话；filters 严格 eq/in 全条件 AND；enable-notify 仅控制通知；once 首个匹配后终止，deadline 到期终止'],
   ['amg_subscriptions', '列出调用方可管理的统一订阅（in-session 与 new-session 同一形状），含 status/expired_at 生命周期事实'],
   ['amg_unsubscribe', '取消指定订阅的未来动作，不终止已启动会话'],
-  ['amg_send', '使用 format、target、title、content、data 发送消息；target 支持 session.<id> / agent.<owner> 默认地址、inbox.<id> 或具名 Inbox 资源 ID；发送身份与 reply_to 由注册绑定自动取得'],
+  ['amg_send', '使用 format、target、title、content、data 发送消息；target 只接受具名 inbox.<id> 或 Inbox 资源 ID（`session.<id>` / `agent.<owner>` 默认地址已停用）。具名 Inbox 投递为单向、不授予读取权限且 reply_to 为空；任务内问答使用 amg_task_message'],
   ['amg_catalog', '查询指定应用的权威 Schema、声明字段、类型与 Enum 枚举约束（源于 App.Schema 2020-12）'],
   ['amg_validate', '按 App.Schema 严格校验 filters 条件：检查字段存在性、eq/in 操作符与精确类型/枚举合法性'],
-  ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token，普通工具无法再次读取'],
+  ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token 与 save 提示（credential_saved=false），凭据须自行存入长期配置的私有存储'],
+  ['amg_task_message', '向已接受 Task 的另一参与者发送定向消息：只接收 task_id、content、data，发送者与接收者由 Task 记录派生，回复地址为 agent://@amg/<task_id>'],
   ['amg_runtimes', '列出插件注册的 Runtime 执行目标及其在线状态（无凭据）'],
 ];
 
@@ -1903,11 +1904,18 @@ amg tool amg_subscriptions --session 4f2a --json '{}'</pre>
 
         <div class="gstep">
           <div>
-            <h3>无插件时异步等待通知 / 跨会话消息</h3>
-            <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；跨会话通信使用 <code>amg_send</code>。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
+            <h3>无插件时异步等待通知 / 具名 Inbox 与 Task 消息</h3>
+            <p>无内置监听能力的 Harness 可在后台任务中调用 <code>amg_wait</code> 等待通知；<code>amg_send</code> 只投向具名 Inbox（<code>session.&lt;id&gt;</code> / <code>agent.&lt;owner&gt;</code> 默认地址已停用），读取该 Inbox 还需其 token 与绑定的 profile tuple。CLI 用 <code>--session</code>（或环境变量 <code>AMG_SESSION_ID</code>）标明归属会话，作用等同 HTTP/MCP 的 <code>X-AMG-Session-ID</code> 头部；<code>--token-file</code> 指向私有凭据文件，token 绝不作为工具参数。CLI 单次调用有超时上限（6 分钟），<code>amg_wait</code> 的 <code>timeout_ms</code> 上限为 <code>300000</code>：</p>
             <pre class="snip">amg tool amg_wait --session 4f2a --json '{"timeout_ms":300000}'
 amg tool amg_notifications --session 4f2a --json '{}'
-amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"session.<目标会话ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+# 1. 在长期接收身份下创建具名 Inbox，把 token 写入该配置的私有凭据文件（0600）
+amg tool amg_inbox_create --session 4f2a --json '{"name":"任务进展"}'
+printf '%s' "$INBOX_TOKEN" > ~/.config/amg/receiver.token && chmod 600 ~/.config/amg/receiver.token
+# 2. 接收方用 token 显式订阅该实例，实例由 channel 指明
+amg tool amg_subscribe --session 4f2a --token-file ~/.config/amg/receiver.token --json '{"app":"inbox","channel":"inbox.<收件箱ID>","enable-notify":false}'
+# 3. 发送方按稳定 Inbox ID 单向投递，不需要 token
+amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"inbox.<收件箱ID>","title":"任务进展","content":"任务进展更新","data":{}}'</pre>
+            <p><code>reply_to</code> 为空是具名 Inbox 的单向投递事实，接收方不能据此逐个回复；需要双向问答时由 Task 参与者调用 <code>amg_task_message</code>，其回复地址为 <code>agent://@amg/&lt;task_id&gt;</code>。</p>
             <p><code>amg_wait</code> 被唤醒或超时返回后，用 <code>amg_notifications</code> 读取通知概要；等待与读取都不会标记已看。</p>
           </div>
         </div>

@@ -80,7 +80,7 @@ func TestInboxStorePersistenceAndPermissions(t *testing.T) {
 		t.Fatalf("newInboxStore: %v", err)
 	}
 
-	inst, token, err := store.CreateInbox("Engineering Inbox", "sess_user1")
+	inst, token, err := store.CreateInbox("Engineering Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_user1")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestCloseInboxRollsBackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInboxStore: %v", err)
 	}
-	inst, _, err := store.CreateInbox("Rollback Inbox", "sess_rollback")
+	inst, _, err := store.CreateInbox("Rollback Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_rollback")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestInboxAuthorizeApp(t *testing.T) {
 	}
 	defer reg.Close()
 
-	inst, token, err := reg.Inbox().CreateInbox("Team Alerts", "sess_creator")
+	inst, token, err := reg.Inbox().CreateInbox("Team Alerts", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_creator")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestInboxNormalizeAndOpaquePayload(t *testing.T) {
 		t.Fatalf("newInboxStore: %v", err)
 	}
 
-	inst, _, err := store.CreateInbox("Opaque Testing", "sess_1")
+	inst, _, err := store.CreateInbox("Opaque Testing", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_1")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestNormalizeInboxEventStripsSourceCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInboxStore: %v", err)
 	}
-	inst, _, err := store.CreateInbox("Header Inbox", "sess_headers")
+	inst, _, err := store.CreateInbox("Header Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_headers")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -614,7 +614,7 @@ func TestInboxAppToolsAndManagement(t *testing.T) {
 		t.Errorf("expected ErrForbidden without management access, got: %v", err)
 	}
 
-	ctxMgmt := model.WithAccessContext(context.Background(), model.AccessContext{Management: true})
+	ctxMgmt := model.WithAccessContext(context.Background(), model.AccessContext{Management: true, Token: createdToken})
 	credResult, err := reg.ManageResource(ctxMgmt, InboxAppID, createdInbox.ID, "credential")
 	if err != nil {
 		t.Fatalf("ManageResource credential failed: %v", err)
@@ -643,7 +643,7 @@ func TestComposeInboxMessage(t *testing.T) {
 		t.Fatalf("newInboxStore: %v", err)
 	}
 
-	inst, _, err := store.CreateInbox("Composer Inbox", "sess_composer")
+	inst, _, err := store.CreateInbox("Composer Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_composer")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -696,7 +696,7 @@ func TestComposeInboxMessagePreservesBusinessPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInboxStore: %v", err)
 	}
-	inst, _, err := store.CreateInbox("Business Inbox", "sess_business")
+	inst, _, err := store.CreateInbox("Business Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_business")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}

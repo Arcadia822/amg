@@ -20,37 +20,46 @@
 
 import { SseParser, type SseFrame } from "./sse.js";
 
-export type EndpointFetch = (url: string, init: RequestInit) => Promise<Response>;
+export type EndpointFetch = (
+  url: string,
+  init: RequestInit,
+) => Promise<Response>;
 
 export interface EndpointOptions {
-	/** Gateway base URL without a trailing slash. */
-	gatewayUrl: string;
-	/** Session whose endpoint this client holds. */
-	sessionId: string;
-	/**
-	 * Headers for one attempt. It is a function, not a value, so a rotated
-	 * credential file is re-read on every reconnect instead of being frozen into
-	 * the first request.
-	 */
-	headers: () => Record<string, string>;
-	/** Stops the stream and any pending retry. */
-	signal: AbortSignal;
-	/** Receives each parsed `notification` payload. */
-	onNotification: (notification: unknown) => void;
-	/** Diagnostic line, event ids only — never a token or message content. */
-	log?: (message: string) => void;
-	/** Delay before reconnecting after a 5xx, a transport error or a normal end. */
-	retryDelayMs?: number;
-	/** Injected by tests. */
-	fetchImpl?: EndpointFetch;
+  /** Gateway base URL without a trailing slash. */
+  gatewayUrl: string;
+  /** Session whose endpoint this client holds. */
+  sessionId: string;
+  /**
+   * Headers for one attempt. It is a function, not a value, so a rotated
+   * credential file is re-read on every reconnect instead of being frozen into
+   * the first request.
+   */
+  headers: () => Record<string, string>;
+  /** Stops the stream and any pending retry. */
+  signal: AbortSignal;
+  /** Receives each parsed `notification` payload. */
+  onNotification: (notification: unknown) => void;
+  /** Receives each parsed `task_message` payload. */
+  onTaskMessage?: (message: unknown) => void;
+  /** Receives each parsed `control` payload. */
+  onControl?: (control: unknown) => void;
+  /** Receives each `heartbeat` payload. The caller acknowledges it. */
+  onHeartbeat?: (heartbeat: unknown) => void;
+  /** Diagnostic line, event ids only — never a token or message content. */
+  log?: (message: string) => void;
+  /** Delay before reconnecting after a 5xx, a transport error or a normal end. */
+  retryDelayMs?: number;
+  /** Injected by tests. */
+  fetchImpl?: EndpointFetch;
 }
 
 export type EndpointStopReason = "aborted" | "rejected";
 
 export interface EndpointResult {
-	reason: EndpointStopReason;
-	/** HTTP status of the answer that stopped the stream, when there was one. */
-	status?: number;
+  reason: EndpointStopReason;
+  /** HTTP status of the answer that stopped the stream, when there was one. */
+  status?: number;
 }
 
 const DEFAULT_RETRY_DELAY_MS = 1000;
@@ -59,134 +68,157 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  * Hold the session endpoint until the caller aborts or the gateway rejects the
  * attach. It resolves only when the stream is over; a live stream never returns.
  */
-export async function runSessionEndpoint(options: EndpointOptions): Promise<EndpointResult> {
-	const { gatewayUrl, sessionId, signal, onNotification } = options;
-	const headers = options.headers;
-	const log = options.log ?? (() => {});
-	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-	const fetchImpl = options.fetchImpl ?? fetch;
-	const url = `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint`;
+export async function runSessionEndpoint(
+  options: EndpointOptions,
+): Promise<EndpointResult> {
+  const { gatewayUrl, sessionId, signal, onNotification } = options;
+  const headers = options.headers;
+  const log = options.log ?? (() => {});
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const url = `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint`;
 
-	while (!signal.aborted) {
-		try {
-			const response = await fetchImpl(url, {
-				method: "GET",
-				headers: { ...headers(), "X-AMG-Session-ID": sessionId, Accept: "text/event-stream" },
-				signal,
-			});
-			if (!response.ok) {
-				// Release the connection either way; a bodyless answer (204, or a
-				// transport that dropped it) has nothing to drain.
-				if (response.body) {
-					await response.body.cancel().catch(() => {});
-				}
-				if (response.status < 500) {
-					log(`endpoint attach rejected (${response.status}), stopping`);
-					return { reason: "rejected", status: response.status };
-				}
-				throw new Error(`HTTP ${response.status}`);
-			}
-			if (!response.body) {
-				throw new Error("the endpoint response carried no body");
-			}
-			await readStream(response.body, signal, onNotification, log);
-			if (signal.aborted) {
-				break;
-			}
-			log("endpoint stream ended, reconnecting");
-		} catch (err) {
-			if (signal.aborted) {
-				break;
-			}
-			log(`endpoint transport error, reconnecting: ${describe(err)}`);
-		}
-		await sleep(retryDelayMs, signal);
-	}
-	return { reason: "aborted" };
+  while (!signal.aborted) {
+    try {
+      const response = await fetchImpl(url, {
+        method: "GET",
+        headers: {
+          ...headers(),
+          "X-AMG-Session-ID": sessionId,
+          Accept: "text/event-stream",
+        },
+        signal,
+      });
+      if (!response.ok) {
+        // Release the connection either way; a bodyless answer (204, or a
+        // transport that dropped it) has nothing to drain.
+        if (response.body) {
+          await response.body.cancel().catch(() => {});
+        }
+        if (response.status < 500) {
+          log(`endpoint attach rejected (${response.status}), stopping`);
+          return { reason: "rejected", status: response.status };
+        }
+        throw new Error(`HTTP ${response.status}`);
+      }
+      if (!response.body) {
+        throw new Error("the endpoint response carried no body");
+      }
+      await readStream(response.body, signal, options, log);
+      if (signal.aborted) {
+        break;
+      }
+      log("endpoint stream ended, reconnecting");
+    } catch (err) {
+      if (signal.aborted) {
+        break;
+      }
+      log(`endpoint transport error, reconnecting: ${describe(err)}`);
+    }
+    await sleep(retryDelayMs, signal);
+  }
+  return { reason: "aborted" };
 }
 
 /** Read frames off one response body until it ends or the caller aborts. */
 async function readStream(
-	body: ReadableStream<Uint8Array>,
-	signal: AbortSignal,
-	onNotification: (notification: unknown) => void,
-	log: (message: string) => void,
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  options: EndpointOptions,
+  log: (message: string) => void,
 ): Promise<void> {
-	const reader = body.getReader();
-	const decoder = new TextDecoder();
-	const parser = new SseParser();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) {
-				return;
-			}
-			if (!value || value.length === 0) {
-				continue;
-			}
-			for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
-				handleFrame(frame, onNotification, log);
-			}
-		}
-	} finally {
-		if (!signal.aborted) {
-			await reader.cancel().catch(() => {});
-		}
-	}
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const parser = new SseParser();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return;
+      }
+      if (!value || value.length === 0) {
+        continue;
+      }
+      for (const frame of parser.push(
+        decoder.decode(value, { stream: true }),
+      )) {
+        handleFrame(frame, options, log);
+      }
+    }
+  } finally {
+    if (!signal.aborted) {
+      await reader.cancel().catch(() => {});
+    }
+  }
 }
 
-/** One parsed frame: `notification` payloads are the only business frames. */
+/** One parsed frame. Each live frame kind reaches its own typed callback. */
 function handleFrame(
-	frame: SseFrame,
-	onNotification: (notification: unknown) => void,
-	log: (message: string) => void,
+  frame: SseFrame,
+  options: EndpointOptions,
+  log: (message: string) => void,
 ): void {
-	if (frame.event === "ready") {
-		log("endpoint attached");
-		return;
-	}
-	if (frame.event !== "notification" || frame.data === "") {
-		return;
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(frame.data);
-	} catch {
-		// One malformed frame is dropped; the row stays durable and the stream
-		// keeps serving later frames.
-		log("dropped a notification frame that was not JSON");
-		return;
-	}
-	onNotification(parsed);
+  if (frame.event === "ready") {
+    log("endpoint attached");
+    return;
+  }
+  if (frame.data === "") {
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame.data);
+  } catch {
+    // One malformed frame is dropped; the row stays durable and the stream
+    // keeps serving later frames.
+    log(`dropped a ${frame.event || "keepalive"} frame that was not JSON`);
+    return;
+  }
+  switch (frame.event) {
+    case "notification":
+      options.onNotification(parsed);
+      return;
+    case "task_message":
+      options.onTaskMessage?.(parsed);
+      return;
+    case "control":
+      options.onControl?.(parsed);
+      return;
+    case "heartbeat":
+      options.onHeartbeat?.(parsed);
+      return;
+    default:
+      return;
+  }
 }
 
 /** Sleep, resolving early when the caller aborts. */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	if (signal.aborted) {
-		resolve();
-		return promise;
-	}
-	const timer = setTimeout(() => {
-		signal.removeEventListener("abort", finish);
-		resolve();
-	}, ms);
-	const finish = () => {
-		clearTimeout(timer);
-		resolve();
-	};
-	signal.addEventListener("abort", finish, { once: true });
-	// Re-check after subscribing: an abort that landed between the first check
-	// and addEventListener would otherwise leave the retry sleeping.
-	if (signal.aborted) {
-		finish();
-	}
-	return promise;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  if (signal.aborted) {
+    resolve();
+    return promise;
+  }
+  const timer = setTimeout(() => {
+    signal.removeEventListener("abort", finish);
+    resolve();
+  }, ms);
+  const finish = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  signal.addEventListener("abort", finish, { once: true });
+  // Re-check after subscribing: an abort that landed between the first check
+  // and addEventListener would otherwise leave the retry sleeping.
+  if (signal.aborted) {
+    finish();
+  }
+  return promise;
 }
 
 function describe(err: unknown): string {
-	if (err instanceof Error) {
-		return err.message;
-	}
-	return String(err);
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return String(err);
 }

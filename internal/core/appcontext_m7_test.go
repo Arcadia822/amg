@@ -13,9 +13,10 @@ import (
 
 func taskCatalog() *stubCatalog {
 	return &stubCatalog{apps: []model.App{{
-		ID:      "task",
-		Name:    "Task",
-		Enabled: true,
+		ID:              "task",
+		Name:            "Task",
+		Enabled:         true,
+		RetainedHistory: true,
 		Delivery: model.AppDelivery{
 			Modes:         []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
 			DefaultMode:   model.SubscriptionModeInSession,
@@ -111,77 +112,58 @@ func TestCtxMatchReceiverRulesScopesToNamedTarget(t *testing.T) {
 }
 
 // TestCtxDeliveriesReportsAdmittedEventAndLaunches verifies the delivery fact
-// query: an admitted event with its real launches for an agent target, and the
-// plain receive fact for a session target.
+// query: an admitted targeted Event with its real launches for an agent target,
+// and the plain receive fact for the session the assignment was addressed to.
+// A Task Event reaches these facts only through the targeted surface: a raw Task
+// publication is refused before it can become an Event.
 func TestCtxDeliveriesReportsAdmittedEventAndLaunches(t *testing.T) {
-	runtime := &stubRuntimeDirectory{}
-	svc := newTestService(t, Options{Catalog: taskCatalog(), Runtimes: runtime})
+	f := newAssignmentFixture(t)
+	f.publish(t, "op-deliveries-1", f.event)
 	ctx := context.Background()
 
-	if err := svc.PutAgent(ctx, model.Subscriber{ID: "agent_codex", Title: "Codex"}, model.AgentSettings{Harness: "omp", Workspace: "/tmp/codex-ws"}); err != nil {
-		t.Fatalf("failed to put the agent identity: %v", err)
-	}
-	rule := subscribeNewSession(t, svc, "agent_codex", model.Subscription{
-		ID:              "sub_codex",
-		App:             "task",
-		Filters:         []model.Condition{typeCondition("task.assigned")},
-		NewSessionSetup: &model.NewSessionSetup{Runtime: "herdr", Harness: "omp", Workspace: "/tmp/codex-ws", Instruction: "handle it"},
-	})
-	if rule.ID != "sub_codex" {
-		t.Fatalf("unexpected rule: %+v", rule)
-	}
-
-	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_watcher", Title: "Watcher"}); err != nil {
-		t.Fatalf("failed to register the watcher session: %v", err)
-	}
-	subscribeInSession(t, svc, "sess_watcher", model.Subscription{ID: "sub_watch", App: "task", Filters: []model.Condition{typeCondition("task.assigned")}})
-
-	event, err := svc.Ingest(ctx, model.Event{
-		AppID:      "task",
-		Type:       "task.assigned",
-		DedupKey:   "eff_dispatch_1",
-		Summary:    model.Summary{Title: "Trip", Body: "plan it"},
-		Data:       json.RawMessage(`{"task_id":"tsk_1","assignee":"agent:codex"}`),
-		OccurredAt: time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatalf("failed to ingest the dispatch event: %v", err)
-	}
-
-	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_watcher"})
-	scope, err := svc.ToolCall(callCtx, "task")
+	callCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: f.parent.ID})
+	scope, err := f.svc.ToolCall(callCtx, "task")
 	if err != nil {
 		t.Fatalf("failed to bind a tool call scope: %v", err)
 	}
 	defer scope.Release()
 
-	facts, err := scope.Deliveries(ctx, "eff_dispatch_1", model.ReceiverTarget{Kind: "agent", ID: "agent_codex"})
+	facts, err := scope.Deliveries(ctx, f.event.DedupKey, model.ReceiverTarget{Kind: "agent", ID: "agent_codex"})
 	if err != nil {
 		t.Fatalf("Deliveries failed: %v", err)
 	}
-	if !facts.Admitted || facts.EventID != event.ID {
+	if !facts.Admitted || facts.EventID != f.event.ID {
 		t.Fatalf("expected the admitted event fact, got %+v", facts)
 	}
 	if len(facts.Launches) != 1 {
 		t.Fatalf("expected exactly one launch, got %+v", facts.Launches)
 	}
 	launch := facts.Launches[0]
-	if launch.TriggerID == "" || launch.SubscriptionID != "sub_codex" || launch.Status == "" {
+	if launch.TriggerID == "" || launch.SubscriptionID != "sub_codex_tasks" || launch.Status == "" {
 		t.Fatalf("unexpected launch fact: %+v", launch)
 	}
 	if launch.SessionID != "" {
 		t.Fatalf("the launched session has not registered yet, got %q", launch.SessionID)
 	}
 
-	sessionFacts, err := scope.Deliveries(ctx, "eff_dispatch_1", model.ReceiverTarget{Kind: "session", ID: "sess_watcher"})
+	sessionFacts, err := scope.Deliveries(ctx, f.event.DedupKey, model.ReceiverTarget{Kind: "session", ID: f.parent.ID})
 	if err != nil {
 		t.Fatalf("Deliveries failed: %v", err)
 	}
-	if len(sessionFacts.Launches) != 1 || sessionFacts.Launches[0].SessionID != "sess_watcher" {
+	if len(sessionFacts.Launches) != 1 || sessionFacts.Launches[0].SessionID != f.parent.ID {
 		t.Fatalf("an in-session delivery reports its receive fact: %+v", sessionFacts.Launches)
 	}
 	if sessionFacts.Launches[0].TriggerID != "" {
 		t.Fatalf("an in-session delivery has no trigger: %+v", sessionFacts.Launches[0])
+	}
+
+	// An unrelated session recorded no receive fact, so the query reports none.
+	otherFacts, err := scope.Deliveries(ctx, f.event.DedupKey, model.ReceiverTarget{Kind: "session", ID: "sess_other"})
+	if err != nil {
+		t.Fatalf("Deliveries failed: %v", err)
+	}
+	if len(otherFacts.Launches) != 0 {
+		t.Fatalf("a session outside the audience has no receive fact: %+v", otherFacts.Launches)
 	}
 
 	// An unknown dedup key is simply unadmitted: the query never invents one.
@@ -563,26 +545,43 @@ func TestCtxCleanupIsIdempotentUnderConcurrencyAndTerminalRace(t *testing.T) {
 		t.Fatalf("cleanup must terminate the subscription, got status %q", status)
 	}
 
-	// A once record its own delivery consumed is terminal through another path.
+	// A once record its own targeted delivery consumed is terminal through another
+	// path: the assignment selects this exact session rule and consumes it in the
+	// transaction that admits the Event.
 	once, err := scope.Subscribe(ctx, model.SubscriptionRequest{
 		ID:      "task.rcpt.once",
 		Mode:    model.SubscriptionModeInSession,
 		App:     "task",
-		Filters: []model.Condition{typeCondition("task.completed")},
+		Filters: []model.Condition{typeCondition("task.assigned")},
 		Once:    true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create the once subscription: %v", err)
 	}
-	if _, err := svc.Ingest(ctx, model.Event{
-		AppID:      "task",
-		Type:       "task.completed",
-		DedupKey:   "eff_cleanup_once_1",
-		Summary:    model.Summary{Title: "done"},
-		Data:       json.RawMessage(`{"task_id":"tsk_1"}`),
-		OccurredAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("failed to publish the consuming event: %v", err)
+	var revision uint64
+	if err := svc.db.QueryRow(`SELECT MAX(revision) FROM subscription_revisions WHERE subscription_id = ?`, once.ID).Scan(&revision); err != nil {
+		t.Fatalf("failed to read the once rule revision: %v", err)
+	}
+	assigned, err := svc.PublishToReceivers(ctx, model.TargetedPublishRequest{
+		OperationID: "op-once-1",
+		Kind:        model.TargetedKindTaskAssigned,
+		TaskID:      "tsk_once",
+		EffectID:    "eff_once",
+		Event: model.Event{
+			ID:       "evt_once_1",
+			AppID:    "task",
+			Type:     "task.assigned",
+			DedupKey: "task.assigned.tsk_once.1",
+			Summary:  model.Summary{Title: "once"},
+			Data:     json.RawMessage(`{"task_id":"tsk_once","assignee":"session:sess_caller","caller":{"session_id":"sess_caller"}}`),
+		},
+		Receiver: &model.ReceiverRoute{SubscriptionID: once.ID, Revision: revision, TargetSessionID: "sess_caller"},
+	})
+	if err != nil {
+		t.Fatalf("failed to publish the consuming assignment: %v", err)
+	}
+	if assigned.Status != model.TargetedResultConfirmed {
+		t.Fatalf("expected a confirmed assignment, got %+v", assigned)
 	}
 	waitForSubscriptionStatus(t, svc, "sess_caller", once.ID, model.SubscriptionStatusConsumed, 3*time.Second)
 	if err := scope.Cleanup(ctx, once.CleanupRef); err != nil {

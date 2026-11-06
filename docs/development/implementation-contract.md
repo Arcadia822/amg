@@ -28,6 +28,8 @@ Service 方法均使用 context：Ingest(ctx, model.Event)；RegisterSession(ctx
 
 Detail(false) 纯只读，人类接口只用 false；Agent amg_open 使用 true，并在 API 层进行字段投影与字符分页。Events 默认查询接收记录，按新到旧返回 next_cursor；EventsRetained 经 App 授权后按升序索引游标查询保留原文，游标绑定 app/channel，已到期断点显式返回 HistoryGap。结束会话保留历史状态至事件到期并停止新接收；历史查询不产生红点或通知。每 session 注册即由 Inbox 授权建立自己的默认地址与 owner 地址规则；`agent_message` 的 direct/频道通配接收路径已由 FAC-23 删除，旧频道事件只读归档，正文 @ 不作匹配。
 
+（注：FAC-52 起 Session 注册不再由 Inbox 授权建立默认地址与 owner 地址规则，`inbox_defaults_done` 初始化退役；存量默认地址规则由一次性 cutover 以新修订停用并转为只读历史 grant，`amg_send` 只投向具名 `inbox.<id>`。）
+
 应用红点列表按 `App.ID` 升序返回，避免 map 遍历导致 Pad 顺序跳动或 CLI/HTTP 相同状态返回不同顺序。`make smoke` 保持跨传输返回值的严格比较，不在验收脚本内重排结果。
 
 ## 插件接口
@@ -121,6 +123,8 @@ Task App 是跨 Agent 派活与回执闭环的第一个 M7 消费方。它只经
 - `amg_inbox_create` 仅接收展示名 `name`，直接返回 `{inbox: AppResource, token: string}`；公开资源包含实例 ID、名称、稳定投递信息与状态。名称允许重复，由稳定 ID 区分；创建不自动订阅、不需要管理审批或 token 交换。token 使用密码学随机数生成，不以 owner、Session、harness 或 workspace 派生。
 - `amg_catalog` 的 App 对象增加公开 `resources` 元数据：实例 ID、名称、状态、投递目标。发现不依赖已订阅或预先知道 ID；公开资源及普通订阅查询均不含 token。工具定义增加 App 提供的工具集合，HTTP、CLI、MCP 和 OMP 复用统一的定义与调用分派，禁止插件覆盖已有工具名。
 - `amg_send` 增加通用 App 目标能力：指定 `app`、`target` 和内容，由 App 构造并校验事件；现有 Agent 消息发送语义保留。Inbox 只提供创建专用工具，不增加专用接收或发送工具。独立程序通过现有事件发布接口投递，无需登记一个活跃的发送模型会话。（注：FAC-12 已将 `amg_send` 正式收敛为 `format`, `target`, `title`, `content`, `data` 五参数，supersedes 历史入参 `app`/`channel`/`dedup_key`/`mentions`；FAC-23 起 `target` 解析为 `session.<id>`、`agent.<owner>`、`inbox.<id>` 或注册 App 资源，`channel:<name>` 与裸会话 ID 被拒绝，无需客户端显式传 `app`）。
+
+（注：FAC-52 起 `target` 只解析具名 `inbox.<id>`、Inbox 资源 ID 或注册 App 资源 ID；`session.<id>` / `agent.<owner>` 默认地址随 Inbox cutover 退役，发送被拒绝，历史只剩只读 grant。Task 内问答走 `amg_task_message`。）
 - Inbox 的稳定投递目标解析为 App 与实例对应的 channel；App 校验 channel 与 `data.inbox_id` 一致。沿用当前 App 声明的事件类型 `inbox.message`，消息内容可包含结构化业务载荷；业务完成状态由发送方明确表达，读取或清除 AMG 红点不能代替业务完成。
 - 重试使用原有 `dedup_key`，在 Inbox 实例范围内去重；现有未接线实现的重复 `message_id` 机制收敛到此字段。相同键返回原事件，不删除旧事件、不为同一次发布生成多条消息。发送地址和已保存消息均不依赖接收 Session。
 - 管理界面可关闭实例。关闭后拒绝新投递和新订阅，已保存消息仍可由合法 token 按保留期读取；关闭不清空历史。本轮不提供永久删除实例的接口。实例的名称、地址、关闭状态与权限均由 Inbox App 维护。

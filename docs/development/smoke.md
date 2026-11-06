@@ -93,13 +93,13 @@ Sentry 四项都用官方 issue Webhook 形状（`action` + `data.issue` + `inst
 
 统一订阅与 Runtime（触发侧）：`subscription.unified_wire_shape`、`subscription.defaults_in_session_silent`、`subscription.new_session_notify_true_notified`、`subscription.new_session_notify_false_silent`、`subscription.discovery_by_owner`、`subscription.invalid_setup_rejected`、`subscription.plugin_binding_bounds_setup`、`subscription.setup_snapshot_immutable`、`subscription.ended_caller_cannot_manage`、`subscription.cancel_owner_checks`、`subscription.cancel_does_not_stop_started_session`、`subscription.tool_new_session_survives_creator_end`、`subscription.unregistered_runtime_rejected_at_creation`、`runtime.registered_target`、`runtime.directory_matches_tool`、`trigger.unavailable_runtime_explicit_failure`、`trigger.runtime_real_session_launch`、`trigger.runtime_initial_prompt_evidence`、`trigger.runtime_entry_local_display`、`trigger.runtime_amg_open_receipt`、`trigger.runtime_agent_reply`、`trigger.runtime_no_repeat_same_event`。
 
-Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_is_a_filter`、`inbox.discovery_secret_free`、`inbox.subscribe_requires_bearer`、`inbox.no_token_tool_parameter`、`inbox.multiple_receivers_and_token_denial`、`inbox.external_publish_delivered`、`inbox.duplicate_scoped_per_inbox`、`inbox.open_full_body`、`inbox.history_cursor_pages_with_key`、`inbox.token_never_logged`、`inbox.management_credential_reveal`、`inbox.ended_receiver_new_session`。
+Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_is_the_canonical_channel`、`inbox.discovery_secret_free`、`inbox.subscribe_requires_bearer`、`inbox.no_token_tool_parameter`、`inbox.multiple_receivers_and_token_denial`、`inbox.external_publish_delivered`、`inbox.duplicate_scoped_per_inbox`、`inbox.open_full_body`、`inbox.history_cursor_pages_with_key`、`inbox.token_never_logged`、`inbox.management_credential_reveal`、`inbox.ended_receiver_new_session`。
 
-默认 Inbox 地址（2026-10-26 新增，场景组 `inbox.default_addresses`）：`inbox.default_addresses_and_reply`、`inbox.default_address_rejects_new_session`。前者登记两个不同 `owner_id` 的会话，向 `session.<receiver>` 发送带 64 位整数的消息，要求准入回执 `reply_to=session.<sender>`、`channel=session.<receiver>`，接收方 `amg_app` 列出该事件、`amg_open` 原样返回 `reply_to` 与该整数数字，接收方再回复 `session.<sender>` 并由发送方 `amg_app` 列出，同时要求 `amg_send` 拒绝 `reply_to` 与 `correlation_id` 参数。后者要求 `amg_subscriptions` 列出 `session.<receiver>` 与 `agent.<receiverOwner>` 两条规则，并要求在该默认地址上 `mode=new-session` 被拒绝。
+Inbox 地址切面（场景组 `inbox.default_addresses` 保留原名）：`inbox.registration_creates_no_inbox_rule`（登记不再创建任何 Inbox 规则，已发布规则不路由 `session.`/`agent.`）、`inbox.retired_destinations_refused`（`amg_send` 与 `amg_subscribe` 对 `session.<id>`、`agent.<owner>`、裸 session ID、`channel:<name>` 及事件路由中的退役 `data.inbox_id` 全部拒绝；无 token 订阅为 401）、`inbox.named_destination_requires_token_and_profile`（具名 Inbox 无 token 发布为单向且 `reply_to` 为空，64 位整数原样；token+匹配 profile 才能订阅/读取，无 token 读取 401，同 token 但 owner/Harness/workspace 不匹配 403）。FAC-52 之前的默认地址行为见下文 2026-10-26 历史回执，已由本次切面取代。
 
 渠道提问工具与 `channel.ask` 场景已于 2026-11-04 移除（FAC-390）。飞书对话使用 `lark_thread_open`；线程与平台事件行为由 `make check-channels` 验证。
 
-入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>` 与裸 session ID 被拒、裸 ID 的拒绝信息给出 `session.<id>`。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
+入站暂存与历史归档（2026-10-26 新增，FAC-23）：`unrecognized.staging_no_claim` 要求未认领 JSON 请求以 `app_id=unrecognized`、`source.verified=false`、`data.reason=no_plugin_claimed` 暂存且原始 JSON 原样保留；`unrecognized.staging_non_json` 要求非 JSON 文本以 `payload_encoding=text` 无损暂存而不是被 4xx 拒绝；`catalog.declared_apps_and_schemas` 要求 github/linear/inbox/unrecognized 存在、退役 `agent_message`/`webhook` 不再出现在 catalog，且 Unrecognized 只声明 in-session 静默交付；`message.removed_targets_refused` 要求 `channel:<name>`、裸 session ID 与退役 `session.<id>` 均被拒。迁移一致性由 `go test ./internal/core -run TestRetiredEventArchiveKeepsFactsReadable` 用真实 Service+JetStream 断言：原事件 ID 可 `amg_open`、真实 channel/type/`data.original`/原始载荷保留、`historical` 未看徽标保留、通知改归属后仍可读、`event_states`/triggers 不变、流已重新发布且二次启动不重复、不产生旧 App 行。
 
 归档可发现性由场景组 `historical.archive` 端到端证明（`--scenario historical.archive` 可单独执行，不依赖 Runtime/OMP）：独立网关先真实入站一条事件（其行索引真实 stream 消息，等价预切换库），停网关后把该行按 pre-cutover 身份改写为 `agent_message`/`direct`，再次启动让启动迁移归档，然后用**原始 event id** 走 HTTP `scope=retained` 列表、HTTP 详情路由与 CLI `amg tool amg_app` 读取；检查 `historical.archive_retained_reads`、`historical.archive_original_envelope`（`app_id=historical`、`data.format=amg.historical.v1`、`data.original` 保留原 app/type/channel、载荷逐字含 `>2^53` 整数）、`historical.archive_cli_retained` 与 `historical.archive_badge_and_restart`（未看事实跟随、退役 App 徽标与行不再存在、退役 id 只保留读授权且枚举为空、第三次启动不再搬动）。
 
@@ -118,7 +118,7 @@ Inbox 与凭据（本轮新增）：`inbox.create_returns_key`、`inbox.address_
 - 无 App 下游插件：真实 HTTP 转发被本地 httptest 端点捕获并包含事件概要；转发失败（500）不影响入站、红点、通知，且该失败在只读详情的 `behavior_results` 中可见；停用后不再派发；卸载后主机移除、历史事件仍可读，并可重新安装（升级路径）。
 - 缺失 Runtime：创建新订阅时拒绝未注册目标；已注册但不可用的目标在匹配时记录可见失败并保留事件，缺 Runtime 的旧快照也不回退网关 runner。
 - 审计：`X-AMG-Session-ID` 缺失的工具调用被拒绝；同一事件不重复触发同一规则。
-- 消息五入参与 Target 解析：`amg_send` 仅公开 `format`（固定 `"amg.message.v1"`）、`target`、`title`（可选）、`content`、`data`（可选）。模型调用严禁自填 `app`、`channel`、`dedup_key`、`mentions`、`from`，违者严格拒绝（报 400 / error）；系统 `from` 自动从已注册 Session 派生且不可篡改。`target` 支持 `session.<id>` / `agent.<owner>` 默认地址、`inbox.<id>` 或裸资源 ID；`channel:<name>` 与裸 Session ID 随 FAC-23 删除并被拒绝（裸 ID 的拒绝信息给出 `session.<id>`）。
+- 消息五入参与 Target 解析：`amg_send` 仅公开 `format`（固定 `"amg.message.v1"`）、`target`、`title`（可选）、`content`、`data`（可选）。模型调用严禁自填 `app`、`channel`、`dedup_key`、`mentions`、`from`，违者严格拒绝（报 400 / error）；系统 `from` 自动从已注册 Session 派生且不可篡改。`target` 只接受具名 `inbox.<id>`/裸 Inbox 资源 ID 或注册 App 资源；`session.<id>`/`agent.<owner>` 默认地址、`channel:<name>` 与裸 Session ID 全部拒绝，发送不合成 `reply_to`，Task 会话消息走 `amg_task_message`。
 - 操作身份与去重：重试幂等由传输层元信息提供（HTTP 请求头 `Idempotency-Key`、CLI `--operation-id`、MCP `_meta["amg/operation-id"]`），内部按 session ID + operation ID 作用域确定性去重；同内容不同 operation ID 正常产生独立事件，同 operation ID 稳定返回原事件且不重复增加未读；不向模型暴露第六参数。
 - 业务数据与大整数保真：`data` 允许包含与系统键同名的业务键（`from`、`target`、`inbox_id`、`mentions` 等），保存在 `event.data.message.data` 下且不覆盖系统层元信息；`>2^53` 的 JSON 大整数无损保留，不经 float64 四舍五入。
 - Raw Inbox 公开发布改版：外部 `POST /api/v1/events` 写入 Inbox 事件必须遵循 `format: "amg.message.v1"`，载荷位于 `data.message{title, content, data}`；严禁外部发布者自填顶层系统 `from`（显式 400 拒绝）；旧版扁平写入格式显式 400 拒绝并说明协议要求；无读权限发布者仅返回准入回执，不泄露详情。
@@ -252,9 +252,11 @@ fac-41 delivery proof: 20 pass / 0 fail
 - 取消/结束：窗口到期前取消订阅或结束会话，之后均无通知。
 
 本回执只覆盖 FAC-41 的上述真实网关场景；受影响包的单元测试与 `-race` 检查是补充，不写作平台验收。其他历史章节的通过数属于各自轮次。
-## 本轮聚焦验证：Inbox 默认地址与自动回复地址（2026-10-26）
+## 历史回执：Inbox 默认地址与自动回复地址（2026-10-26，FAC-52 已停用）
 
-本轮新增 Inbox 默认地址：每个已登记会话拥有 `session.<id>`，每个稳定 owner 身份拥有 `agent.<owner>`；两者都不需要 token（只要求调用方已登记），`amg_send` 向默认地址发送时由 Core 自动填写 `reply_to = session.<sender>`，已读与通知按会话独立记录，离开的接收方历史可由同一 owner 的后续会话按授权补取（`scope=retained`）。
+> **本节已被 FAC-52 取代，仅作历史记录。** 默认地址 `session.<id>`/`agent.<owner>` 不再路由：登记不创建 Inbox 规则，发送与订阅被拒绝，`reply_to` 不再自动填写，只保留 pre-cutover 历史的只读授权。本节提到的 `inbox_default_address_test.go` 回归与旧场景检查已随切面删除；当前契约见上文「覆盖的命名检查」与实际执行的 `inbox.*` 场景。
+
+当时新增的 Inbox 默认地址：每个已登记会话拥有 `session.<id>`，每个稳定 owner 身份拥有 `agent.<owner>`；两者都不需要 token（只要求调用方已登记），`amg_send` 向默认地址发送时由 Core 自动填写 `reply_to = session.<sender>`，已读与通知按会话独立记录，离开的接收方历史可由同一 owner 的后续会话按授权补取（`scope=retained`）。
 
 本轮完成的是隔离实例上的聚焦验证：独立网关 `127.0.0.1:18793`，仅经 CLI/HTTP 驱动（不涉及 Runtime 与模型）。证据目录为 `.amg/logs/fac-22-verify/`（gitignored，下表文件名均相对该目录）：
 
@@ -269,9 +271,9 @@ fac-41 delivery proof: 20 pass / 0 fail
 | 凭据边界 | 命名 Inbox 无 token 订阅 401、错误 token 403、正确 token 通过；默认地址无 token `amg_open` 401、错误 token 403 | `named_inbox.json`、`summary.json` |
 | 生命周期限制 | 默认地址上 `mode=new-session` 被拒（400）；已取消的规则在重连后仍为取消，该地址不再投递 | `summary.json` |
 
-本节记录的是聚焦验证与新场景，不构成完整套件通过。`scripts/smoke.go` 新增场景组 `inbox.default_addresses`（默认包含在完整 `make smoke` 内，可用 `--scenario inbox` 或 `--scenario inbox.default_addresses` 单独执行），含检查 `inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session`，断言范围即上文「覆盖的命名检查」中的描述。
+本节记录的是当时的聚焦验证，不构成当前契约。`scripts/smoke.go` 的同一场景组 `inbox.default_addresses`（可用 `--scenario inbox` 或 `--scenario inbox.default_addresses` 单独执行）现改为验证停用后的三个检查：`inbox.registration_creates_no_inbox_rule`、`inbox.retired_destinations_refused`、`inbox.named_destination_requires_token_and_profile`。
 
-新增场景组已单独真实执行：`go run ./scripts/smoke.go --gateway-bin ./bin/amg --repo . --scenario inbox.default_addresses --evidence-dir .amg/logs/fac-22-smoke --end-runtime-sessions` 报告 **3 pass / 0 fail / 0 skip**，`inbox.default_addresses_and_reply` 与 `inbox.default_address_rejects_new_session` 均为 pass，证据在该目录的 `smoke-results.json`。本轮未运行完整 `make smoke`；完整套件仍须由集成方在合并后执行一次，以其 `passed`/`failed` 计数为准，本文不预填该结果。
+上述 2026-10-26 的回执为其时真实执行结果，检查名已不存在；当前场景组的真实结果以集成方在合并前执行的 `make smoke` 为准，本文不预填。
 
 ### 审查修复与行为回归（2026-10-26）
 

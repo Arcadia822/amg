@@ -27,11 +27,11 @@ func attachTestEndpoint(t *testing.T, svc *Service, sessionID string) *EndpointS
 func awaitEndpointNotification(t *testing.T, stream *EndpointStream) *model.Notification {
 	t.Helper()
 	select {
-	case notif := <-stream.Notifications:
-		if notif == nil {
-			t.Fatal("the endpoint delivered an empty notification")
+	case frame := <-stream.Frames:
+		if frame.Notification == nil {
+			t.Fatalf("the endpoint delivered a %q frame, not a notification", frame.Kind)
 		}
-		return notif
+		return frame.Notification
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for an endpoint notification")
 		return nil
@@ -42,8 +42,8 @@ func awaitEndpointNotification(t *testing.T, stream *EndpointStream) *model.Noti
 func expectEndpointSilence(t *testing.T, stream *EndpointStream, wait time.Duration) {
 	t.Helper()
 	select {
-	case notif := <-stream.Notifications:
-		t.Fatalf("expected no endpoint notification, got %+v", notif)
+	case frame := <-stream.Frames:
+		t.Fatalf("expected no endpoint notification, got %+v", frame)
 	case <-time.After(wait):
 	}
 }
@@ -241,7 +241,8 @@ func TestDeliveryWindowWakesAttachedEndpoint(t *testing.T) {
 
 	var delivered *model.Notification
 	select {
-	case delivered = <-stream.Notifications:
+	case frame := <-stream.Frames:
+		delivered = frame.Notification
 	case <-time.After(5 * time.Second):
 		t.Fatal("the delivery window never woke the attached endpoint")
 	}

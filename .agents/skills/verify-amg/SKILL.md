@@ -44,7 +44,7 @@ make build
 
 Choose a new run name instead of reusing `skill-proof`. The helper starts `bin/amg serve --listen 127.0.0.1:0 --data-dir <owned-temp>/data --web-dir <repo>/web`. The gateway no longer owns a Harness process, so `serve` accepts no `--extension` flag: session creation is routed to a registered Runtime provider, and the provider (not the gateway) deploys the OMP extension to its target. Paths and the exact process command are recorded in `.amg/logs/verify-amg/skill-proof/instance.json`. Read `url` there. Readiness requires the `AMG listening http://127.0.0.1:PORT` log line and `GET /health` returning `{"ok":true}`.
 
-The helper registers `Verify sender` and `Verify receiver` through the production CLI with `launch_settings`, then sends one direct message with `amg_send` (`format` "amg.message.v1", `target` "session.verify-receiver", `content`). After the FAC-23 cutover the message lives at the receiver's Inbox default address (`app=inbox`, `channel=session.verify-receiver`), so the helper reads the detail with the receiver's session identity and counts the receiver's `inbox` unread badge. It asserts receiver unread count 1, sender unread count 0, exact message content, and `seen=false`. It creates no subscription and starts no model.
+The helper registers `Verify sender` and `Verify receiver` through the production CLI with `launch_settings`, then creates one named Inbox **from the receiver's own session**, so Core resolves that receiver's exact `(owner_id, harness, canonical workspace)` profile, and writes the returned token only to `<run>/inbox.token` (mode 0600). It then subscribes the receiver explicitly (`app=inbox`, `channel` `inbox.<id>`, the private token file as request authentication) and only then publishes one `amg_send` message (`format` "amg.message.v1", `target` `inbox.<id>`, `content`) from `verify-sender`. The seed reads the detail back with the receiver's session identity **and** that token, requires the event channel to be the same `inbox.<id>`, and counts the receiver's `inbox` unread badge. It asserts receiver unread count 1, sender unread count 0, exact message content, and `seen=false`; the sender needs no token and therefore never sees the Inbox. Registration creates no default address rule, and the seed creates no model session.
 
 Use an owned browser tab at the recorded URL. Each run has a distinct process group, data directory and OS-assigned port. Never attach to the user's default `.amg/data` instance. Evidence directories must be unique for concurrent runs.
 
@@ -78,7 +78,7 @@ For the focused event-reading proof, open the manifest URL and perform these rea
 
 1. `[data-view="sess"]` opens 订阅.
 2. `[data-sess="verify-receiver"]` selects Verify receiver.
-3. `[data-open-app="inbox"]` opens Inbox (the seeded message is at the receiver's default address). **Known product gap:** the shared web page sends no session identity on its read calls and only authorizes Apps with a protected reader resource, so a default-address Inbox has no tile and the same read through the CLI works. Until that changes this step fails for a product reason; record it as failed with the source evidence in [event reading](features/event-reading.md), and do not substitute `amg_open` for the human click.
+3. `[data-open-app="inbox"]` opens Inbox. **Known product gap:** the shared page reads a protected App with a resource token but sends no session identity, while a profile-bound named Inbox requires both the token and the exact profile tuple. Its Inbox tile is therefore absent (or the protected read reports `belongs to another profile`), even though the same read with the session header plus token succeeds. Record this step as failed for that product reason with the source evidence in [event reading](features/event-reading.md); do not substitute `amg_open` for the human click.
 4. Read `fixture.json` and click `[data-open-event="EVENT_ID"]` with its actual `event_id`.
 5. Capture the detail view, then run `check --expect-seen no`. Human viewing must leave one unread event.
 6. Run `open`. This invokes the real CLI `amg_open` and asserts `seen=true`, receiver unread count 0, sender unread count 0, and removal of that event's notification.
@@ -98,7 +98,7 @@ For the unified subscription protocol, drive both modes with real entry points a
 
 ```sh
 H=.agents/skills/verify-amg/scripts/verify.py
-$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify no
+$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'inbox.<inbox id>' --token-file .amg/logs/verify-amg/skill-proof/inbox.token --enable-notify no
 $H subscriptions --run skill-proof --session verify-receiver --owner <owner_id from subscription.json>
 $H subscribe-new-session --run skill-proof --id verify-durable --owner <agent id> --runtime tern-local --harness omp --app github --filters '[{"path":"type","op":"eq","value":"issues.opened"}]' --workspace <dir> --instruction '<text>' --disabled
 $H unsubscribe --run skill-proof --session verify-receiver --id <returned id>
@@ -151,7 +151,7 @@ The executable helper is [scripts/verify.py](scripts/verify.py). Invoke it with 
 .agents/skills/verify-amg/scripts/verify.py cli --run skill-proof -- tool amg_catalog --session verify-receiver --json '{"app_id":"github"}'
 .agents/skills/verify-amg/scripts/verify.py http --run skill-proof --route /api/v1/subscribers
 .agents/skills/verify-amg/scripts/verify.py http --run skill-proof --method POST --route /webhook --json '{"verification":"generic webhook"}'
-$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'session.verify-receiver' --enable-notify no
+$H subscribe --run skill-proof --session verify-receiver --app inbox --channel 'inbox.<inbox id>' --token-file .amg/logs/verify-amg/skill-proof/inbox.token --enable-notify no
 .agents/skills/verify-amg/scripts/verify.py subscribe-new-session --run skill-proof --id verify-durable --owner <agent id> --runtime tern-local --harness omp --app github --filters '[{"path":"type","op":"eq","value":"issues.opened"}]' --workspace <dir> --instruction '<text>' --disabled
 .agents/skills/verify-amg/scripts/verify.py subscriptions --run skill-proof --session verify-receiver --owner <agent id>
 .agents/skills/verify-amg/scripts/verify.py unsubscribe --run skill-proof --session verify-receiver --id <returned id>
@@ -165,7 +165,7 @@ $H subscribe --run skill-proof --session verify-receiver --app inbox --channel '
 .agents/skills/verify-amg/scripts/verify.py connect --run skill-proof --harness claude-code --session <uuid> --workspace <dir> --output <mcp-config-path>
 .agents/skills/verify-amg/scripts/verify.py cli --run skill-proof -- vault put vaulta shared_secret --value-file <private file> --rev 0
 .agents/skills/verify-amg/scripts/verify.py subscribe --run skill-proof --session verify-receiver --app inbox --filters '[{"path":"data.inbox_id","op":"eq","value":"<inbox id>"}]' --token-file .amg/logs/verify-amg/skill-proof/inbox.token
-.agents/skills/verify-amg/scripts/verify.py http --run skill-proof --method POST --route /api/v1/tools/amg_send --session verify-sender --operation-id verify-http-op --json '{"format":"amg.message.v1","target":"session.verify-receiver","content":"verify http op"}'
+.agents/skills/verify-amg/scripts/verify.py http --run skill-proof --method POST --route /api/v1/tools/amg_send --session verify-sender --operation-id verify-http-op --json '{"format":"amg.message.v1","target":"inbox.<inbox id>","content":"verify http op"}'
 .agents/skills/verify-amg/scripts/verify.py http --run skill-proof --method POST --route /api/v1/plugins --json '{"path":"<plugin dir>"}' --expect-status 400
 ```
 

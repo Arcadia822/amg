@@ -18,7 +18,7 @@ import (
 func TestInboxRejectsNonCanonicalInboxID(t *testing.T) {
 	reg := newRegistry(t)
 	ctx := context.Background()
-	instance, token, err := reg.Inbox().CreateInbox("Semantic", "sess_owner")
+	instance, token, err := reg.Inbox().CreateInbox("Semantic", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_owner")
 	if err != nil {
 		t.Fatalf("create inbox: %v", err)
 	}

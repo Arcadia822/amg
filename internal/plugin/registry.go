@@ -17,6 +17,13 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
+// sessionProfileResolver is the read-only Core capability the host binds so the
+// built-in Inbox App can resolve an exact profile tuple. No other App receives
+// it, and it never creates or changes a Session.
+type sessionProfileResolver interface {
+	SessionProfile(ctx context.Context, sessionID string) (model.SessionProfile, bool, error)
+}
+
 // Options configuration for Plugin Registry.
 type Options struct {
 	DataDir string
@@ -44,6 +51,9 @@ type Registry struct {
 	// owns its instances, addresses and tokens, and because no external plugin may
 	// claim the inbox app id.
 	inbox *InboxStore
+	// profileResolver resolves one registered Session's immutable profile tuple.
+	// Core binds it at Activate; before that no Inbox binding can be decided.
+	profileResolver sessionProfileResolver
 	// timer is the Timer App's own domain. It lives here for the same reason
 	// inbox does: the App owns its records, and no external plugin may claim the
 	// timer app id.
@@ -602,38 +612,17 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 
 	switch req.Operation {
 	case "subscribe":
-		// An implicit address is subscribed by its registered owner without a token:
-		// the registration fact is the credential, and the subscription this call
-		// creates is the rule that keeps the read scope tied to it.
-		if address, ok := defaultSubscribeAddress(req); ok {
-			return authorizeDefaultAddress(req, address)
-		}
-
+		// A named Inbox is subscribed only with its own token. A legacy_unbound
+		// Inbox binds its exact profile on the first valid subscription that
+		// carries a complete registered tuple; a read never binds.
 		token := strings.TrimSpace(access.Token)
 		if token == "" {
 			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
-
-		var targetInboxID string
-		for _, cond := range req.Filters {
-			id, found, err := inboxIDConditionValue(cond)
-			if err != nil {
-				return model.AppAccessScope{}, err
-			}
-			if found {
-				targetInboxID = id
-				break
-			}
+		targetInboxID, err := namedInboxTarget(req)
+		if err != nil {
+			return model.AppAccessScope{}, err
 		}
-		if targetInboxID == "" {
-			return model.AppAccessScope{}, fmt.Errorf("inbox subscription requires data.inbox_id eq filter: %w", model.ErrForbidden)
-		}
-
-		expectedChannel := InboxChannelPrefix + targetInboxID
-		if req.Channel != "" && req.Channel != expectedChannel {
-			return model.AppAccessScope{}, fmt.Errorf("subscription channel %q does not match filter inbox_id %q (%s): %w", req.Channel, targetInboxID, expectedChannel, model.ErrForbidden)
-		}
-
 		instance, ok := r.inbox.ResourceByID(targetInboxID)
 		if !ok {
 			return model.AppAccessScope{}, fmt.Errorf("unknown inbox %q: %w", targetInboxID, model.ErrForbidden)
@@ -641,216 +630,270 @@ func (r *Registry) AuthorizeApp(ctx context.Context, req model.AppAccessRequest)
 		if instance.Status == AppResourceStatusClosed {
 			return model.AppAccessScope{}, fmt.Errorf("inbox %q is closed: %w", targetInboxID, model.ErrForbidden)
 		}
-
 		if !r.inbox.AuthorizeInboxToken(instance.ID, token) {
 			return model.AppAccessScope{}, model.ErrForbidden
 		}
-
+		record, _ := r.inbox.Binding(instance.ID)
+		profile := profileFromCaller(req.Caller)
+		if record.Bound {
+			if !r.profileMatchesCaller(record, req.Caller) {
+				return model.AppAccessScope{}, fmt.Errorf("inbox %q belongs to another profile: %w", instance.ID, model.ErrForbidden)
+			}
+		} else {
+			if !profile.Complete() {
+				return model.AppAccessScope{}, fmt.Errorf("inbox %q is legacy_unbound; a subscription needs a complete owner/Harness/workspace profile: %w", instance.ID, model.ErrForbidden)
+			}
+			if _, _, err := r.inbox.BindProfile(instance.ID, profile); err != nil {
+				return model.AppAccessScope{}, fmt.Errorf("failed to bind inbox %q: %w", instance.ID, err)
+			}
+			record, _ = r.inbox.Binding(instance.ID)
+		}
 		return model.AppAccessScope{
-			App:      InboxAppID,
-			Channels: []string{instance.Channel},
-			Retained: true,
+			App:         InboxAppID,
+			Channels:    []string{instance.Channel},
+			Retained:    true,
+			BindInboxID: instance.ID,
+			BindProfile: model.NewSessionProfile(record.Inbox.OwnerID, record.Harness, record.Workspace),
 		}, nil
 
 	case "read":
+		// A named Inbox read requires both its token and, once bound, the exact
+		// profile tuple. A legacy_unbound Inbox keeps token-only retained-history
+		// access to what it already holds.
+		if model.IsDefaultAddress(req.Channel) {
+			// A retired default address is readable only from the pre-cutover history
+			// the caller is entitled to: its own materialized legacy grant, or the
+			// owner relation Core resolved for a sibling session of the same stable
+			// owner. The relation used to authorize that history before the cutover,
+			// and the cutover never narrowed an existing read.
+			if !containsString(req.Caller.LegacyReadChannels, req.Channel) && !req.SameOwnerSessionChannel {
+				return model.AppAccessScope{}, fmt.Errorf("default address %q was retired by the Inbox cutover: %w", req.Channel, model.ErrForbidden)
+			}
+			return model.AppAccessScope{App: InboxAppID, Channels: []string{req.Channel}, Retained: true}, nil
+		}
 		token := strings.TrimSpace(access.Token)
-		var tokenChannels []string
-		if token != "" {
-			instance, ok := r.inbox.ResourceByToken(token)
-			if !ok {
-				return model.AppAccessScope{}, model.ErrForbidden
+		if req.Channel == "" && token == "" {
+			// A retained listing names no channel, so neither the token of one named
+			// Inbox nor a single address describes what it may enumerate. Without a
+			// token its whole authority is the legacy history the cutover preserved:
+			// the caller's materialized default-address grants plus the same-owner
+			// session relation, both of which Core evaluates over the events it lists.
+			// A grant is also the proof that this owner had pre-cutover Inbox routing
+			// at all, so a freshly registered identity with no history gets no
+			// relation and is refused exactly like a missing credential.
+			grants := req.Caller.LegacyReadChannels
+			relation := model.SameOwnerSessions{}
+			if len(grants) > 0 && req.Caller.Registered && req.Caller.OwnerID != "" {
+				relation = model.SameOwnerSessions{Owner: req.Caller.OwnerID, Caller: req.Caller.SessionID}
 			}
-			if req.Channel != "" && req.Channel != instance.Channel && !model.IsDefaultAddress(req.Channel) {
-				return model.AppAccessScope{}, model.ErrForbidden
+			if len(grants) == 0 && relation.Owner == "" {
+				// No credential and no preserved history: this is the same missing
+				// credential the named-Inbox read reports, not a refusal of one.
+				return model.AppAccessScope{}, model.ErrUnauthorized
 			}
-			for _, cond := range req.Filters {
-				id, found, err := inboxIDConditionValue(cond)
-				if err != nil {
-					return model.AppAccessScope{}, err
-				}
-				if found && id != instance.ID {
-					return model.AppAccessScope{}, model.ErrForbidden
-				}
-			}
-			tokenChannels = []string{instance.Channel}
+			return model.AppAccessScope{
+				App:               InboxAppID,
+				Channels:          grants,
+				SameOwnerSessions: relation,
+				Retained:          true,
+			}, nil
 		}
 
-		// An implicit address needs no token, but it is only read by a live session
-		// that holds it: the addresses its own rules cover, plus the owner relation
-		// every same-owner session address belongs to, so a replacement can
-		// explicitly catch up what the session it replaces left unread - however
-		// many siblings came after it.
-		defaultChannels := inboxDefaultReadChannels(req)
-		relation := model.SameOwnerSessions{}
-		if caller := req.Caller; caller.Registered && caller.SessionID != "" && caller.OwnerID != "" {
-			relation = model.SameOwnerSessions{Owner: caller.OwnerID, Caller: caller.SessionID}
-		}
-		if model.IsDefaultAddress(req.Channel) {
-			// One addressed read is granted by the rule coverage above or by the
-			// owner relation Core resolved for that address as a fact; the scope
-			// this App returns names exactly the address it read.
-			if !containsString(defaultChannels, req.Channel) && !req.SameOwnerSessionChannel {
-				if token == "" {
-					return model.AppAccessScope{}, model.ErrUnauthorized
-				}
-				return model.AppAccessScope{}, model.ErrForbidden
-			}
-			return model.AppAccessScope{
-				App:      InboxAppID,
-				Channels: []string{req.Channel},
-				Retained: true,
-			}, nil
-		}
-		if req.Channel != "" && len(tokenChannels) == 0 {
+		if token == "" {
 			return model.AppAccessScope{}, model.ErrUnauthorized
 		}
-		channels := append(tokenChannels, defaultChannels...)
-		if len(channels) == 0 && relation.Owner == "" {
-			return model.AppAccessScope{}, model.ErrUnauthorized
+		instance, ok := r.inbox.ResourceByToken(token)
+		if !ok {
+			return model.AppAccessScope{}, model.ErrForbidden
 		}
-		return model.AppAccessScope{
-			App:               InboxAppID,
-			Channels:          channels,
-			Retained:          true,
-			SameOwnerSessions: relation,
-		}, nil
-
-	case "publish":
-		// Anyone on the trusted network may deliver to an implicit address: the
-		// address names the destination, it is not a credential.
-		if model.IsDefaultAddress(req.Channel) {
-			return model.AppAccessScope{
-				App:      InboxAppID,
-				Channels: []string{req.Channel},
-			}, nil
-		}
-		if req.Channel != "" {
-			inst, ok := r.inbox.ResourceByChannel(req.Channel)
-			if !ok {
-				return model.AppAccessScope{}, fmt.Errorf("unknown inbox channel %q: %w", req.Channel, model.ErrForbidden)
-			}
-			if inst.Status == AppResourceStatusClosed {
-				return model.AppAccessScope{}, fmt.Errorf("inbox %q is closed: %w", inst.ID, model.ErrForbidden)
-			}
-			return model.AppAccessScope{
-				App:      InboxAppID,
-				Channels: []string{inst.Channel},
-			}, nil
+		if req.Channel != "" && req.Channel != instance.Channel {
+			return model.AppAccessScope{}, model.ErrForbidden
 		}
 		for _, cond := range req.Filters {
 			id, found, err := inboxIDConditionValue(cond)
 			if err != nil {
 				return model.AppAccessScope{}, err
 			}
-			if !found {
-				continue
+			if found && id != instance.ID {
+				return model.AppAccessScope{}, model.ErrForbidden
 			}
-			inst, ok := r.inbox.ResourceByID(id)
-			if !ok {
-				return model.AppAccessScope{}, fmt.Errorf("unknown inbox %q: %w", id, model.ErrForbidden)
-			}
-			if inst.Status == AppResourceStatusClosed {
-				return model.AppAccessScope{}, fmt.Errorf("inbox %q is closed: %w", inst.ID, model.ErrForbidden)
+		}
+		record, _ := r.inbox.Binding(instance.ID)
+		if record.Bound {
+			if !r.profileMatchesCaller(record, req.Caller) {
+				return model.AppAccessScope{}, fmt.Errorf("inbox %q belongs to another profile: %w", instance.ID, model.ErrForbidden)
 			}
 			return model.AppAccessScope{
-				App:      InboxAppID,
-				Channels: []string{inst.Channel},
+				App:         InboxAppID,
+				Channels:    []string{instance.Channel},
+				Retained:    true,
+				BindInboxID: instance.ID,
+				BindProfile: model.NewSessionProfile(record.Inbox.OwnerID, record.Harness, record.Workspace),
 			}, nil
 		}
-		return model.AppAccessScope{
-			App:          InboxAppID,
-			Unrestricted: true,
-		}, nil
+		return model.AppAccessScope{App: InboxAppID, Channels: []string{instance.Channel}, Retained: true}, nil
+
+	case "publish":
+		// Publishing to a named Inbox is address-based one-way delivery: it grants
+		// no read access and requires no token. A legacy_unbound Inbox refuses new
+		// publication; default addresses are retired.
+		if model.IsDefaultAddress(req.Channel) {
+			return model.AppAccessScope{}, fmt.Errorf("default Inbox address %q was retired: publish to a named inbox.<id> instead: %w", req.Channel, model.ErrForbidden)
+		}
+		instance, ok := namedInboxPublishTarget(r, req)
+		if !ok {
+			return model.AppAccessScope{}, fmt.Errorf("target does not resolve to a named Inbox: %w", model.ErrForbidden)
+		}
+		if instance.Status == AppResourceStatusClosed {
+			return model.AppAccessScope{}, fmt.Errorf("inbox %q is closed: %w", instance.ID, model.ErrForbidden)
+		}
+		record, _ := r.inbox.Binding(instance.ID)
+		if !record.Bound {
+			return model.AppAccessScope{}, fmt.Errorf("inbox %q is legacy_unbound; publication requires a bound profile: %w", instance.ID, model.ErrForbidden)
+		}
+		return model.AppAccessScope{App: InboxAppID, Channels: []string{instance.Channel}}, nil
 
 	default:
 		return model.AppAccessScope{}, fmt.Errorf("unsupported app operation %q: %w", req.Operation, model.ErrForbidden)
 	}
 }
 
-// defaultSubscribeAddress resolves an implicit Inbox address a subscription is
-// asking for, from either the canonical channel or a data.inbox_id value that
-// names one. Named instances answer false and keep their token path.
-func defaultSubscribeAddress(req model.AppAccessRequest) (string, bool) {
-	if model.IsDefaultAddress(req.Channel) {
-		return req.Channel, true
+// profileFromCaller builds the exact tuple Core resolved for the registered
+// caller. A caller without complete facts stays incomplete and can never bind.
+func profileFromCaller(caller model.AppAccessCaller) model.SessionProfile {
+	return model.NewSessionProfile(caller.OwnerID, caller.Harness, caller.Workspace)
+}
+
+func recordMatchesProfile(record inboxRecord, profile model.SessionProfile) bool {
+	return profile.Complete() &&
+		record.Inbox.OwnerID == profile.OwnerID &&
+		record.Harness == profile.Harness &&
+		record.Workspace == profile.Workspace
+}
+
+// profileMatchesCaller applies the tuple rule, with one deliberate exception:
+// a registry never bound to Core (profileResolver nil) is a test/embedding
+// wiring that has no Session facts, so it cannot compare a tuple. Production
+// always binds Core at Activate.
+func (r *Registry) profileMatchesCaller(record inboxRecord, caller model.AppAccessCaller) bool {
+	if r.profileResolver == nil && !caller.Registered {
+		return true
+	}
+	return recordMatchesProfile(record, profileFromCaller(caller))
+}
+
+// namedInboxTarget resolves the one named Inbox a subscription names, from its
+// channel or its data.inbox_id filter. Default addresses are not Inbox targets.
+func namedInboxTarget(req model.AppAccessRequest) (string, error) {
+	if req.Channel != "" {
+		if model.IsDefaultAddress(req.Channel) {
+			return "", fmt.Errorf("default Inbox address %q was retired: %w", req.Channel, model.ErrForbidden)
+		}
+		if id, ok := strings.CutPrefix(req.Channel, InboxChannelPrefix); ok && id != "" {
+			// keep going: the filter, when present, must agree
+			for _, cond := range req.Filters {
+				filterID, found, err := inboxIDConditionValue(cond)
+				if err != nil {
+					return "", err
+				}
+				if found && filterID != req.Channel && filterID != id {
+					return "", fmt.Errorf("subscription channel %q does not match filter inbox_id %q: %w", req.Channel, filterID, model.ErrForbidden)
+				}
+			}
+			return id, nil
+		}
+		return "", fmt.Errorf("channel %q is not a named Inbox address: %w", req.Channel, model.ErrForbidden)
 	}
 	for _, cond := range req.Filters {
 		id, found, err := inboxIDConditionValue(cond)
-		if err != nil || !found {
-			continue
+		if err != nil {
+			return "", err
 		}
-		if model.IsDefaultAddress(id) {
-			return id, true
+		if found {
+			if model.IsDefaultAddress(id) {
+				return "", fmt.Errorf("default Inbox address %q was retired: %w", id, model.ErrForbidden)
+			}
+			if strings.HasPrefix(id, InboxChannelPrefix) {
+				id = strings.TrimPrefix(id, InboxChannelPrefix)
+			}
+			return id, nil
 		}
 	}
-	return "", false
+	return "", fmt.Errorf("an Inbox subscription requires a named inbox id or inbox.<id> channel: %w", model.ErrForbidden)
 }
 
-// authorizeDefaultAddress admits one implicit address to the registered session
-// behind the request. A session subscribes its own address, and a session
-// subscribes its owner's address; neither form ever consults a token, and an
-// unregistered caller is refused because nothing ties the address to it.
-func authorizeDefaultAddress(req model.AppAccessRequest, address string) (model.AppAccessScope, error) {
-	caller := req.Caller
-	if !caller.Registered || caller.SessionID == "" {
-		return model.AppAccessScope{}, fmt.Errorf("default address %q requires a registered caller: %w", address, model.ErrForbidden)
-	}
-	kind, id, ok := model.DefaultAddressParts(address)
-	if !ok {
-		return model.AppAccessScope{}, fmt.Errorf("not a default address %q: %w", address, model.ErrForbidden)
+func namedInboxPublishTarget(r *Registry, req model.AppAccessRequest) (model.AppResource, bool) {
+	if strings.HasPrefix(req.Channel, InboxChannelPrefix) {
+		return r.inbox.ResourceByChannel(req.Channel)
 	}
 	for _, cond := range req.Filters {
-		filterID, found, err := inboxIDConditionValue(cond)
-		if err != nil {
-			return model.AppAccessScope{}, err
-		}
-		if found && filterID != address {
-			return model.AppAccessScope{}, fmt.Errorf("subscription channel %q does not match filter inbox_id %q: %w", address, filterID, model.ErrForbidden)
-		}
-	}
-	switch kind {
-	case "session":
-		if id != caller.SessionID {
-			return model.AppAccessScope{}, fmt.Errorf("default address %q is not the caller's own session: %w", address, model.ErrForbidden)
-		}
-	case "agent":
-		if caller.OwnerID == "" || id != caller.OwnerID {
-			return model.AppAccessScope{}, fmt.Errorf("default address %q does not match the caller's owner: %w", address, model.ErrForbidden)
+		id, found, err := inboxIDConditionValue(cond)
+		if err == nil && found {
+			if strings.HasPrefix(id, InboxChannelPrefix) {
+				id = strings.TrimPrefix(id, InboxChannelPrefix)
+			}
+			return r.inbox.ResourceByID(id)
 		}
 	}
-	return model.AppAccessScope{
-		App:      InboxAppID,
-		Channels: []string{address},
-		Retained: true,
-	}, nil
+	return model.AppResource{}, false
 }
 
-// inboxDefaultReadChannels lists the implicit addresses one registered caller's
-// own active rules cover: its session address and its owner's. The session
-// addresses of the owner's other sessions are not materialized here - the read
-// scope carries the owner relation instead, and Core resolves it against that
-// same registration fact. An address nobody registered answers nothing, so
-// retained history of a departed identity stays put until a session of that
-// owner comes back for it.
-func inboxDefaultReadChannels(req model.AppAccessRequest) []string {
-	caller := req.Caller
-	if !caller.Registered || caller.SessionID == "" {
+// ResolveEventAudience is the built-in Inbox binding: every named Inbox Event
+// carries the bound profile audience, and a legacy_unbound Inbox refuses new
+// publication. The tuple comes from private binding state, never from a sender.
+func (r *Registry) ResolveEventAudience(ctx context.Context, appID, channel string) (model.EventAudience, bool, error) {
+	if appID != InboxAppID || r.inbox == nil || !strings.HasPrefix(channel, InboxChannelPrefix) {
+		return model.EventAudience{}, false, nil
+	}
+	inboxID := strings.TrimPrefix(channel, InboxChannelPrefix)
+	record, ok := r.inbox.Binding(inboxID)
+	if !ok {
+		return model.EventAudience{}, false, fmt.Errorf("unknown inbox %q", inboxID)
+	}
+	if !record.Bound {
+		return model.EventAudience{}, false, fmt.Errorf("inbox %q is legacy_unbound; publication is refused", inboxID)
+	}
+	profile := model.NewSessionProfile(record.Inbox.OwnerID, record.Harness, record.Workspace)
+	return model.EventAudience{Mode: model.AudienceModeProfile, Key: profile.Key, InboxID: inboxID}, true, nil
+}
+
+// ResolveInboxBindings upgrades the Inbox file to version 2 and stamps retained
+// Events. The host calls it after Core exists and before Core disables default
+// routing.
+func (r *Registry) ResolveInboxBindings(ctx context.Context) error {
+	if r.inbox == nil {
 		return nil
 	}
-	covered := make(map[string]bool, len(caller.RuleChannels))
-	for _, channel := range caller.RuleChannels {
-		covered[channel] = true
+	r.mu.RLock()
+	resolver := r.profileResolver
+	r.mu.RUnlock()
+	var bind func(context.Context, string, model.SessionProfile) error
+	if binder, ok := any(r.provider).(interface {
+		BindInboxProfile(context.Context, string, model.SessionProfile) error
+	}); ok {
+		bind = binder.BindInboxProfile
 	}
-	var channels []string
-	if address := model.SessionAddress(caller.SessionID); covered[address] {
-		channels = append(channels, address)
+	if err := r.inbox.ResolveBindings(func(ctx context.Context, sessionID string) (model.SessionProfile, bool, error) {
+		if resolver == nil {
+			return model.SessionProfile{}, false, nil
+		}
+		return resolver.SessionProfile(ctx, sessionID)
+	}, ctx, bind); err != nil {
+		return err
 	}
-	if caller.OwnerID != "" {
-		if address := model.AgentAddress(caller.OwnerID); covered[address] {
-			channels = append(channels, address)
+	// A file already at version 2 may still need the SQL audience stamp after a
+	// crash between the rename and the Core transaction.
+	for _, resource := range r.inbox.Resources() {
+		record, ok := r.inbox.Binding(resource.ID)
+		if !ok || !record.Bound || bind == nil {
+			continue
+		}
+		profile := model.NewSessionProfile(record.Inbox.OwnerID, record.Harness, record.Workspace)
+		if err := bind(ctx, resource.ID, profile); err != nil {
+			return err
 		}
 	}
-	return channels
+	return nil
 }
 
 func containsString(values []string, want string) bool {
@@ -966,13 +1009,13 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	}
 	switch name {
 	case "amg_inbox_create":
-		return r.callInboxCreate(call.Scope.Caller(), args)
+		return r.callInboxCreate(ctx, call.Scope.Caller(), args)
 	default:
 		return r.callExternalTool(ctx, call, args)
 	}
 }
 
-func (r *Registry) callInboxCreate(caller model.CallerRef, args json.RawMessage) (any, error) {
+func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, args json.RawMessage) (any, error) {
 	if r.inbox == nil {
 		return nil, fmt.Errorf("inbox app is unavailable")
 	}
@@ -987,13 +1030,25 @@ func (r *Registry) callInboxCreate(caller model.CallerRef, args json.RawMessage)
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, fmt.Errorf("inbox name is required")
 	}
-	inst, token, err := r.inbox.CreateInbox(input.Name, caller.SessionID)
+	profile := model.SessionProfile{}
+	if r.profileResolver != nil && caller.SessionID != "" {
+		if resolved, ok, resolveErr := r.profileResolver.SessionProfile(ctx, caller.SessionID); resolveErr == nil && ok {
+			profile = resolved
+		}
+	}
+	inst, token, err := r.inbox.CreateInbox(input.Name, profile, caller.SessionID)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"inbox": inst,
-		"token": token,
+		"inbox":            inst,
+		"token":            token,
+		"credential_saved": false,
+		"save": map[string]any{
+			"inbox_id": inst.ID,
+			"token":    token,
+			"how":      "store the Inbox id and token in the repository's private configuration and hand the token to this process through AMG_TOKEN_FILE; AMG does not write native Harness configuration",
+		},
 	}, nil
 }
 
@@ -1010,7 +1065,14 @@ func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action s
 	if !access.Management {
 		return nil, model.ErrForbidden
 	}
-
+	if _, ok := r.inbox.Binding(resourceID); !ok {
+		return nil, fmt.Errorf("inbox %q not found", resourceID)
+	}
+	// Human/token management stays on the trusted-network management surface: it
+	// carries no Agent Session or token header, and the user-approved contract
+	// keeps credential reveal and close available there without a global key.
+	// This authorization is management-only: it never grants an Agent read or
+	// subscription, which still require the exact profile tuple plus token.
 	switch action {
 	case "credential":
 		token, err := r.inbox.InboxCredential(resourceID)
@@ -1034,23 +1096,15 @@ func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action s
 }
 
 // ResolveTargetApp resolves a target address to its destination App. Only live
-// addresses resolve: a default Inbox address (session.<id> / agent.<owner>), an
-// Inbox instance address or resource id, or another App's declared resource. A
-// bare session id and channel:<name> were the removed agent_message paths and
-// resolve to nothing - callers state the explicit session.<id> address.
+// addresses resolve: a named Inbox channel or resource id, or another App's
+// declared resource. The retired default Inbox addresses (session.<id> /
+// agent.<owner>), a bare session id and channel:<name> resolve to nothing.
 func (r *Registry) ResolveTargetApp(target string) string {
 	t := strings.TrimSpace(target)
-	// The Inbox App owns its implicit session and agent addresses next to its
-	// named instances.
+	// Retired default addresses are not destinations: only a named Inbox instance
+	// resolves to the Inbox App.
 	if model.IsDefaultAddress(t) {
-		return InboxAppID
-	}
-	// The Inbox App owns its implicit session and agent addresses next to its named
-	// instances. A bare session id deliberately keeps resolving to the direct path:
-	// migrating those callers is the agent_message removal's cutover, not a second
-	// permanent spelling of one target.
-	if model.IsDefaultAddress(t) {
-		return InboxAppID
+		return ""
 	}
 	if strings.HasPrefix(t, InboxChannelPrefix) {
 		return InboxAppID
@@ -1062,9 +1116,6 @@ func (r *Registry) ResolveTargetApp(target string) string {
 		if _, ok := r.inbox.ResourceByChannel(t); ok {
 			return InboxAppID
 		}
-	}
-	if strings.HasPrefix(t, "inb_") {
-		return InboxAppID
 	}
 	r.mu.RLock()
 	for _, c := range r.compiled {
@@ -1094,7 +1145,7 @@ func (r *Registry) ComposeMessage(ctx context.Context, app, sender string, req m
 		}
 		return ComposeInboxMessage(r.inbox, sender, req)
 	case "":
-		return model.Event{}, fmt.Errorf("target %q does not resolve to an app: use session.<id>, agent.<owner>, an inbox.<id> address or a registered app resource", strings.TrimSpace(req.Target))
+		return model.Event{}, fmt.Errorf("target %q does not resolve to an app: use a named inbox.<id> or a registered app resource", strings.TrimSpace(req.Target))
 	default:
 		return model.Event{}, fmt.Errorf("app %q does not support message composition", app)
 	}
@@ -1766,6 +1817,9 @@ func containsPluginID(path, id string) bool {
 func (r *Registry) Activate(provider model.AppScopeProvider) {
 	r.mu.Lock()
 	r.provider = provider
+	if resolver, ok := provider.(sessionProfileResolver); ok {
+		r.profileResolver = resolver
+	}
 	hosts := make([]*ExternalPluginHost, 0, len(r.hosts))
 	for _, h := range r.hosts {
 		if h.isEnabled() && !r.unavailable[h.manifest.ID] {

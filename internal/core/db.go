@@ -37,7 +37,11 @@ const schemaTables = `
 		inbox_defaults_done INTEGER NOT NULL DEFAULT 0,
 		ended_at TIMESTAMP,
 		endpoint_online INTEGER NOT NULL DEFAULT 0,
-		endpoint_seen_at TIMESTAMP
+		endpoint_seen_at TIMESTAMP,
+		endpoint_generation TEXT NOT NULL DEFAULT '',
+		endpoint_challenge TEXT NOT NULL DEFAULT '',
+		endpoint_challenge_at TIMESTAMP,
+		endpoint_lease_expires_at TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS subscriptions (
@@ -101,7 +105,10 @@ const schemaTables = `
 		occurred_at TIMESTAMP NOT NULL,
 		received_at TIMESTAMP NOT NULL,
 		summary_json TEXT NOT NULL,
-		source_json TEXT NOT NULL
+		source_json TEXT NOT NULL,
+		audience_mode TEXT NOT NULL DEFAULT '',
+		audience_key TEXT NOT NULL DEFAULT '',
+		correlation_id TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS event_states (
@@ -198,6 +205,57 @@ const schemaTables = `
 		expires_at TIMESTAMP,
 		count INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS targeted_event_admissions (
+		operation_id TEXT PRIMARY KEY,
+		payload_hash TEXT NOT NULL,
+		event_id TEXT NOT NULL UNIQUE,
+		app_id TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		dispatch_kind TEXT NOT NULL,
+		task_id TEXT NOT NULL DEFAULT '',
+		effect_id TEXT NOT NULL DEFAULT '',
+		inbox_id TEXT NOT NULL DEFAULT '',
+		receiver_subscription_id TEXT NOT NULL DEFAULT '',
+		receiver_revision INTEGER NOT NULL DEFAULT 0,
+		receiver_profile_generation TEXT NOT NULL DEFAULT '',
+		receiver_session_id TEXT NOT NULL DEFAULT '',
+		receipt_subscription_id TEXT NOT NULL DEFAULT '',
+		audience_mode TEXT NOT NULL DEFAULT '',
+		audience_key TEXT NOT NULL DEFAULT '',
+		audience_json TEXT NOT NULL DEFAULT '',
+		envelope_json TEXT NOT NULL DEFAULT '',
+		js_sequence INTEGER NOT NULL DEFAULT 0,
+		admission_state TEXT NOT NULL,
+		live_delivery_state TEXT NOT NULL DEFAULT 'not_attempted',
+		result TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS event_audience (
+		event_id TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		PRIMARY KEY (event_id, session_id)
+	);
+	CREATE TABLE IF NOT EXISTS task_participant_grants (
+		id TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL UNIQUE,
+		parent_session_id TEXT NOT NULL,
+		child_session_id TEXT NOT NULL,
+		state TEXT NOT NULL,
+		created_at TIMESTAMP NOT NULL,
+		closed_at TIMESTAMP
+	);
+	CREATE TABLE IF NOT EXISTS legacy_inbox_read_grants (
+		owner_id TEXT NOT NULL,
+		channel TEXT NOT NULL,
+		cutover_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (owner_id, channel)
+	);
+	CREATE TABLE IF NOT EXISTS core_migrations (
+		version TEXT PRIMARY KEY,
+		applied_at TIMESTAMP NOT NULL
+	);
 `
 
 const schemaIndexes = `
@@ -219,6 +277,11 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_delivery_batches_due ON delivery_batches(state, window_ends_at);
 	CREATE INDEX IF NOT EXISTS idx_delivery_batches_subscription ON delivery_batches(subscription_id, state);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_triggers_batch ON triggers(batch_id) WHERE batch_id IS NOT NULL AND batch_id != '';
+	CREATE INDEX IF NOT EXISTS idx_targeted_admissions_event ON targeted_event_admissions(event_id);
+	CREATE INDEX IF NOT EXISTS idx_targeted_admissions_task ON targeted_event_admissions(task_id, dispatch_kind);
+	CREATE INDEX IF NOT EXISTS idx_event_audience_session ON event_audience(session_id, event_id);
+	CREATE INDEX IF NOT EXISTS idx_task_grants_child ON task_participant_grants(child_session_id, state);
+	CREATE INDEX IF NOT EXISTS idx_events_correlation ON events(app_id, correlation_id) WHERE correlation_id != '';
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
@@ -242,6 +305,16 @@ func initSchema(db *sql.DB) error {
 		{"subscribers", "ended_at", "TIMESTAMP"},
 		{"subscribers", "endpoint_online", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscribers", "endpoint_seen_at", "TIMESTAMP"},
+		{"subscribers", "endpoint_generation", "TEXT NOT NULL DEFAULT ''"},
+		{"subscribers", "endpoint_challenge", "TEXT NOT NULL DEFAULT ''"},
+		{"subscribers", "endpoint_challenge_at", "TIMESTAMP"},
+		{"subscribers", "endpoint_lease_expires_at", "TIMESTAMP"},
+		{"events", "dedup_key", "TEXT"},
+		{"events", "merge_key", "TEXT"},
+		{"events", "audience_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"events", "audience_key", "TEXT NOT NULL DEFAULT ''"},
+		{"events", "correlation_id", "TEXT NOT NULL DEFAULT ''"},
+		{"targeted_event_admissions", "receiver_session_id", "TEXT NOT NULL DEFAULT ''"},
 		{"triggers", "notify", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscriptions", "created_by_app", "TEXT"},
 		{"triggers", "runtime", "TEXT"},
@@ -277,7 +350,7 @@ func initSchema(db *sql.DB) error {
 	// reset once here instead of being trusted across starts, and no fact is
 	// replayed for it. A row whose plugin reattaches is marked online again by
 	// the attach itself.
-	if _, err := db.Exec(`UPDATE subscribers SET endpoint_online = 0 WHERE endpoint_online != 0`); err != nil {
+	if _, err := db.Exec(`UPDATE subscribers SET endpoint_online = 0, endpoint_generation = '', endpoint_challenge = '', endpoint_challenge_at = NULL, endpoint_lease_expires_at = NULL WHERE endpoint_online != 0 OR endpoint_generation != ''`); err != nil {
 		return fmt.Errorf("failed to reset session endpoint observations: %w", err)
 	}
 	// Every subscription lifetime owns one server-generated window generation.

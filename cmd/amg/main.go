@@ -612,6 +612,15 @@ func serve(args []string) error {
 	// so no plugin handshake ever grants business write authority on its own.
 	registry.Activate(service)
 	defer service.Close()
+	// Inbox version-2 migration and the Core default-route cutover are ordered:
+	// a failed file migration keeps the previous routes serving, and Core does not
+	// disable them until every binding and retained audience is durable.
+	if err = registry.ResolveInboxBindings(ctx); err != nil {
+		return fmt.Errorf("migrate named Inbox bindings: %w", err)
+	}
+	if err = service.CutoverInboxDefaultRoutes(ctx); err != nil {
+		return fmt.Errorf("cut over Inbox default routes: %w", err)
+	}
 	// In-process Apps that own durable scheduled work bind their long-lived scope
 	// and due handler once, then reconcile what they stored before the restart.
 	// The handler is bound first so no occurrence is claimed by an App that is

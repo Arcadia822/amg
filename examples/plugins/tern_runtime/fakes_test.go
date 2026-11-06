@@ -244,7 +244,8 @@ func withLocalTern(path string, extraEnv [][2]string) func(*ProviderConfig) {
 	}
 }
 
-// fakeExtension writes readable extension and shared dependency files and points the provider at it.
+// fakeExtension writes a complete, readable extension bundle and points the
+// provider at its entrypoint: the entrypoint plus every shared module it imports.
 func fakeExtension(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -257,12 +258,17 @@ func fakeExtension(t *testing.T) {
 		t.Fatalf("failed to create sharedDir: %v", err)
 	}
 	path := filepath.Join(ompDir, "index.ts")
-	sharedPath := filepath.Join(sharedDir, "hints.ts")
 	if err := os.WriteFile(path, []byte("export default async function () {}\n"), 0o644); err != nil {
 		t.Fatalf("failed to write extension fixture: %v", err)
 	}
-	if err := os.WriteFile(sharedPath, []byte("export const TEST = 1;\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sharedDir, "hints.ts"), []byte("export const TEST = 1;\n"), 0o644); err != nil {
 		t.Fatalf("failed to write shared hints fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "endpoint.ts"), []byte("export const TEST_ENDPOINT = 1;\n"), 0o644); err != nil {
+		t.Fatalf("failed to write shared endpoint fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "sse.ts"), []byte("export const TEST_SSE = 1;\n"), 0o644); err != nil {
+		t.Fatalf("failed to write shared sse fixture: %v", err)
 	}
 	t.Setenv("AMG_OMP_EXTENSION_PATH", path)
 }

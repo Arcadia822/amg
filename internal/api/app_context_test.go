@@ -223,6 +223,7 @@ func newProbeEnv(t *testing.T) (*Tools, *core.Service, *probeCatalog, model.Subs
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_ctx", Title: "Ctx Session", Harness: "omp", Workspace: "/tmp/ctx-ws"})
 	if err != nil {
@@ -525,7 +526,7 @@ func TestAppContextPublishCannotForgeSystemSource(t *testing.T) {
 // the real caller as the sender instead of anything the publisher supplied.
 func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 	ctx := context.Background()
-	_, svc, _, session := newProbeEnv(t)
+	tools, svc, _, session := newProbeEnv(t)
 
 	staging, err := svc.AppContext(plugin.UnrecognizedAppID)
 	if err != nil {
@@ -561,19 +562,15 @@ func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 
 	// The trusted ingress path keeps its own verified context, and the sender is the
 	// real caller resolved by the transport, never a caller-supplied field.
-	target, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_trusted_target", Title: "Target"})
+	inbox, inboxToken := createInboxTool(ctx, t, tools, session.ID, "trusted-send")
+	sent, err := svc.Send(ctx, session.ID, model.SendRequest{Target: inbox.ID, Content: "hello"})
 	if err != nil {
-		t.Fatalf("failed to register the target session: %v", err)
+		t.Fatalf("the named Inbox send must be admitted: %v", err)
 	}
-	sent, err := svc.Send(ctx, session.ID, model.SendRequest{Target: model.SessionAddress(target.ID), Content: "hello"})
-	if err != nil {
-		t.Fatalf("the trusted send must be admitted: %v", err)
-	}
-	// The Inbox App owns the default addresses now, so the trusted ingress composes
-	// as that App: what matters is that admission kept its verified source instead of
-	// the ordinary app stamp.
-	if sent.Source.Platform != plugin.InboxAppID || !sent.Source.Verified {
-		t.Fatalf("the trusted ingress source must survive admission, got %+v", sent.Source)
+	// A named Inbox send is one-way: it keeps the Inbox App source and carries no
+	// routable reply address.
+	if sent.Source.Platform != plugin.InboxAppID || sent.ReplyTo != "" {
+		t.Fatalf("the named Inbox send must stay one-way, got %+v", sent)
 	}
 	var envelope struct {
 		From string `json:"from"`
@@ -584,10 +581,9 @@ func TestAppContextPublishScopeNeverUpgradesToTrustedSource(t *testing.T) {
 	if envelope.From != session.ID {
 		t.Fatalf("the composed sender must be the real caller %q, got %q", session.ID, envelope.From)
 	}
-	// A default address is read under the receiver's own registration: the read
-	// scope is resolved per request from that caller, never from the addressing.
-	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: target.ID})
-	storedSend, err := svc.Detail(readCtx, target.ID, sent.ID, false)
+	// Read back using the same registered profile and Inbox token.
+	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: session.ID, Token: inboxToken})
+	storedSend, err := svc.Detail(readCtx, session.ID, sent.ID, false)
 	if err != nil {
 		t.Fatalf("failed to read the trusted send: %v", err)
 	}
@@ -636,6 +632,7 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create core: %v", err)
 	}
+	registry.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 
 	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_review", Title: "Review", Harness: "omp", Workspace: "/tmp/review-ws"}); err != nil {
@@ -645,11 +642,14 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register the victim session: %v", err)
 	}
+	// The victim holds an ordinary in-session rule on a public App: the retired
+	// default Inbox addresses are no longer subscribable, and the forged
+	// publication never becomes an Event of either App.
 	if _, err := svc.CreateSubscription(model.WithAccessContext(ctx, model.AccessContext{SessionID: victim.ID}), model.Subscription{
-		App: plugin.InboxAppID, Mode: model.SubscriptionModeInSession, Channel: model.SessionAddress(victim.ID),
+		App: "timer", Mode: model.SubscriptionModeInSession,
 		CreatedBySessionID: victim.ID, Enabled: true, EnableNotify: true,
 	}); err != nil {
-		t.Fatalf("failed to subscribe the victim to the Inbox app: %v", err)
+		t.Fatalf("failed to subscribe the victim to the timer app: %v", err)
 	}
 
 	scope, err := svc.AppContext("review_app")
@@ -660,7 +660,7 @@ func TestAppContextPublishNormalizerCannotForgeIdentity(t *testing.T) {
 		t.Fatalf("a normalizer that forges identity must be refused, got %v", err)
 	}
 	readCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: victim.ID})
-	page, err := svc.Events(readCtx, victim.ID, plugin.InboxAppID, "", 10)
+	page, err := svc.Events(readCtx, victim.ID, "timer", "", 10)
 	if err != nil {
 		t.Fatalf("failed to read the victim events: %v", err)
 	}

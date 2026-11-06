@@ -1141,6 +1141,7 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new core: %v", err)
 	}
+	reg.Activate(svc)
 	t.Cleanup(func() { svc.Close() })
 
 	session, err := svc.RegisterSession(ctx, model.Subscriber{
@@ -1188,10 +1189,23 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 		}
 	}
 
-	// 2. Successful send through the receiver's default Inbox address with the
-	// five parameters and arbitrary business data (large integer > 2^53 kept).
+	// 2. Successful one-way send to a named Inbox with the five parameters and
+	// arbitrary business data (large integer > 2^53 kept).
+	// The Inbox belongs to the reading profile: its token and its bound tuple are
+	// the receiver's, which is what makes the retained read authorized. The sender
+	// keeps address-based one-way publication.
+	created, err := tools.Call(ctx, "sess_receiver", "amg_inbox_create", json.RawMessage(`{"name":"send-target"}`))
+	if err != nil {
+		t.Fatalf("create named inbox: %v", err)
+	}
+	inbox := created.(map[string]any)["inbox"].(model.AppResource)
+	inboxToken := created.(map[string]any)["token"].(string)
+	readerCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_receiver", Token: inboxToken})
+	if _, err := tools.Call(readerCtx, "sess_receiver", "amg_subscribe", json.RawMessage(`{"app":"inbox","channel":"`+inbox.Channel+`"}`)); err != nil {
+		t.Fatalf("subscribe receiver to named Inbox: %v", err)
+	}
 	largeID := "9007199254740993"
-	payload := `{"format":"amg.message.v1","target":"session.sess_receiver","title":"Review Architecture","content":"Please review","data":{"order_id":` + largeID + `,"from":"biz_label","target":"biz_target","nested":{"flag":true,"value":null}}}`
+	payload := `{"format":"amg.message.v1","target":"` + inbox.ID + `","title":"Review Architecture","content":"Please review","data":{"order_id":` + largeID + `,"from":"biz_label","target":"biz_target","nested":{"flag":true,"value":null}}}`
 	res, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(payload))
 	if err != nil {
 		t.Fatalf("expected amg_send to succeed: %v", err)
@@ -1203,25 +1217,24 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 		t.Fatalf("expected admission facts for a protected App, got %#v", res)
 	}
 	eventID, _ := admission["id"].(string)
-	if admission["app_id"] != "inbox" || admission["type"] != "inbox.message" || admission["channel"] != "session.sess_receiver" {
+	if admission["app_id"] != "inbox" || admission["type"] != "inbox.message" || admission["channel"] != inbox.Channel {
 		t.Errorf("unexpected admission facts: %+v", admission)
 	}
-	if admission["reply_to"] != "session.sess_sender" {
-		t.Errorf("expected reply_to session.sess_sender, got %v", admission["reply_to"])
+	if admission["reply_to"] != "" {
+		t.Errorf("a named Inbox send must carry no reply_to, got %v", admission["reply_to"])
 	}
 
-	// The receiver reads the stored event through the ordinary Inbox read path.
-	readerCtx := model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_receiver"})
+	// The receiver reads the stored event through the Inbox token path.
 	detail, err := svc.Detail(readerCtx, "sess_receiver", eventID, false)
 	if err != nil {
 		t.Fatalf("read stored event as receiver: %v", err)
 	}
 	ev := detail.Event
-	if ev.AppID != "inbox" || ev.Type != "inbox.message" || ev.Channel != "session.sess_receiver" {
+	if ev.AppID != "inbox" || ev.Type != "inbox.message" || ev.Channel != inbox.Channel {
 		t.Errorf("unexpected event headers: %+v", ev)
 	}
-	if ev.ReplyTo != "session.sess_sender" {
-		t.Errorf("expected reply_to session.sess_sender, got %q", ev.ReplyTo)
+	if ev.ReplyTo != "" {
+		t.Errorf("a named Inbox event must carry no reply_to, got %q", ev.ReplyTo)
 	}
 	if ev.Summary.Title != "Review Architecture" || ev.Summary.Body != "Please review" {
 		t.Errorf("unexpected summary: %+v", ev.Summary)
@@ -1236,7 +1249,7 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if env.From != session.ID {
 		t.Errorf("expected immutable from %q, got %q", session.ID, env.From)
 	}
-	if env.InboxID != "session.sess_receiver" {
+	if env.InboxID != inbox.ID {
 		t.Errorf("expected inbox_id %q, got %q", "session.sess_receiver", env.InboxID)
 	}
 	if !strings.Contains(string(env.Message.Data), largeID) {
@@ -1244,7 +1257,7 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	}
 
 	// 2b. Explicit null title is accepted and defaults to the address label.
-	nullTitlePayload := `{"format":"amg.message.v1","target":"session.sess_receiver","title":null,"content":"Null title test"}`
+	nullTitlePayload := `{"format":"amg.message.v1","target":"` + inbox.ID + `","title":null,"content":"Null title test"}`
 	resNullTitle, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(nullTitlePayload))
 	if err != nil {
 		t.Fatalf("expected amg_send with title:null to succeed: %v", err)
@@ -1254,12 +1267,12 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read null-title event as receiver: %v", err)
 	}
-	if nullTitleDetail.Event.Summary.Title != "session.sess_receiver" {
-		t.Errorf("expected default title session.sess_receiver, got %q", nullTitleDetail.Event.Summary.Title)
+	if nullTitleDetail.Event.Summary.Title != "send-target" {
+		t.Errorf("expected default title send-target, got %q", nullTitleDetail.Event.Summary.Title)
 	}
 
 	// 2c. Huge number (exceeding float64) in data must still route cleanly.
-	hugeNumPayload := `{"format":"amg.message.v1","target":"session.sess_receiver","content":"Huge num test","data":{"huge":1e400}}`
+	hugeNumPayload := `{"format":"amg.message.v1","target":"` + inbox.ID + `","content":"Huge num test","data":{"huge":1e400}}`
 	if _, err := tools.Call(ctx, session.ID, "amg_send", json.RawMessage(hugeNumPayload)); err != nil {
 		t.Fatalf("expected amg_send with huge number in data to succeed: %v", err)
 	}
@@ -1280,7 +1293,7 @@ func TestAmgSendFiveParamsAndStrictRejections(t *testing.T) {
 
 	// 4. OperationID Deduplication.
 	opCtx := model.WithOperationID(ctx, "req-123")
-	dupMsg := `{"format":"amg.message.v1","target":"session.sess_receiver","content":"Deduplicated"}`
+	dupMsg := `{"format":"amg.message.v1","target":"` + inbox.ID + `","content":"Deduplicated"}`
 	admittedID := func(res any) string {
 		facts, _ := res.(map[string]any)
 		id, _ := facts["id"].(string)
@@ -1374,7 +1387,7 @@ func TestRetiredAppsAreReadOnlyArchive(t *testing.T) {
 
 func TestRawInboxExternalNullArrayDataRejected(t *testing.T) {
 	reg := newRegistry(t)
-	inst, _, err := reg.Inbox().CreateInbox("Test Inbox", "sess_creator")
+	inst, _, err := reg.Inbox().CreateInbox("Test Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_creator")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}
@@ -1409,7 +1422,7 @@ func TestRawMessageContentNullRejectedEmptyAllowed(t *testing.T) {
 
 	// The message-shape validations below belong to the Inbox App; the removed
 	// agent_message App no longer normalizes anything.
-	inst, _, err := reg.Inbox().CreateInbox("Testing Inbox", "sess_creator")
+	inst, _, err := reg.Inbox().CreateInbox("Testing Inbox", model.NewSessionProfile("test_owner", "omp", "/tmp/w"), "sess_creator")
 	if err != nil {
 		t.Fatalf("CreateInbox: %v", err)
 	}

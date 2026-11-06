@@ -119,8 +119,9 @@ curl -s "$AMG_URL/api/v1/subscriptions?owner_id=<owner>" | jq '.[] | {id, delive
 | `amg_subscribe` | 通知设置 | 创建订阅：`app`、`mode`（省略时取 App 声明的默认模式，当前内置 App 默认均为 `in-session`；可选值受 App 交付声明约束）、`filters`、`enable-notify`（省略时取 App 声明的默认通知，显式 `false` 保持关闭）、`once`（默认 false）、`deadline`（RFC3339，须在未来；空串与 null 拒绝）、可选的 `delivery-policy`；`new-session-setup` 与可选的 `launch-budget` 仅 `new-session` 使用，`channel` / `behaviors` 仅 `in-session` 使用 | 创建一条订阅记录 |
 | `amg_subscriptions` | 通知设置 | 无参数，返回调用方可管理的订阅记录数组，含 `status`（`active` / `consumed` / `expired` / `cancelled`）、`expired_at`、`terminated_at` 与 `terminal_event_id` 生命周期事实，以及 `delivery` 窗口摘要 | 无 |
 | `amg_unsubscribe` | 通知设置 | 用 `subscription_id` 取消任一模式的未来动作，做调用方归属校验 | 该订阅失效 |
-| `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 解析为 Inbox 默认地址（`session.<id>` / `agent.<owner>`）或具名 Inbox 资源。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task 等拥有请求-回答关系的工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
+| `amg_send` | 发送消息 | 五入参（`format`: `amg.message.v1`、`target`、`title`、`content`、`data`）；`target` 只解析具名 `inbox.<id>`、Inbox 资源 ID 或注册 App 资源 ID，`session.<id>` / `agent.<owner>` 默认地址、裸会话 ID 与 `channel:<name>` 一律拒绝。具名 Inbox 是单向地址投递，不授予读取权限，`reply_to` 为空。`from` 与 `reply_to` 由 Core 按已登记发送会话生成，`correlation_id` 由 Task 等拥有请求-回答关系的工具填写，三者都不接受模型参数 | 写入事件，由普通订阅决定接收 |
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
+| `amg_task_message` | 任务内问答 | `task_id`、`content`、可选 `data`；不接收 sender/recipient，两个参与者由 Task 记录派生。仅在 Task 为 `accepted` 时可用，`reply_to=agent://@amg/<task_id>`，不落离线队列 | 追加一条私有受众 `task.message` 事件并尝试一次实时帧 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
 
 CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示（含状态、截止/到期时间与投递窗口摘要），Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `once` / `deadline` / `new-session-setup` / `delivery-policy` / `launch-budget`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，`once` / `deadline` 的显式 `null` 在配置、管理 API 与工具入口一律拒绝，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
@@ -141,7 +142,7 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 - **App 交付模式声明（FAC-19）**：每个 App 在自己的声明里声明 `delivery`：`modes`（支持的模式，现为 `in-session` / `new-session`）、`default_mode`、`default_notify`，并可用 `by_event_type` 按事件类型收窄支持模式。App 声明目录是唯一权威：插件编译时缺声明或声明非法（未知模式、默认模式不在 `modes`、按事件类型的模式越出 `modes`、事件类型不在 Schema 派生目录）即显式加载失败，不留兼容默认。Core 的全部订阅创建与修改入口统一校验：未知模式直接拒绝并列出已知模式，未被 App（或所选事件类型）声明的模式被拒绝且错误列出该 App 支持的模式；filters 通过 `type` eq/in 选中多个事件类型时逐类校验，没有 `type` 过滤时按 App 声明的全部事件类型校验。请求省略 `mode` / `enable-notify` 时取 App 默认，显式 `true` / `false` 不被默认覆盖；历史已建订阅的修订事实保留，不重发旧事件、不回放会话，仅新的创建/修改按声明校验。
 - **`new-session` 订阅**归属稳定 `owner_id`，而不是某次会话行：创建它的会话结束后订阅继续生效。启动配置是订阅创建时的快照，之后修改 Agent 设定不会隐式重写它。停用或取消只影响未来到达的事件是否触发新 Session，不终止已经启动的会话；`once` 在首个匹配事件被选中时即终止（启动结果如实记录，不自动重试），`deadline` 到期后不再匹配。
 - **`in-session` 订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束；实现只把 Harness 显式结束（`POST /api/v1/sessions/{id}/end`）置为 `ended` 且不可恢复，`idle` 与无活动阈值尚未实现。
-- 每个会话默认订阅发给自己的直达消息。
+- 会话不再因登记自动获得任何地址订阅：命名 Inbox 必须由会话在请求中同时出示该实例的 token 与精确 `(owner_id, harness, canonical workspace)` tuple 显式订阅；`task.message` 由 Task App 的两参与者受众直接投递，不需要也不可能靠订阅创建。
 - 订阅由会话用 `amg_subscribe` 创建和调整（`new-session` 需要稳定身份），`amg_subscriptions` 发现、`amg_unsubscribe` 取消，管理界面对所有订阅只读展示（复用原会话订阅的规则列表逻辑），配置经 JSON 配置文件与 CLI 写入，管理界面不提供编辑入口。
 - 多个接收者（多个会话或 `new-session` 订阅）匹配同一事件时各自独立处理：各会话独立维护红点与通知状态，各命中的启用 `new-session` 订阅按各自快照独立触发一次新 Session，不采用竞争消费。
 - 同一应用按网关接收顺序交付，不承诺跨应用全局顺序。
@@ -155,9 +156,11 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 | 类型 | 应用 | 说明 |
 | --- | --- | --- |
-| 内置 | Agent 消息 | 直达消息发给指定会话；频道无需创建，订阅即可收到，发送方由网关根据连接绑定的已注册会话自动填充且不可篡改 |
-| 内置 | Webhook | 通用入口收到的、没有被任何插件识别的请求 |
-| 内置 | Inbox | App 维护命名资源、稳定地址、关闭状态与 token；接收仍为普通 `in-session` 订阅，由 Inbox 自己的交付声明只支持 `in-session` |
+| 内置 | Inbox | App 维护命名资源、稳定地址、关闭状态与 token；接收为普通 `in-session` 订阅，已绑定 profile 的实例同时要求精确 tuple；发布是地址单向投递 |
+| 内置 | Unrecognized | `/webhook` 未被插件认领或被 App 规范化拒绝的入站暂存，只读排障，只声明 `in-session` 且默认不通知 |
+| 内置 | Task | 单接收者派活与回执闭环；事件按精确参与者或父回执受众私有投递，工具为 `amg_task_create` / `amg_task_update` / `amg_task_message` |
+| 内置 | Timer | 单次、周期与 cron 调度，`timer.fired` 到期事件 |
+| 归档 | historical | 已退役 App（`agent_message`、`webhook`）的只读历史身份，没有 catalog 条目，不可发布、订阅或规范化 |
 | 三方 | GitHub、Linear 等插件 | 定义解析规则、可订阅字段、通知模板与合并键 |
 
 定时任务以后可以作为内置应用加入，首版不做，多数 Agent 已在内部实现。
@@ -170,27 +173,27 @@ Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者�
 - 其他 Agent 调用 AMG 的发现能力时，能够查询已申请的 Inbox，并取得名称、稳定标识和投递所需信息。发现不以预先知道 Inbox 标识、已订阅或已收到消息为前提，发现结果不包含 token。
 - Agent 可根据发现结果向选定 Inbox 主动投递，申请方也可以自行公布投递信息。投递须能区分不同 Inbox 实例，不只定位到内置应用。独立程序投递不要求活跃的发送方模型会话。
 - 接收统一调用 `amg_subscribe`，指定 Inbox 应用和实例过滤条件。本轮只考虑 `in-session`，复用现有过滤、通知和订阅生命周期，不增加 Inbox 订阅者类型、独立绑定体系或默认的单接收者限制。
-- 所有接收 Session 均须在订阅请求中证明持有该 Inbox 的有效 token，包括创建者。token 通过标准请求鉴权通道提供，不作为 `amg_subscribe` 或其他业务工具的参数。创建者可直接使用创建结果中的 token，不需要额外审批或授权交换。
+- 所有接收 Session 均须在订阅请求中证明持有该 Inbox 的有效 token，包括创建者。token 通过标准请求鉴权通道提供，不作为 `amg_subscribe` 或其他业务工具的参数。创建者可直接使用创建结果中的 token，不需要额外审批或授权交换。**FAC-52 起**，已绑定 profile 的 Inbox 还要求 caller 的精确 `(owner_id, harness, canonical workspace)` tuple 与绑定一致：绑定来自创建时 Core 解析的登记事实，或 `legacy_unbound` 的第一次携带完整 profile 的有效订阅；读取永不绑定，`legacy_unbound` 只保留 token-only 历史读取。
 - 非创建者必须从创建者或其他外部渠道取得 token，不能通过 AMG 工具领取、查询或补发。除创建时下发外，Agent 工具不返回 token；人在管理界面可以查看。Inbox 名称、标识、`owner_id`、harness 和 workspace 均不能代替 token 授权。
 - Inbox 的注册、生命周期和实例权限由 Inbox 应用维护。地址和已保存消息独立于接收 Session。协调者开新 Session 后，携带从外部取得的同一 Inbox token，通过 `amg_subscribe` 重新接收，无需重新创建 Inbox 或修改发送地址。
 - 新会话重新订阅不恢复旧会话的执行上下文，不迁移其他订阅，不清空历史、不自动标记已读或业务处理完成。保存期内遗漏的消息仍须能按游标补取；历史查询与详情读取同样不得绕过 Inbox 权限。
 
-创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token}`；名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session` 与 `data.inbox_id` 的 eq 条件：`in-session` 来自 Inbox 的 `delivery` 声明，由 Core 在所有订阅入口统一校验，App 授权代码不再单独判模式，token 权限原样保留；`data.inbox_id` eq 由 App 验证 token 后写入规范化 channel，调用方不能伪造内部授权范围。发送沿用 `amg_send`（`target` 直接指定 `inbox.<id>` 或裸资源 ID）或独立程序 `POST /api/v1/events`（使用 `amg.message.v1` 严格新协议），重试用实例范围内的原有 `dedup_key` 或内部操作 ID。
+创建工具为 `amg_inbox_create {name}`，返回 `{inbox, token, credential_saved, save}`：`save` 给出 `inbox_id`、`token` 与把凭据存进该长期配置私有存储（`AMG_TOKEN_FILE`）的方式，`credential_saved` 恒为 `false`，因为 AMG 不代写 Harness 原生配置。名称可重复，资源 ID 稳定且唯一。`amg_catalog` 的 App `resources` 公开名称、ID、状态和投递信息，不含 token。Inbox 订阅只接受 `in-session`，实例用 `channel: "inbox.<id>"` 或 `data.inbox_id` 的 eq 条件指明，两者同时出现时必须一致；`in-session` 来自 Inbox 的 `delivery` 声明，由 Core 在所有订阅入口统一校验；`data.inbox_id` eq 由 App 验证 token 后写入规范化 channel，调用方不能伪造内部授权范围。发送沿用 `amg_send`（`target` 直接指定 `inbox.<id>` 或裸资源 ID）或独立程序 `POST /api/v1/events`（使用 `amg.message.v1` 严格新协议），重试用实例范围内的原有 `dedup_key` 或内部操作 ID；退役的 `session.<id>` / `agent.<owner>` 目标被拒绝。
 
 HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP 从私有 `AMG_TOKEN_FILE` 提供凭据，不将 token 写入工具参数、启动指令或事件 Source。订阅、概要列表、未看数、通知、原详情和清除操作均按本次请求重新授权，已有事件状态不构成权限。人在管理面通过 `GET /api/v1/apps/{app}/resources/{id}/credential` 查看 token，或通过 `POST /api/v1/apps/{app}/resources/{id}/close` 关闭资源；管理面无全局管理密钥门禁，依赖受信任网络边界（默认 loopback，非 loopback 监听时启动日志与 `hello` 输出无鉴权提示）。关闭拒绝新发布与新订阅，合法 token 仍可读取保留历史，不提供永久删除。
 
 `amg_app {app_id: "inbox", scope: "retained"}` 及 HTTP `scope=retained` 查询只覆盖本次授权资源，按事件索引升序分页。游标绑定 App、channel 和位置，越权或跨资源游标被拒绝；超过保留范围明确返回历史缺口。查询不产生历史红点或实时输入，新 Session 重订阅也不回放旧通知。Core 使用通用 App 权限与历史能力，不维护 Inbox 专有历史表。
 
-### Inbox 默认地址与信封关联字段（2026-10-26，FAC-22 已实现）
+### Inbox 默认地址（2026-10-26 引入，FAC-52 已停用）
 
-每个已登记会话自动拥有两个隐式地址：`session.<session_id>` 与 `agent.<owner_id>`。它们属于 Inbox App，但与具名 Inbox 不同：不需要 token、不产生 Inbox 资源记录、也不新增 Core 专属历史表，Core 仍只用通用事件表与通用 App 授权。
+`session.<session_id>` 与 `agent.<owner_id>` 曾是每个已登记会话隐式拥有的 Inbox 地址：登记即建立两条 `in-session` 规则，发送按地址投递，读取按登记事实与同 owner 关系授权。FAC-52 把这两类地址作为 Inbox 目的地退役，只保留它们承载过的历史；具名 Inbox 与 Task 作用域消息是当前的两条投递路径。
 
-- **注册即收**：会话首次登记时 Core 通过 Inbox 授权建立两条 `in-session` 规则，分别订阅自己的会话地址与 owner 地址。会话行先提交（授权器以它作为地址背后的登记事实），随后逐条登记规则，并在全部完成后于会话行记录持久完成标记（`inbox_defaults_done`）：首次写规则失败会返回错误，但下次登记（首次重试或重连）补齐缺失规则；已完成初始化不再重跑，所以重连不会复活已取消的规则。两条规则出现在 `amg_subscriptions` 中并可用 `amg_unsubscribe` 取消；会话结束后随其它 `in-session` 规则一并删除。该标记只记录初始化完成与否，不构成地址或历史权限，也不绕过 Inbox 授权器：未接授权器的网关仍没有隐式地址，App 拒绝时按 App 的答案不建立该地址。
-- **发送目标**：`target` 可为 `session.<id>`（该会话默认地址）或 `agent.<owner>`（owner 默认地址）。`session.<id>` 必须指向 `kind=session` 的已登记行（含已 ended：消息保留给同 owner 的 replacement 补取）；前缀之后是 Agent 行则被拒绝——该地址没有可接管的会话 owner，会变成无人可消费的成功投递。`agent.<owner>` 不要求 owner 有登记行或常驻会话。具名 Inbox 仍用 `inbox.<id>` / 裸资源 ID 与 token 规则。**FAC-23 已删除 `agent_message` App 与 `channel:<name>` 广播目标**：二者均被明确拒绝，裸 session ID 的拒绝信息给出 `session.<id>` 替代写法，不保留长期别名，也不存在“等 Chat App 上线再迁”的兼容层。
-- **回复地址**：Core 在投递前把 `reply_to` 填成发送会话的默认地址（`session.<sender_id>`），接收方直接向该地址回复；`from`、`reply_to`、`correlation_id` 都不接受模型参数，其中 `correlation_id` 由 Task 等拥有请求-回答关系的工具填写。两个字段随事件保存在事件信封中，`amg_open` 详情与发布回执都可见。
-- **读取范围**：默认地址不看 token，只看当前已登记 caller 与其规则作用域：会话读取自己规则覆盖的地址；同一 owner 的其它会话地址按“owner 关系”这一登记事实授权（例如 replacement 补读前任会话未处理的消息），由通用查询直接在会话表上判定，不依赖也不受限于任何“最近 N 个 sibling”列表——已知旧事件 ID 与保存期内的同 owner 历史都不会被静默截断，目录列表仍按游标分页。其它 owner 的默认地址与具名 Inbox 一律拒绝；未看数、通知与清除走同一授权。该 owner 关系只扩展同一 owner 的既有会话地址，不新增账户、不跨 owner、也不绕过 Inbox 授权器。
-- **会话未常驻**：目标 owner 没有常驻会话时消息照常接收并留在保留期内，不触发任何新会话；该 owner 的会话回来后可显式 `retained` 补取。已读状态按 session 维护、不跨会话共享，重连也不回放旧通知。
-- **交付模式**：默认地址与具名 Inbox 一样只支持 `in-session`，`new-session` 订阅由统一交付声明校验拒绝。
+- **登记不再初始化**：Session 登记只提交会话行，不再创建默认地址规则，也不再维护 `inbox_defaults_done` 完成标记，因此 `amg_subscriptions` 不会因登记而出现 Inbox 行。
+- **旧规则停用**：一次性 cutover（`core_migrations.version = "inbox.default_routes.v1"`）在同一 SQL 事务里为存量的自有 `session.<id>` 规则与保留期内全部 `agent.<owner>` 历史写入 `legacy_inbox_read_grants`，以新修订停用这些规则并记录版本。停用后的规则不再匹配新事件，不再产生红点、通知、新订阅或发布权。
+- **只读历史**：退役地址的读取只走只读授权：caller 自己物化的 legacy grant，或 Core 在会话表上判定的同 owner 关系（例如 replacement 补读前任会话未处理的消息）。授权只覆盖 cutover 前已保存的事件，不新建订阅、红点或通知，重连也不回放旧通知。
+- **发送被拒**：`amg_send` 与 `POST /api/v1/events` 都拒绝 `session.<id>` / `agent.<owner>`，错误提示改用具名 `inbox.<id>`。具名 Inbox 的发布是地址投递，不需要 token，也不授予读取权限。
+- **回复地址**：具名 Inbox 投递不合成 `reply_to`（保持为空）；Task 作用域消息使用 `agent://@amg/<task_id>`。`from`、`reply_to`、`correlation_id` 都不接受模型参数，随事件保存在信封中，`amg_open` 详情与发布回执都可见。
+- **交付模式**：具名 Inbox 只支持 `in-session`，`new-session` 订阅由统一交付声明校验拒绝。
 - **业务载荷**：`data` 是普通 KV，按 JSON 原样保存，超过 float64 范围的整数不丢精度，`mentions` 等键没有特殊语义。
 
 ### 入站暂存与历史归档（2026-10-26，FAC-23 已实现）
@@ -201,6 +204,9 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 - **不唤醒、可只读排障**：Unrecognized 只声明 `in-session` 交付且默认不通知，因此暂存请求永远不会启动新会话；显式订阅它的会话可在 `amg_app` / `amg_open` 中看到原因、头部白名单与原始载荷。凭据类请求头（Authorization、Cookie、签名、API key 等）从不落库，普通业务字段不因名称类似密钥而被删。
 - **去重只按真实投递身份**：同一次 provider 重试（`X-GitHub-Delivery` / `X-Linear-Delivery` / `X-Delivery-Id` / `X-Hook-Delivery`）按该身份去重；没有投递身份的同内容请求是彼此独立的记录，不做内容哈希去重。
 - **历史归档**：一次性迁移把退役 App（`agent_message`、`webhook`）仍可见的事件与通知重写为只读归档身份 `historical`：事件保留原 ID、真实 channel、type、summary、source 与原始载荷，`data = {format: "amg.historical.v1", original: {app_id, type, channel}, payload}`，并向事件流重新发布同一 ID 的消息、在同一事务内切换索引行与流检查点，使详情读取（SQLite 身份 + 流正文）始终一致；`event_states` 与 triggers 不动，未取到的原消息保持原样。归档没有 catalog 条目，只授予读权限：可发现为未看徽标、可按原事件 ID `amg_open`、可 `scope=retained` 分页，但不可发布、订阅或规范化。旧订阅不静默丢弃：`in-session` 且 channel 为 `direct` 的 agent_message 规则迁到 Inbox 的 `session.<owner>` 默认地址，其余（new-session 快照、具名/通配频道）保留原行与快照并追加停用 revision，启动时输出迁移计数供排查。
+
+- **FAC-52 后的默认地址**：上面迁到 Inbox `session.<owner>` 默认地址的旧规则随后由 Inbox cutover 以新修订停用，其读取权转为只读 `legacy_inbox_read_grants`；`historical` 归档本身不受影响，仍只授予读权限。
+
 ## 平台接入契约
 
 三方应用可以通过账户连接接入，也可以识别 Webhook 入口收到的请求，一个插件可以两者都支持。
@@ -233,8 +239,20 @@ OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚�
 
 字段与接口的权威定义就是实现本身：Go 类型（`pkg/model`）与插件声明的 JSON Schema（`internal/plugin`）；不另建 `contracts/openapi.yaml` 之类的第二份定义，避免与代码重复或漂移。若将来需要对外发布 OpenAPI，只作为从实现派生的渲染产物，不反向作为契约来源。
 
+## 定向投递、Task 会话与端点租约（FAC-52）
+
+Task 派活与 Task 作用域消息不再经过普通 App 广播，而是由 Core 的定向准入决定唯一收件人与私有受众：
+
+- **单一 receiver**：`amg_task_create` 在准入时用目标自己的启用规则选出唯一 receiver，并把 `subscription_id`、修订号与 profile 代际固定在 Task 记录里；零条匹配报 `target_not_subscribed`，多条报歧义。准入事务重新核对同一条规则、`task.assigned` 过滤、修订与 profile 代际，任一编辑、停用或重绑定都在发布前可见失败，Core 不做回退或二次选择。
+- **回执与历史**：`task.assigned` 只发给被选中的 receiver 与发起方精确回执 Session；后续生命周期事件只发给回执 Session。所有 Task 事件都是私有受众，`RetainedHistory` 不使它变成 App 级广播。
+- **Task 消息**：`amg_task_message` 在 Task 为 `accepted` 时按不可变的 `TaskParticipantGrant` 放行，两个参与者各为发起 Session 与确切的接受 Session，`reply_to=agent://@amg/<task_id>`。离线、断线、租约过期、满缓冲、错误 Task、非参与者一律返回错误且不落 Event；Task 进入终态关闭 grant，已接受的消息与事件仍是参与者可读的历史。
+- **取消**：`amg_task_update(status=cancelled)` 先提交终态与待发父回执 effect，再关闭 grant，成功后才尝试一次不重放的 `task_cancelled` 控制帧；Runtime 没有硬取消能力，所以这是协作式取消，不声称杀死远端进程。
+- **恢复**：启动按稳定 Event ID 对账已准入的定向行，TaskApp 在每 Task 的 gate 下重新核对状态、deadline、effect 与 receiver 事实后才授权重试或派发；已进入终态的准入不再发布、不创建子会话，v1 Task 迁移为 v2 后只按真实投递事实分类，不重播。
+- **端点**：`GET /api/v1/sessions/{id}/endpoint` 是会话唯一的实时通道，先发 `ready`，之后是 `heartbeat`、`notification`、`task_message` 与 `control` 帧。`heartbeat` 携带当前 generation 与一次性 `challenge_id`，客户端用 `POST /api/v1/sessions/{id}/endpoint/heartbeat` 提交 `{generation, challenge_id}` 续 45 秒租约；挑战每 15 秒轮换，SSE keepalive 不续租，过期或重放的挑战被拒绝，租约失效只阻断 Task 消息，不终止会话。一次干净的断开立即阻断 Task 消息，同一会话以新 generation 重连后可继续接收属于它的消息，替代会话不能继承。
+
 ## 传输操作身份（FAC-50）
 
 传输层操作身份是唯一的重试幂等来源（HTTP `Idempotency-Key`、MCP `_meta["amg/operation-id"]`、CLI `--operation-id`）：Core 按 session + operation 派生持久去重键，同一操作稳定返回原事件，同内容不同操作是两次独立合法发送。
 
 相关：[数据模型](data-model.md)、[整体架构](Architecture.md)、[界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html)。
+

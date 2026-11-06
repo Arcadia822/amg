@@ -33,6 +33,10 @@ argument, query parameter or body field. Two sources, in this order:
 2. When `AMG_TOKEN_FILE` is unset, the token the gateway returned with this session's own
   `amg_inbox_create` result, adopted privately in memory for the rest of the process. Adoption also
   reattaches the notification endpoint, so it reconnects with the new bearer without ending the session.
+  The creation result is authoritative on persistence: it carries `credential_saved: false` and a
+  `save {inbox_id, token, how}` block, and the caller must store that pair in the long-lived Agent
+  configuration's private credential file (`AMG_TOKEN_FILE`) itself. The gateway never writes a native
+  Harness configuration and never puts the token in a message, a launch argument or an event source.
 
 A second creation result carrying a *different* token never silently replaces an adopted one: the
 extension keeps the credential it adopted first, logs the difference, and leaves the choice to an
@@ -42,7 +46,11 @@ another Inbox configures that credential explicitly.
 The gateway answers `401` (`inbox authorization required` / `management authorization required`)
 when no credential arrives and `403` (`inbox authorization failed`) when the credential does not
 authorize the named scope. `amg_wait` reads the caller's own notifications and needs no token;
-`amg_subscribe` for `app=inbox` and every Inbox read (`amg_app`, `amg_open`) do.
+`amg_subscribe` for `app=inbox` and every Inbox read (`amg_app`, `amg_open`) do. A bound named Inbox
+requires the caller's exact `(owner_id, harness, canonical workspace)` tuple as well: the bearer alone
+authorizes only a `legacy_unbound` Inbox's retained history. The retired `session.<id>` and
+`agent.<owner>` default addresses resolve to nothing, so `amg_send` targets a named `inbox.<id>`; that
+delivery is one-way and stamps no `reply_to`.
 
 ## Registration and end
 
@@ -85,6 +93,31 @@ upstream as the `Idempotency-Key` HTTP header for stable retry deduplication wit
 while tool arguments remain strictly in `params` without polluting business data with transport keys.
 Tool output text is delivered directly from the gateway's verbatim HTTP response (`res.text()`), ensuring
 numbers larger than 2^53 are never truncated or rounded by JavaScript JSON numeric parsing.
+
+## Native `task` and `write` wrappers (OMP only)
+
+At `session_start`, after the host has assembled native tools, the OMP extension reads the live `task`
+and `write` schemas from `getAllTools()` and re-registers both names with the same schema, so the parent
+keeps its native tools verbatim. Every call that is not a remote or AMG-addressed one delegates through
+`ctx.invokeTool(params, {signal})` with the unwrapped native behavior unchanged — local Tasks keep their
+`AgentRef`, Agent Hub, AsyncJob and `wait` integration.
+
+- `task` takes a remote target as `agent = "amg:<owner_id>"`, or the batch form with exactly one
+  `tasks[0].agent = "amg:<owner_id>"` plus the shared `context`. A mixed local/remote batch, more than
+  one remote item, or an OMP-only option (`outputSchema`, `schemaMode`, `tools`, `isolated`, `effort`)
+  fails before dispatch. The remote branch calls `amg_task_create` with `receiver = "agent:<owner_id>"`
+  and returns its exact result: `task_id`, `status`, `prepare_step`, `publish`, `reply_to`, `delivery`,
+  and `prepare_cause` / `deadline_at` when present. It never claims a child started while the status is
+  `preparing`/`expired` or publication is `pending`/`unknown`; the remote child is not an OMP
+  `AgentRef`, so native `wait` cannot enumerate or stop it.
+- `write` with `path = "agent://@amg/<task_id>"` sends a task-scoped message through
+  `amg_task_message {task_id, content}`; the Task record decides the recipient, and no `to`, `from` or
+  `reply_to` parameter exists. Every other path, including ordinary local `agent://` peers and file
+  writes, delegates to the native tool.
+
+The Pi extension registers no native wrapper: it has no same-name delegation seam, so remote Task
+creation is OMP-only and a Pi session talks to a Task by calling `amg_task_message` directly.
+
 ## Notification path
 
 `GET /api/v1/sessions/{id}/endpoint` is the session's notification path: one persistent SSE stream the
@@ -93,13 +126,22 @@ a session hosted by a Runtime adapter: nothing injects AMG notifications over RP
 that switches the stream off. The request carries `X-AMG-Session-ID` equal to the path id and the bearer
 above.
 
-Frames, exactly three kinds:
+Frames, exactly five kinds:
 
 | Frame | Meaning |
 | :--- | :--- |
-| `event: ready` | the attach was accepted; written once, before any notification |
+| `event: ready` | the attach was accepted; written once, before any other frame |
+| `event: heartbeat` | `data` is the current endpoint generation plus a one-use `challenge_id`; emitted on attach and every 15 s |
 | `event: notification` | `data` is the JSON of one `model.Notification`, the same shape `amg_wait` returns |
-| `: keepalive` | a comment every 15 s proving the stream is still writable; it carries no data |
+| `event: task_message` | `data` is one full `amg.task.message.v1` frame (`event_id`, `task_id`, `from`, `reply_to`, `content`, `data`) for an accepted Task this session participates in |
+| `event: control` | `data` is one ephemeral control frame; `kind=task_cancelled` is a cooperative cancellation notice, never a process kill |
+| `: keepalive` | a comment every 15 s proving the stream is still writable; it carries no data and never renews the lease |
+
+A heartbeat frame never renews anything by itself: the extension posts `{generation, challenge_id}` to
+`POST /api/v1/sessions/{id}/endpoint/heartbeat` with the same `X-AMG-Session-ID` and bearer, and only
+that acknowledgement renews the 45 s lease and mints the next challenge. A stale, replayed or expired
+challenge is refused. An expired lease ends the stream and blocks Task messages until this session
+attaches again with a fresh generation; it never ends the session or the Task.
 
 The endpoint is the session's reachability fact, not an inference from traffic: **online** means this
 process holds the stream, and Core records it as `endpoint_online` on the session fact. A disconnect marks
@@ -129,11 +171,18 @@ Delivery semantics:
   frame is never replayed.
 - Deduplication uses one shared `event_id` attempt ledger covering endpoint frames and any notification
   the same process already consumed through `amg_wait`, so a notification is never delivered twice.
+- A `task_message` frame is injected as its own message (`customType: amg-task-message`) with the full
+  content, the task id, the sender and `reply_to=agent://@amg/<task_id>`; it is never replaced by the
+  event summary. Its `event_id` joins the same attempt ledger, and the frame is never replayed after a
+  reconnect. A `control` frame with `kind=task_cancelled` is injected as a cooperative cancellation
+  notice (`customType: amg-task-control`): it asks the model to stop work on that Task and never claims
+  the remote process was killed. Both use the harness's delivery class above.
 - The SDK's `sendMessage` returns void, so there is no receipt and host acceptance is not observable
   from the extension. An event is recorded as attempted when the send is made; a synchronous send
   failure and the receipt-less unknown outcome are each logged truthfully as a one-line event-ID
   diagnostic (never token or message content), and neither is ever resent automatically: there is
-  no reliable retry queue, cursor, ack or lease behind this path.
+  no reliable retry queue, cursor or ack for notifications. The endpoint lease governs Task-message
+  reachability, not notification replay.
 
 ## Unread hints and context hook
 
@@ -221,6 +270,10 @@ record, not a new subscription language:
   the extension reattaches, with no resend of already-delivered steer and no replay of anything missed
   while it was cut off. Adopting an Inbox creation credential restarts the stream — reattaching with
   the new bearer — without ending the session.
+- A rejected heartbeat acknowledgement (a dead generation or an expired one-use challenge) is treated as
+  a dead endpoint: the extension reattaches with a fresh generation instead of leaving the stream open
+  and permanently unreachable for Task messages. An endpoint whose lease expires without any
+  acknowledgement is closed by the gateway for the same reason.
 - `session_before_switch`, `session_switch` and `session_shutdown` abort the stream through an
   `AbortController`: a switch aborts it before the host swaps the session file and then starts the new
   session's stream, and shutdown aborts it so the handler exits immediately.
