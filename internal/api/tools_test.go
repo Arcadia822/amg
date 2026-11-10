@@ -401,6 +401,69 @@ func TestSubscribeSchemaValidatesRequests(t *testing.T) {
 	}
 }
 
+// TestSubscribeSchemaGroupsFiltersByField keeps the published tool list compact.
+// One alternative per declared field, with operator/value shapes interned in
+// $defs, is what stops the 417 valid filter combinations from being written out
+// in full. A revert to one alternative per field/operator pair changes no
+// validation but multiplies the bytes every host downloads and every model sees.
+func TestSubscribeSchemaGroupsFiltersByField(t *testing.T) {
+	root := schemaOf(t, Definitions(catalogFixture()), "amg_subscribe")
+	shared := object(t, root["$defs"])
+	if len(shared) == 0 {
+		t.Fatal("amg_subscribe publishes no shared $defs")
+	}
+	asObjects := func(value any) []map[string]any {
+		switch typed := value.(type) {
+		case []map[string]any:
+			return typed
+		case []any:
+			out := make([]map[string]any, 0, len(typed))
+			for _, item := range typed {
+				out = append(out, object(t, item))
+			}
+			return out
+		default:
+			return nil
+		}
+	}
+
+	expected := 0
+	for _, app := range catalogFixture().apps {
+		if app.Enabled {
+			expected += len(app.Fields)
+		}
+	}
+	published := 0
+	for _, branch := range asObjects(root["oneOf"]) {
+		filters := object(t, object(t, branch["properties"])["filters"])
+		items := object(t, filters["items"])
+		alternatives := asObjects(items["oneOf"])
+		if alternatives == nil {
+			continue // an app with no declared fields uses genericFilter
+		}
+		published += len(alternatives)
+		for _, alt := range alternatives {
+			refs := asObjects(alt["allOf"])
+			if len(refs) != 1 {
+				t.Fatalf("filter alternative does not reference one shared operator profile: %v", alt)
+			}
+			ref, _ := refs[0]["$ref"].(string)
+			if !strings.HasPrefix(ref, "#/$defs/") {
+				t.Fatalf("unexpected operator profile ref %q", ref)
+			}
+			if _, ok := shared[strings.TrimPrefix(ref, "#/$defs/")]; !ok {
+				t.Errorf("dangling $ref %q", ref)
+			}
+			if value := object(t, object(t, alt["properties"])["value"]); len(value) != 0 {
+				t.Errorf("filter value schema is inlined instead of shared: %v", value)
+			}
+		}
+	}
+	if published != expected {
+		t.Errorf("published %d filter alternatives for %d declared fields; operators must not multiply them", published, expected)
+	}
+}
+
 // TestSubscribeSchemaPublishesRuntimeOperators holds the published filter schema
 // to model.ConditionOperators: every registry operator is expressible with the
 // value shape the runtime validator requires, a field only offers the operators

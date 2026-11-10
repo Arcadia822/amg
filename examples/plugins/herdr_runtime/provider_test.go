@@ -159,22 +159,24 @@ func TestResolveGatewayURL(t *testing.T) {
 
 // Extension bundle fixtures. The shipped entrypoint imports `../shared/hints.js`
 // and `../shared/endpoint.js`, and the endpoint imports `./sse.js`, so a bundle is
-// complete only when all four files are present.
+// complete only when all five files are present.
 const (
-	fixtureIndexBody    = "export default async function () {}\n"
-	fixtureHintsBody    = "export const TEST_HINT = 1;\n"
-	fixtureEndpointBody = "export const TEST_ENDPOINT = 1;\n"
-	fixtureSseBody      = "export const TEST_SSE = 1;\n"
+	fixtureIndexBody     = "export default async function () {}\n"
+	fixtureHintsBody     = "export const TEST_HINT = 1;\n"
+	fixtureEndpointBody  = "export const TEST_ENDPOINT = 1;\n"
+	fixtureSseBody       = "export const TEST_SSE = 1;\n"
+	fixtureToolSpecsBody = "export const TEST_TOOL_SPECS = 1;\n"
 )
 
 // completeExtensionFiles is the full file set of a bundle, keyed by the path each
 // file takes relative to the extensions directory.
 func completeExtensionFiles() map[string]string {
 	return map[string]string{
-		"omp/index.ts":       fixtureIndexBody,
-		"shared/hints.ts":    fixtureHintsBody,
-		"shared/endpoint.ts": fixtureEndpointBody,
-		"shared/sse.ts":      fixtureSseBody,
+		"omp/index.ts":         fixtureIndexBody,
+		"shared/hints.ts":      fixtureHintsBody,
+		"shared/endpoint.ts":   fixtureEndpointBody,
+		"shared/sse.ts":        fixtureSseBody,
+		"shared/tool_specs.ts": fixtureToolSpecsBody,
 	}
 }
 
@@ -216,7 +218,7 @@ func TestLoadExtensionContentFailsClosed(t *testing.T) {
 	// Every shared module the entrypoint imports belongs to the bundle. A missing
 	// one must fail here, before a session exists, instead of reaching the target
 	// and surfacing there as `Cannot find module '../shared/endpoint.js'`.
-	for _, missing := range []string{"shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts"} {
+	for _, missing := range []string{"shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts"} {
 		files := completeExtensionFiles()
 		delete(files, missing)
 		t.Setenv("AMG_OMP_EXTENSION_PATH", writeExtensionFixture(t, files))
@@ -270,16 +272,18 @@ func TestDeployExtensionSessionIsolation(t *testing.T) {
 	const sessionTwo = "test-session-2"
 
 	first := ExtensionBundle{
-		IndexContent:    []byte("export default function sessionOne() {}\n"),
-		HintsContent:    []byte("export const VERSION = 'session-1';\n"),
-		EndpointContent: []byte("export const VERSION = 'session-1';\n"),
-		SseContent:      []byte("export const VERSION = 'session-1';\n"),
+		IndexContent:     []byte("export default function sessionOne() {}\n"),
+		HintsContent:     []byte("export const VERSION = 'session-1';\n"),
+		EndpointContent:  []byte("export const VERSION = 'session-1';\n"),
+		SseContent:       []byte("export const VERSION = 'session-1';\n"),
+		ToolSpecsContent: []byte(fixtureToolSpecsBody),
 	}
 	second := ExtensionBundle{
-		IndexContent:    []byte("export default function sessionTwo() {}\n"),
-		HintsContent:    []byte("export const VERSION = 'session-2';\n"),
-		EndpointContent: []byte("export const VERSION = 'session-2';\n"),
-		SseContent:      []byte("export const VERSION = 'session-2';\n"),
+		IndexContent:     []byte("export default function sessionTwo() {}\n"),
+		HintsContent:     []byte("export const VERSION = 'session-2';\n"),
+		EndpointContent:  []byte("export const VERSION = 'session-2';\n"),
+		SseContent:       []byte("export const VERSION = 'session-2';\n"),
+		ToolSpecsContent: []byte(fixtureToolSpecsBody),
 	}
 
 	entryOne, err := client.DeployExtension(context.Background(), target, sessionOne, first)
@@ -350,10 +354,11 @@ func TestDeployExtensionRejectsIncompleteBundle(t *testing.T) {
 	const sessionName = "test-session-incomplete"
 
 	complete := ExtensionBundle{
-		IndexContent:    []byte(fixtureIndexBody),
-		HintsContent:    []byte(fixtureHintsBody),
-		EndpointContent: []byte(fixtureEndpointBody),
-		SseContent:      []byte(fixtureSseBody),
+		IndexContent:     []byte(fixtureIndexBody),
+		HintsContent:     []byte(fixtureHintsBody),
+		EndpointContent:  []byte(fixtureEndpointBody),
+		SseContent:       []byte(fixtureSseBody),
+		ToolSpecsContent: []byte(fixtureToolSpecsBody),
 	}
 	for _, incomplete := range []struct {
 		file  string
@@ -363,6 +368,7 @@ func TestDeployExtensionRejectsIncompleteBundle(t *testing.T) {
 		{file: "shared/hints.ts", clear: func(b *ExtensionBundle) { b.HintsContent = nil }},
 		{file: "shared/endpoint.ts", clear: func(b *ExtensionBundle) { b.EndpointContent = nil }},
 		{file: "shared/sse.ts", clear: func(b *ExtensionBundle) { b.SseContent = []byte{} }},
+		{file: "shared/tool_specs.ts", clear: func(b *ExtensionBundle) { b.ToolSpecsContent = []byte{} }},
 	} {
 		bundle := complete
 		incomplete.clear(&bundle)

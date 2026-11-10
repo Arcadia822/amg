@@ -626,21 +626,24 @@ const (
 	extensionHintsPath      = "shared/hints.ts"
 	extensionEndpointPath   = "shared/endpoint.ts"
 	extensionSsePath        = "shared/sse.ts"
+	extensionToolSpecsPath  = "shared/tool_specs.ts"
 )
 
 // ExtensionBundle is the complete set of files the shipped OMP extension needs at
 // its deployed location.
 //
-// The entrypoint imports its shared modules by relative path — `../shared/hints.js`
-// and `../shared/endpoint.js`, and the endpoint imports `./sse.js` — so every one
-// of them has to sit beside it in the same session-owned directory. A bundle
-// missing any of them is incomplete: it is neither deployed nor launched, because
-// the Harness would fail on it exactly as it fails on a missing module.
+// The entrypoint imports its shared modules by relative path — `../shared/hints.js`,
+// `../shared/endpoint.js` and `../shared/tool_specs.js`, and the endpoint imports
+// `./sse.js` — so every one of them has to sit beside it in the same session-owned
+// directory. A bundle missing any of them is incomplete: it is neither deployed nor
+// launched, because the Harness would fail on it exactly as it fails on a missing
+// module.
 type ExtensionBundle struct {
-	IndexContent    []byte
-	HintsContent    []byte
-	EndpointContent []byte
-	SseContent      []byte
+	IndexContent     []byte
+	HintsContent     []byte
+	EndpointContent  []byte
+	SseContent       []byte
+	ToolSpecsContent []byte
 }
 
 // files returns the bundle's files in their fixed deploy order: the shared
@@ -651,6 +654,7 @@ func (b ExtensionBundle) files() []extensionBundleFile {
 		{Path: extensionHintsPath, Content: b.HintsContent},
 		{Path: extensionEndpointPath, Content: b.EndpointContent},
 		{Path: extensionSsePath, Content: b.SseContent},
+		{Path: extensionToolSpecsPath, Content: b.ToolSpecsContent},
 		{Path: extensionEntrypointPath, Content: b.IndexContent},
 	}
 }
@@ -722,11 +726,16 @@ func loadExtensionContent() (ExtensionBundle, error) {
 	if err != nil {
 		return ExtensionBundle{}, err
 	}
+	toolSpecs, err := readExtensionFile("OMP extension shared dependency", filepath.Join(sharedDir, "tool_specs.ts"), sharedHint)
+	if err != nil {
+		return ExtensionBundle{}, err
+	}
 
 	return ExtensionBundle{
-		IndexContent:    index,
-		HintsContent:    hints,
-		EndpointContent: endpoint,
-		SseContent:      sse,
+		IndexContent:     index,
+		HintsContent:     hints,
+		EndpointContent:  endpoint,
+		SseContent:       sse,
+		ToolSpecsContent: toolSpecs,
 	}, nil
 }

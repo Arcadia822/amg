@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -158,10 +160,18 @@ func (s *Server) publishMCP() error {
 	return nil
 }
 
-func reply(w http.ResponseWriter, value any, err error) {
+// gzipMinBytes avoids compressing small answers whose gzip envelope would be
+// larger than the JSON itself. The tool catalog is the large one: it is mostly
+// repeated field and operator enums, so gzip cuts it by an order of magnitude.
+const gzipMinBytes = 1024
+
+func reply(w http.ResponseWriter, r *http.Request, value any, err error) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Add("Vary", "Accept-Encoding")
+	status := http.StatusOK
+	payload := value
 	if err != nil {
-		status := http.StatusBadRequest
+		status = http.StatusBadRequest
 		switch {
 		case errors.Is(err, model.ErrUnauthorized):
 			status = http.StatusUnauthorized
@@ -178,11 +188,51 @@ func reply(w http.ResponseWriter, value any, err error) {
 			// request: the caller's input was fine and retrying it changes nothing.
 			status = http.StatusServiceUnavailable
 		}
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		payload = map[string]any{"error": err.Error()}
+	}
+
+	var raw bytes.Buffer
+	if encodeErr := json.NewEncoder(&raw).Encode(payload); encodeErr != nil {
 		return
 	}
-	_ = json.NewEncoder(w).Encode(value)
+	if raw.Len() >= gzipMinBytes && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		_, writeErr := writer.Write(raw.Bytes())
+		closeErr := writer.Close()
+		if writeErr == nil && closeErr == nil {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(status)
+			_, _ = w.Write(compressed.Bytes())
+			return
+		}
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(raw.Bytes())
+}
+
+// acceptsGzip honors an explicit "gzip;q=0" while accepting the gzip token or
+// the "*" wildcard otherwise.
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		fields := strings.Split(part, ";")
+		token := strings.TrimSpace(fields[0])
+		if token != "*" && !strings.EqualFold(token, "gzip") {
+			continue
+		}
+		for _, param := range fields[1:] {
+			param = strings.TrimSpace(param)
+			if !strings.HasPrefix(param, "q=") {
+				continue
+			}
+			q, parseErr := strconv.ParseFloat(strings.TrimPrefix(param, "q="), 64)
+			if parseErr == nil && q == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // subscriberRead wraps one session-scoped read route. A request that presents a
@@ -193,7 +243,7 @@ func (s *Server) subscriberRead(h func(http.ResponseWriter, *http.Request, strin
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if caller := strings.TrimSpace(model.AccessContextFrom(r.Context()).SessionID); caller != "" && caller != id {
-			reply(w, nil, fmt.Errorf("%w: a session may read only its own subscriber rows", model.ErrForbidden))
+			reply(w, r, nil, fmt.Errorf("%w: a session may read only its own subscriber rows", model.ErrForbidden))
 			return
 		}
 		h(w, r, id)
@@ -253,10 +303,10 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 }
 
 func (s *Server) routes() error {
-	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { reply(w, map[string]any{"ok": true}, nil) })
-	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Hello(), nil) })
-	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, Definitions(s.Plugins), nil) })
-	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Core.Runtimes(), nil) })
+	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { reply(w, r, map[string]any{"ok": true}, nil) })
+	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Hello(), nil) })
+	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, r, Definitions(s.Plugins), nil) })
+	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Core.Runtimes(), nil) })
 	if s.Hosts != nil {
 		// The reverse-runtime transport: one whole-batch registration, one
 		// command stream per generation, one result channel. They are one
@@ -279,7 +329,7 @@ func (s *Server) routes() error {
 		// reason and never delivered as a wake-up.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		headers := sanitizeWebhookHeaders(r.Header)
@@ -292,11 +342,11 @@ func (s *Server) routes() error {
 			claimed.Source.Verified = false
 			admitted, err := s.Core.Ingest(r.Context(), *claimed)
 			if err == nil {
-				reply(w, publishAdmission(s.Core, r.Context(), admitted), nil)
+				reply(w, r, publishAdmission(s.Core, r.Context(), admitted), nil)
 				return
 			}
 			if !errors.Is(err, core.ErrAdmissionRejected) {
-				reply(w, nil, err)
+				reply(w, r, nil, err)
 				return
 			}
 			// The claim was recognized but the gateway refused the event: stage
@@ -306,42 +356,42 @@ func (s *Server) routes() error {
 		staged := plugin.StageUnrecognizedEvent(headers, body, r.Header.Get("Content-Type"), failure, time.Now().UTC())
 		admitted, err := s.Core.Ingest(r.Context(), staged)
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
-		reply(w, publishAdmission(s.Core, r.Context(), admitted), nil)
+		reply(w, r, publishAdmission(s.Core, r.Context(), admitted), nil)
 	})
 	s.mux.HandleFunc("POST /api/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		var p model.Event
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		p.Source.Verified = false
 		admitted, err := s.Core.Ingest(r.Context(), p)
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
-		reply(w, publishAdmission(s.Core, r.Context(), admitted), nil)
+		reply(w, r, publishAdmission(s.Core, r.Context(), admitted), nil)
 	})
 	s.mux.HandleFunc("GET /api/v1/subscribers", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Core.Subscribers(r.Context())
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("POST /api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		var p model.Subscriber
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		v, err := s.Core.RegisterSession(r.Context(), p)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/end", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		err := s.Core.EndSession(r.Context(), id)
-		reply(w, map[string]any{"ok": err == nil}, err)
+		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	// The session endpoint is the session's one live notification stream. It is
 	// an SSE attach, not the placeholder /api/v1/stream below: the response is
@@ -355,12 +405,12 @@ func (s *Server) routes() error {
 			Settings model.AgentSettings `json:"settings"`
 		}
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		v := model.Subscriber{ID: r.PathValue("id"), Kind: "agent", Title: p.Title, Harness: p.Settings.Harness, Workspace: p.Settings.Workspace, Settings: &p.Settings}
 		err := s.Core.PutAgent(r.Context(), v, p.Settings)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	// The unified subscription boundary replaces the old persistent-rule routes. It
 	// hands Core the credential the request actually presented - never a stored or
@@ -369,31 +419,31 @@ func (s *Server) routes() error {
 	// substitute for it.
 	s.mux.HandleFunc("GET /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Core.Subscriptions(r.Context(), r.URL.Query().Get("owner_id"))
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("POST /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
 		var p model.SubscriptionRequest
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		v, err := s.Core.CreateSubscription(r.Context(), p.Subscription())
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("PUT /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p model.SubscriptionRequest
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		record := p.Subscription()
 		record.ID = r.PathValue("id")
 		v, err := s.Core.CreateSubscription(r.Context(), record)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("DELETE /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		err := s.Core.CancelSubscription(r.Context(), r.PathValue("id"))
-		reply(w, map[string]any{"ok": err == nil}, err)
+		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	// A session-scoped read is bound to the caller that presents its own session
 	// header: one session can never enumerate another session's rows by naming it
@@ -401,19 +451,19 @@ func (s *Server) routes() error {
 	// trusted-network read.
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/apps", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.Apps(r.Context(), id)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
 	// The shared UI read route returns the unified records only.
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/rules", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.SubscriptionsForSubscriber(r.Context(), id)
-		reply(w, map[string]any{"subscriptions": v}, err)
+		reply(w, r, map[string]any{"subscriptions": v}, err)
 	}))
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/apps/{app}/events", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		limit := 30
 		if raw := r.URL.Query().Get("limit"); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n < 1 || n > 100 {
-				reply(w, nil, errors.New("invalid limit"))
+				reply(w, r, nil, errors.New("invalid limit"))
 				return
 			}
 			limit = n
@@ -427,77 +477,77 @@ func (s *Server) routes() error {
 		case "retained":
 			v, err = s.Core.EventsRetained(r.Context(), id, r.PathValue("app"), r.URL.Query().Get("cursor"), limit)
 		default:
-			reply(w, nil, fmt.Errorf("invalid scope %q", scope))
+			reply(w, r, nil, fmt.Errorf("invalid scope %q", scope))
 			return
 		}
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/events/{event}", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.Detail(r.Context(), id, r.PathValue("event"), false)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/notifications", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.Notifications(r.Context(), id)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/triggers", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.Triggers(r.Context(), id)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
 	s.mux.HandleFunc("GET /api/v1/subscribers/{id}/behaviors", s.subscriberRead(func(w http.ResponseWriter, r *http.Request, id string) {
 		v, err := s.Core.BehaviorResults(r.Context(), id)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	}))
-	s.mux.HandleFunc("GET /api/v1/apps", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Plugins.Apps(), nil) })
-	s.mux.HandleFunc("GET /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Plugins.Plugins(), nil) })
+	s.mux.HandleFunc("GET /api/v1/apps", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Plugins.Apps(), nil) })
+	s.mux.HandleFunc("GET /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Plugins.Plugins(), nil) })
 	s.mux.HandleFunc("POST /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Path string `json:"path"`
 		}
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		err := s.Plugins.Install(r.Context(), p.Path)
 		if err == nil {
 			err = s.publishMCP()
 		}
-		reply(w, map[string]any{"ok": err == nil}, err)
+		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	s.mux.HandleFunc("PUT /api/v1/plugins/{id}/enabled", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Enabled bool `json:"enabled"`
 		}
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		err := s.Plugins.SetEnabled(r.Context(), r.PathValue("id"), p.Enabled)
 		if err == nil {
 			err = s.publishMCP()
 		}
-		reply(w, map[string]any{"ok": err == nil}, err)
+		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	s.mux.HandleFunc("DELETE /api/v1/plugins/{id}", func(w http.ResponseWriter, r *http.Request) {
 		err := s.Plugins.Uninstall(r.Context(), r.PathValue("id"))
 		if err == nil {
 			err = s.publishMCP()
 		}
-		reply(w, map[string]any{"ok": err == nil}, err)
+		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	s.mux.HandleFunc("POST /api/v1/tools/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var p json.RawMessage
 		if err := decode(w, r, &p); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		v, err := s.Tools.Call(r.Context(), r.Header.Get("X-AMG-Session-ID"), r.PathValue("name"), p)
-		reply(w, v, err)
+		reply(w, r, v, err)
 	})
 	s.mux.HandleFunc("GET /api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			reply(w, nil, errors.New("streaming unavailable"))
+			reply(w, r, nil, errors.New("streaming unavailable"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -524,7 +574,7 @@ func (s *Server) routes() error {
 	manageResource := func(action string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			v, err := s.Plugins.ManageResource(r.Context(), r.PathValue("app"), r.PathValue("id"), action)
-			reply(w, v, err)
+			reply(w, r, v, err)
 		}
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))

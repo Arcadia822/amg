@@ -38,18 +38,18 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 	// different header is refused before any stream exists, so one session can
 	// never attach, or be silenced by, another session's endpoint.
 	if id == "" || strings.TrimSpace(r.Header.Get("X-AMG-Session-ID")) != id {
-		reply(w, nil, errors.New("X-AMG-Session-ID must equal the endpoint's session id"))
+		reply(w, r, nil, errors.New("X-AMG-Session-ID must equal the endpoint's session id"))
 		return
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		reply(w, nil, errors.New("streaming unavailable"))
+		reply(w, r, nil, errors.New("streaming unavailable"))
 		return
 	}
 
 	stream, err := s.Core.AttachEndpoint(r.Context(), id)
 	if err != nil {
-		reply(w, nil, err)
+		reply(w, r, nil, err)
 		return
 	}
 	// The detach must run after this request's own context is canceled, so it
@@ -198,7 +198,7 @@ func endpointFramePayload(frame model.EndpointFrame) (string, []byte, bool) {
 func (s *Server) sessionEndpointHeartbeat(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" || strings.TrimSpace(r.Header.Get("X-AMG-Session-ID")) != id {
-		reply(w, nil, errors.New("X-AMG-Session-ID must equal the endpoint's session id"))
+		reply(w, r, nil, errors.New("X-AMG-Session-ID must equal the endpoint's session id"))
 		return
 	}
 	var p struct {
@@ -206,16 +206,16 @@ func (s *Server) sessionEndpointHeartbeat(w http.ResponseWriter, r *http.Request
 		ChallengeID string `json:"challenge_id"`
 	}
 	if err := decode(w, r, &p); err != nil {
-		reply(w, nil, err)
+		reply(w, r, nil, err)
 		return
 	}
 	if strings.TrimSpace(p.Generation) == "" || strings.TrimSpace(p.ChallengeID) == "" {
-		reply(w, nil, errors.New("generation and challenge_id are required"))
+		reply(w, r, nil, errors.New("generation and challenge_id are required"))
 		return
 	}
 	if err := s.Core.AcknowledgeEndpointHeartbeat(r.Context(), id, p.Generation, p.ChallengeID); err != nil {
-		reply(w, nil, err)
+		reply(w, r, nil, err)
 		return
 	}
-	reply(w, map[string]any{"ok": true}, nil)
+	reply(w, r, map[string]any{"ok": true}, nil)
 }

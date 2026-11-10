@@ -75,6 +75,7 @@ import { createInitialAttentionState,
 	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
 	SubscriptionRefresher } from "../shared/hints.js";
 import { runSessionEndpoint } from "../shared/endpoint.js";
+import { fetchToolSpecs } from "../shared/tool_specs.js";
 interface PiExtensionContext {
 	sessionManager: {
 		getSessionId(): string;
@@ -883,18 +884,11 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	// surface is exactly what the gateway declares, with no local spec table behind it.
 	// Unreachable, non-OK, malformed or empty discovery fails initialization instead of
 	// offering the session a tool surface the gateway never defined.
+	// Discovery waits up to 15s per attempt and retries one transient failure (shared/tool_specs.ts).
 	const schemaUrl = `${gatewayUrl}/api/v1/tool-schemas`;
 	let toolSpecs: ToolSchemaItem[];
 	try {
-		const schemaRes = await fetch(schemaUrl, { signal: AbortSignal.timeout(1500) });
-		if (!schemaRes.ok) {
-			throw new Error(`HTTP ${schemaRes.status}`);
-		}
-		const fetched: unknown = await schemaRes.json();
-		if (!Array.isArray(fetched) || fetched.length === 0) {
-			throw new Error("the endpoint returned no tool definitions");
-		}
-		toolSpecs = (fetched as ToolSchemaItem[])
+		toolSpecs = (await fetchToolSpecs(schemaUrl))
 			.filter(spec => spec.name !== "amg_wait")
 			.map(spec => spec.name === "amg_subscribe"
 				? { ...spec, inputSchema: stripBoundLaunchFields(spec.inputSchema) as Record<string, unknown> }

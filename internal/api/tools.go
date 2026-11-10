@@ -36,9 +36,16 @@ type ToolSpec struct {
 	Conditions  []map[string]any
 }
 
+// schemaDefsKey carries the shared filter definitions built from the live catalog
+// into Schema(), which hoists them to the document root. It is never a real tool
+// argument: Schema() removes it from properties before publishing.
+const schemaDefsKey = "$defs"
+
 // ToolSpecs is the single tool-definition source. Filter enums come from the live
 // catalog, so a host never maintains a second copy of the subscribe properties.
 func ToolSpecs(catalog model.Catalog) []ToolSpec {
+	defs := map[string]any{}
+	branches := subscribeBranches(catalog, defs)
 	str := func(description string) any { return map[string]any{"type": "string", "description": description} }
 	integer := func(description string) any { return map[string]any{"type": "integer", "description": description} }
 	filters := func() any { return map[string]any{"type": "array", "items": genericFilter()} }
@@ -57,7 +64,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		"additionalProperties": false,
 	}
 
-	return []ToolSpec{
+	specs := []ToolSpec{
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
 		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
@@ -108,7 +115,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			},
 			"channel":   str("作用域地址：App 声明的 canonical channel（具名 Inbox 只接受 inbox.<id>；session.<id>/agent.<owner> 默认地址已停用）；仅 in-session"),
 			"behaviors": stringsArray("订阅命中时执行的行为标识；仅 in-session"),
-		}, []string{"app"}, subscribeBranches(catalog), subscribeConditions(catalog)},
+		}, []string{"app"}, branches, subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
 		{"amg_send", "发送消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
@@ -121,6 +128,19 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 	}
+	if len(defs) > 0 {
+		for i := range specs {
+			if specs[i].Name == "amg_subscribe" {
+				props := make(map[string]any, len(specs[i].Properties)+1)
+				for k, v := range specs[i].Properties {
+					props[k] = v
+				}
+				props[schemaDefsKey] = defs
+				specs[i].Properties = props
+			}
+		}
+	}
+	return specs
 }
 
 // BuiltinToolNames returns every core tool name the API serves itself. The
@@ -206,8 +226,9 @@ func subscribeConditions(catalog model.Catalog) []map[string]any {
 // subscribeBranches builds one discriminator branch per catalog app: the branch
 // pins the app id and the filter paths (with each path's declared values) that this
 // app actually accepts, so the model sees the real enum instead of a hand-copied
-// property table. Runtime catalog validation stays authoritative.
-func subscribeBranches(catalog model.Catalog) []map[string]any {
+// property table. Runtime catalog validation stays authoritative. defs collects
+// the shared value/operator schemas every branch references.
+func subscribeBranches(catalog model.Catalog, defs map[string]any) []map[string]any {
 	if catalog == nil {
 		return nil
 	}
@@ -226,48 +247,83 @@ func subscribeBranches(catalog model.Catalog) []map[string]any {
 			properties["mode"] = map[string]any{"type": "string", "enum": app.Delivery.Modes}
 		}
 		if len(app.Fields) > 0 {
-			properties["filters"] = filterSchema(app)
+			properties["filters"] = filterSchema(app, defs)
 		}
 		branches = append(branches, map[string]any{"required": []string{"app"}, "properties": properties})
 	}
 	return branches
 }
 
-// filterSchema describes one app's filters as one alternative per declared field
-// and operator, coupling op and value so each published alternative accepts
-// exactly what the runtime validator accepts for that field: the field's own
-// declared value for eq, an array of them for in, an explicit boolean for
-// exists, and for gte/lte and prefix the operator's number/string shape
-// intersected with the field's declared type and enum. A combination whose
-// intersection is empty is not published at all, so the model never sees a
-// filter the runtime would refuse.
-func filterSchema(app model.App) map[string]any {
-	alternatives := make([]map[string]any, 0, len(app.Fields)*len(model.ConditionOperatorNames()))
+// filterSchema groups one alternative per declared field instead of one per
+// field/operator pair: the path and the allowed operators appear once, and an
+// allOf reference to a shared operator profile couples each op to exactly the
+// value shape the runtime validator accepts. Value schemas and whole operator
+// profiles are interned in $defs, so the 417 valid combinations no longer repeat
+// their enums and boilerplate. Validation stays identical to the flat form; only
+// the parameter organization changes.
+func filterSchema(app model.App, defs map[string]any) map[string]any {
+	values := map[string]string{}
+	profiles := map[string]string{}
+	alternatives := make([]map[string]any, 0, len(app.Fields))
 	for _, field := range app.Fields {
 		if field.Path == "" {
 			continue
 		}
+		opCases := make([]map[string]any, 0, len(model.ConditionOperatorNames()))
+		ops := make([]string, 0, len(model.ConditionOperatorNames()))
 		for _, op := range model.ConditionOperatorNames() {
 			value, ok := operatorValueSchema(field, op)
 			if !ok {
 				continue
 			}
-			alternatives = append(alternatives, map[string]any{
-				"type": "object",
+			ops = append(ops, op)
+			valueName := internSchema(defs, values, "v", value)
+			opCases = append(opCases, map[string]any{
 				"properties": map[string]any{
-					"path":  map[string]any{"type": "string", "enum": []string{field.Path}},
-					"op":    map[string]any{"type": "string", "enum": []string{op}},
-					"value": value,
+					"op":    map[string]any{"const": op},
+					"value": map[string]any{"$ref": "#/$defs/" + valueName},
 				},
-				"required":             []string{"path", "op", "value"},
-				"additionalProperties": false,
 			})
 		}
+		if len(opCases) == 0 {
+			continue
+		}
+		profileName := internSchema(defs, profiles, "p", map[string]any{"oneOf": opCases})
+		alternatives = append(alternatives, map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":  map[string]any{"type": "string", "enum": []string{field.Path}},
+				"op":    map[string]any{"type": "string", "enum": ops},
+				"value": map[string]any{},
+			},
+			"required":             []string{"path", "op", "value"},
+			"additionalProperties": false,
+			"allOf":                []any{map[string]any{"$ref": "#/$defs/" + profileName}},
+		})
 	}
 	if len(alternatives) == 0 {
 		return map[string]any{"type": "array", "items": genericFilter()}
 	}
 	return map[string]any{"type": "array", "items": map[string]any{"oneOf": alternatives}}
+}
+
+// internSchema stores one schema fragment under a stable content-addressed name
+// and returns that name. Names are driven by the shared defs size, so value and
+// profile definitions never collide.
+func internSchema(defs map[string]any, seen map[string]string, prefix string, fragment any) string {
+	raw, err := json.Marshal(fragment)
+	if err != nil {
+		// The fragments are plain maps/slices/strings built above; this cannot fail.
+		panic(err)
+	}
+	key := string(raw)
+	if name, ok := seen[key]; ok {
+		return name
+	}
+	name := prefix + strconv.Itoa(len(defs))
+	seen[key] = name
+	defs[name] = fragment
+	return name
 }
 
 // jsonFamily is one scalar JSON family an operator's value must belong to.
@@ -432,11 +488,21 @@ func genericFilter() map[string]any {
 // Schema renders the JSON schema of one tool, including its app discriminator
 // branches and mode conditions.
 func (spec ToolSpec) Schema() map[string]any {
-	properties := spec.Properties
-	if properties == nil {
-		properties = map[string]any{}
+	properties := make(map[string]any, len(spec.Properties)+1)
+	var defs map[string]any
+	for k, v := range spec.Properties {
+		if k == schemaDefsKey {
+			if shared, ok := v.(map[string]any); ok {
+				defs = shared
+			}
+			continue
+		}
+		properties[k] = v
 	}
 	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
+	if len(defs) > 0 {
+		schema[schemaDefsKey] = defs
+	}
 	if len(spec.Required) > 0 {
 		schema["required"] = spec.Required
 	}

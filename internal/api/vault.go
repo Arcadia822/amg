@@ -31,37 +31,37 @@ type vaultRemoveRequest struct {
 func (s *Server) registerVaultRoutes() {
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/vault", func(w http.ResponseWriter, r *http.Request) {
 		declarations, err := s.Plugins.VaultDeclarations(r.Context(), r.PathValue("app"))
-		reply(w, declarations, err)
+		reply(w, r, declarations, err)
 	})
 
 	s.mux.HandleFunc("PUT /api/v1/apps/{app}/vault/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var body vaultPutRequest
 		if err := decode(w, r, &body); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		declaration, err := s.Plugins.PutVaultValue(r.Context(), r.PathValue("app"), r.PathValue("name"), body.Value, body.Rev)
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		// The metadata answer is deliberate: a write must not echo the value it stored
 		// back through a response body that a caller may log.
-		reply(w, declaration, nil)
+		reply(w, r, declaration, nil)
 	})
 
 	s.mux.HandleFunc("DELETE /api/v1/apps/{app}/vault/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var body vaultRemoveRequest
 		if err := decode(w, r, &body); err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
 		entry, err := s.Plugins.RemoveVaultValue(r.Context(), r.PathValue("app"), r.PathValue("name"), body.Rev)
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
-		reply(w, map[string]any{
+		reply(w, r, map[string]any{
 			"app":  entry.App,
 			"name": entry.Name,
 			"kind": entry.Kind,
@@ -75,10 +75,10 @@ func (s *Server) registerVaultRoutes() {
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/vault/{name}/reveal", func(w http.ResponseWriter, r *http.Request) {
 		value, err := s.Plugins.RevealVaultValue(r.Context(), r.PathValue("app"), r.PathValue("name"))
 		if err != nil {
-			reply(w, nil, err)
+			reply(w, r, nil, err)
 			return
 		}
-		reply(w, map[string]any{
+		reply(w, r, map[string]any{
 			"app":   r.PathValue("app"),
 			"name":  r.PathValue("name"),
 			"value": value,
