@@ -198,29 +198,11 @@ func renderPostContent(v any) string {
 	}
 }
 
-// renderPostParagraphs distinguishes the two array shapes Feishu uses:
-//   - [][]element: every inner array is one line (a paragraph);
-//   - []element: a flat run, where block elements start their own line.
 func renderPostParagraphs(items []any) string {
-	if len(items) == 0 {
-		return ""
-	}
-	nested := false
-	for _, item := range items {
-		if _, ok := item.([]any); ok {
-			nested = true
-			break
-		}
-	}
-	if !nested {
-		return renderFlatElements(items)
-	}
 	lines := make([]string, 0, len(items))
 	for _, paragraph := range items {
 		if elements, ok := paragraph.([]any); ok {
 			lines = append(lines, renderInlineElements(elements))
-		} else {
-			lines = append(lines, renderPostElement(paragraph))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -232,48 +214,6 @@ func renderInlineElements(elements []any) string {
 		line.WriteString(renderPostElement(element))
 	}
 	return line.String()
-}
-
-// renderFlatElements keeps text, links and mentions on the same line while
-// giving images, files, code blocks and unknown elements a line of their own.
-func renderFlatElements(elements []any) string {
-	var lines []string
-	var line strings.Builder
-	flush := func() {
-		if line.Len() > 0 {
-			lines = append(lines, line.String())
-			line.Reset()
-		}
-	}
-	for _, element := range elements {
-		rendered := renderPostElement(element)
-		if postElementIsBlock(element) {
-			flush()
-			if rendered != "" {
-				lines = append(lines, rendered)
-			}
-			continue
-		}
-		line.WriteString(rendered)
-	}
-	flush()
-	return strings.Join(lines, "\n")
-}
-
-// postElementIsBlock reports whether an element stands on its own line. Unknown
-// tags are block-level so their explicit context is never hidden inside a run of
-// text.
-func postElementIsBlock(element any) bool {
-	obj, ok := element.(map[string]any)
-	if !ok {
-		return false
-	}
-	switch strings.ToLower(stringValue(obj["tag"])) {
-	case "text", "a", "at", "emotion":
-		return false
-	default:
-		return true
-	}
 }
 
 func renderPostElement(element any) string {

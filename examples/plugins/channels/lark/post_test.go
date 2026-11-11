@@ -206,8 +206,8 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 				"title":   "日报",
 				"content": []any{},
 				"content_v2": []any{
-					map[string]any{"tag": "md", "text": "第一行:[超链接<at user_id=\"ou_fixture_user\"></at>\n第二行:文本"},
-					map[string]any{"tag": "media", "file_key": "file_v2_fixture", "image_key": "img_v2_fixture"},
+					[]any{map[string]any{"tag": "md", "text": "第一行:[超链接<at user_id=\"ou_fixture_user\"></at>\n第二行:文本"}},
+					[]any{map[string]any{"tag": "media", "file_key": "file_v2_fixture", "image_key": "img_v2_fixture"}},
 				},
 			})),
 			want: strings.Join([]string{
@@ -218,9 +218,9 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 			}, "\n"),
 		},
 		{
-			name: "received content concatenates inline elements",
-			raw:  `{"content":[{"tag":"text","text":"foo"},{"tag":"text","text":"bar"}]}`,
-			want: "foobar",
+			name: "received content concatenates inline elements within paragraphs",
+			raw:  `{"content":[[{"tag":"text","text":"foo"},{"tag":"text","text":"bar"}],[{"tag":"text","text":"baz"}]]}`,
+			want: "foobar\nbaz",
 		},
 		{
 			name: "mention, @all, hr, emotion and code block",
