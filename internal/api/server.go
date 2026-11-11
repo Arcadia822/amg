@@ -282,7 +282,7 @@ func credentialHeader(name string) bool {
 	switch lower {
 	case "authorization", "proxy-authorization", "proxy_authorization",
 		"cookie", "set-cookie", "set_cookie",
-		"x-amg-session-id", "x-amg-session", "x-amg-token", "x-amg-management-key":
+		"x-amg-session-id", "x-amg-session", "x-amg-token", "x-amg-management-key", "x-amg-endpoint-generation":
 		return true
 	}
 	for _, marker := range []string{"token", "secret", "signature", "api-key", "apikey", "credential", "bearer"} {
@@ -395,7 +395,13 @@ func (s *Server) routes() error {
 	})
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/end", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		err := s.Core.EndSession(r.Context(), id)
+		generation := strings.TrimSpace(r.Header.Get("X-AMG-Endpoint-Generation"))
+		access := model.AccessContextFrom(r.Context())
+		if access.SessionID != "" && (access.SessionID != id || generation == "") {
+			reply(w, r, nil, core.ErrForbidden)
+			return
+		}
+		err := s.Core.EndSessionGeneration(r.Context(), id, generation)
 		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	// The session endpoint is the session's one live notification stream. It is
@@ -587,6 +593,10 @@ func (s *Server) routes() error {
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))
 	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/close", manageResource("close"))
+	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/legacy-isolation", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Core.PreserveLegacyThreads(r.Context(), r.PathValue("app"), r.PathValue("id"))
+		reply(w, r, v, err)
+	})
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/owner", func(w http.ResponseWriter, r *http.Request) {
 		resource, err := s.Core.AppResourceOwner(r.Context(), r.PathValue("app"), r.PathValue("id"))
 		reply(w, r, resource, err)

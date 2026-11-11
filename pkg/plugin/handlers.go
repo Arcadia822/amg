@@ -44,6 +44,7 @@ type App struct {
 	BodyTemplate            string
 	Resources               []model.AppResource
 	ValidateResourceBinding func(context.Context, string) error
+	PreserveLegacyThreads   func(context.Context, string) (any, error)
 	// Tools are model-dispatchable tools owned by this App. A tool call
 	// arrives with a live ToolCallScope bound to the real caller.
 	Tools []Tool

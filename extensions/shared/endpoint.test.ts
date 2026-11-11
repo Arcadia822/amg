@@ -337,6 +337,29 @@ describe("AMG session endpoint client", () => {
 		assert.deepEqual(attempts, ["stale", "current"]);
 	});
 
+	it("carries the last generation on reconnect and stops when replacement rejects it", async () => {
+		const attempts: string[] = [];
+		const result = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "same-real-session",
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => {},
+			retryDelayMs: 0,
+			fetchImpl: async (_url, init) => {
+				attempts.push(new Headers(init.headers).get("X-AMG-Endpoint-Generation") ?? "");
+				if (attempts.length === 1) {
+					const response = streamResponse(["event: ready\ndata: {}\n\n"]);
+					response.headers.set("X-AMG-Endpoint-Generation", "generation-a");
+					return response;
+				}
+				return statusResponse(400);
+			},
+		});
+		assert.deepEqual(attempts, ["", "generation-a"]);
+		assert.deepEqual(result, { reason: "rejected", status: 400 });
+	});
+
 	it("targets the session endpoint path and encodes the session id", async () => {
 		const controller = new AbortController();
 		let requested = "";

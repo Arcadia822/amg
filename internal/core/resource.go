@@ -368,6 +368,9 @@ func (s *Service) AuthorizeResourceTool(ctx context.Context, appID, resourceID s
 }
 
 func (s *Service) resolveResourceAudience(ctx context.Context, event model.Event) (model.Event, error) {
+	if err := s.rejectIsolatedLegacyThread(ctx, event); err != nil {
+		return event, err
+	}
 	if event.ResourceID == "" {
 		return event, nil
 	}

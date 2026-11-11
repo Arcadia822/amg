@@ -46,6 +46,9 @@ export interface EndpointOptions {
   onControl?: (control: unknown) => void;
   /** Receives each `heartbeat` payload. The caller acknowledges it. */
   onHeartbeat?: (heartbeat: unknown) => void;
+  /** Ownership retained across explicit transport retries by the same process. */
+  previousGeneration?: string;
+  onGeneration?: (generation: string) => void;
   /** Diagnostic line, event ids only — never a token or message content. */
   log?: (message: string) => void;
   /** Delay before reconnecting after a 5xx, a transport error or a normal end. */
@@ -77,6 +80,7 @@ export async function runSessionEndpoint(
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
   const fetchImpl = options.fetchImpl ?? fetch;
   const url = `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint`;
+  let generation = options.previousGeneration ?? "";
 
   while (!signal.aborted) {
     try {
@@ -86,6 +90,7 @@ export async function runSessionEndpoint(
           ...headers(),
           "X-AMG-Session-ID": sessionId,
           Accept: "text/event-stream",
+          ...(generation ? { "X-AMG-Endpoint-Generation": generation } : {}),
         },
         signal,
       });
@@ -101,6 +106,8 @@ export async function runSessionEndpoint(
         }
         throw new Error(`HTTP ${response.status}`);
       }
+      generation = response.headers.get("X-AMG-Endpoint-Generation") || generation;
+      if (generation) options.onGeneration?.(generation);
       if (!response.body) {
         throw new Error("the endpoint response carried no body");
       }

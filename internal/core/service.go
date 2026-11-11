@@ -2048,6 +2048,12 @@ func sameStrings(a, b []string) bool {
 // this explicit end - or an authoritative process-exit report that calls it -
 // ends a session; a disconnect, an idle session or a hub restart never does.
 func (s *Service) EndSession(ctx context.Context, id string) error {
+	return s.EndSessionGeneration(ctx, id, "")
+}
+
+// EndSessionGeneration refuses a delayed finalization from a replaced transport.
+// An empty generation is reserved for explicit management/process-exit callers.
+func (s *Service) EndSessionGeneration(ctx context.Context, id, generation string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -2073,6 +2079,15 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	if status == "ended" {
 		return ErrAlreadyEnded
+	}
+	if generation != "" {
+		var current string
+		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_generation FROM subscribers WHERE id = ?`, id).Scan(&current); err != nil {
+			return err
+		}
+		if current != generation {
+			return fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
+		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -2185,6 +2200,12 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 // its endpoint_online fact is published only after that observation commits.
 // Online is never inferred from traffic, and attaching replays nothing.
 func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*EndpointStream, error) {
+	return s.AttachEndpointGeneration(ctx, sessionID, "")
+}
+
+// AttachEndpointGeneration reconnects only the transport which still owns the
+// last generation. An initial attach intentionally replaces the old transport.
+func (s *Service) AttachEndpointGeneration(ctx context.Context, sessionID, previous string) (*EndpointStream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -2206,6 +2227,15 @@ func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*Endpoi
 	// than reopening a session that was explicitly ended.
 	if status == "ended" {
 		return nil, ErrAlreadyEnded
+	}
+	if previous != "" {
+		var current string
+		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_generation FROM subscribers WHERE id = ?`, sessionID).Scan(&current); err != nil {
+			return nil, err
+		}
+		if current != previous {
+			return nil, fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
+		}
 	}
 
 	// Commit the observation before touching the live registry: the only

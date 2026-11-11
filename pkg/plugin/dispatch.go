@@ -221,6 +221,22 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 		}
 		c.respond(id, result, nil)
 
+	case "resource.legacy-isolation":
+		var input struct {
+			AppID      string `json:"app_id"`
+			ResourceID string `json:"resource_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &input); err != nil {
+			c.respond(id, nil, invalidParams(err))
+			return
+		}
+		app := c.appByID(input.AppID)
+		if app == nil || app.PreserveLegacyThreads == nil {
+			c.respond(id, nil, WireErrorFrom(model.ErrForbidden))
+			return
+		}
+		result, err := app.PreserveLegacyThreads(ctx, input.ResourceID)
+		c.respond(id, result, WireErrorFrom(err))
 	case "resource.binding.validate":
 		var input struct {
 			AppID      string `json:"app_id"`

@@ -10,10 +10,9 @@
  *    gateway's authoritative response on initial session_start registration),
  *    `launch_settings` (inherited harness/workspace, plus runtime from AMG_RUNTIME_ID
  *    when the process runs under a registered Runtime) and `launch_bound: true`.
- * 2. Termination: `session_shutdown` fires at process end only — never on a
- *    switch. It POSTs /api/v1/sessions/{current-session}/end and stops the
- *    endpoint. A session switched away from is never ended: /new, fork and resume
- *    keep it resumable, so switching away only disconnects its endpoint.
+ * 2. Transport lifetime: `session_shutdown` releases this process's endpoint.
+ *    Shutdown, /new, fork and resume preserve the durable Session; finalization
+ *    is an explicit gateway management or authoritative process-exit operation.
  * 3. Tools: fetch the tool definitions from GET /api/v1/tool-schemas — the single
  *    definition source — strip the bound harness/workspace (and runtime, when the
  *    process runs under AMG_RUNTIME_ID) out of amg_subscribe's new-session-setup,
@@ -22,7 +21,7 @@
  *    malformed or empty discovery fails initialization instead of falling back to a
  *    local spec set. The surface stays dynamic: a tool the gateway adds (an Inbox
  *    create tool, the Runtime directory) is registered without a local change.
- * 4. Credential: every request — registration, session end, tool calls and the
+ * 4. Credential: every request — registration, tool calls and the
  *    notification endpoint — carries the standard `Authorization: Bearer` value
  *    read from AMG_TOKEN_FILE. With no configured credential, the token returned by
  *    an Inbox creation result is adopted privately in memory for later calls and the
@@ -330,6 +329,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   let endpointStopped = false;
   let endpointRunning = false;
   let currentEndpointAbort: AbortController | null = null;
+  const endpointGenerations = new Map<string, string>();
   // Monotonic attempt epoch. Every start is its own attempt, so a draining
   // attempt can never clear the running flag of the one that replaced it, even
   // within the same session generation.
@@ -813,6 +813,12 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         const result = await runSessionEndpoint({
           gatewayUrl,
           sessionId,
+          previousGeneration: endpointGenerations.get(sessionId),
+          onGeneration: (generation) => {
+            if (epoch === endpointEpoch && !signal.aborted) {
+              endpointGenerations.set(sessionId, generation);
+            }
+          },
           // Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
           // Inbox credential reaches the reconnect without a restart.
           headers: authHeader,
@@ -1012,9 +1018,8 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     await registerAndListen(ctx, false);
   });
 
-  // 2. Session Shutdown Hook — process end only, never fired by a switch. Ends
-  // exactly the session that is current now; a session switched away from keeps
-  // its registration and can legitimately be resumed later.
+  // Harness shutdown releases this process's transport. Durable finalization
+  // remains an explicit gateway management/process-exit operation.
   pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
     liveCtx = ctx;
     endpointStopped = true;
@@ -1030,22 +1035,6 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     subscriptionRefresher.abort("shutdown");
     if (currentEndpointAbort) {
       currentEndpointAbort.abort("shutdown");
-    }
-    const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
-    if (!sessionId) {
-      return;
-    }
-    try {
-      await fetch(
-        `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...authHeader() },
-          body: JSON.stringify({}),
-        },
-      );
-    } catch (err) {
-      console.error(`[AMG] Error reporting session end: ${String(err)}`);
     }
   });
   pi.on("context", async (event, ctx: ExtensionContext) => {
