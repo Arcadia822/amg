@@ -97,53 +97,43 @@ type postLocale struct {
 //
 //   - {"zh_cn":{"title":...,"content":[[...]]},"en_us":{...}} (locale map)
 //   - {"title":...,"content":[[...]],"content_v2":[...]} (received message)
-//   - a bare content array, or a single body object without a locale wrapper
 //
 // Every locale is kept and rendered in a stable order, so a multi-language post
 // never loses one of its renderings.
 func postLocaleBodies(root any) []postLocale {
-	switch typed := root.(type) {
-	case nil:
+	typed, ok := root.(map[string]any)
+	if !ok {
 		return nil
-	case []any:
-		return []postLocale{{content: typed}}
-	case map[string]any:
-		// Some delivery shapes wrap the locale map in a single "post" object.
-		if inner, ok := typed["post"].(map[string]any); ok && len(typed) == 1 {
-			return postLocaleBodies(inner)
-		}
-		if _, ok := typed["content"]; ok {
-			return []postLocale{newPostLocale("", typed)}
-		}
-		if _, ok := typed["content_v2"]; ok {
-			return []postLocale{newPostLocale("", typed)}
-		}
-		if _, ok := typed["title"]; ok {
-			return []postLocale{newPostLocale("", typed)}
-		}
-		keys := make([]string, 0, len(typed))
-		for k := range typed {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			ri, rj := localeRank(keys[i]), localeRank(keys[j])
-			if ri != rj {
-				return ri < rj
-			}
-			return keys[i] < keys[j]
-		})
-		bodies := make([]postLocale, 0, len(keys))
-		for _, k := range keys {
-			if inner, ok := typed[k].(map[string]any); ok {
-				bodies = append(bodies, newPostLocale(k, inner))
-			} else {
-				bodies = append(bodies, postLocale{locale: k, content: typed[k]})
-			}
-		}
-		return bodies
-	default:
-		return []postLocale{{content: root}}
 	}
+	if _, ok := typed["content"]; ok {
+		return []postLocale{newPostLocale("", typed)}
+	}
+	if _, ok := typed["content_v2"]; ok {
+		return []postLocale{newPostLocale("", typed)}
+	}
+	if _, ok := typed["title"]; ok {
+		return []postLocale{newPostLocale("", typed)}
+	}
+	keys := make([]string, 0, len(typed))
+	for k := range typed {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ri, rj := localeRank(keys[i]), localeRank(keys[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return keys[i] < keys[j]
+	})
+	bodies := make([]postLocale, 0, len(keys))
+	for _, k := range keys {
+		if inner, ok := typed[k].(map[string]any); ok {
+			bodies = append(bodies, newPostLocale(k, inner))
+		} else {
+			bodies = append(bodies, postLocale{locale: k, content: typed[k]})
+		}
+	}
+	return bodies
 }
 
 // localeRank puts the two most common renderings first; map iteration order is
@@ -326,7 +316,7 @@ func renderTaggedElement(obj map[string]any) string {
 		return renderPostMention(obj)
 	case "img":
 		return postRefMarker("图片", obj, "image_key")
-	case "media", "file", "video":
+	case "media":
 		return postRefMarker("文件", obj, "file_name", "file_key", "image_key")
 	case "emotion":
 		if text := stringValue(obj["text"]); text != "" {
@@ -359,6 +349,9 @@ func renderPostMention(obj map[string]any) string {
 		return "@" + name
 	}
 	if id != "" {
+		if strings.HasPrefix(id, "@") {
+			return id
+		}
 		return "@" + id
 	}
 	return "@"
