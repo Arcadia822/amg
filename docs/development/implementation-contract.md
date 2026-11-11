@@ -16,7 +16,7 @@ Event 为不可变唯一信封，字段 id/app_id/type/channel/dedup_key/merge_k
 
 SessionState 为 active/ended；断开连接不改变为 ended。Harness 显式结束或 Runtime 适配器确认进程实际退出后回传结束，Core 不持有 Harness 子进程。Subscriber 的 connected 是连接观察。恢复连接沿用同一 ID；不得恢复 ended 会话。单轮空闲不作为 ended，idle 尚未实现为持久状态。已提交的 `registered` / `ended` 事实另经 App 观察者下发（见“会话生命周期事实与 App 观察者”），重连、断线与重启都不产生结束事实。
 
-会话可触达性由端点事实表示，不由流量推断：`GET /api/v1/sessions/{id}/endpoint`（SSE，需 `X-AMG-Session-ID` 等于路径 id）是会话唯一的通知通道，插件进程持有该流即 `endpoint_online=true`；断开把端点置为离线并记录最后一次可见时间，但绝不写 ended。一个会话同时只有一个端点，新的 attach 替换并关闭旧的处理器；attach 不回放历史，重连只承载此后产生的信号，已落库的通知行仍可经工具读取。网关重启把所有 `endpoint_online` 归零（没有进程能跨重启持有流），且不重放任何事实或通知。
+会话可触达性由端点事实表示，不由流量推断。端点所有权、租约与重连统一遵循[扩展端点契约](../../extensions/README.md#notification-path)，Session 显式结束遵循[接口契约](../interfaces.md#订阅与交付契约)。
 
 EventState 按 (subscriber_id,event_id) 唯一，seen/notification_cleared/notification_replaced 分别记录已读和通知展示状态；红点直接由 seen 推导。旧 seen 与 badge_cleared 以 OR 合并迁移后删除旧字段。持久 agent 接收者也有自己的事件引用和只读 Pad；触发新 session 再建立该 session 的独立状态。原始 Event 仅由 JetStream 保存一份，SQLite 保存引用、索引、去重和状态。去重按 (app_id,dedup_key) 在有限保留期内稳定；接收时计时，读取/重投不刷新。重启后从持久分发游标接续，恢复索引不补发通知或重发创建请求。Runtime 已创建回执与 Harness 已启动登记分开；创建结果不确定时保留原 request_id 查询，不自动重试、换目标或回退 Core 启动器。
 

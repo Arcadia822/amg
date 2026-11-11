@@ -189,7 +189,7 @@ FAC-52 在既有 Task App 上收敛了一条 trial 路径，不新增 Task 存�
 - **远程目标**：父会话用 OMP 同名 `task` 包装器发起，`agent="amg:<owner_id>"`（batch 时只能是唯一一项）转成 `amg_task_create(receiver="agent:<owner_id>")`；本地调用与本地 batch 原样委派给原生工具。包装器返回 `amg_task_create` 的真实字段，绝不把 `preparing`、`expired`、`publish=pending|unknown` 渲染成“子会话已启动”。
 - **单接收者**：准入用目标自己的启用规则选出唯一 receiver，并把 `subscription_id`、修订与 profile 代际固定在任务记录；零匹配报 `target_not_subscribed`，多匹配报歧义。派发前在同一事务里重核规则、`task.assigned` 过滤与 profile 代际，任一变化都显式失败，Core 不回退为广播或另选接收者。规则修订号在每次有效编辑后单调递增，在线状态与心跳变化不会使待发派活失效。
 - **受众**：`task.assigned` 只给被选中 receiver 与发起方精确回执订阅；后续生命周期事件只给回执订阅；`task.message` 用不可变参与者行。所有 Task 事件即使开启保留历史也是私有受众，其他 Session 无法枚举或读取。
-- **端点租约**：接收方必须由 Harness 每 15 秒确认一次性挑战，每次确认续 45 秒租约；SSE keepalive 不续租。租约过期或干净断开只阻断 Task 消息，不把 Task 变成终态；同一 Session 以新 generation 重连后可在 Task 仍 `accepted` 时继续收发，替代 Session 不能继承。
+- **端点租约**：租约与重连遵循[扩展端点契约](../../extensions/README.md#notification-path)。租约过期或干净断开只阻断 Task 消息，不把 Task 变成终态；同一 Session 恢复端点后可在 Task 仍 `accepted` 时继续收发，替代 Session 不能继承。
 - **取消**：在每 Task 的 gate 下先提交终态与待发父回执 effect，再关闭 `TaskParticipantGrant`，之后才尝试一次 `task_cancelled` 控制帧；提交失败不发帧，发帧失败不回滚终态也不重放。Runtime 没有硬取消能力，因此只承诺协作式取消。
 - **恢复与迁移**：TaskStore v2 持久化 receiver route、grant 与 `legacy_fanout` 分类，且在 `TaskApp.Recover` 或任何待发发布之前完成 CAS 迁移。v1 effect 只在能证明“一个被接受子会话 + 精确父回执”时才补发 grant；多执行 receiver、未决额外启动或无法分类的任务标记 fanout/unknown 并拒绝消息，绝不重新发布已准入 effect。
 - **Harness 映射**：OMP 扩展把 `task_message` 帧以全文 `aside` 注入，把 `control` 帧作为协作取消提示；`write agent://@amg/<task_id>` 映射到 `amg_task_message`，其余 `agent://` 与文件写入仍走原生工具。其他 Harness 直接调用 `amg_task_message`，或显式报告不支持 Task 帧。

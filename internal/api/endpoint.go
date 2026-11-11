@@ -161,8 +161,8 @@ func writeHeartbeatFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.R
 		return err
 	}
 	// An unacknowledged lease expires while the SSE connection stays open. The
-	// stream ends here so the Harness reattaches with a fresh generation; leaving it
-	// open would keep the session permanently unreachable for Task messages.
+	// stream ends here so the current owner can reattach and renew its lease;
+	// leaving it open would keep the session unreachable for Task messages.
 	if hb.ExpiresAt.IsZero() || !time.Now().UTC().Before(hb.ExpiresAt) {
 		return fmt.Errorf("endpoint lease for %s expired without an acknowledgement", stream.SessionID)
 	}
