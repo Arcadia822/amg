@@ -129,8 +129,6 @@ func postLocaleBodies(root any) []postLocale {
 	for _, k := range keys {
 		if inner, ok := typed[k].(map[string]any); ok {
 			bodies = append(bodies, newPostLocale(k, inner))
-		} else {
-			bodies = append(bodies, postLocale{locale: k, content: typed[k]})
 		}
 	}
 	return bodies
@@ -187,12 +185,8 @@ func renderPostContent(v any) string {
 	switch typed := v.(type) {
 	case nil:
 		return ""
-	case string:
-		return typed
 	case []any:
 		return renderPostParagraphs(typed)
-	case map[string]any:
-		return renderPostElement(typed)
 	default:
 		return postElementEcho(v)
 	}
@@ -220,10 +214,6 @@ func renderPostElement(element any) string {
 	switch typed := element.(type) {
 	case nil:
 		return "[缺失元素]"
-	case string:
-		return typed
-	case []any:
-		return renderInlineElements(typed)
 	case map[string]any:
 		return renderTaggedElement(typed)
 	default:
@@ -233,12 +223,6 @@ func renderPostElement(element any) string {
 
 func renderTaggedElement(obj map[string]any) string {
 	tag := strings.ToLower(stringValue(obj["tag"]))
-	if tag == "" {
-		if text := stringValue(obj["text"]); text != "" {
-			return text
-		}
-		return unknownPostElement(obj, tag)
-	}
 	switch tag {
 	case "text":
 		return stringValue(obj["text"])
@@ -259,9 +243,6 @@ func renderTaggedElement(obj map[string]any) string {
 	case "media":
 		return postRefMarker("文件", obj, "file_name", "file_key", "image_key")
 	case "emotion":
-		if text := stringValue(obj["text"]); text != "" {
-			return text
-		}
 		return postRefMarker("表情", obj, "emoji_type")
 	case "hr":
 		return "---"
