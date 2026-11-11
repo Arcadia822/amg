@@ -362,7 +362,7 @@ func initSchema(db *sql.DB) error {
 	// reset once here instead of being trusted across starts, and no fact is
 	// replayed for it. A row whose plugin reattaches is marked online again by
 	// the attach itself.
-	if _, err := db.Exec(`UPDATE subscribers SET endpoint_online = 0, endpoint_generation = '', endpoint_challenge = '', endpoint_challenge_at = NULL, endpoint_lease_expires_at = NULL WHERE endpoint_online != 0 OR endpoint_generation != ''`); err != nil {
+	if _, err := db.Exec(`UPDATE subscribers SET endpoint_online = 0, endpoint_challenge = '', endpoint_challenge_at = NULL, endpoint_lease_expires_at = NULL WHERE endpoint_online != 0 OR endpoint_generation != ''`); err != nil {
 		return fmt.Errorf("failed to reset session endpoint observations: %w", err)
 	}
 	// Every subscription lifetime owns one server-generated window generation.
