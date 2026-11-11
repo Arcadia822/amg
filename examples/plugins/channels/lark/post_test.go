@@ -229,13 +229,13 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 					[]any{
 						map[string]any{"tag": "at", "user_id": "all"},
 						map[string]any{"tag": "text", "text": " "},
-						map[string]any{"tag": "emotion", "text": "[微笑]"},
+						map[string]any{"tag": "emotion", "emoji_type": "SMILE"},
 					},
 					[]any{map[string]any{"tag": "hr"}},
 					[]any{map[string]any{"tag": "code_block", "language": "go", "text": "fmt.Println(1)"}},
 				}},
 			})),
-			want: "@所有人 [微笑]\n---\nfmt.Println(1)",
+			want: "@所有人 [表情 emoji_type=SMILE]\n---\nfmt.Println(1)",
 		},
 		{
 			name: "unknown element degrades to explicit context",
@@ -256,6 +256,41 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 			name:     "video tag retains unknown element context",
 			raw:      `{"content":[[{"tag":"video","file_key":"video_fixture"}]]}`,
 			contains: []string{"未知元素", "tag=video", "video_fixture"},
+		},
+		{
+			name: "scalar content retains unknown value context",
+			raw:  `{"content":"hello"}`,
+			want: `[未知元素 "hello"]`,
+		},
+		{
+			name: "single element content retains unknown value context",
+			raw:  `{"content":{"tag":"text","text":"hello"}}`,
+			want: `[未知元素 {"tag":"text","text":"hello"}]`,
+		},
+		{
+			name: "string element retains unknown value context",
+			raw:  `{"content":[["hello"]]}`,
+			want: `[未知元素 "hello"]`,
+		},
+		{
+			name: "nested element array retains unknown value context",
+			raw:  `{"content":[[[{"tag":"text","text":"hello"}]]]}`,
+			want: `[未知元素 [{"tag":"text","text":"hello"}]]`,
+		},
+		{
+			name: "tagless text retains unknown element context",
+			raw:  `{"content_v2":[[{"text":"hello"}]]}`,
+			want: `[未知元素 {"text":"hello"}]`,
+		},
+		{
+			name: "locale entry requires a body object",
+			raw:  `{"zh_cn":[[{"tag":"text","text":"hello"}]]}`,
+			want: "[post 消息：内容为空]",
+		},
+		{
+			name: "emotion uses emoji type despite unsupported text",
+			raw:  `{"content":[[{"tag":"emotion","emoji_type":"SMILE","text":"unsupported"}]]}`,
+			want: "[表情 emoji_type=SMILE]",
 		},
 		{
 			name:     "missing elements are reported instead of dropping the message",
