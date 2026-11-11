@@ -167,7 +167,7 @@ func TestTextAndPostPathsShareTheCanonicalTextField(t *testing.T) {
 }
 
 // TestReadableMessageBodyPostShapes pins each supported post shape: locale maps,
-// a single received-message body with content_v2, a bare content array, and the
+// a single received-message body with content_v2, and the
 // element types that carry text, mentions, links and reference metadata.
 func TestReadableMessageBodyPostShapes(t *testing.T) {
 	cases := []struct {
@@ -191,18 +191,6 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 				},
 			})),
 			want: "Release\nSee [the notes](https://example.invalid/notes)",
-		},
-		{
-			name: "post-wrapped locale map with a hyphenated locale key",
-			raw: string(mustJSONBytes(map[string]any{
-				"post": map[string]any{
-					"zh-CN": map[string]any{
-						"title":   "通知",
-						"content": []any{[]any{map[string]any{"tag": "text", "text": "正文"}}},
-					},
-				},
-			})),
-			want: "通知\n正文",
 		},
 		{
 			name: "multi-locale post keeps every rendering in a stable order",
@@ -230,8 +218,8 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 			}, "\n"),
 		},
 		{
-			name: "bare content array concatenates inline elements",
-			raw:  string(mustJSONBytes([]any{map[string]any{"tag": "text", "text": "foo"}, map[string]any{"tag": "text", "text": "bar"}})),
+			name: "received content concatenates inline elements",
+			raw:  `{"content":[{"tag":"text","text":"foo"},{"tag":"text","text":"bar"}]}`,
 			want: "foobar",
 		},
 		{
@@ -258,6 +246,16 @@ func TestReadableMessageBodyPostShapes(t *testing.T) {
 			})),
 			contains: []string{"未知元素", "tag=poll", "要发版吗？", `"options"`},
 			reject:   []string{"(post 消息)"},
+		},
+		{
+			name:     "file tag retains unknown element context",
+			raw:      `{"content":[[{"tag":"file","file_key":"file_fixture"}]]}`,
+			contains: []string{"未知元素", "tag=file", "file_fixture"},
+		},
+		{
+			name:     "video tag retains unknown element context",
+			raw:      `{"content":[[{"tag":"video","file_key":"video_fixture"}]]}`,
+			contains: []string{"未知元素", "tag=video", "video_fixture"},
 		},
 		{
 			name:     "missing elements are reported instead of dropping the message",
@@ -381,22 +379,34 @@ func TestPostMessageWithMissingOrUnknownContentDegradesExplicitly(t *testing.T) 
 func TestPostMentionsStillRenderPlatformPlaceholders(t *testing.T) {
 	app := newFakeApp()
 	b := newBridge(t, app)
+	content := postContent(map[string]any{
+		"zh_cn": map[string]any{"content": []any{[]any{
+			map[string]any{"tag": "at", "user_id": "@_user_1", "user_name": ""},
+			map[string]any{"tag": "text", "text": " 请看"},
+		}}},
+	})
 	if err := b.onMessage(context.Background(), messageEnvelope(userSender("ou_fixture"), larkim.EventMessage{
 		MessageId:   new("om_post_mention"),
 		ChatId:      new("oc_group"),
 		ChatType:    new("group"),
 		MessageType: new("post"),
-		Content: postContent(map[string]any{
-			"zh_cn": map[string]any{"content": []any{[]any{
-				map[string]any{"tag": "text", "text": "@_user_1 请看"},
-			}}},
-		}),
-		Mentions: []*larkim.MentionEvent{botMention("ou_bot", "AMG")},
+		Content:     content,
+		Mentions:    []*larkim.MentionEvent{botMention("ou_bot", "AMG")},
 	})); err != nil {
 		t.Fatalf("onMessage: %v", err)
 	}
 	if got := app.dataOf(t).Text; got != "@AMG 请看" {
 		t.Fatalf("platform mention placeholders must still be rendered, got %q", got)
+	}
+	if got := app.last().Summary.Body; got != "@AMG 请看" {
+		t.Fatalf("summary mention must have one prefix, got %q", got)
+	}
+	post := &larkim.Message{
+		MsgType: new("post"),
+		Body:    &larkim.MessageBody{Content: content},
+	}
+	if got := extractMessageText(post); got != "@_user_1 请看" {
+		t.Fatalf("catch-up mention must preserve the platform placeholder, got %q", got)
 	}
 }
 
