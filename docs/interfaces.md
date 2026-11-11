@@ -141,7 +141,8 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 - **统一订阅记录**：两种模式共用 `id`、`mode`、`owner_id`、`created_by_session_id`、`app`、`filters`、`enable-notify`、`once`、`deadline`、`new-session-setup`（仅 `new-session`）、`enabled`、`created_at`、既有 `channel` / `behaviors`（仅 `in-session`），以及服务端持有的 `status`、`expired_at`、`terminated_at`、`terminal_event_id`；空字段在输出中省略。`enable-notify` 只决定通知，不决定是否启动新会话。非法组合被拒绝：`new-session` 带 `channel` / `behaviors`、`in-session` 带 `new-session-setup`、或在 setup 中给 `args`（`args` 由归属的 Agent 设定继承，不作为模型输入）。
 - **App 交付模式声明（FAC-19）**：每个 App 在自己的声明里声明 `delivery`：`modes`（支持的模式，现为 `in-session` / `new-session`）、`default_mode`、`default_notify`，并可用 `by_event_type` 按事件类型收窄支持模式。App 声明目录是唯一权威：插件编译时缺声明或声明非法（未知模式、默认模式不在 `modes`、按事件类型的模式越出 `modes`、事件类型不在 Schema 派生目录）即显式加载失败，不留兼容默认。Core 的全部订阅创建与修改入口统一校验：未知模式直接拒绝并列出已知模式，未被 App（或所选事件类型）声明的模式被拒绝且错误列出该 App 支持的模式；filters 通过 `type` eq/in 选中多个事件类型时逐类校验，没有 `type` 过滤时按 App 声明的全部事件类型校验。请求省略 `mode` / `enable-notify` 时取 App 默认，显式 `true` / `false` 不被默认覆盖；历史已建订阅的修订事实保留，不重发旧事件、不回放会话，仅新的创建/修改按声明校验。
 - **`new-session` 订阅**归属稳定 `owner_id`，而不是某次会话行：创建它的会话结束后订阅继续生效。启动配置是订阅创建时的快照，之后修改 Agent 设定不会隐式重写它。停用或取消只影响未来到达的事件是否触发新 Session，不终止已经启动的会话；`once` 在首个匹配事件被选中时即终止（启动结果如实记录，不自动重试），`deadline` 到期后不再匹配。
-- **`in-session` 订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束；实现只把 Harness 显式结束（`POST /api/v1/sessions/{id}/end`）置为 `ended` 且不可恢复，`idle` 与无活动阈值尚未实现。
+- **`in-session` 订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束；只有显式 finalization 才置为 `ended`，`idle` 与无活动阈值尚未实现。结束后的 Session 不可重新登记或连接，已授权历史仍可读取，产生副作用的操作被拒绝。
+  `POST /api/v1/sessions/{id}/end` 的 Session 调用方必须以 `X-AMG-Session-ID` 指明自身，并携带当前 `X-AMG-Endpoint-Generation` 或 `X-AMG-Endpoint-Claim`；两者同时提供时必须匹配。claim 的取得与保留见[端点所有权契约](../extensions/README.md#notification-path)。仅当 Session 从未取得端点所有权且请求未携带 generation 时，尚无 receipt 的 claim 才可用于显式结束；一旦存在所有权，未知或过期的证明均被拒绝。可信管理面和 Runtime 进程退出报告仍可不带 Session header 与端点证明显式结束会话。
 - 会话不再因登记自动获得任何地址订阅：命名 Inbox 必须由会话在请求中同时出示该实例的 token 与精确 `(owner_id, harness, canonical workspace)` tuple 显式订阅；`task.message` 由 Task App 的两参与者受众直接投递，不需要也不可能靠订阅创建。
 - 订阅由会话用 `amg_subscribe` 创建和调整（`new-session` 需要稳定身份），`amg_subscriptions` 发现、`amg_unsubscribe` 取消，管理界面对所有订阅只读展示（复用原会话订阅的规则列表逻辑），配置经 JSON 配置文件与 CLI 写入，管理界面不提供编辑入口。
 - 多个接收者（多个会话或 `new-session` 订阅）匹配同一事件时各自独立处理：各会话独立维护红点与通知状态，各命中的启用 `new-session` 订阅按各自快照独立触发一次新 Session，不采用竞争消费。
@@ -171,7 +172,7 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 绑定通过受信任网络上的 `PUT /api/v1/apps/{app}/resources/{id}/owner`，请求体为 `{"owner_id":"<existing stable Agent ID>"}`。调用不得携带 Session 身份，Core 不能把每个 HTTP 请求都有的 `Management=true` 当作 owner 证明。重复绑定同一身份成功，已有不同 owner 时拒绝。读取、订阅或第一条消息永不认领资源；绑定也不创建订阅或选择 Runtime。
 
-`GET` 同一 `/owner` 路径读回当前非秘密资源元数据。`DELETE` 同一路径也接收 `{"owner_id":"<expected current owner>"}`，仅在期望 owner 一致时解绑；相同空状态可重复返回。解绑只改变未来事件策略，旧 owner 私有事件及工作范围仍保留原受众，不构成历史转移。资源绑定前可经 `resource.binding.validate` 调用来源 App 的只读前置检查；飞书存在无实例归属的 legacy lane 时明确拒绝绑定，未绑定的连接与原线程继续运行。
+`GET` 同一 `/owner` 路径读回当前非秘密资源元数据。`DELETE` 同一路径也接收 `{"owner_id":"<expected current owner>"}`，仅在期望 owner 一致时解绑；相同空状态可重复返回。解绑只改变未来事件策略，旧 owner 私有事件及工作范围仍保留原受众，不构成历史转移。资源绑定前可经 `resource.binding.validate` 调用来源 App 的只读前置检查；飞书对无实例归属 legacy lane 的阻止与保留例外见[旧线程保留隔离](../examples/plugins/channels/lark/README.md#旧线程保留隔离)，未绑定的连接与原线程继续运行。
 
 Agent 经普通 `amg_subscribe` 指定 `app` 与精确 `resource_id`。已绑定资源只允许真实登记的同 owner 调用方建立接收配置，普通管理配置也须指向同一 owner。`mode=new-session` 继续使用冻结的 `new-session-setup`，每个新匹配事件交给所选 Runtime 创建全新 Session，不寻找某个「当前 owner 会话」。`card.action` 沿用仅 `in-session` 的声明。
 
@@ -279,7 +280,7 @@ Task 派活与 Task 作用域消息不再经过普通 App 广播，而是由 Cor
 - **Task 消息**：`amg_task_message` 在 Task 为 `accepted` 时按不可变的 `TaskParticipantGrant` 放行，两个参与者各为发起 Session 与确切的接受 Session，`reply_to=agent://@amg/<task_id>`。离线、断线、租约过期、满缓冲、错误 Task、非参与者一律返回错误且不落 Event；Task 进入终态关闭 grant，已接受的消息与事件仍是参与者可读的历史。
 - **取消**：`amg_task_update(status=cancelled)` 先提交终态与待发父回执 effect，再关闭 grant，成功后才尝试一次不重放的 `task_cancelled` 控制帧；Runtime 没有硬取消能力，所以这是协作式取消，不声称杀死远端进程。
 - **恢复**：启动按稳定 Event ID 对账已准入的定向行，TaskApp 在每 Task 的 gate 下重新核对状态、deadline、effect 与 receiver 事实后才授权重试或派发；已进入终态的准入不再发布、不创建子会话，v1 Task 迁移为 v2 后只按真实投递事实分类，不重播。
-- **端点**：`GET /api/v1/sessions/{id}/endpoint` 是会话唯一的实时通道，先发 `ready`，之后是 `heartbeat`、`notification`、`task_message` 与 `control` 帧。`heartbeat` 携带当前 generation 与一次性 `challenge_id`，客户端用 `POST /api/v1/sessions/{id}/endpoint/heartbeat` 提交 `{generation, challenge_id}` 续 45 秒租约；挑战每 15 秒轮换，SSE keepalive 不续租，过期或重放的挑战被拒绝，租约失效只阻断 Task 消息，不终止会话。一次干净的断开立即阻断 Task 消息，同一会话以新 generation 重连后可继续接收属于它的消息，替代会话不能继承。
+- **端点**：同一 Session 断线会立即阻断 Task 消息；恢复端点后可继续接收属于它的消息，替代 Session 不能继承。帧、租约、所有权与重连的完整契约见[扩展端点文档](../extensions/README.md#notification-path)。
 
 ## 传输操作身份（FAC-50）
 

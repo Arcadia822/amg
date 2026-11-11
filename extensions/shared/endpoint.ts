@@ -12,9 +12,9 @@
  *   credential that does not authorize it): stop instead of retrying.
  * - A 5xx answer or a transport error is the gateway or an intermediary failing:
  *   reconnect after the retry delay.
- * - A normally ended stream (the endpoint was replaced, the session ended, or the
- *   hub restarted) is reattached the same way; attaching is idempotent and a new
- *   attach replaces whatever stream is left.
+ * - A normally ended stream is retried with the retained ownership claim. The
+ *   current owner can reconnect after a disconnect or hub restart; an ended
+ *   session or superseded claim is rejected on the next attach.
  * - Aborting the caller's signal stops everything at once.
  */
 
@@ -56,6 +56,7 @@ export interface EndpointOptions {
   onControl?: (control: unknown) => void;
   /** Receives each `heartbeat` payload. The caller acknowledges it. */
   onHeartbeat?: (heartbeat: unknown) => void;
+  /** Retain across explicit restarts so uncertain attaches cannot become takeovers. */
   ownership?: EndpointOwnership;
   /** Diagnostic line, event ids only — never a token or message content. */
   log?: (message: string) => void;

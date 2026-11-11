@@ -64,16 +64,13 @@ delivery is one-way and stamps no `reply_to`.
   workspace. This registration is also what links a Runtime-created session to its trigger, so the
   trigger reaches `started` only here — a Runtime's receipt or heartbeat is not a start.
 - OMP `session_shutdown` stops this process's endpoint and background work. The durable Session stays
-  active and can resume under the same native identity. Pi retains its existing shutdown/end behavior.
-- Explicit finalization remains `amg session end <id>` on the trusted management surface or an
-  authoritative Runtime process-exit report. Ended Sessions cannot register or reconnect; their
-  authorized history remains readable and side effects remain refused.
-- Endpoint responses supply `X-AMG-Endpoint-Generation`. The shared client sends that value on retries,
-  so a replaced process cannot reclaim the current endpoint. A Session caller of
-  `POST /api/v1/sessions/{id}/end` must present its own Session header and current generation header;
-  stale generations are refused. Existing explicit management calls without a Session header remain
-  supported. Upgrade the gateway and extension together after stopping old writers: an old extension
-  can still send its former unscoped shutdown/end request.
+  active and can resume under the same native identity. Pi explicitly finalizes its Session at shutdown,
+  sending its own Session id and retained endpoint ownership proof, even if its first attach never committed.
+- Trusted management (`amg session end <id>`) and authoritative Runtime process-exit reports also
+  finalize Sessions. See the [finalization contract](../docs/interfaces.md#订阅与交付契约) for ownership
+  checks and ended-Session behavior, and [Notification path](#notification-path) for reconnect ownership.
+- Upgrade the gateway and extension together after stopping old writers: an old extension can still
+  send its former unscoped shutdown/end request.
 
 ## Tools
 
@@ -135,6 +132,16 @@ a session hosted by a Runtime adapter: nothing injects AMG notifications over RP
 that switches the stream off. The request carries `X-AMG-Session-ID` equal to the path id and the bearer
 above.
 
+Before the first attach, the shared client creates a random `X-AMG-Endpoint-Claim` and retains it for
+that process and Session across retries, session switches and forced endpoint restarts. Core durably
+maps an accepted claim to a generation and returns `X-AMG-Endpoint-Generation`; the client includes
+that generation once learned. A first attach requires a claim; an existing generation can also be
+used without a claim. Reusing the current claim recovers the same generation even when the first
+response was lost. A new process uses a new claim to replace the endpoint; the replaced process's
+claim or generation is then refused, including if it never received its first response. Gateway
+restarts clear reachability and heartbeat challenges but retain ownership, so the current process
+can reconnect while a superseded process remains fenced out.
+
 Frames, exactly five kinds:
 
 | Frame | Meaning |
@@ -150,13 +157,13 @@ A heartbeat frame never renews anything by itself: the extension posts `{generat
 `POST /api/v1/sessions/{id}/endpoint/heartbeat` with the same `X-AMG-Session-ID` and bearer, and only
 that acknowledgement renews the 45 s lease and mints the next challenge. A stale, replayed or expired
 challenge is refused. An expired lease ends the stream and blocks Task messages until this session
-attaches again with a fresh generation; it never ends the session or the Task.
+reattaches under its current ownership; it never ends the session or the Task.
 
 The endpoint is the session's reachability fact, not an inference from traffic: **online** means this
 process holds the stream, and Core records it as `endpoint_online` on the session fact. A disconnect marks
 it offline together with the time it was last seen — it is never an end, and a Hub restart resets the
-observation instead of trusting it. One endpoint exists per session: a new attach replaces the previous
-stream and the old handler exits. Attaching never replays history, so a reconnect carries only the
+observation instead of trusting it. One endpoint exists per session: an accepted attach replaces the
+previous stream and the old handler exits. Attaching never replays history, so a reconnect carries only the
 signals that arrive after it; the durable notification rows stay readable through the tools. The
 extension removes `amg_wait` from the session's registered surface: while the stream is attached it is
 the only wake path, and a process that runs without the extension is the one that pulls with the tool.
@@ -279,10 +286,10 @@ record, not a new subscription language:
   the extension reattaches, with no resend of already-delivered steer and no replay of anything missed
   while it was cut off. Adopting an Inbox creation credential restarts the stream — reattaching with
   the new bearer — without ending the session.
-- A rejected heartbeat acknowledgement (a dead generation or an expired one-use challenge) is treated as
-  a dead endpoint: the extension reattaches with a fresh generation instead of leaving the stream open
-  and permanently unreachable for Task messages. An endpoint whose lease expires without any
-  acknowledgement is closed by the gateway for the same reason.
+- A rejected heartbeat acknowledgement from the current stream triggers a reconnect using the
+  retained ownership described in [Notification path](#notification-path). Callbacks from a previous
+  Session context or after shutdown cannot restart its endpoint. An endpoint whose lease expires
+  is closed by the gateway; a superseded process's attach is refused.
 - `session_before_switch`, `session_switch` and `session_shutdown` abort the stream through an
   `AbortController`: a switch aborts it before the host swaps the session file and then starts the new
   session's stream, and shutdown aborts it so the handler exits immediately.

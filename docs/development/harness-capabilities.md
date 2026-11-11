@@ -66,7 +66,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 
 #### C. 会话终止与单轮空闲
 - **Runtime 生命周期**：Runtime 负责其原生会话与进程；取消订阅只停止未来动作，已经创建的会话继续存在。
-- **Session End**：OMP Extension 在 `session_shutdown` 停止通知监听并通过 `POST /api/v1/sessions/{id}/end` 上报；非 2xx 显式报错。网关记录会话结束并清理其 in-session 订阅，保留稳定 Inbox 和持久订阅。
+- **Session End**：Harness 的关闭差异见[扩展生命周期](../../extensions/README.md#registration-and-end)；显式结束的权限与效果见[接口契约](../interfaces.md#订阅与交付契约)。
 - **Turn Stop**：`turn_end`、`ctx.isIdle()` 或 RPC `isSettled` 只表示单轮状态，不代表会话结束。长期无活动不触发自动 end。
 
 ### 4. SessionDir 证据日志
@@ -77,8 +77,8 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 ### 5. 核心适配与扩展组件职责
 | 组件 | 职责 |
 | --- | --- |
-| `extensions/omp/index.ts` | OMP 扩展：加载期拉取 `GET /api/v1/tool-schemas` 并以 `Type.Unsafe` 注册；拉取失败（HTTP 错误、超时、Schema 非法或为空）时扩展初始化显式报错，不再回退到手写副本；`session_start` 注册 / `session_shutdown` 结束上报；工具经 `POST /api/v1/tools/{name}` 转发，头带 `X-AMG-Session-ID`；通知路径是持有 `GET /api/v1/sessions/{id}/endpoint` 的 SSE 流，不再后台轮询 `amg_wait`，断线只重连不补投，重连不回放，在线忙碌但已接受的 follow-up 保持在宿主队列排队 |
-| `extensions/pi/index.ts` | pi 专用扩展：**零 OMP 运行时依赖**，同样的注册/结束/工具转发与端点流语义 |
+| `extensions/omp/index.ts` | OMP 扩展：工具代理、原生包装器与通知注入；具体登记、可恢复关闭和交付行为见[扩展文档](../../extensions/README.md) |
+| `extensions/pi/index.ts` | pi 专用扩展：**零 OMP 运行时依赖**；登记、显式结束与交付行为见[扩展文档](../../extensions/README.md) |
 | Runtime 插件（如 Herdr / Tern 适配器） | 外部 Runtime 进程：实现 `runtime.status`、`runtime.create_session`、`runtime.request_status`；负责启动、托管、展示与交互入口提供，以及真实退出上报 |
 | 网关 Runtime 目录 | 维护 Runtime 声明、持续探测在线心跳、分发创建与状态查询 RPC、记录 `created` / `rejected` / `unknown` 与触发记录的 `pending` / `launching` / `started` / `failed` / `unknown` 等细分状态 |
 ### 6. pi 与 OMP 的共享 RPC 证据
@@ -148,19 +148,7 @@ Harness 登记与 Runtime 回执是独立事实，允许任一先到。验收不
 
 ### 会话通知端点（FAC-366）
 
-`GET /api/v1/sessions/{id}/endpoint` 是会话唯一的通知通道，SSE，需 `X-AMG-Session-ID` 等于路径 id（Bearer 处理与其它路由一致）。
-
-| 帧 | 语义 |
-| :--- | :--- |
-| `event: ready` | attach 被接受；仅一次，先于任何通知 |
-| `event: notification` | `data` 是一条 `model.Notification` 的 JSON，与 `amg_wait` 返回同一形状 |
-| `: keepalive` | 每 15 s 一条注释，证明流仍可写；不携带数据 |
-
-- **在线含义**：在线只表示“该插件进程持有这条流”，不从流量推断；Core 写 `endpoint_online`，并在 detach 时写 `endpoint_seen_at`。断开是断线，不是结束；`ended` 只由显式结束产生。
-- **一个会话一个端点**：新的 attach 替换并关闭旧处理器；同一会话的旧流不会与替代者并存。
-- **不回放**：attach 不补发历史，重连只承载此后产生的信号；已落库的通知行仍由工具可读，因此错过的信号用查询补齐，而不是重投。
-- **重启归零**：网关启动时把所有 `endpoint_online` 置 0，因为没有进程能跨重启持有流；不重放任何事实或通知。
-- **扩展侧策略**：4xx 视为真实答复并停止（未知/已结束会话、凭据不匹配、`X-AMG-Session-ID` 不符）；5xx 与传输错误 1 s 后重连；`session_before_switch` / `session_switch` / `session_shutdown` 中止流。`amg_wait` 工具保留，供某一轮主动阻塞等待。
+端点请求、帧、租约、所有权与重连策略统一见[扩展端点契约](../../extensions/README.md#notification-path)及[失败处理](../../extensions/README.md#failure-handling)。
 
 ### 扩展与 gateway 的进程约定
 
