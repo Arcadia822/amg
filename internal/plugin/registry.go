@@ -995,14 +995,18 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	if call.Scope == nil || call.App != owner || call.Scope.AppID() != owner {
 		return nil, fmt.Errorf("%w: app tool %q belongs to app %q", model.ErrForbidden, name, owner)
 	}
-	if authorizer, ok := r.provider.(interface { AuthorizeResourceTool(context.Context, string, string) error }); ok {
+	if authorizer, ok := r.provider.(interface {
+		AcquireResourceTool(context.Context, string, string) (func(), error)
+	}); ok {
 		for _, definition := range r.AppTools() {
 			if definition.Name == name && definition.ResourceID != "" {
 				access := model.AccessContextFrom(ctx)
 				access.SessionID = call.Scope.Caller().SessionID
-				if err := authorizer.AuthorizeResourceTool(model.WithAccessContext(ctx, access), owner, definition.ResourceID); err != nil {
+				release, err := authorizer.AcquireResourceTool(model.WithAccessContext(ctx, access), owner, definition.ResourceID)
+				if err != nil {
 					return nil, err
 				}
+				defer release()
 			}
 		}
 	}

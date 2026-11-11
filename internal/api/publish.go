@@ -52,4 +52,3 @@ func publishAdmission(authority eventReadAuthority, ctx context.Context, event m
 		"received_at":    event.ReceivedAt,
 	}
 }
-

@@ -90,8 +90,8 @@ type bridge struct {
 	dispatcher *larkdispatcher.EventDispatcher
 	tokens     *tokenSource
 	identity   *botIdentity
-	resource model.AppResource
-	threadMu sync.RWMutex
+	resource   model.AppResource
+	threadMu   sync.RWMutex
 
 	mu          sync.Mutex
 	scope       model.AppContext
@@ -146,20 +146,20 @@ func run(logger *channel.Logger) error {
 	return plugin.Serve(&plugin.Handlers{
 		Apps: []plugin.App{
 			{
-				ID:              b.app.ID,
-				Name:            b.app.Name,
-				Protected:       b.app.Protected,
-				RetainedHistory: b.app.RetainedHistory,
-				Delivery:        b.app.Delivery,
-				Schema:          b.app.Schema,
-				Templates:       b.app.Templates,
-				TitleTemplate:   b.app.TitleTemplate,
-				BodyTemplate:    b.app.BodyTemplate,
-				Resources: []model.AppResource{b.resource},
+				ID:                      b.app.ID,
+				Name:                    b.app.Name,
+				Protected:               b.app.Protected,
+				RetainedHistory:         b.app.RetainedHistory,
+				Delivery:                b.app.Delivery,
+				Schema:                  b.app.Schema,
+				Templates:               b.app.Templates,
+				TitleTemplate:           b.app.TitleTemplate,
+				BodyTemplate:            b.app.BodyTemplate,
+				Resources:               []model.AppResource{b.resource},
 				ValidateResourceBinding: b.validateResourceBinding,
-				Tools:           []plugin.Tool{b.threadTool()},
-				OnActivate:      b.activate,
-				OnEventRead:     b.eventRead,
+				Tools:                   []plugin.Tool{b.threadTool()},
+				OnActivate:              b.activate,
+				OnEventRead:             b.eventRead,
 			},
 		},
 	})

@@ -331,7 +331,9 @@ func TestResourcesAndBindingPreflightCrossSDKProtocol(t *testing.T) {
 	}
 	tc.send(t, `{"jsonrpc":"2.0","id":2,"method":"app.tools"}`)
 	reply = tc.read(t)
-	var catalog struct { Tools []model.AppToolDefinition `json:"tools"` }
+	var catalog struct {
+		Tools []model.AppToolDefinition `json:"tools"`
+	}
 	if reply.Error != nil || json.Unmarshal(reply.Result, &catalog) != nil || len(catalog.Tools) != 1 || catalog.Tools[0].ResourceID != resource.ID {
 		t.Fatalf("tool discovery must preserve its resource authorization metadata: %+v", reply)
 	}

@@ -87,7 +87,7 @@ type deliveryEventFact struct {
 	ReceivedAt   time.Time
 	AudienceMode string
 	AudienceKey  string
-	ResourceID string
+	ResourceID   string
 }
 
 // normalizeDeliveryPolicy validates one requested policy and canonicalizes what

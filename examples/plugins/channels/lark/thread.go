@@ -51,7 +51,7 @@ type threadArgs struct {
 // what the session subscribes to.
 func (b *bridge) threadTool() plugin.Tool {
 	return plugin.Tool{
-		Name: threadToolName,
+		Name:       threadToolName,
 		ResourceID: b.resource.ID,
 		Description: "Open the Feishu thread of this session, or append to it when it already exists. " +
 			"The thread lives in the owner's direct conversation with this bot and carries a status card " +
@@ -149,7 +149,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	// The idempotency key is derived from what the call is about, so a retry after
 	// an unknown outcome lands on the message the platform already created instead
 	// of opening a second thread.
-	digest := laneRequestDigest(b.resource.ID + ":" + session, args.Title, content)
+	digest := laneRequestDigest(b.resource.ID+":"+session, args.Title, content)
 
 	content = withAMGPrefix(content)
 	rootID, chatID, err := b.sendLaneRoot(ctx, token, owner, content, "lane-"+digest)
@@ -194,7 +194,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	lane = channel.Lane{
 		ID:              laneID,
 		SessionID:       session,
-		ResourceID: b.resource.ID,
+		ResourceID:      b.resource.ID,
 		ChatID:          chatID,
 		RootMessageID:   rootID,
 		ThreadMessageID: threadMessageID,
@@ -449,13 +449,13 @@ func (b *bridge) sendLaneCard(ctx context.Context, token, rootID, card, key stri
 func (b *bridge) subscribeLane(ctx context.Context, scope model.ToolCallScope, lane channel.Lane) error {
 	notify := true
 	if _, err := scope.Subscribe(ctx, model.SubscriptionRequest{
-		ID:           laneSubscriptionID(lane.ID),
-		Mode:         model.SubscriptionModeInSession,
-		App:          b.app.ID,
-		ResourceID: lane.ResourceID,
+		ID:            laneSubscriptionID(lane.ID),
+		Mode:          model.SubscriptionModeInSession,
+		App:           b.app.ID,
+		ResourceID:    lane.ResourceID,
 		SessionScoped: lane.ResourceID != "",
-		Channel:      lane.Channel,
-		EnableNotify: &notify,
+		Channel:       lane.Channel,
+		EnableNotify:  &notify,
 	}); err != nil {
 		return fmt.Errorf("%s: subscribe this session to %s: %w", threadToolName, lane.Channel, err)
 	}

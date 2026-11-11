@@ -22,9 +22,9 @@ var ErrToolCallEnded = model.ErrToolCallEnded
 // App's own publication and its own named documents, so it can never act on behalf
 // of a caller.
 type appContext struct {
-	svc   *Service
-	appID string
-	store model.DocumentStore
+	svc       *Service
+	appID     string
+	store     model.DocumentStore
 	resources map[string]bool
 }
 

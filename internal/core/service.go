@@ -574,7 +574,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		once       bool
 		deadline   string
 		resourceID string
-		scoped bool
+		scoped     bool
 	}
 
 	var notifyTasks []notifyTask
@@ -657,7 +657,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				once:       onceInt != 0,
 				deadline:   deadline.String,
 				resourceID: resourceID,
-				scoped: scoped,
+				scoped:     scoped,
 			})
 		}
 		if err := qRows.Err(); err != nil {
@@ -865,7 +865,7 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 		once        bool
 		deadline    string
 		setup       model.NewSessionSetup
-		resourceID string
+		resourceID  string
 		budgetJSON  string
 		policy      *model.DeliveryPolicy
 		policyJSON  string
@@ -1505,8 +1505,10 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
 		}
 	}
-	if err := s.ensureResourceAdmission(ctx, event); err != nil {
+	if frozen, err := s.ensureResourceAdmission(ctx, event); err != nil {
 		return event, nil, err
+	} else {
+		event = frozen
 	}
 
 	// The durable profile admission is written only for an Event that survived
@@ -3815,6 +3817,7 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		}
 		access.ResourceID = evt.ResourceID
 		ctx = model.WithAccessContext(ctx, access)
+		ctx = context.WithValue(ctx, resourceEventReadKey{}, true)
 		if _, authErr := s.authorizeAppRead(ctx, evt.AppID, evt.Channel, nil); authErr != nil {
 			return model.EventDetail{}, authErr
 		}

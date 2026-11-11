@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arcadia/amg/pkg/model"
@@ -15,7 +16,36 @@ import (
 const resourceAdmissionKind = "resource.event"
 const explicitOwnerBinding = "explicit-owner"
 
+type resourceGateKey struct{ appID, resourceID string }
+
+func (s *Service) resourceGate(appID, resourceID string) *sync.RWMutex {
+	s.resourceGateMu.Lock()
+	defer s.resourceGateMu.Unlock()
+	if s.resourceGates == nil {
+		s.resourceGates = make(map[resourceGateKey]*sync.RWMutex)
+	}
+	key := resourceGateKey{appID, resourceID}
+	gate := s.resourceGates[key]
+	if gate == nil {
+		gate = &sync.RWMutex{}
+		s.resourceGates[key] = gate
+	}
+	return gate
+}
+
+func (s *Service) AcquireResourceTool(ctx context.Context, appID, resourceID string) (func(), error) {
+	gate := s.resourceGate(appID, resourceID)
+	gate.RLock()
+	if err := s.AuthorizeResourceTool(ctx, appID, resourceID); err != nil {
+		gate.RUnlock()
+		return nil, err
+	}
+	return gate.RUnlock, nil
+}
+
 type appPublicationKey struct{}
+
+type resourceEventReadKey struct{}
 
 func (s *Service) declaredResourceLocked(appID, resourceID string) (model.AppResource, bool) {
 	app, ok := s.catalogAppLocked(appID)
@@ -120,6 +150,9 @@ func (s *Service) setAppResourceOwner(ctx context.Context, appID, resourceID, ow
 			}
 		}
 	}
+	gate := s.resourceGate(appID, resourceID)
+	gate.Lock()
+	defer gate.Unlock()
 	s.pipelineMu.Lock()
 	defer s.pipelineMu.Unlock()
 	s.mu.Lock()
@@ -285,7 +318,8 @@ func (s *Service) resourceAccessLocked(ctx context.Context, req model.AppAccessR
 		if resource.OwnerID != "" {
 			bound = true
 		}
-		allowed := req.Operation == "read" || resource.OwnerID == "" || resource.OwnerID == ownerID || management || (req.Operation == "publish" && access.SessionID == "")
+		readableHistory := req.Operation == "read" && (resourceID == "" || ctx.Value(resourceEventReadKey{}) == true)
+		allowed := readableHistory || resource.OwnerID == "" || resource.OwnerID == ownerID || management || (req.Operation == "publish" && access.SessionID == "")
 		if resource.ID == resourceID {
 			found = true
 			if !allowed {
@@ -359,15 +393,34 @@ func (s *Service) resolveResourceAudience(ctx context.Context, event model.Event
 	return event, nil
 }
 
-func (s *Service) ensureResourceAdmission(ctx context.Context, event model.Event) error {
+func resourcePublisherHash(event model.Event) string {
+	event.AudienceMode, event.AudienceKey = "", ""
+	return targetedPayloadHash(model.TargetedPublishRequest{Event: event, Kind: resourceAdmissionKind})
+}
+
+func (s *Service) ensureResourceAdmission(ctx context.Context, event model.Event) (model.Event, error) {
 	if event.ResourceID == "" {
-		return nil
+		return event, nil
+	}
+	existing, err := s.targetedAdmission(ctx, event.ID)
+	if err != nil {
+		return event, err
+	}
+	if existing != nil {
+		var frozen model.Event
+		if err := json.Unmarshal([]byte(existing.EnvelopeJSON), &frozen); err != nil {
+			return event, err
+		}
+		if existing.DispatchKind != resourceAdmissionKind || existing.AppID != event.AppID || resourcePublisherHash(frozen) != resourcePublisherHash(event) {
+			return event, fmt.Errorf("%w: resource event id already names another publication", ErrInvalid)
+		}
+		return frozen, nil
 	}
 	req := model.TargetedPublishRequest{OperationID: event.ID, Event: event, Kind: resourceAdmissionKind}
 	if event.AudienceMode == model.AudienceModeExplicitSessions && event.AudienceKey != "" {
 		req.Audience = []string{event.AudienceKey}
 	}
-	return s.insertTargetedAdmission(ctx, req, targetedPayloadHash(req))
+	return event, s.insertTargetedAdmission(ctx, req, resourcePublisherHash(event))
 }
 
 func resourceSubscriptionMatches(event model.Event, resourceID string, scoped bool, sessionID string) bool {

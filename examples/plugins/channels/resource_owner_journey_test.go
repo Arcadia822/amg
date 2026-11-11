@@ -21,13 +21,12 @@ func TestFeishuResourceOwnerIntakeAndWorkerIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.vault.put(channelAppID, "owner_open_id", model.VaultKindSetting, "ou_human_owner")
-			botLookups := e.fake.BotInfoCalls()
 			if err := e.registry.SetEnabled(ctx, channelAppID, true); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, "the configured Feishu process to activate", func() bool {
-				return e.fake.BotInfoCalls() > botLookups
-			})
+			if err := e.fake.WaitForConnection(waitBudget); err != nil {
+				t.Fatalf("configured Feishu process never opened its replacement connection: %v", err)
+			}
 
 			resource := ownerJourneyResource(t, e)
 			if resource.OwnerID != "" || resource.BindingMode != "explicit-owner" {
@@ -62,7 +61,7 @@ func TestFeishuResourceOwnerIntakeAndWorkerIsolation(t *testing.T) {
 			if _, err := e.svc.CreateSubscription(management, model.Subscription{
 				App: channelAppID, ResourceID: resource.ID, Mode: model.SubscriptionModeNewSession,
 				OwnerID: ownerID, Enabled: true,
-				Filters: []model.Condition{{Path: "type", Op: "in", Value: json.RawMessage(`["message.received","message.mention","thread.reply"]`)}},
+				Filters:         []model.Condition{{Path: "type", Op: "in", Value: json.RawMessage(`["message.received","message.mention","thread.reply"]`)}},
 				NewSessionSetup: &model.NewSessionSetup{Instruction: "handle the owned Feishu intake"},
 			}); err != nil {
 				t.Fatalf("provision owner intake: %v", err)
@@ -76,7 +75,7 @@ func TestFeishuResourceOwnerIntakeAndWorkerIsolation(t *testing.T) {
 
 			root := fakelark.Message{MessageID: "om_owned_root", ChatID: "oc_owner_intake", ChatType: "group", SenderID: "ou_alice", Text: "A new request without a worker thread"}
 			acks := len(e.fake.Acks())
-			waitFor(t, "the Feishu connection to accept owner intake", func() bool { return e.fake.PushMessage(root) == nil })
+			e.pushMessage(t, root)
 			e.awaitAck(t, acks)
 			trigger := e.waitTrigger(t, ownerID, func(tr model.Trigger) bool { return tr.Status == core.TriggerStatusStarted })
 			requests := e.runtimes.creationRequests()
@@ -108,18 +107,17 @@ func TestFeishuResourceOwnerIntakeAndWorkerIsolation(t *testing.T) {
 			if err := e.registry.SetEnabled(ctx, channelAppID, false); err != nil {
 				t.Fatal(err)
 			}
-			botLookups = e.fake.BotInfoCalls()
 			if err := e.registry.SetEnabled(ctx, channelAppID, true); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, "the reopened Feishu process to activate", func() bool {
-				return e.fake.BotInfoCalls() > botLookups
-			})
+			if err := e.fake.WaitForConnection(waitBudget); err != nil {
+				t.Fatalf("reopened Feishu process never opened its replacement connection: %v", err)
+			}
 			if got := ownerJourneyResource(t, e); got.ID != resource.ID || got.OwnerID != ownerID {
 				t.Fatalf("the same concrete Feishu process must reopen its stable binding: %+v", got)
 			}
 			acks = len(e.fake.Acks())
-			waitFor(t, "the reopened Feishu connection to accept redelivery", func() bool { return e.fake.PushMessage(root) == nil })
+			e.pushMessage(t, root)
 			e.awaitAck(t, acks)
 			if got := ownerJourneyRetained(t, e, trigger.SessionID); len(got) != 1 || got[0].ID != rootDetail.Event.ID || len(e.runtimes.creationRequests()) != 1 {
 				t.Fatalf("Feishu reconnect must retain and deduplicate the original intake: %+v", got)
@@ -145,10 +143,10 @@ func TestFeishuResourceOwnerIntakeAndWorkerIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			var lane struct {
-				LaneID string `json:"lane_id"`
-				ThreadID string `json:"thread_id"`
-				Channel string `json:"channel"`
-				RootMessageID string `json:"root_message_id"`
+				LaneID          string `json:"lane_id"`
+				ThreadID        string `json:"thread_id"`
+				Channel         string `json:"channel"`
+				RootMessageID   string `json:"root_message_id"`
 				ThreadMessageID string `json:"thread_message_id"`
 			}
 			if err := json.Unmarshal(encoded, &lane); err != nil || lane.LaneID == "" || lane.ThreadID == "" || lane.Channel == "" {

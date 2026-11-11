@@ -99,23 +99,25 @@ type Service struct {
 	// pipelineMu serializes the publish -> checkpoint -> index pipeline (Ingest
 	// and recovery) so the persistent checkpoint always advances in strict
 	// stream order and never jumps over an unindexed sequence.
-	pipelineMu sync.Mutex
-	opts       Options
-	db         *sql.DB
-	ns         *server.Server
-	nc         *nats.Conn
-	js         nats.JetStreamContext
-	catalog    model.Catalog
-	apps       model.AppAuthorizer
-	composer   model.AppMessageComposer
-	runtimes   model.RuntimeDirectory
-	engine     storage.Engine
-	vault      model.VaultAccess
-	retention  time.Duration
-	dataDir    string
-	closed     bool
-	waitersMu  sync.Mutex
-	waiters    map[string][]chan *model.Notification
+	pipelineMu     sync.Mutex
+	resourceGateMu sync.Mutex
+	resourceGates  map[resourceGateKey]*sync.RWMutex
+	opts           Options
+	db             *sql.DB
+	ns             *server.Server
+	nc             *nats.Conn
+	js             nats.JetStreamContext
+	catalog        model.Catalog
+	apps           model.AppAuthorizer
+	composer       model.AppMessageComposer
+	runtimes       model.RuntimeDirectory
+	engine         storage.Engine
+	vault          model.VaultAccess
+	retention      time.Duration
+	dataDir        string
+	closed         bool
+	waitersMu      sync.Mutex
+	waiters        map[string][]chan *model.Notification
 	// gatewayURL is what a creation request tells a Runtime to register its created
 	// session back to.
 	gatewayURL  string

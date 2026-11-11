@@ -48,7 +48,10 @@ func TestLegacyFeishuLaneRemainsUsableAndRefusesBindingEvenAfterEnd(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	var document struct { Version int `json:"version"`; Lanes map[string]channel.Lane `json:"lanes"` }
+	var document struct {
+		Version int                     `json:"version"`
+		Lanes   map[string]channel.Lane `json:"lanes"`
+	}
 	if err := json.Unmarshal(raw, &document); err != nil {
 		t.Fatal(err)
 	}

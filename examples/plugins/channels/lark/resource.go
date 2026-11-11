@@ -57,7 +57,9 @@ func (b *bridge) validateResourceBinding(ctx context.Context, resourceID string)
 	if err != nil || len(raw) == 0 {
 		return err
 	}
-	var document struct { Lanes map[string]channel.Lane `json:"lanes"` }
+	var document struct {
+		Lanes map[string]channel.Lane `json:"lanes"`
+	}
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return err
 	}

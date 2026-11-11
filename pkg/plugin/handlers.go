@@ -32,17 +32,17 @@ type Handlers struct {
 // plugin.json; Schema is the mandatory JSON Schema draft 2020-12 event schema
 // the gateway compiles into the catalog.
 type App struct {
-	ID              string
-	Name            string
-	Icon            string
-	Protected       bool
-	RetainedHistory bool
-	Delivery        model.AppDelivery
-	Schema          json.RawMessage
-	Templates       []model.RuleTemplate
-	TitleTemplate   string
-	BodyTemplate    string
-	Resources []model.AppResource
+	ID                      string
+	Name                    string
+	Icon                    string
+	Protected               bool
+	RetainedHistory         bool
+	Delivery                model.AppDelivery
+	Schema                  json.RawMessage
+	Templates               []model.RuleTemplate
+	TitleTemplate           string
+	BodyTemplate            string
+	Resources               []model.AppResource
 	ValidateResourceBinding func(context.Context, string) error
 	// Tools are model-dispatchable tools owned by this App. A tool call
 	// arrives with a live ToolCallScope bound to the real caller.
@@ -66,7 +66,7 @@ type App struct {
 // Tool is one model-dispatchable tool of an App.
 type Tool struct {
 	Name        string
-	ResourceID string
+	ResourceID  string
 	Description string
 	// InputSchema is the JSON Schema of the tool arguments, served verbatim
 	// in the tool catalog.

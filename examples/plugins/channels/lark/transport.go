@@ -20,10 +20,10 @@ const connStatusDoc model.DocName = "conn.status"
 
 // connStatus is the recorded shape. It carries no credential and no endpoint.
 type connStatus struct {
-	State  string    `json:"state"`
-	Detail string    `json:"detail,omitempty"`
-	At     time.Time `json:"at"`
-	ResourceID string `json:"resource_id,omitempty"`
+	State      string    `json:"state"`
+	Detail     string    `json:"detail,omitempty"`
+	At         time.Time `json:"at"`
+	ResourceID string    `json:"resource_id,omitempty"`
 }
 
 // activate runs the App's long connection until the gateway deactivates it or

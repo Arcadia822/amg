@@ -382,31 +382,6 @@ func (s *Service) resolveReadGrants(ctx context.Context) readGrants {
 			declared[app.ID] = app
 		}
 	}
-	if s.apps == nil {
-		// Without an authorizer only a declared protected App is denied; every other
-		// App keeps the public behavior it had before authorization existed, and a
-		// disabled App keeps the history it still holds while a new subscription or
-		// publication into it is refused.
-		for id, app := range declared {
-			if app.Protected {
-				continue
-			}
-			grants.scopes[id] = model.AppAccessScope{App: id, Unrestricted: true}
-		}
-		// An App no catalog declares cannot be proven protected, and core owns no
-		// App-specific knowledge to decide otherwise.
-		for _, appID := range s.seenAppIDsLocked() {
-			if _, ok := grants.scopes[appID]; ok {
-				continue
-			}
-			if _, ok := declared[appID]; ok {
-				// Declared and still unauthorized: unreadable, never a fallback.
-				continue
-			}
-			grants.scopes[appID] = model.AppAccessScope{App: appID, Unrestricted: true}
-		}
-		return grants
-	}
 	for id := range declared {
 		scope, err := s.authorizeApp(ctx, model.AppAccessRequest{App: id, Operation: appReadOperation})
 		if err != nil || !scopeGrantsAccess(scope) {
@@ -569,6 +544,7 @@ func (s *Service) MayReadEvent(ctx context.Context, event model.Event) bool {
 	}
 	access.ResourceID = event.ResourceID
 	ctx = model.WithAccessContext(ctx, access)
+	ctx = context.WithValue(ctx, resourceEventReadKey{}, true)
 	if event.AudienceMode != "" {
 		allowed, err := eventAudienceAllows(ctx, s.db, event.AppID, access.SessionID, event.ID, event.AudienceMode, event.AudienceKey)
 		if err != nil || !allowed {
@@ -592,8 +568,8 @@ type retainedCursor struct {
 	Channels          []string                `json:"channels,omitempty"`
 	SameOwnerSessions model.SameOwnerSessions `json:"same_owner_sessions"`
 	Seq               int64                   `json:"seq"`
-	ResourceIDs []string `json:"resource_ids,omitempty"`
-	OwnerID string `json:"owner_id,omitempty"`
+	ResourceIDs       []string                `json:"resource_ids,omitempty"`
+	OwnerID           string                  `json:"owner_id,omitempty"`
 }
 
 // encodeRetainedCursor renders one page boundary as an opaque token.
@@ -601,8 +577,8 @@ func encodeRetainedCursor(appID string, scope model.AppAccessScope, seq int64) s
 	payload, err := json.Marshal(retainedCursor{
 		App:               appID,
 		Channels:          scope.Channels,
-		ResourceIDs: scope.ResourceIDs,
-		OwnerID: scope.AudienceOwner,
+		ResourceIDs:       scope.ResourceIDs,
+		OwnerID:           scope.AudienceOwner,
 		SameOwnerSessions: scope.SameOwnerSessions,
 		Seq:               seq,
 	})

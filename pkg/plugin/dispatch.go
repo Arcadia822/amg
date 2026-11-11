@@ -56,7 +56,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"templates":        app.Templates,
 				"title_template":   app.TitleTemplate,
 				"body_template":    app.BodyTemplate,
-				"resources": app.Resources,
+				"resources":        app.Resources,
 			})
 		}
 		c.respond(id, apps, nil)
@@ -222,7 +222,10 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 		c.respond(id, result, nil)
 
 	case "resource.binding.validate":
-		var input struct { AppID string `json:"app_id"`; ResourceID string `json:"resource_id"` }
+		var input struct {
+			AppID      string `json:"app_id"`
+			ResourceID string `json:"resource_id"`
+		}
 		if err := json.Unmarshal(frame.Params, &input); err != nil {
 			c.respond(id, nil, invalidParams(err))
 			return
@@ -249,7 +252,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 					"name":         tool.Name,
 					"description":  tool.Description,
 					"input_schema": tool.InputSchema,
-					"resource_id": tool.ResourceID,
+					"resource_id":  tool.ResourceID,
 				})
 			}
 		}

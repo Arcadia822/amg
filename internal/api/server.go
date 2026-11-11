@@ -117,7 +117,7 @@ func (s *Server) accessContext(r *http.Request) model.AccessContext {
 		Token:       token,
 		Management:  true,
 		OperationID: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
-		ResourceID: resourceID,
+		ResourceID:  resourceID,
 	}
 }
 
@@ -593,7 +593,9 @@ func (s *Server) routes() error {
 	})
 	ownerChange := func(unbind bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			var input struct { OwnerID string `json:"owner_id"` }
+			var input struct {
+				OwnerID string `json:"owner_id"`
+			}
 			if err := decode(w, r, &input); err != nil {
 				reply(w, r, nil, err)
 				return

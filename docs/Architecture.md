@@ -33,6 +33,8 @@ Harness 是运行 Agent、管理会话与工具调用的宿主环境。新会话
 
 统一准入按顺序确定新事件受众：已建立的工作线程固定到原 Session，其余已绑定实例固定到稳定 owner，未绑定或无实例证据的旧路径保持原策略。随后仍由同一 JetStream、索引、订阅修订和 Runtime 触发链交付。owner 级订阅通过已冻结的 Runtime 创建新 Session，不新增「当前 Hornet 会话」注册表；替代会话的历史接续通过显式 retained 查询完成。
 
+绑定和解绑与该资源的 App 工具操作互斥。工具从 owner 授权开始到平台副作用及临时范围提交完成始终持有资源操作权限，身份变更等待其结束；准入仍使用原有 pipeline 顺序。资源事件按稳定 Event ID 重试时复用已准备的原信封与受众，冲突载荷明确拒绝，不重复创建准入记录。
+
 ## 新会话由 Runtime 承载（2026-10-15 已批准实施，通用协议）
 状态：2026-10-15 批准后，本节通用协议已于 2026-10-16 完成实现并通过当轮验收；当轮以 Herdr 作为首个临时适配执行目标。`make check`（构建、vet 与全部 Go 包）与 `make mac`（打包与 ad-hoc 签名）退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40；当时本机、`host-c1`、`box-c1` 三处原生 Runtime 旅程通过自主首轮、返回入口交互、去重与取消。证据见 [smoke](development/smoke.md) 与 `.amg/logs/verify-amg/inbox-runtime-1792062490154/`。该记录只对应当轮 Herdr 适配；当前边界是两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 无具体 Runtime 依赖，Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐。
 

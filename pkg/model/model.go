@@ -22,7 +22,7 @@ type AccessContext struct {
 	Token       string `json:"token,omitempty"`
 	Management  bool   `json:"management,omitempty"`
 	OperationID string `json:"operation_id,omitempty"`
-	ResourceID string `json:"resource_id,omitempty"`
+	ResourceID  string `json:"resource_id,omitempty"`
 }
 
 type accessContextKey struct{}
@@ -78,7 +78,7 @@ type AppAccessRequest struct {
 	// Mode is the subscription mode the request is creating, when it creates one
 	// (in-session or new-session). An App that authorizes only one lifecycle can
 	// therefore refuse the other without Core knowing anything App specific.
-	Mode string `json:"mode,omitempty"`
+	Mode       string `json:"mode,omitempty"`
 	ResourceID string `json:"resource_id,omitempty"`
 	// SameOwnerSessionChannel is filled by Core for a read of one Channel: it
 	// reports that the Channel is the default session address of a session this
@@ -99,8 +99,8 @@ type AppAccessScope struct {
 	// SameOwnerSessions extends Channels to the session addresses the owner
 	// relation resolves; an empty Owner carries no such history.
 	SameOwnerSessions SameOwnerSessions `json:"same_owner_sessions"`
-	ResourceIDs []string `json:"resource_ids,omitempty"`
-	AudienceOwner string `json:"-"`
+	ResourceIDs       []string          `json:"resource_ids,omitempty"`
+	AudienceOwner     string            `json:"-"`
 	// BindInboxID/BindProfile carry one idempotent profile-binding request from
 	// the Inbox authorizer to Core. The Inbox file records the binding first; Core
 	// stamps the retained Events and suppresses incompatible reader state under
@@ -119,7 +119,7 @@ type AppToolDefinition struct {
 	InputSchema map[string]any `json:"input_schema"`
 	// App is the App that owns this tool. The catalog fills it at discovery time;
 	// it is never part of the served definition and never supplied by a model.
-	App string `json:"-"`
+	App        string `json:"-"`
 	ResourceID string `json:"resource_id,omitempty"`
 }
 
@@ -168,14 +168,14 @@ type RuntimeEntry struct {
 }
 
 type AppResource struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Channel   string           `json:"channel"`
-	OwnerID   string           `json:"owner_id,omitempty"`
-	Delivery  ResourceDelivery `json:"delivery"`
-	Status    string           `json:"status"`
-	CreatedAt time.Time        `json:"created_at"`
-	BindingMode string `json:"binding_mode,omitempty"`
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	Channel     string           `json:"channel"`
+	OwnerID     string           `json:"owner_id,omitempty"`
+	Delivery    ResourceDelivery `json:"delivery"`
+	Status      string           `json:"status"`
+	CreatedAt   time.Time        `json:"created_at"`
+	BindingMode string           `json:"binding_mode,omitempty"`
 }
 
 type ResourceDelivery struct {
@@ -197,13 +197,13 @@ type Source struct {
 }
 
 type Event struct {
-	ID       string `json:"id"`
-	AppID    string `json:"app_id"`
-	Type     string `json:"type"`
+	ID         string `json:"id"`
+	AppID      string `json:"app_id"`
+	Type       string `json:"type"`
 	ResourceID string `json:"resource_id,omitempty"`
-	Channel  string `json:"channel,omitempty"`
-	DedupKey string `json:"dedup_key,omitempty"`
-	MergeKey string `json:"merge_key,omitempty"`
+	Channel    string `json:"channel,omitempty"`
+	DedupKey   string `json:"dedup_key,omitempty"`
+	MergeKey   string `json:"merge_key,omitempty"`
 	// CorrelationID links a reply or receipt back to the request it answers; it is
 	// filled by the tools that own that relationship (Task), never by a
 	// message sender.
@@ -803,8 +803,8 @@ type Subscription struct {
 	CreatedByApp    string           `json:"created_by_app,omitempty"`
 	App             string           `json:"app"`
 	Channel         string           `json:"channel,omitempty"`
-	ResourceID string `json:"resource_id,omitempty"`
-	SessionScoped bool `json:"session_scoped,omitempty"`
+	ResourceID      string           `json:"resource_id,omitempty"`
+	SessionScoped   bool             `json:"session_scoped,omitempty"`
 	Filters         []Condition      `json:"filters"`
 	EnableNotify    bool             `json:"enable-notify"`
 	ExplicitNotify  *bool            `json:"-"`
@@ -845,8 +845,8 @@ type SubscriptionRequest struct {
 	CreatedByApp    string           `json:"-"`
 	App             string           `json:"app"`
 	Channel         string           `json:"channel"`
-	ResourceID string `json:"resource_id,omitempty"`
-	SessionScoped bool `json:"session_scoped,omitempty"`
+	ResourceID      string           `json:"resource_id,omitempty"`
+	SessionScoped   bool             `json:"session_scoped,omitempty"`
 	Filters         []Condition      `json:"filters"`
 	EnableNotify    *bool            `json:"enable-notify"`
 	Once            bool             `json:"once,omitempty"`
@@ -929,8 +929,8 @@ func (r SubscriptionRequest) Subscription() Subscription {
 		CreatedByApp:       r.CreatedByApp,
 		App:                r.App,
 		Channel:            r.Channel,
-		ResourceID: r.ResourceID,
-		SessionScoped: r.SessionScoped,
+		ResourceID:         r.ResourceID,
+		SessionScoped:      r.SessionScoped,
 		Filters:            r.Filters,
 		EnableNotify:       notify,
 		Once:               r.Once,
@@ -1232,7 +1232,7 @@ type RuntimeEvent struct {
 	ID         string    `json:"id"`
 	AppID      string    `json:"app_id"`
 	Type       string    `json:"type"`
-	ResourceID string `json:"resource_id,omitempty"`
+	ResourceID string    `json:"resource_id,omitempty"`
 	Channel    string    `json:"channel,omitempty"`
 	Summary    Summary   `json:"summary"`
 	ReceivedAt time.Time `json:"received_at"`

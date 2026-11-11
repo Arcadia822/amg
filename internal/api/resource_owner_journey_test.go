@@ -27,6 +27,9 @@ func TestResourceOwnerHTTPBindingAndHistoryIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, session := range []model.Subscriber{owner, foreign} {
+		if err := svc.PutAgent(ctx, model.Subscriber{ID: session.OwnerID, Title: session.OwnerID}, model.AgentSettings{Harness: session.Harness, Workspace: session.Workspace}); err != nil {
+			t.Fatalf("register the fixture's actual stable Agent identity: %v", err)
+		}
 		if _, err := svc.CreateSubscription(ctx, model.Subscription{App: "github", Mode: model.SubscriptionModeInSession, CreatedBySessionID: session.ID, Enabled: true}); err != nil {
 			t.Fatalf("create pre-binding broad subscription: %v", err)
 		}

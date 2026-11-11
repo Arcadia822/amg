@@ -66,7 +66,7 @@ var ErrLaneOpen = errors.New("thread lanes: the session already has an open lane
 type Lane struct {
 	ID              string    `json:"id"`
 	SessionID       string    `json:"session_id"`
-	ResourceID string `json:"resource_id,omitempty"`
+	ResourceID      string    `json:"resource_id,omitempty"`
 	ChatID          string    `json:"chat_id"`
 	RootMessageID   string    `json:"root_message_id"`
 	ThreadMessageID string    `json:"thread_message_id"`
@@ -132,10 +132,10 @@ const laneDocVersion = 1
 // creates a lane and the status watcher that re-renders its card, and a lost
 // update would either orphan a thread or repaint a stale state.
 type LaneBook struct {
-	store model.DocumentStore
-	doc   model.DocName
+	store      model.DocumentStore
+	doc        model.DocName
 	resourceID string
-	now   func() time.Time
+	now        func() time.Time
 	// attempts bounds the CAS retry loop, so a permanently contended document
 	// fails visibly instead of spinning.
 	attempts int

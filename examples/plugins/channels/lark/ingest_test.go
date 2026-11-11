@@ -123,7 +123,7 @@ func TestGroupMentionBecomesOneMentionEvent(t *testing.T) {
 	if event.DedupKey != b.messageDedup("om_100") {
 		t.Fatalf("the dedup key must be the platform message id, got %q", event.DedupKey)
 	}
-	if event.MergeKey != b.resource.ID + ":thread:om_100" {
+	if event.MergeKey != b.resource.ID+":thread:om_100" {
 		t.Fatalf("a fresh message merges on its own thread, got %q", event.MergeKey)
 	}
 	if event.CorrelationID != "" {
@@ -208,7 +208,7 @@ func TestThreadReplyMergesOnTheRoot(t *testing.T) {
 	if event.Type != channel.TypeThreadReply {
 		t.Fatalf("expected %q, got %q", channel.TypeThreadReply, event.Type)
 	}
-	if event.MergeKey != b.resource.ID + ":thread:om_root" {
+	if event.MergeKey != b.resource.ID+":thread:om_root" {
 		t.Fatalf("a reply must merge on the thread root, got %q", event.MergeKey)
 	}
 	if event.DedupKey != b.messageDedup("om_102") {
@@ -304,7 +304,7 @@ func TestCardClickWithUnknownCorrelationIsNotAnAnswer(t *testing.T) {
 	if event.Type != channel.TypeCardAction || event.CorrelationID != "" {
 		t.Fatalf("a callback must remain an uncorrelated card action, got %+v", event)
 	}
-	if event.DedupKey != b.resource.ID + ":action:evt_4" {
+	if event.DedupKey != b.resource.ID+":action:evt_4" {
 		t.Fatalf("the click still dedups on its event id, got %q", event.DedupKey)
 	}
 }

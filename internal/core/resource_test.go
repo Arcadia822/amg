@@ -192,7 +192,7 @@ func TestResourceAdmissionRecoveryDoesNotRetargetOrLaunchHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ensureResourceAdmission(ctx, event); err != nil {
+	if _, err := svc.ensureResourceAdmission(ctx, event); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(event)
@@ -201,7 +201,7 @@ func TestResourceAdmissionRecoveryDoesNotRetargetOrLaunchHistory(t *testing.T) {
 	}
 	message := nats.NewMsg("amg.events.resource-source.message.received")
 	message.Data = raw
-	message.Header.Set("Nats-Msg-Id", event.AppID + ":" + event.DedupKey)
+	message.Header.Set("Nats-Msg-Id", event.AppID+":"+event.DedupKey)
 	if _, err := svc.js.PublishMsg(message); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestOwnerResourceDeliveryWindowUsesFrozenAudience(t *testing.T) {
 		t.Fatal(err)
 	}
 	requests := waitCreationRequests(t, runtimes, 1)
-	if requests[0].Event.ID != event.ID || requests[0].Event.ResourceID != "instance-a" || requests[0].Instruction != "handle window" {
+	if requests[0].Event.ID != event.ID || requests[0].Event.ResourceID != "instance-a" || requests[0].Runtime != testRuntimeID || requests[0].Harness != "omp" || requests[0].Workspace != "/tmp/hornet" {
 		t.Fatalf("window must deliver the original resource event through its frozen rule: %+v", requests)
 	}
 }
@@ -272,5 +272,139 @@ func TestExplicitResourceDoesNotGrantUndeclaredRetainedCapability(t *testing.T) 
 	}
 	if _, err := svc.EventsRetained(resourceSessionContext(session.ID, "instance-a"), session.ID, "resource-source", "", 10); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("resource declaration must not invent retained history capability: %v", err)
+	}
+}
+
+func TestResourceStableEventIDRetriesReuseFrozenAdmission(t *testing.T) {
+	ctx := context.Background()
+	svc := openResourceCore(t, t.TempDir(), resourceCatalog(true, "instance-a"), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	registerTestAgent(t, svc, "foreign")
+	app, err := svc.AppContext("resource-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "instance-a", "hornet"); err != nil {
+		t.Fatal(err)
+	}
+	draft := resourceDraft("instance-a", "stable-id", "")
+	draft.ID, draft.DedupKey = "evt-resource-stable-id", ""
+	original, err := app.Publish(ctx, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UnbindAppResource(resourceManagementContext(), "resource-source", "instance-a", "hornet"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "instance-a", "foreign"); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := app.Publish(ctx, draft)
+	if err != nil || retry.ID != original.ID || retry.AudienceKey != "hornet" || !retry.ReceivedAt.Equal(original.ReceivedAt) {
+		t.Fatalf("stable Event.ID retry without a dedup key must return its original frozen event: %+v %v", retry, err)
+	}
+	conflict := draft
+	conflict.Data = json.RawMessage(`{"text":"different publisher payload"}`)
+	if _, err := app.Publish(ctx, conflict); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("stable event id must reject conflicting publisher input: %v", err)
+	}
+	for _, appended := range []bool{false, true} {
+		prepared := resourceDraft("instance-a", "prepared", "")
+		prepared.ID = "evt-resource-prepared-before-append"
+		if appended {
+			prepared.ID = "evt-resource-appended-before-index"
+		}
+		prepared.DedupKey, prepared.AppID = "", "resource-source"
+		prepared.Source.Platform = appSourcePlatform
+		prepared.ReceivedAt = time.Now().UTC()
+		prepared.OccurredAt = prepared.ReceivedAt
+		prepared, err = svc.resolveResourceAudience(ctx, prepared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ensureResourceAdmission(ctx, prepared); err != nil {
+			t.Fatal(err)
+		}
+		if appended {
+			raw, err := json.Marshal(prepared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := nats.NewMsg("amg.events.resource-source.message.received")
+			message.Data = raw
+			message.Header.Set("Nats-Msg-Id", prepared.AppID+":"+prepared.ID)
+			if _, err := svc.js.PublishMsg(message); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accepted, err := app.Publish(ctx, prepared)
+		if err != nil || accepted.ID != prepared.ID || accepted.AudienceKey != prepared.AudienceKey || !accepted.ReceivedAt.Equal(prepared.ReceivedAt) {
+			t.Fatalf("retry at resource admission cut point must reconcile the original envelope, appended=%v: %+v %v", appended, accepted, err)
+		}
+	}
+}
+
+func TestResourceSelectorRestrictsAllReadsAndClearWithoutAppAuthorizer(t *testing.T) {
+	ctx := context.Background()
+	svc := openResourceCore(t, t.TempDir(), resourceCatalog(true, "instance-a", "instance-b"), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	session := registerResourceSession(t, svc, "selector-owner", "hornet", "/owner")
+	app, err := svc.AppContext("resource-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"instance-a", "instance-b"} {
+		if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", id, "hornet"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.CreateSubscription(resourceSessionContext(session.ID, id), model.Subscription{App: "resource-source", ResourceID: id, Mode: model.SubscriptionModeInSession, Enabled: true, EnableNotify: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := app.Publish(ctx, resourceDraft("instance-a", "source-a", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := app.Publish(ctx, resourceDraft("instance-b", "source-b", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := resourceSessionContext(session.ID, "instance-a")
+	page, err := svc.Events(selected, session.ID, "resource-source", "", 100)
+	if err != nil || len(page.Events) != 1 || page.Events[0].ID != a.ID {
+		t.Fatalf("received history widened selected resource: %+v %v", page, err)
+	}
+	apps, err := svc.Apps(selected, session.ID)
+	if err != nil || len(apps) != 1 || apps[0].UnreadCount != 1 {
+		t.Fatalf("App badge must count only selected resource: %+v %v", apps, err)
+	}
+	notifications, err := svc.Notifications(selected, session.ID)
+	if err != nil || len(notifications) != 1 || notifications[0].EventID != a.ID {
+		t.Fatalf("notifications widened selected resource: %+v %v", notifications, err)
+	}
+	if err := svc.Clear(selected, session.ID, model.ClearRequest{Target: "badges"}); err != nil {
+		t.Fatal(err)
+	}
+	detailA, err := svc.Detail(resourceSessionContext(session.ID, ""), session.ID, a.ID, false)
+	if err != nil || !detailA.State.Seen {
+		t.Fatalf("selected source badge was not cleared: %+v %v", detailA, err)
+	}
+	detailB, err := svc.Detail(resourceSessionContext(session.ID, ""), session.ID, b.ID, false)
+	if err != nil || detailB.State.Seen {
+		t.Fatalf("clearing A mutated B's badge: %+v %v", detailB, err)
+	}
+	if err := svc.Clear(selected, session.ID, model.ClearRequest{Target: "notifications"}); err != nil {
+		t.Fatal(err)
+	}
+	notifications, err = svc.Notifications(resourceSessionContext(session.ID, ""), session.ID)
+	if err != nil || len(notifications) != 1 || notifications[0].EventID != b.ID {
+		t.Fatalf("clearing selected notifications removed another resource: %+v %v", notifications, err)
+	}
+	retained, err := svc.EventsRetained(selected, session.ID, "resource-source", "", 1)
+	if err != nil || retained.NextCursor == "" {
+		t.Fatalf("selected history must provide a scoped cursor: %+v %v", retained, err)
+	}
+	if _, err := svc.EventsRetained(resourceSessionContext(session.ID, "instance-b"), session.ID, "resource-source", retained.NextCursor, 1); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("cursor must never continue another resource's history: %v", err)
 	}
 }
