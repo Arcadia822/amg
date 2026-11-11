@@ -10,13 +10,13 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
-func receiptEvent(t *testing.T, messageID, senderType string) model.Event {
+func receiptEvent(t *testing.T, resourceID, messageID, senderType string) model.Event {
 	t.Helper()
 	raw, err := json.Marshal(larkData{MessageID: messageID, SenderType: senderType})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return model.Event{AppID: "lark", Type: channel.TypeThreadReply, Data: raw}
+	return model.Event{AppID: "lark", ResourceID: resourceID, Type: channel.TypeThreadReply, Data: raw}
 }
 
 func assertReaction(t *testing.T, platform *fakelark.Server, messageID, emoji string) {
@@ -32,7 +32,7 @@ func TestReadBeforeReceiveCannotRegressThePlatformMarker(t *testing.T) {
 	platform := fakelark.New(t)
 	app := newFakeApp()
 	b := newDeliveringBridge(t, platform, app)
-	event := receiptEvent(t, "om_fast_read", channel.SenderTypeUser)
+	event := receiptEvent(t, b.resource.ID, "om_fast_read", channel.SenderTypeUser)
 	if err := b.eventRead(ctx, event); err != nil {
 		t.Fatal(err)
 	}
@@ -53,13 +53,13 @@ func TestReceiptRenderingRecoversFromPlatformRefusal(t *testing.T) {
 	platform := fakelark.New(t)
 	app := newFakeApp()
 	b := newDeliveringBridge(t, platform, app)
-	event := receiptEvent(t, "om_reaction_failure", channel.SenderTypeUser)
+	event := receiptEvent(t, b.resource.ID, "om_reaction_failure", channel.SenderTypeUser)
 	if err := b.noteReceipt(ctx, app, event, receiptUnread); err != nil {
 		t.Fatal(err)
 	}
 	platform.SetReactionError(true)
 	b.refreshReceipts(ctx, app)
-	_, book, err := loadReceipts(ctx, app)
+	_, book, err := b.loadReceipts(ctx, app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestPlatformReadMarkerPreventsRegressionAfterCompaction(t *testing.T) {
 	platform := fakelark.New(t)
 	app := newFakeApp()
 	b := newDeliveringBridge(t, platform, app)
-	event := receiptEvent(t, "om_compacted", channel.SenderTypeUser)
+	event := receiptEvent(t, b.resource.ID, "om_compacted", channel.SenderTypeUser)
 	if err := b.eventRead(ctx, event); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestPlatformReadMarkerPreventsRegressionAfterCompaction(t *testing.T) {
 	}
 	b.refreshReceipts(ctx, app)
 	assertReaction(t, platform, "om_compacted", readEmoji)
-	_, book, err := loadReceipts(ctx, app)
+	_, book, err := b.loadReceipts(ctx, app)
 	if err != nil || book["om_compacted"].Stage != receiptRead {
 		t.Fatalf("platform read state must be preserved, book=%+v err=%v", book, err)
 	}
@@ -109,7 +109,7 @@ func TestBotMessageNeverAcquiresHumanReceipt(t *testing.T) {
 	platform := fakelark.New(t)
 	app := newFakeApp()
 	b := newDeliveringBridge(t, platform, app)
-	event := receiptEvent(t, "om_bot_status", channel.SenderTypeBot)
+	event := receiptEvent(t, b.resource.ID, "om_bot_status", channel.SenderTypeBot)
 	if err := b.noteReceipt(ctx, app, event, receiptUnread); err != nil {
 		t.Fatal(err)
 	}

@@ -66,6 +66,7 @@ var ErrLaneOpen = errors.New("thread lanes: the session already has an open lane
 type Lane struct {
 	ID              string    `json:"id"`
 	SessionID       string    `json:"session_id"`
+	ResourceID string `json:"resource_id,omitempty"`
 	ChatID          string    `json:"chat_id"`
 	RootMessageID   string    `json:"root_message_id"`
 	ThreadMessageID string    `json:"thread_message_id"`
@@ -133,6 +134,7 @@ const laneDocVersion = 1
 type LaneBook struct {
 	store model.DocumentStore
 	doc   model.DocName
+	resourceID string
 	now   func() time.Time
 	// attempts bounds the CAS retry loop, so a permanently contended document
 	// fails visibly instead of spinning.
@@ -146,6 +148,12 @@ func NewLaneBook(store model.DocumentStore) *LaneBook {
 	return &LaneBook{store: store, doc: LaneDoc, now: time.Now, attempts: 32}
 }
 
+func NewResourceLaneBook(store model.DocumentStore, resourceID string) *LaneBook {
+	book := NewLaneBook(store)
+	book.resourceID = resourceID
+	return book
+}
+
 // Open returns every open lane, oldest first.
 func (b *LaneBook) Open(ctx context.Context) ([]Lane, error) {
 	lanes, err := b.load(ctx)
@@ -154,7 +162,7 @@ func (b *LaneBook) Open(ctx context.Context) ([]Lane, error) {
 	}
 	open := make([]Lane, 0, len(lanes))
 	for _, lane := range lanes {
-		if lane.Open() {
+		if lane.Open() && (b.resourceID == "" || lane.ResourceID == "" || lane.ResourceID == b.resourceID) {
 			open = append(open, lane)
 		}
 	}
@@ -228,7 +236,7 @@ func (b *LaneBook) Create(ctx context.Context, lane Lane) error {
 		}
 		if lane.Open() {
 			for _, existing := range lanes {
-				if existing.SessionID == lane.SessionID && existing.Open() {
+				if existing.SessionID == lane.SessionID && existing.ResourceID == lane.ResourceID && existing.Open() {
 					return lanes, fmt.Errorf("%w: session %s owns lane %s", ErrLaneOpen, lane.SessionID, existing.ID)
 				}
 			}

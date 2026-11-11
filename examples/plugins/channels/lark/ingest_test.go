@@ -64,6 +64,11 @@ func newBridge(t *testing.T, app *fakeApp) *bridge {
 		app:      mustLoadApp(t),
 		identity: newBotIdentity(cfg, nil, nil, logger),
 	}
+	var resourceErr error
+	b.resource, resourceErr = concreteResource(cfg)
+	if resourceErr != nil {
+		t.Fatal(resourceErr)
+	}
 	b.bindScope(app)
 	t.Cleanup(b.unbindScope)
 	return b
@@ -115,10 +120,10 @@ func TestGroupMentionBecomesOneMentionEvent(t *testing.T) {
 	if event.Type != channel.TypeMessageMention {
 		t.Fatalf("expected %q, got %q", channel.TypeMessageMention, event.Type)
 	}
-	if event.DedupKey != "om_100" {
+	if event.DedupKey != b.messageDedup("om_100") {
 		t.Fatalf("the dedup key must be the platform message id, got %q", event.DedupKey)
 	}
-	if event.MergeKey != "thread:om_100" {
+	if event.MergeKey != b.resource.ID + ":thread:om_100" {
 		t.Fatalf("a fresh message merges on its own thread, got %q", event.MergeKey)
 	}
 	if event.CorrelationID != "" {
@@ -203,10 +208,10 @@ func TestThreadReplyMergesOnTheRoot(t *testing.T) {
 	if event.Type != channel.TypeThreadReply {
 		t.Fatalf("expected %q, got %q", channel.TypeThreadReply, event.Type)
 	}
-	if event.MergeKey != "thread:om_root" {
+	if event.MergeKey != b.resource.ID + ":thread:om_root" {
 		t.Fatalf("a reply must merge on the thread root, got %q", event.MergeKey)
 	}
-	if event.DedupKey != "om_102" {
+	if event.DedupKey != b.messageDedup("om_102") {
 		t.Fatalf("a reply still dedups on its own message id, got %q", event.DedupKey)
 	}
 	if data := app.dataOf(t); data.ThreadID != "om_root" {
@@ -299,7 +304,7 @@ func TestCardClickWithUnknownCorrelationIsNotAnAnswer(t *testing.T) {
 	if event.Type != channel.TypeCardAction || event.CorrelationID != "" {
 		t.Fatalf("a callback must remain an uncorrelated card action, got %+v", event)
 	}
-	if event.DedupKey != "evt_4" {
+	if event.DedupKey != b.resource.ID + ":action:evt_4" {
 		t.Fatalf("the click still dedups on its event id, got %q", event.DedupKey)
 	}
 }

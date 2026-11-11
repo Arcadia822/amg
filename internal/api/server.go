@@ -108,11 +108,16 @@ func (s *Server) accessContext(r *http.Request) model.AccessContext {
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		token = strings.TrimSpace(auth[7:])
 	}
+	resourceID := ""
+	if r.URL != nil {
+		resourceID = strings.TrimSpace(r.URL.Query().Get("resource_id"))
+	}
 	return model.AccessContext{
 		SessionID:   r.Header.Get("X-AMG-Session-ID"),
 		Token:       token,
 		Management:  true,
 		OperationID: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		ResourceID: resourceID,
 	}
 }
 
@@ -498,7 +503,10 @@ func (s *Server) routes() error {
 		v, err := s.Core.BehaviorResults(r.Context(), id)
 		reply(w, r, v, err)
 	}))
-	s.mux.HandleFunc("GET /api/v1/apps", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Plugins.Apps(), nil) })
+	s.mux.HandleFunc("GET /api/v1/apps", func(w http.ResponseWriter, r *http.Request) {
+		apps, err := s.Core.CatalogApps(r.Context())
+		reply(w, r, apps, err)
+	})
 	s.mux.HandleFunc("GET /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Plugins.Plugins(), nil) })
 	s.mux.HandleFunc("POST /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
@@ -579,6 +587,29 @@ func (s *Server) routes() error {
 	}
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/credential", manageResource("credential"))
 	s.mux.HandleFunc("POST /api/v1/apps/{app}/resources/{id}/close", manageResource("close"))
+	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/owner", func(w http.ResponseWriter, r *http.Request) {
+		resource, err := s.Core.AppResourceOwner(r.Context(), r.PathValue("app"), r.PathValue("id"))
+		reply(w, r, resource, err)
+	})
+	ownerChange := func(unbind bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var input struct { OwnerID string `json:"owner_id"` }
+			if err := decode(w, r, &input); err != nil {
+				reply(w, r, nil, err)
+				return
+			}
+			var resource model.AppResource
+			var err error
+			if unbind {
+				resource, err = s.Core.UnbindAppResource(r.Context(), r.PathValue("app"), r.PathValue("id"), input.OwnerID)
+			} else {
+				resource, err = s.Core.BindAppResource(r.Context(), r.PathValue("app"), r.PathValue("id"), input.OwnerID)
+			}
+			reply(w, r, resource, err)
+		}
+	}
+	s.mux.HandleFunc("PUT /api/v1/apps/{app}/resources/{id}/owner", ownerChange(false))
+	s.mux.HandleFunc("DELETE /api/v1/apps/{app}/resources/{id}/owner", ownerChange(true))
 	// Credentials and settings are stored through their own management surface: the
 	// App is part of the path, listing is metadata only, and reveal is one explicit
 	// action per value.

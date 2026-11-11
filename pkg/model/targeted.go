@@ -16,6 +16,7 @@ import (
 const (
 	AudienceModeProfile          = "profile"
 	AudienceModeExplicitSessions = "explicit_sessions"
+	AudienceModeOwner = "owner"
 )
 
 // ProfileAudienceKey is the stable digest of one profile tuple. Core stores the

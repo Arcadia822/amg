@@ -130,6 +130,7 @@ type StorageContext interface {
 2. **可见与可取消**：该订阅在管理界面可见，调用方可使用 `amg_subscriptions` 查询，并可使用 `amg_unsubscribe` 取消。App 不得创建脱离调用方所有权的孤儿订阅。
 3. **事件到达时间权威**：订阅匹配严格以事件到达网关的时间（`event.ReceivedAt`）对应的有效规则快照为准。
 4. **不回放旧事件通知**：新订阅生效后，仅对后续到达的新事件进行匹配。Core 不向新订阅回放历史旧事件，也不补发旧通知。
+5. **具体资源与临时线程**（FAC-428）：`resource_id` 复用 canonical 资源 ID，不能把逻辑 App ID 当作具体实例。App 工具声明自身资源，Core 在调用插件前检查真实 caller 的稳定 owner。只有仍有效的 App 工具 scope 可以代当前 Session 建立 `session_scoped` 精确资源/channel 订阅；普通工具参数或管理订阅不能伪造这项 App 权限。范围终态保留原 Session，后台发布只经过统一准入，不获得任意代订阅权。
 
 ### 5.3 门禁调整与 Token 隔离
 

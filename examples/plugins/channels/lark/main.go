@@ -90,6 +90,8 @@ type bridge struct {
 	dispatcher *larkdispatcher.EventDispatcher
 	tokens     *tokenSource
 	identity   *botIdentity
+	resource model.AppResource
+	threadMu sync.RWMutex
 
 	mu          sync.Mutex
 	scope       model.AppContext
@@ -116,6 +118,10 @@ func run(logger *channel.Logger) error {
 	}
 
 	b := &bridge{logger: logger, cfg: cfg, app: app}
+	b.resource, err = concreteResource(cfg)
+	if err != nil {
+		return err
+	}
 	// The API client is built before the dispatcher for one reason: the dispatcher
 	// constructor below temporarily claims standard output, and nothing else may be
 	// constructed in that window.
@@ -149,6 +155,8 @@ func run(logger *channel.Logger) error {
 				Templates:       b.app.Templates,
 				TitleTemplate:   b.app.TitleTemplate,
 				BodyTemplate:    b.app.BodyTemplate,
+				Resources: []model.AppResource{b.resource},
+				ValidateResourceBinding: b.validateResourceBinding,
 				Tools:           []plugin.Tool{b.threadTool()},
 				OnActivate:      b.activate,
 				OnEventRead:     b.eventRead,

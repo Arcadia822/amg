@@ -29,6 +29,10 @@ Harness 是运行 Agent、管理会话与工具调用的宿主环境。新会话
 
 整体插件体系已落地：App、事件识别、规则目录、概要、下游行为与 Harness 适配按能力注册，一个插件可以不提供 App。字段与模板复用 JSON Schema 2020-12；显式选择的下游行为在事件状态保存后执行，失败不撤销红点或改变已看。stdio JSON-RPC、版本兼容、生命周期及故障边界见 [Plugin SDK](development/plugin-sdk.md)。
 
+具体渠道实例可通过 `AppResource.binding_mode=explicit-owner` 声明稳定身份归属（FAC-428）。Core 持久保存 `(app_id, resource_id)` 的唯一 owner，App 保留平台连接与业务状态；逻辑插件名不等于某个用户的实际机器人。绑定经受信任的资源管理入口显式执行，不由第一条订阅或读取建立。Inbox 继续使用自身的 token/profile 授权。
+
+统一准入按顺序确定新事件受众：已建立的工作线程固定到原 Session，其余已绑定实例固定到稳定 owner，未绑定或无实例证据的旧路径保持原策略。随后仍由同一 JetStream、索引、订阅修订和 Runtime 触发链交付。owner 级订阅通过已冻结的 Runtime 创建新 Session，不新增「当前 Hornet 会话」注册表；替代会话的历史接续通过显式 retained 查询完成。
+
 ## 新会话由 Runtime 承载（2026-10-15 已批准实施，通用协议）
 状态：2026-10-15 批准后，本节通用协议已于 2026-10-16 完成实现并通过当轮验收；当轮以 Herdr 作为首个临时适配执行目标。`make check`（构建、vet 与全部 Go 包）与 `make mac`（打包与 ad-hoc 签名）退出 0；smoke 报告 `ok=true`、89 pass / 0 fail / 0 skip；专用 Inbox transport 40/40；当时本机、`host-c1`、`box-c1` 三处原生 Runtime 旅程通过自主首轮、返回入口交互、去重与取消。证据见 [smoke](development/smoke.md) 与 `.amg/logs/verify-amg/inbox-runtime-1792062490154/`。该记录只对应当轮 Herdr 适配；当前边界是两个独立可选 Runtime 提供方（Herdr 与 Tern），Core 无具体 Runtime 依赖，Tern 提供方正按同一通用协议实施，其真实验收证据待主协调器在完成的 E2E 运行后补齐。
 

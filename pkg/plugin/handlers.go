@@ -42,6 +42,8 @@ type App struct {
 	Templates       []model.RuleTemplate
 	TitleTemplate   string
 	BodyTemplate    string
+	Resources []model.AppResource
+	ValidateResourceBinding func(context.Context, string) error
 	// Tools are model-dispatchable tools owned by this App. A tool call
 	// arrives with a live ToolCallScope bound to the real caller.
 	Tools []Tool
@@ -64,6 +66,7 @@ type App struct {
 // Tool is one model-dispatchable tool of an App.
 type Tool struct {
 	Name        string
+	ResourceID string
 	Description string
 	// InputSchema is the JSON Schema of the tool arguments, served verbatim
 	// in the tool catalog.

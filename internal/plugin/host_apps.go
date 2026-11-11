@@ -25,6 +25,7 @@ func (h *ExternalPluginHost) fetchAppTools(ctx context.Context) (map[string][]mo
 			Name        string         `json:"name"`
 			Description string         `json:"description"`
 			InputSchema map[string]any `json:"input_schema"`
+			ResourceID string `json:"resource_id,omitempty"`
 		} `json:"tools"`
 	}
 	if err := h.call(ctx, "app.tools", nil, &resp); err != nil {
@@ -43,6 +44,7 @@ func (h *ExternalPluginHost) fetchAppTools(ctx context.Context) (map[string][]mo
 			Description: tool.Description,
 			InputSchema: tool.InputSchema,
 			App:         tool.App,
+			ResourceID: tool.ResourceID,
 		})
 	}
 	return byApp, nil

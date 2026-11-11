@@ -20,6 +20,13 @@ import (
 // always matched against the configuration that was in effect when it arrived -
 // including the new-session launch setup resolved at creation.
 const schemaTables = `
+	CREATE TABLE IF NOT EXISTS app_resources (
+		app_id TEXT NOT NULL,
+		resource_id TEXT NOT NULL,
+		resource_json TEXT NOT NULL,
+		owner_id TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (app_id, resource_id)
+	);
 	CREATE TABLE IF NOT EXISTS subscribers (
 		id TEXT PRIMARY KEY,
 		kind TEXT NOT NULL,
@@ -341,6 +348,11 @@ func initSchema(db *sql.DB) error {
 		{"app_schedules", "request_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"app_schedules", "canceled_at", "TIMESTAMP"},
 		{"subscriptions", "generation", "TEXT NOT NULL DEFAULT ''"},
+		{"events", "resource_id", "TEXT NOT NULL DEFAULT ''"},
+		{"subscriptions", "resource_id", "TEXT NOT NULL DEFAULT ''"},
+		{"subscriptions", "session_scoped", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscription_revisions", "resource_id", "TEXT NOT NULL DEFAULT ''"},
+		{"subscription_revisions", "session_scoped", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
@@ -364,6 +376,9 @@ func initSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(schemaIndexes); err != nil {
 		return fmt.Errorf("execute schema indexes error: %w", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_session_scope ON subscriptions(app_id, resource_id, channel) WHERE session_scoped = 1; CREATE INDEX IF NOT EXISTS idx_events_resource ON events(app_id, resource_id, seq)`); err != nil {
+		return fmt.Errorf("create resource indexes: %w", err)
 	}
 	if err := reconcileSubscriptionRevisions(context.Background(), db); err != nil {
 		return err

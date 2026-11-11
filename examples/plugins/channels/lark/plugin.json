@@ -11,6 +11,7 @@
       "id": "lark",
       "name": "Feishu",
       "read_receipts": true,
+	  "retained_history": true,
       "delivery": {
         "modes": ["in-session", "new-session"],
         "default_mode": "in-session",
@@ -56,6 +57,7 @@
         "description": "飞书长连接事件归一化后的信封。一条平台消息只产生一个事件，类型按 message.mention > thread.reply > message.received 的固定优先级判定；thread_id 是归一化后的线程根。",
         "type": "object",
         "properties": {
+		  "resource_id": {"type": "string", "description": "Concrete configured Feishu App resource"},
           "type": {
             "type": "string",
             "enum": [

@@ -72,6 +72,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"cursor": str("上一页 next_cursor"),
 			"limit":  integer("每页条数，1至100"),
 			"scope":  map[string]any{"type": "string", "enum": []string{"received", "retained"}, "description": "读取作用域：received（默认，当前会话已交付事件）或 retained（按授权补取保留事件）"},
+			"resource_id": str("Exact concrete App resource identifier"),
 		}, []string{"app_id"}, nil, nil},
 		{"amg_open", "按需读取事件原始详情并标为当前会话已看。fields 为点分字段路径，offset/limit 对 JSON 文本按 Unicode 字符分页。", map[string]any{"event_id": str("事件标识"), "fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "offset": integer("从0开始的字符偏移"), "limit": integer("最多返回字符，1至20000")}, []string{"event_id"}, nil, nil},
 		{"amg_notifications", "读取通知概要，不改变红点或已看状态。", map[string]any{}, nil, nil, nil},
@@ -79,6 +80,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
 		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作；delivery-policy 只影响唤醒，不改变事件原文与已读状态。", map[string]any{
 			"app":               str("应用稳定标识"),
+			"resource_id": str("Exact concrete App resource identifier"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
 			"filters":           filters(),
 			"enable-notify":     map[string]any{"type": []string{"boolean", "null"}, "description": "是否通知，省略或 null 时取 App 声明的默认通知，显式 false 保持关闭"},
@@ -582,6 +584,9 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				}
 			}
 			if appTool != nil {
+				if err := t.Core.AuthorizeResourceTool(ctx, appTool.App, appTool.ResourceID); err != nil {
+					return nil, err
+				}
 				if err := validateAppToolArguments(appTool.InputSchema, args); err != nil {
 					return nil, err
 				}
@@ -627,6 +632,7 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			Cursor string `json:"cursor"`
 			Limit  int    `json:"limit"`
 			Scope  string `json:"scope"`
+			ResourceID string `json:"resource_id"`
 		}
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
@@ -637,6 +643,9 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if p.Limit < 1 || p.Limit > 100 {
 			return nil, errors.New("limit must be between 1 and 100")
 		}
+		access := model.AccessContextFrom(ctx)
+		access.ResourceID = p.ResourceID
+		ctx = model.WithAccessContext(ctx, access)
 		switch p.Scope {
 		case "", "received":
 			return t.Core.Events(ctx, sessionID, p.AppID, p.Cursor, p.Limit)
@@ -845,7 +854,10 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		apps := t.Catalog.Apps()
+		apps, err := t.Core.CatalogApps(ctx)
+		if err != nil {
+			return nil, err
+		}
 		if p.AppID == "" {
 			return apps, nil
 		}

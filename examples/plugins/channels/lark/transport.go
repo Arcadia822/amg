@@ -23,6 +23,7 @@ type connStatus struct {
 	State  string    `json:"state"`
 	Detail string    `json:"detail,omitempty"`
 	At     time.Time `json:"at"`
+	ResourceID string `json:"resource_id,omitempty"`
 }
 
 // activate runs the App's long connection until the gateway deactivates it or
@@ -89,7 +90,7 @@ func (b *bridge) noteState(app model.AppContext, state, detail string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := writeConnStatus(ctx, app, connStatus{State: state, Detail: detail, At: time.Now().UTC()}); err != nil {
+		if err := writeConnStatus(ctx, app, connStatus{State: state, Detail: detail, At: time.Now().UTC(), ResourceID: b.resource.ID}); err != nil {
 			b.logger.Warnf("record feishu connection status: %v", err)
 		}
 	}()
@@ -100,17 +101,18 @@ func (b *bridge) noteState(app model.AppContext, state, detail string) {
 // last error is returned for the caller to log and nothing else.
 func writeConnStatus(ctx context.Context, app model.AppContext, status connStatus) error {
 	store := app.Store()
+	doc := model.DocName(string(connStatusDoc) + "." + status.ResourceID)
 	raw, err := json.Marshal(status)
 	if err != nil {
 		return err
 	}
 	var lastErr error
 	for range 4 {
-		rev, _, err := store.Read(ctx, connStatusDoc)
+		rev, _, err := store.Read(ctx, doc)
 		if err != nil {
 			return err
 		}
-		if _, err := store.Commit(ctx, connStatusDoc, rev, raw); err != nil {
+		if _, err := store.Commit(ctx, doc, rev, raw); err != nil {
 			if errors.Is(err, model.ErrDocConflict) {
 				lastErr = err
 				continue

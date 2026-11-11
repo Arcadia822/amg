@@ -56,7 +56,8 @@ func (c *protectedCatalog) AuthorizeApp(ctx context.Context, req model.AppAccess
 // is resolved against.
 type catalogAuthority struct{ catalog model.Catalog }
 
-func (a catalogAuthority) MayReadEvent(ctx context.Context, appID, channel string) bool {
+func (a catalogAuthority) MayReadEvent(ctx context.Context, event model.Event) bool {
+	appID, channel := event.AppID, event.Channel
 	if !appProtected(a.catalog, appID) {
 		return true
 	}

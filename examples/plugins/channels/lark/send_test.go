@@ -23,6 +23,11 @@ func newDeliveringBridge(t *testing.T, platform *fakelark.Server, app *fakeApp) 
 		cfg:    config{appID: "cli_test", appSecret: "fake-app-secret", domain: platform.URL()},
 		app:    mustLoadApp(t),
 	}
+	var resourceErr error
+	b.resource, resourceErr = concreteResource(b.cfg)
+	if resourceErr != nil {
+		t.Fatal(resourceErr)
+	}
 	b.api = lark.NewClient(b.cfg.appID, b.cfg.appSecret,
 		lark.WithOpenBaseUrl(b.cfg.domain),
 		lark.WithLogger(b.logger),

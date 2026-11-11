@@ -25,6 +25,7 @@ type appContext struct {
 	svc   *Service
 	appID string
 	store model.DocumentStore
+	resources map[string]bool
 }
 
 // AppContext binds the long-lived scope of one App. The caller names no identity:
@@ -35,16 +36,28 @@ func (s *Service) AppContext(appID string) (model.AppContext, error) {
 		return nil, fmt.Errorf("%w: app is required", ErrInvalid)
 	}
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.closed {
+		s.mu.Unlock()
 		return nil, ErrClosed
+	}
+	err := s.reconcileResourcesLocked(context.Background(), appID)
+	resources := map[string]bool{}
+	if app, ok := s.catalogAppLocked(appID); ok {
+		for _, resource := range app.Resources {
+			if resource.BindingMode == explicitOwnerBinding {
+				resources[resource.ID] = true
+			}
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	store, err := s.AppStore(appID)
 	if err != nil {
 		return nil, err
 	}
-	return &appContext{svc: s, appID: appID, store: store}, nil
+	return &appContext{svc: s, appID: appID, store: store, resources: resources}, nil
 }
 
 func (c *appContext) AppID() string { return c.appID }
@@ -64,6 +77,9 @@ func (c *appContext) Store() model.DocumentStore { return c.store }
 func (c *appContext) Publish(ctx context.Context, event model.Event) (model.Event, error) {
 	if bound := strings.TrimSpace(event.AppID); bound != "" && bound != c.appID {
 		return event, fmt.Errorf("%w: app scope %q cannot publish an event of app %q", ErrForbidden, c.appID, bound)
+	}
+	if event.ResourceID != "" && !c.resources[event.ResourceID] {
+		return event, fmt.Errorf("%w: resource is not declared by this App scope", ErrForbidden)
 	}
 	event.AppID = c.appID
 	return c.svc.publishScoped(ctx, c.appID, event)
@@ -115,7 +131,7 @@ func (s *Service) ToolCall(ctx context.Context, appID string) (model.ToolCallSco
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	return &toolCallScope{
-		appContext: appContext{svc: s, appID: background.AppID(), store: background.Store()},
+		appContext: *background.(*appContext),
 		caller: model.CallerRef{
 			SessionID:   sessionID,
 			OwnerID:     session.OwnerID,
@@ -155,6 +171,10 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 	if err := t.valid(ctx); err != nil {
 		return event, err
 	}
+	access := model.AccessContextFrom(t.ctx)
+	access.SessionID = t.caller.SessionID
+	access.OperationID = t.caller.OperationID
+	ctx = model.WithAccessContext(ctx, access)
 	return t.appContext.Publish(ctx, event)
 }
 
