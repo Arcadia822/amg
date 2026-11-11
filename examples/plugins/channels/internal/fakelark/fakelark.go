@@ -651,6 +651,7 @@ type Message struct {
 	SenderType  string // user | bot
 	MessageType string
 	Text        string
+	RawContent  string // serialized platform body for non-text message fixtures
 	Mentions    []Mention
 }
 
@@ -685,7 +686,10 @@ func (s *Server) PushMessage(msg Message) error {
 			"mentioned_type": mention.MentionedType,
 		})
 	}
-	content := "{}"
+	content := msg.RawContent
+	if content == "" {
+		content = "{}"
+	}
 	if messageType == "text" {
 		raw, err := json.Marshal(map[string]string{"text": msg.Text})
 		if err != nil {

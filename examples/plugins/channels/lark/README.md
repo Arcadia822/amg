@@ -77,6 +77,7 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 - `source.verified` 恒为 `false`：长连接没有入站验签，插件不声称验过。
 - 频道（`channel`）：真人在线程里的消息带 `thread.<thread_id>`（该 Session 的 lane 频道，见下节）；机器人自己的消息、卡片回调、线程外消息不带频道。
 - `chat_type` 只取 `p2p` / `group`，两种都不是时（例如卡片回调只带会话 ID、或平台给出未识别的取值）该字段**缺席**，而不是填一个 schema 不收的值。
+- `data.text`：文本消息取 `content.text`；富文本 `post` 保留标题，并按 locale、二维段落与元素顺序展平为同一条可读正文，优先使用非空 `content_v2`，回退到 `content`。正文保留 `@`、超链接（`[文字](href)`）、段落换行，以及图片 `image_key` 与文件 `file_key` / `file_name` 引用标识；链接地址、引用 key、Markdown 行内代码与围栏代码块不受 mention 替换影响。实时接收与线程回补均支持此渲染；缺少名称的 `@` 在实时接收时可通过事件的 mentions 映射解析，回补时保留平台标识。无法识别的元素以显式上下文标注，内容缺失或无法解析时给出明确提示。`message_type` 仍为 `post`，事件类型判定、`dedup_key`、`merge_key`、频道与通知语义不变。
 
 ## 接收与已读回执（FAC-392）
 

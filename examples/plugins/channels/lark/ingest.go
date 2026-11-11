@@ -143,7 +143,7 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		RootID:      rootID,
 		ParentID:    parentID,
 		MessageType: value(msg.MessageType),
-		Text:        renderMentions(textOf(msg), msg.Mentions),
+		Text:        textOf(msg),
 		Mentions:    mentionsOf(msg.Mentions),
 	}
 
@@ -365,23 +365,31 @@ func mentionsBot(mentions []*larkim.MentionEvent, botOpenID string) bool {
 	return false
 }
 
-// textOf extracts the readable body of a text message. Other message types have
-// their own structured bodies; they keep their type in message_type and leave text
-// empty rather than being flattened into something a reader would misread.
+// textOf extracts the readable body of one platform message. A rich-text post is
+// flattened into the same canonical data.text field as a plain text message; an
+// unreadable type keeps its message_type and leaves text empty so the summary can
+// still name it. A post with no content at all is reported explicitly instead of
+// being silently reduced to a type-only placeholder.
 func textOf(msg *larkim.EventMessage) string {
-	if msg == nil || msg.Content == nil {
+	if msg == nil {
 		return ""
 	}
-	if !strings.EqualFold(value(msg.MessageType), "text") {
+	if msg.Content == nil {
+		if isPostType(value(msg.MessageType)) {
+			return postPlaceholder("平台未提供内容")
+		}
 		return ""
 	}
-	var body struct {
-		Text string `json:"text"`
+	if isPostType(value(msg.MessageType)) {
+		renderer := postRenderer{mentionNames: make(map[string]string, len(msg.Mentions))}
+		for _, mention := range msg.Mentions {
+			if mention != nil && value(mention.Key) != "" {
+				renderer.mentionNames[value(mention.Key)] = value(mention.Name)
+			}
+		}
+		return renderer.renderPostBody(*msg.Content)
 	}
-	if err := json.Unmarshal([]byte(*msg.Content), &body); err != nil {
-		return ""
-	}
-	return body.Text
+	return renderMentions(readableMessageBody(value(msg.MessageType), *msg.Content), msg.Mentions)
 }
 
 // renderMentions replaces the platform's @_user_N placeholders with the names the
