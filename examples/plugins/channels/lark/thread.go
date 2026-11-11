@@ -314,17 +314,19 @@ func (b *bridge) catchUpThreadReplies(ctx context.Context, scope model.ToolCallS
 	return nil
 }
 
+// extractMessageText reads one message returned by the platform's thread list
+// API during catch-up. It uses the same readable-body renderer as the live event
+// path so a rich-text post reaches the session identically; other types keep the
+// raw content as usable context, which is what this path has always done.
 func extractMessageText(msg *larkim.Message) string {
 	if msg == nil || msg.Body == nil || msg.Body.Content == nil {
 		return ""
 	}
-	var parsed struct {
-		Text string `json:"text"`
+	raw := *msg.Body.Content
+	if rendered := readableMessageBody(value(msg.MsgType), raw); rendered != "" {
+		return rendered
 	}
-	if err := json.Unmarshal([]byte(*msg.Body.Content), &parsed); err == nil && parsed.Text != "" {
-		return parsed.Text
-	}
-	return *msg.Body.Content
+	return raw
 }
 
 // appendToLane writes one message into an existing lane thread. The reply targets

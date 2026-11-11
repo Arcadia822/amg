@@ -113,7 +113,7 @@
               },
               "text": {
                 "type": "string",
-                "description": "可读正文；文本消息取 text 字段，其他类型为空"
+                "description": "可读正文：文本消息取 content.text；富文本 post 按段落与元素顺序展平为可读文本，保留 @、链接、换行及图片/文件引用标识；其他类型为空"
               },
               "mentions": {
                 "type": "array",

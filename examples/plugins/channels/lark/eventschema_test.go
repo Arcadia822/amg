@@ -71,6 +71,22 @@ func TestPublishedEventsMatchTheShippedSchema(t *testing.T) {
 	}
 	validate("a thread reply", threaded.events())
 
+	// A rich-text post carries its rendered body in the same data.text field.
+	rich := newFakeApp()
+	richBridge := newBridge(t, rich)
+	if err := richBridge.onMessage(context.Background(), messageEnvelope(userSender("ou_alice"), larkim.EventMessage{
+		MessageId: new("om_schema_4"), ChatId: new("oc_group"), ChatType: new("group"),
+		MessageType: new("post"), Content: postContent(map[string]any{
+			"zh_cn": map[string]any{
+				"title":   "发布检查",
+				"content": []any{[]any{map[string]any{"tag": "text", "text": "请确认"}}},
+			},
+		}),
+	})); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	validate("a rich-text post", rich.events())
+
 	// Card callbacks may omit the conversation kind.
 	stray := newFakeApp()
 	strayBridge := newBridge(t, stray)
