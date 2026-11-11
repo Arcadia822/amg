@@ -100,7 +100,7 @@ type postLocale struct {
 // postLocaleBodies accepts the post shapes the platform emits:
 //
 //   - {"zh_cn":{"title":...,"content":[[...]]},"en_us":{...}} (locale map)
-//   - {"title":...,"content":[[...]],"content_v2":[...]} (received message)
+//   - {"title":...,"content":[[...]],"content_v2":[[...]]} (received message)
 //
 // Every locale is kept and rendered in a stable order, so a multi-language post
 // never loses one of its renderings.

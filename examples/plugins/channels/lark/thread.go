@@ -315,9 +315,9 @@ func (b *bridge) catchUpThreadReplies(ctx context.Context, scope model.ToolCallS
 }
 
 // extractMessageText reads one message returned by the platform's thread list
-// API during catch-up. It uses the same readable-body renderer as the live event
-// path so a rich-text post reaches the session identically; other types keep the
-// raw content as usable context, which is what this path has always done.
+// API during catch-up. Without the live event's mention-name mapping, unnamed
+// post mentions retain their platform identifiers. Unsupported message types keep
+// the raw content as usable context.
 func extractMessageText(msg *larkim.Message) string {
 	if msg == nil || msg.Body == nil || msg.Body.Content == nil {
 		return ""
