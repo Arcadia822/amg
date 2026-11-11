@@ -113,6 +113,19 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 状态看护：激活后起一个 goroutine（`status.go`），每 5s 读一次开启中的 lane、批量调 `SessionFacts(ids)`，**只在状态变化时** patch M1 并把 `rendered` 落盘；patch 失败只记日志、不写 `rendered`，下一轮自动重试。`ended` 的卡片刻意先 patch 再关 lane；关掉的 lane 不再被读取或重绘。
 已知边界：状态看护只在 App 激活期间运行；`rendered` 是「卡片当前显示什么」，它不参与路由判断。
 
+## 旧线程保留隔离
+
+没有 `resource_id` 的旧 lane 默认继续阻止完整 App 绑定，关闭状态本身不足以解除阻止。
+可信管理面可显式调用 `POST /api/v1/apps/lark/resources/<concrete-resource-id>/legacy-isolation`，
+不携带 Session、bearer 或 owner 参数。该操作要求全部未归属 lane 已关闭、其原 worker 的持久事实为
+`ended`，且 lane/thread 标识完整一致；活动或缺少终态事实的记录会使整次操作失败。
+
+操作只原子提交独立的 `legacy-thread-isolation` 文档，保存 lane 摘要与线程拒绝记录，
+不改写、归属或删除 `lane.records` 及历史事件。重复调用不增加记录或修订号。
+这些拒绝记录不属于当前配置的 App 实例：Core 在 worker/owner 分流之前按 App 内的旧线程标识拒绝事件，
+即使重启、解绑、换 owner、换具体实例或原 lane 再次打开，也不会把晚到回复转给 owner 或 Runtime。
+只有源 lane 仍关闭且与隔离摘要一致时，绑定检查才接受这条旧记录。隔离不提供历史读取或订阅权限。
+
 ## 本机器人身份（`mentions_bot` 的唯一判定）
 
 平台的事件只说明「某个机器人被 @ 了」，不会说「这就是你」。本插件因此只认两种证据：

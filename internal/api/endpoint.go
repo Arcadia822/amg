@@ -47,7 +47,7 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stream, err := s.Core.AttachEndpoint(r.Context(), id)
+	stream, err := s.Core.AttachEndpointGeneration(r.Context(), id, r.Header.Get("X-AMG-Endpoint-Generation"))
 	if err != nil {
 		reply(w, r, nil, err)
 		return
@@ -67,6 +67,7 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-AMG-Endpoint-Generation", stream.Generation)
 	if err := writeEndpointFrame(w, flusher, rc, "ready", nil); err != nil {
 		return
 	}

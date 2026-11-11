@@ -1069,6 +1069,25 @@ func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, 
 
 // ManageResource executes management operations on app resources.
 func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action string) (any, error) {
+	if action == "legacy-isolation" {
+		access := model.AccessContextFrom(ctx)
+		if !access.Management || access.SessionID != "" || access.Token != "" {
+			return nil, model.ErrForbidden
+		}
+		r.mu.RLock()
+		compiled, known := r.compiled[app]
+		var host *ExternalPluginHost
+		if known {
+			host = r.hosts[compiled.App.PluginID]
+		}
+		r.mu.RUnlock()
+		if !known || host == nil || !host.isEnabled() {
+			return nil, model.ErrForbidden
+		}
+		var result model.LegacyThreadIsolation
+		err := host.call(ctx, "resource.legacy-isolation", map[string]any{"app_id": app, "resource_id": resourceID}, &result)
+		return result, err
+	}
 	if app != InboxAppID {
 		return nil, fmt.Errorf("unknown app %q", app)
 	}

@@ -63,8 +63,17 @@ delivery is one-way and stamps no `reply_to`.
   `owner_id`; when none is supplied the gateway derives a stable one from harness plus the configured
   workspace. This registration is also what links a Runtime-created session to its trigger, so the
   trigger reaches `started` only here — a Runtime's receipt or heartbeat is not a start.
-- On `session_shutdown`: stop the notification endpoint and `POST /api/v1/sessions/{id}/end`. A dropped
-  stream is a disconnect, never an end.
+- OMP `session_shutdown` stops this process's endpoint and background work. The durable Session stays
+  active and can resume under the same native identity. Pi retains its existing shutdown/end behavior.
+- Explicit finalization remains `amg session end <id>` on the trusted management surface or an
+  authoritative Runtime process-exit report. Ended Sessions cannot register or reconnect; their
+  authorized history remains readable and side effects remain refused.
+- Endpoint responses supply `X-AMG-Endpoint-Generation`. The shared client sends that value on retries,
+  so a replaced process cannot reclaim the current endpoint. A Session caller of
+  `POST /api/v1/sessions/{id}/end` must present its own Session header and current generation header;
+  stale generations are refused. Existing explicit management calls without a Session header remain
+  supported. Upgrade the gateway and extension together after stopping old writers: an old extension
+  can still send its former unscoped shutdown/end request.
 
 ## Tools
 

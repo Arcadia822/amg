@@ -49,6 +49,8 @@ func (b *bridge) validateResourceBinding(ctx context.Context, resourceID string)
 	if resourceID != b.resource.ID {
 		return model.ErrForbidden
 	}
+	b.threadMu.RLock()
+	defer b.threadMu.RUnlock()
 	app, err := b.scopeOf()
 	if err != nil {
 		return err
@@ -63,8 +65,16 @@ func (b *bridge) validateResourceBinding(ctx context.Context, resourceID string)
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return err
 	}
+	_, isolation, err := readLegacyIsolation(ctx, app.Store())
+	if err != nil {
+		return err
+	}
 	for _, lane := range document.Lanes {
 		if lane.ResourceID == "" {
+			denial, isolated := isolation.Threads[lane.ID]
+			if isolated && lane.Status == channel.LaneStatusClosed && denial.LaneHash == laneHash(lane) {
+				continue
+			}
 			return fmt.Errorf("reconcile legacy Feishu lane records before binding this concrete resource; old thread ownership cannot be inferred from current configuration")
 		}
 	}
