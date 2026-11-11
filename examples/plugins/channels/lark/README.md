@@ -54,6 +54,7 @@ amg plugin install examples/plugins/channels/lark --url http://127.0.0.1:17890
 - `source.verified` 恒为 `false`：长连接没有入站验签，插件不声称验过。
 - 频道（`channel`）：真人在线程里的消息带 `thread.<thread_id>`（该 Session 的 lane 频道，见下节）；机器人自己的消息、卡片回调、线程外消息不带频道。
 - `chat_type` 只取 `p2p` / `group`，两种都不是时（例如卡片回调只带会话 ID、或平台给出未识别的取值）该字段**缺席**，而不是填一个 schema 不收的值。
+- `data.text`：文本消息取 `content.text`；富文本 `post` 按 locale 段落与元素顺序展平为同一条可读正文，保留 `@`、超链接（`[文字](href)`）、段落换行，以及图片 `image_key` 与文件 `file_key` / `file_name` 引用标识。无法识别的元素以显式上下文标注，内容缺失或无法解析时给出明确提示，不再只显示「post 消息」。`message_type` 仍为 `post`，事件类型判定、`dedup_key`、`merge_key`、频道与通知语义不变。
 
 ## 接收与已读回执（FAC-392）
 
