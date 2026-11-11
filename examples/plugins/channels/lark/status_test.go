@@ -6,10 +6,13 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 	"github.com/arcadia/amg/examples/plugins/channels/internal/fakelark"
 	"github.com/arcadia/amg/pkg/model"
+
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 // seedLane records one open lane so the watcher has something to reconcile.
@@ -172,5 +175,94 @@ func TestRefreshLanesSkipsASessionCoreDoesNotKnow(t *testing.T) {
 	}
 	if template, _ := cardText(t, patches[0].Content); template != laneStateTemplate[channel.LaneStateUnknown] {
 		t.Fatalf("expected the unknown colour, got %q", template)
+	}
+}
+
+func TestRefreshLanesDoesNotBlockIngressDuringPatch(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	lane := seedLane(t, app, "sess_worker", channel.LaneStateOnline)
+	app.setFact(model.SessionFact{SessionID: lane.SessionID, Status: "ended"})
+	ctx, cancel := context.WithCancel(context.Background())
+	started, release := platform.BlockMessagePatches()
+	refreshDone := make(chan struct{})
+	var ingressDone chan error
+	t.Cleanup(func() {
+		release()
+		cancel()
+		select {
+		case <-refreshDone:
+		case <-time.After(2 * time.Second):
+			t.Error("status refresh did not stop after releasing the patch")
+		}
+		if ingressDone != nil {
+			select {
+			case <-ingressDone:
+			case <-time.After(2 * time.Second):
+				t.Error("ingress did not stop after releasing the patch")
+			}
+		}
+	})
+	go func() {
+		b.refreshLanes(ctx, app)
+		close(refreshDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("status refresh did not reach the platform PATCH")
+	}
+	if got, open := readLane(t, app, lane.SessionID); !open || got.Rendered != channel.LaneStateOnline {
+		t.Fatalf("a pending patch must leave the lane open with its last rendered state, got %+v (%v)", got, open)
+	}
+
+	ingressDone = make(chan error, 1)
+	go func() {
+		ingressDone <- b.onMessage(ctx, messageEnvelope(userSender("ou_owner"), larkim.EventMessage{
+			MessageId:   new("om_during_patch"),
+			ChatId:      new(lane.ChatID),
+			ChatType:    new("p2p"),
+			ThreadId:    new(lane.ThreadID),
+			MessageType: new("text"),
+			Content:     textContent("reply while the status platform is slow"),
+		}))
+		close(ingressDone)
+	}()
+	select {
+	case err := <-ingressDone:
+		if err != nil {
+			t.Fatalf("onMessage during blocked status patch: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ingress waited for the status PATCH response")
+	}
+	select {
+	case <-refreshDone:
+		t.Fatal("status refresh completed before the patch was released")
+	default:
+	}
+	if event := app.last(); event.Channel != lane.Channel || event.DedupKey != b.messageDedup("om_during_patch") {
+		t.Fatalf("ingress must publish the thread reply while the patch is blocked, got %+v", event)
+	}
+	patches := platform.Patches()
+	if len(patches) != 1 || patches[0].MessageID != lane.ThreadMessageID {
+		t.Fatalf("expected the lane's status PATCH to be blocked, got %+v", patches)
+	}
+
+	release()
+	select {
+	case <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("status refresh did not finish after the patch was released")
+	}
+	if _, open := readLane(t, app, lane.SessionID); open {
+		t.Fatal("the successful terminal patch must close the lane")
+	}
+	if _, err := b.preserveLegacyThreads(ctx, b.resource.ID); err != nil {
+		t.Fatalf("preserve the terminal legacy lane after reconciliation: %v", err)
+	}
+	if err := b.validateResourceBinding(ctx, b.resource.ID); err != nil {
+		t.Fatalf("the preserved lane must match its committed hash: %v", err)
 	}
 }

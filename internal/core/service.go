@@ -2242,7 +2242,10 @@ func (s *Service) AttachEndpointGeneration(ctx context.Context, sessionID, previ
 	// fallible operations happen while the previous endpoint is still the live
 	// one, so a cancellation can never leave a replaced stream gone while the
 	// row still claims it is reachable.
-	generation := generateID("ep")
+	generation := previous
+	if generation == "" {
+		generation = generateID("ep")
+	}
 	seenAt := time.Now().UTC()
 	expiresAt := seenAt.Add(endpointLeaseDuration)
 	if _, err := s.db.ExecContext(ctx, `

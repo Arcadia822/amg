@@ -5,18 +5,43 @@ mock.module("@sinclair/typebox", () => ({ Type: { Unsafe: (schema: unknown) => s
 // Load after mocking the optional native dependency so the real hook boundary can run standalone.
 const { default: extension } = await import("./index.ts");
 
-// Run the actual extension hooks with a fake gateway, without a native OMP process.
-test("OMP replacement shutdown only releases its own transport; switches and failures stay visible", async () => {
+async function nextTurn(): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setImmediate(resolve);
+  await promise;
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 100; turn++) {
+    if (predicate()) return;
+    await nextTurn();
+  }
+  assert.ok(predicate(), "lifecycle request or frame did not arrive");
+}
+
+type Attach = {
+  id: string;
+  previous: string;
+  generation: string;
+  signal: AbortSignal;
+  accepted: boolean;
+  controller?: ReadableStreamDefaultController<Uint8Array>;
+};
+
+async function lifecycleHarness() {
   const oldFetch = globalThis.fetch;
   const oldURL = process.env.AMG_URL;
   const oldToken = process.env.AMG_TOKEN_FILE;
   const oldError = console.error;
   const requests: string[] = [];
-  const signals: Array<{ id: string; signal: AbortSignal }> = [];
+  const attaches: Attach[] = [];
   const diagnostics: string[] = [];
-  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
-  const rejectedGenerations: string[] = [];
-  let rejectRegistration = false;
+  const generations = new Map<string, string>();
+  const ended = new Set<string>();
+  const heartbeats: Array<{ generation: string; respond: () => void }> = [];
+  let nextGeneration = 0;
+  let holdHeartbeat = false;
+  let loseReconnectFor = "";
   process.env.AMG_URL = "http://gateway.test";
   delete process.env.AMG_TOKEN_FILE;
   console.error = (...args) => diagnostics.push(args.join(" "));
@@ -24,65 +49,192 @@ test("OMP replacement shutdown only releases its own transport; switches and fai
     const path = new URL(String(input)).pathname;
     requests.push(path);
     if (path === "/api/v1/tool-schemas") return Response.json([{ name: "amg_apps", description: "Apps", inputSchema: { type: "object" } }]);
-    if (path === "/api/v1/sessions") return rejectRegistration ? new Response("session already ended", { status: 400 }) : Response.json({ owner_id: "hornet" });
+    if (path === "/api/v1/sessions") {
+      const { id } = JSON.parse(String(init!.body));
+      return ended.has(id) ? new Response("session already ended", { status: 400 }) : Response.json({ owner_id: "hornet" });
+    }
+    const id = decodeURIComponent(path.split("/")[4] ?? "");
+    if (path.endsWith("/endpoint/heartbeat")) {
+      const { generation } = JSON.parse(String(init!.body));
+      const pending = Promise.withResolvers<Response>();
+      const respond = () => pending.resolve(generations.get(id) === generation && !ended.has(id)
+        ? Response.json({}) : new Response("stale heartbeat", { status: 400 }));
+      heartbeats.push({ generation, respond });
+      if (!holdHeartbeat) respond();
+      return pending.promise;
+    }
     if (path.endsWith("/endpoint")) {
       const signal = init!.signal!;
-      const previous = new Headers(init!.headers).get("X-AMG-Endpoint-Generation");
-      if (previous && previous !== `ep-${signals.length}`) {
-        rejectedGenerations.push(previous);
-        return new Response("endpoint generation is not current", { status: 400 });
+      const previous = new Headers(init!.headers).get("X-AMG-Endpoint-Generation") ?? "";
+      const accepted = !ended.has(id) && (!previous || previous === generations.get(id));
+      const generation = accepted ? previous || `ep-${++nextGeneration}` : generations.get(id) ?? "";
+      const attach: Attach = { id, previous, generation, signal, accepted };
+      attaches.push(attach);
+      if (!accepted) return new Response("endpoint generation is not current", { status: 400 });
+      generations.set(id, generation);
+      if (previous && loseReconnectFor === id) {
+        loseReconnectFor = "";
+        const { promise, reject } = Promise.withResolvers<Response>();
+        signal.addEventListener("abort", () => reject(new DOMException("response lost", "AbortError")), { once: true });
+        return promise;
       }
-      signals.push({ id: path.split("/")[4], signal });
-      return new Response(new ReadableStream({ start(controller) {
-        controllers.push(controller);
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        attach.controller = controller;
         signal.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")), { once: true });
-      } }), { headers: { "Content-Type": "text/event-stream", "X-AMG-Endpoint-Generation": `ep-${signals.length}` } });
+      } }), { headers: { "Content-Type": "text/event-stream", "X-AMG-Endpoint-Generation": generation } });
     }
-    if (path.endsWith("/endpoint/heartbeat")) return new Response("stale heartbeat", { status: 400 });
+    if (path.endsWith("/end")) ended.add(id);
     return Response.json([]);
   }) as typeof fetch;
-  const processes: Array<{ emit: (name: string) => Promise<void>; setID: (id: string) => void }> = [];
+  const processes: Array<{ emit: (name: string, event?: unknown) => Promise<void>; setID: (id: string) => void; messages: unknown[] }> = [];
   const launch = async (initialID: string) => {
     let currentID = initialID;
     const handlers = new Map<string, Function>();
+    const messages: unknown[] = [];
     const ctx = { cwd: "/worker", sessionManager: { getSessionId: () => currentID }, hasUI: false };
-    await extension({ on: (name: string, handler: Function) => handlers.set(name, handler), registerTool() {}, getAllTools: () => [], sendMessage() {} } as any);
-    const process = { emit: async (name: string) => { await handlers.get(name)?.({}, ctx); }, setID: (id: string) => { currentID = id; } };
+    await extension({ on: (name: string, handler: Function) => handlers.set(name, handler), registerTool() {}, getAllTools: () => [], sendMessage: (message: unknown) => messages.push(message) } as any);
+    const process = {
+      emit: async (name: string, event: unknown = {}) => {
+        assert.ok(handlers.has(name), `missing real hook: ${name}`);
+        await handlers.get(name)!(event, ctx);
+      },
+      setID: (id: string) => { currentID = id; },
+      messages,
+    };
     processes.push(process);
     return process;
   };
+  const frame = (attach: Attach, event: string, value: unknown) => {
+    assert.ok(attach.controller, "attach did not deliver a stream response");
+    attach.controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
+  };
+  const task = (attach: Attach, eventID: string) => frame(attach, "task_message", {
+    event_id: eventID, task_id: "task-1", content: eventID, from: "caller", reply_to: "agent://@amg/task-1",
+  });
+  return {
+    requests, attaches, diagnostics, generations, ended, heartbeats, launch, frame, task,
+    holdHeartbeat: () => { holdHeartbeat = true; },
+    releaseHeartbeats: () => { holdHeartbeat = false; for (const heartbeat of heartbeats) heartbeat.respond(); },
+    loseReconnect: (id: string) => { loseReconnectFor = id; },
+    async cleanup() {
+      try {
+        for (const process of processes) await process.emit("session_shutdown");
+        for (const heartbeat of heartbeats) heartbeat.respond();
+        await nextTurn();
+      } finally {
+        globalThis.fetch = oldFetch;
+        console.error = oldError;
+        if (oldURL === undefined) delete process.env.AMG_URL; else process.env.AMG_URL = oldURL;
+        if (oldToken === undefined) delete process.env.AMG_TOKEN_FILE; else process.env.AMG_TOKEN_FILE = oldToken;
+      }
+    },
+  };
+}
+
+test("OMP delayed heartbeat rejection cannot reclaim a replacement; shutdown, switches and ended registration stay visible", async () => {
+  const gateway = await lifecycleHarness();
   try {
-    const a = await launch("real-omp");
+    const a = await gateway.launch("real-omp");
     await a.emit("session_start");
-    const aSignal = signals.find((entry) => entry.id === "real-omp")!.signal;
-    const b = await launch("real-omp");
+    const first = gateway.attaches[0];
+    gateway.task(first, "initial-a");
+    await waitFor(() => a.messages.length === 1);
+    gateway.holdHeartbeat();
+    gateway.frame(first, "heartbeat", { generation: first.generation, challenge_id: "old" });
+    await waitFor(() => gateway.heartbeats.length === 1);
+
+    const b = await gateway.launch("real-omp");
     await b.emit("session_start");
-    const bSignal = signals.at(-1)!.signal;
-    controllers[0].enqueue(new TextEncoder().encode('event: heartbeat\ndata: {"generation":"ep-1","challenge_id":"old"}\n\n'));
-    const tick = Promise.withResolvers<void>();
-    setImmediate(tick.resolve);
-    await tick.promise;
-    assert.deepEqual(rejectedGenerations, ["ep-1"]);
-    assert.equal(bSignal.aborted, false);
+    const replacement = gateway.attaches[1];
+    gateway.task(replacement, "initial-b");
+    await waitFor(() => b.messages.length === 1);
+    assert.notEqual(first.generation, replacement.generation);
+    assert.equal(gateway.attaches.length, 2, "heartbeat response must still be pending during replacement");
+    gateway.releaseHeartbeats();
+    await waitFor(() => gateway.attaches.length === 3);
+    const refused = gateway.attaches[2];
+    assert.equal(refused.previous, first.generation);
+    assert.equal(refused.accepted, false);
+    assert.equal(gateway.generations.get("real-omp"), replacement.generation);
+    assert.equal(first.signal.aborted, true);
+    assert.equal(replacement.signal.aborted, false);
+
+    gateway.frame(replacement, "heartbeat", { generation: replacement.generation, challenge_id: "current" });
+    gateway.task(replacement, "after-stale-rejection");
+    await waitFor(() => gateway.heartbeats.length === 2 && b.messages.length === 2);
+    assert.equal(gateway.attaches.length, 3);
     await a.emit("session_shutdown");
-    assert.equal(aSignal.aborted, true);
-    assert.equal(bSignal.aborted, false);
-    assert.equal(requests.some((path) => path.endsWith("/end")), false);
+    assert.equal(replacement.signal.aborted, false);
+    assert.equal(gateway.requests.some((path) => path.endsWith("/end")), false);
+
     b.setID("new-real-omp");
-    await b.emit("session_switch");
-    assert.equal(bSignal.aborted, true);
-    assert.equal(signals.at(-1)!.id, "new-real-omp");
-    rejectRegistration = true;
-    const c = await launch("ended-real-omp");
-    const before = signals.length;
+    await b.emit("session_switch", { reason: "new" });
+    assert.equal(replacement.signal.aborted, true);
+    assert.equal(gateway.attaches.at(-1)!.id, "new-real-omp");
+    assert.equal(gateway.attaches.at(-1)!.previous, "");
+    gateway.ended.add("ended-real-omp");
+    const c = await gateway.launch("ended-real-omp");
+    const before = gateway.attaches.length;
     await c.emit("session_start");
-    assert.equal(signals.length, before);
-    assert.match(diagnostics.join("\n"), /Failed to register session: 400 session already ended/);
+    assert.equal(gateway.attaches.length, before);
+    assert.match(gateway.diagnostics.join("\n"), /Failed to register session: 400 session already ended/);
   } finally {
-    for (const process of processes) await process.emit("session_shutdown");
-    globalThis.fetch = oldFetch;
-    console.error = oldError;
-    if (oldURL === undefined) delete process.env.AMG_URL; else process.env.AMG_URL = oldURL;
-    if (oldToken === undefined) delete process.env.AMG_TOKEN_FILE; else process.env.AMG_TOKEN_FILE = oldToken;
+    await gateway.cleanup();
+  }
+});
+
+test("OMP resumes its retained generation after before-switch reconnect commits without delivering a response", async () => {
+  const gateway = await lifecycleHarness();
+  try {
+    const process = await gateway.launch("session-a");
+    await process.emit("session_start");
+    const initial = gateway.attaches[0];
+    gateway.task(initial, "initial-a");
+    await waitFor(() => process.messages.length === 1);
+
+    gateway.loseReconnect("session-a");
+    await process.emit("session_before_switch");
+    const interrupted = gateway.attaches[1];
+    assert.equal(interrupted.previous, initial.generation);
+    assert.equal(interrupted.generation, initial.generation);
+    assert.equal(interrupted.accepted, true);
+    assert.equal(interrupted.controller, undefined, "committed attach must not deliver response headers");
+    assert.equal(initial.signal.aborted, true);
+
+    process.setID("session-b");
+    await process.emit("session_switch", { reason: "new" });
+    assert.equal(interrupted.signal.aborted, true);
+    const other = gateway.attaches[2];
+    assert.equal(other.id, "session-b");
+    assert.equal(other.previous, "");
+    gateway.task(other, "initial-b");
+    await waitFor(() => process.messages.length === 2);
+
+    await process.emit("session_before_switch");
+    const reconnect = gateway.attaches[3];
+    assert.equal(reconnect.previous, other.generation);
+    assert.equal(reconnect.generation, other.generation);
+    process.setID("session-a");
+    await process.emit("session_switch", { reason: "resume" });
+    const resumed = gateway.attaches[4];
+    assert.equal(reconnect.signal.aborted, true);
+    assert.equal(resumed.id, "session-a");
+    assert.equal(resumed.previous, initial.generation);
+    assert.equal(resumed.generation, initial.generation);
+    assert.equal(resumed.accepted, true);
+    gateway.task(resumed, "resumed-a");
+    await waitFor(() => process.messages.length === 3);
+
+    await process.emit("session_before_switch");
+    const cancelledSwitch = gateway.attaches[5];
+    assert.equal(cancelledSwitch.previous, initial.generation);
+    assert.equal(cancelledSwitch.generation, initial.generation);
+    gateway.task(cancelledSwitch, "cancelled-switch-a");
+    await waitFor(() => process.messages.length === 4);
+    assert.equal(gateway.attaches.every((attach) => attach.accepted), true);
+    assert.equal(gateway.requests.some((path) => path.endsWith("/end")), false);
+    assert.equal(gateway.diagnostics.some((message) => message.includes("endpoint rejected")), false);
+  } finally {
+    await gateway.cleanup();
   }
 });

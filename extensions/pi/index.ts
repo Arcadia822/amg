@@ -323,6 +323,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	let endpointStopped = false;
 	let endpointRunning = false;
 	let currentEndpointAbort: AbortController | null = null;
+	const endpointGenerations = new Map<string, string>();
 	// Monotonic attempt epoch: a draining attempt can never clear the running
 	// flag of the one that replaced it, even within the same session generation.
 	let endpointEpoch = 0;
@@ -689,6 +690,12 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 				const result = await runSessionEndpoint({
 					gatewayUrl,
 					sessionId,
+					previousGeneration: endpointGenerations.get(sessionId),
+					onGeneration: (generation) => {
+						if (epoch === endpointEpoch && !signal.aborted) {
+							endpointGenerations.set(sessionId, generation);
+						}
+					},
 					// Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
 					// Inbox credential reaches the reconnect without a restart.
 					headers: authHeader,

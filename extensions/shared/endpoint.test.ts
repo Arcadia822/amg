@@ -360,6 +360,94 @@ describe("AMG session endpoint client", () => {
 		assert.deepEqual(result, { reason: "rejected", status: 400 });
 	});
 
+	it("retries a committed reconnect whose response was lost without losing generation ownership", async () => {
+		const attempts: string[] = [];
+		const observed: string[] = [];
+		const messages: string[] = [];
+		let currentGeneration = "";
+		let nextGeneration = 0;
+		let loseReconnectResponse = true;
+		let ended = false;
+		const fetchImpl: EndpointFetch = async (url, init) => {
+			assert.equal(url, "http://gw.test/api/v1/sessions/real-session/endpoint");
+			const headers = new Headers(init.headers);
+			assert.equal(headers.get("X-AMG-Session-ID"), "real-session");
+			const previous = headers.get("X-AMG-Endpoint-Generation") ?? "";
+			attempts.push(previous);
+			if (ended || (previous && previous !== currentGeneration)) return statusResponse(400);
+			currentGeneration = previous || `generation-${++nextGeneration}`;
+			if (previous && loseReconnectResponse) {
+				loseReconnectResponse = false;
+				throw new TypeError("response lost after reconnect committed");
+			}
+			const response = streamResponse(attempts.length === 1 ? [] : [
+				`event: task_message\ndata: ${JSON.stringify({ event_id: `event-${attempts.length}`, content: "reachable" })}\n\n`,
+			]);
+			response.headers.set("X-AMG-Endpoint-Generation", currentGeneration);
+			return response;
+		};
+		const stop = new AbortController();
+		const result = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "real-session",
+			headers: () => ({}),
+			signal: stop.signal,
+			onNotification: () => {},
+			onGeneration: (generation) => observed.push(generation),
+			onTaskMessage: (message) => {
+				messages.push(stringField(message, "content"));
+				stop.abort();
+			},
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(result, { reason: "aborted" });
+		assert.deepEqual(attempts, ["", "generation-1", "generation-1"]);
+		assert.deepEqual(observed, ["generation-1", "generation-1"]);
+		assert.deepEqual(messages, ["reachable"]);
+		assert.equal(nextGeneration, 1);
+
+		const replacement = new AbortController();
+		const replacementResult = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "real-session",
+			headers: () => ({}),
+			signal: replacement.signal,
+			onNotification: () => {},
+			onTaskMessage: () => replacement.abort(),
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(replacementResult, { reason: "aborted" });
+		assert.equal(currentGeneration, "generation-2");
+		const rejected = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "real-session",
+			previousGeneration: "generation-1",
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => {},
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(rejected, { reason: "rejected", status: 400 });
+		assert.equal(currentGeneration, "generation-2");
+		ended = true;
+		const endedResult = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "real-session",
+			previousGeneration: "generation-2",
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => {},
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(endedResult, { reason: "rejected", status: 400 });
+		assert.deepEqual(attempts, ["", "generation-1", "generation-1", "", "generation-1", "generation-2"]);
+		assert.equal(nextGeneration, 2);
+	});
+
 	it("targets the session endpoint path and encodes the session id", async () => {
 		const controller = new AbortController();
 		let requested = "";

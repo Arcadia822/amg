@@ -104,6 +104,8 @@ type Server struct {
 	sendMode     SendMode
 	sendStarted  chan struct{}
 	sendRelease  chan struct{}
+	patchStarted chan struct{}
+	patchRelease chan struct{}
 	businessCode int
 
 	botOpenID string
@@ -189,6 +191,15 @@ func (s *Server) BlockMessageSends() (<-chan struct{}, func()) {
 	s.mu.Lock()
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	s.sendStarted, s.sendRelease = started, release
+	s.mu.Unlock()
+	var once sync.Once
+	return started, func() { once.Do(func() { close(release) }) }
+}
+
+func (s *Server) BlockMessagePatches() (<-chan struct{}, func()) {
+	s.mu.Lock()
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	s.patchStarted, s.patchRelease = started, release
 	s.mu.Unlock()
 	var once sync.Once
 	return started, func() { once.Do(func() { close(release) }) }
@@ -471,7 +482,19 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request) {
 	mode := s.sendMode
 	s.patches = append(s.patches, Patch{MessageID: messageID, Content: stringField(body, "content")})
 	code := s.businessCode
+	started, release := s.patchStarted, s.patchRelease
 	s.mu.Unlock()
+	if release != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+	}
 
 	switch mode {
 	case SendBusinessRefusal:
