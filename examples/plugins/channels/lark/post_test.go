@@ -408,9 +408,6 @@ func TestPostMessageWithMissingOrUnknownContentDegradesExplicitly(t *testing.T) 
 	}
 }
 
-// TestPostMentionsStillRenderPlatformPlaceholders proves the existing
-// renderMentions step still applies to a post body, so an @ placeholder written
-// inside a post is displayed the way the sender wrote it.
 func TestPostMentionsStillRenderPlatformPlaceholders(t *testing.T) {
 	app := newFakeApp()
 	b := newBridge(t, app)
@@ -468,5 +465,86 @@ func TestPostCatchUpUsesTheSameRenderer(t *testing.T) {
 	}
 	if got := extractMessageText(text); got != "hi" {
 		t.Fatalf("catch-up text behavior changed, got %q", got)
+	}
+}
+
+func TestPostMarkdownPreservesCode(t *testing.T) {
+	const mention = `<at user_id="ou_example"></at>`
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"plain mention", "Hello " + mention, "Hello @ou_example"},
+		{"inline code", "Use `" + mention + "` then " + mention, "Use `" + mention + "` then @ou_example"},
+		{"double backticks", "Use ``a ` " + mention + "`` then " + mention, "Use ``a ` " + mention + "`` then @ou_example"},
+		{"multiline span", "Use `example\n" + mention + "` then " + mention, "Use `example\n" + mention + "` then @ou_example"},
+		{"backtick fence", "```xml\n" + mention + "\n```\n" + mention, "```xml\n" + mention + "\n```\n@ou_example"},
+		{"tilde fence", "~~~xml\n" + mention + "\n~~~\n" + mention, "~~~xml\n" + mention + "\n~~~\n@ou_example"},
+		{"indented fence", "   ```xml\n" + mention + "\n   ```\n" + mention, "   ```xml\n" + mention + "\n   ```\n@ou_example"},
+		{"longer closing fence", "```xml\n" + mention + "\n````\n" + mention, "```xml\n" + mention + "\n````\n@ou_example"},
+		{"short fence stays open", "````xml\n```\n" + mention, "````xml\n```\n" + mention},
+		{"unclosed fence", "~~~xml\n" + mention, "~~~xml\n" + mention},
+		{"unmatched span", "Use ``" + mention + "`", "Use ``@ou_example`"},
+		{"escaped backtick", "Use \\`" + mention, "Use \\`@ou_example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := postContent(map[string]any{
+				"content_v2": []any{[]any{map[string]any{"tag": "md", "text": tc.text}}},
+			})
+			if got := readableMessageBody("post", *content); got != tc.want {
+				t.Fatalf("Markdown rendering changed literal code:\n got: %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPostMentionsPreserveLinksReferencesAndCode(t *testing.T) {
+	const href = "https://example.com/@_user_1/report"
+	const markup = `<at user_id="@_user_1"></at>`
+	for _, field := range []string{"content", "content_v2"} {
+		t.Run(field, func(t *testing.T) {
+			app := newFakeApp()
+			b := newBridge(t, app)
+			content := postContent(map[string]any{
+				"title": "Example @_user_1",
+				field: []any{
+					[]any{
+						map[string]any{"tag": "at", "user_id": "@_user_1", "user_name": ""},
+						map[string]any{"tag": "text", "text": " literal @_user_1 "},
+						map[string]any{"tag": "a", "text": "report", "href": href},
+					},
+					[]any{map[string]any{"tag": "img", "image_key": "img_@_user_1"}},
+					[]any{map[string]any{"tag": "media", "file_key": "file_@_user_1", "image_key": "img_@_user_1"}},
+					[]any{map[string]any{"tag": "code_block", "text": "code @_user_1"}},
+					[]any{map[string]any{"tag": "md", "text": markup + " `" + markup + "`\n~~~\n" + markup + "\n~~~"}},
+				},
+			})
+			if err := b.onMessage(context.Background(), messageEnvelope(userSender("ou_fixture"), larkim.EventMessage{
+				MessageId:   new("om_post_literals_" + field),
+				ChatId:      new("oc_group"),
+				ChatType:    new("group"),
+				MessageType: new("post"),
+				Content:     content,
+				Mentions:    []*larkim.MentionEvent{botMention("ou_bot", "AMG")},
+			})); err != nil {
+				t.Fatalf("onMessage: %v", err)
+			}
+			want := strings.Join([]string{
+				"Example @_user_1",
+				"@AMG literal @_user_1 [report](" + href + ")",
+				"[图片 image_key=img_@_user_1]",
+				"[文件 file_key=file_@_user_1 image_key=img_@_user_1]",
+				"code @_user_1",
+				"@AMG `" + markup + "`\n~~~\n" + markup + "\n~~~",
+			}, "\n")
+			if got := app.dataOf(t).Text; got != want {
+				t.Fatalf("post mention resolution changed literal content:\n got: %q\nwant: %q", got, want)
+			}
+			if got := app.last().Summary.Body; got != want {
+				t.Fatalf("post summary changed literal content:\n got: %q\nwant: %q", got, want)
+			}
+		})
 	}
 }

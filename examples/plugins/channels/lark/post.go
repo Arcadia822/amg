@@ -46,16 +46,20 @@ func readableMessageBody(messageType, raw string) string {
 		}
 		return body.Text
 	case isPostType(messageType):
-		return renderPostBody(raw)
+		return (postRenderer{}).renderPostBody(raw)
 	default:
 		return ""
 	}
 }
 
+type postRenderer struct {
+	mentionNames map[string]string
+}
+
 // renderPostBody flattens one post content document. It never returns an empty
 // string: a post that cannot be rendered must still reach the session as explicit
 // context rather than as the "(post 消息)" placeholder that hides the whole body.
-func renderPostBody(raw string) string {
+func (r postRenderer) renderPostBody(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return postPlaceholder("内容为空")
 	}
@@ -69,7 +73,7 @@ func renderPostBody(raw string) string {
 	}
 	parts := make([]string, 0, len(bodies))
 	for _, body := range bodies {
-		rendered := renderPostLocale(body)
+		rendered := r.renderPostLocale(body)
 		if rendered == "" {
 			rendered = postPlaceholder("内容为空")
 		}
@@ -168,12 +172,12 @@ func nonEmptyArray(v any) bool {
 	return ok && len(arr) > 0
 }
 
-func renderPostLocale(body postLocale) string {
+func (r postRenderer) renderPostLocale(body postLocale) string {
 	var lines []string
 	if title := strings.TrimSpace(body.title); title != "" {
 		lines = append(lines, title)
 	}
-	if content := renderPostContent(body.content); content != "" {
+	if content := r.renderPostContent(body.content); content != "" {
 		lines = append(lines, content)
 	}
 	return strings.Join(lines, "\n")
@@ -181,47 +185,47 @@ func renderPostLocale(body postLocale) string {
 
 // renderPostContent walks paragraphs and inline elements, keeping their order and
 // the line boundary between paragraphs.
-func renderPostContent(v any) string {
+func (r postRenderer) renderPostContent(v any) string {
 	switch typed := v.(type) {
 	case nil:
 		return ""
 	case []any:
-		return renderPostParagraphs(typed)
+		return r.renderPostParagraphs(typed)
 	default:
 		return postElementEcho(v)
 	}
 }
 
-func renderPostParagraphs(items []any) string {
+func (r postRenderer) renderPostParagraphs(items []any) string {
 	lines := make([]string, 0, len(items))
 	for _, paragraph := range items {
 		if elements, ok := paragraph.([]any); ok {
-			lines = append(lines, renderInlineElements(elements))
+			lines = append(lines, r.renderInlineElements(elements))
 		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-func renderInlineElements(elements []any) string {
+func (r postRenderer) renderInlineElements(elements []any) string {
 	var line strings.Builder
 	for _, element := range elements {
-		line.WriteString(renderPostElement(element))
+		line.WriteString(r.renderPostElement(element))
 	}
 	return line.String()
 }
 
-func renderPostElement(element any) string {
+func (r postRenderer) renderPostElement(element any) string {
 	switch typed := element.(type) {
 	case nil:
 		return "[缺失元素]"
 	case map[string]any:
-		return renderTaggedElement(typed)
+		return r.renderTaggedElement(typed)
 	default:
 		return postElementEcho(element)
 	}
 }
 
-func renderTaggedElement(obj map[string]any) string {
+func (r postRenderer) renderTaggedElement(obj map[string]any) string {
 	tag := strings.ToLower(stringValue(obj["tag"]))
 	switch tag {
 	case "text":
@@ -237,7 +241,7 @@ func renderTaggedElement(obj map[string]any) string {
 		}
 		return "[" + label + "](" + href + ")"
 	case "at":
-		return renderPostMention(obj)
+		return r.renderPostMention(obj)
 	case "img":
 		return postRefMarker("图片", obj, "image_key")
 	case "media":
@@ -252,7 +256,7 @@ func renderTaggedElement(obj map[string]any) string {
 		}
 		return postRefMarker("代码块", obj, "language")
 	case "md":
-		return renderPostMarkdown(stringValue(obj["text"]))
+		return r.renderPostMarkdown(stringValue(obj["text"]))
 	default:
 		return unknownPostElement(obj, tag)
 	}
@@ -260,11 +264,14 @@ func renderTaggedElement(obj map[string]any) string {
 
 // renderPostMention keeps the addressee readable. The structured mentions array
 // on the event still carries the platform ids and types.
-func renderPostMention(obj map[string]any) string {
+func (r postRenderer) renderPostMention(obj map[string]any) string {
 	name := stringValue(obj["user_name"])
 	id := stringValue(obj["user_id"])
 	if id == "all" {
 		return "@所有人"
+	}
+	if name == "" {
+		name = r.mentionNames[id]
 	}
 	if name != "" {
 		return "@" + name
@@ -298,11 +305,92 @@ func postRefMarker(label string, obj map[string]any, keys ...string) string {
 // readable @handle without calling the platform.
 var postAtTag = regexp.MustCompile(`<at\s+user_id="([^"]*)"\s*>\s*</at>`)
 
-func renderPostMarkdown(text string) string {
-	if text == "" {
-		return ""
+func (r postRenderer) renderPostMarkdown(text string) string {
+	var out strings.Builder
+	start := 0
+	for i := 0; i < len(text); {
+		if end := postMarkdownCodeEnd(text, i); end > i {
+			out.WriteString(r.renderPostMarkdownMentions(text[start:i]))
+			out.WriteString(text[i:end])
+			start, i = end, end
+		} else if text[i] == '\\' && i+1 < len(text) {
+			i += 2
+		} else if text[i] == '`' {
+			for i < len(text) && text[i] == '`' {
+				i++
+			}
+		} else {
+			i++
+		}
 	}
-	return postAtTag.ReplaceAllString(text, "@$1")
+	out.WriteString(r.renderPostMarkdownMentions(text[start:]))
+	return out.String()
+}
+
+func (r postRenderer) renderPostMarkdownMentions(text string) string {
+	return postAtTag.ReplaceAllStringFunc(text, func(tag string) string {
+		id := postAtTag.FindStringSubmatch(tag)[1]
+		return r.renderPostMention(map[string]any{"user_id": id})
+	})
+}
+
+func postMarkdownCodeEnd(text string, start int) int {
+	if start == 0 || text[start-1] == '\n' {
+		line, _, _ := strings.Cut(text[start:], "\n")
+		fence, info := postMarkdownFence(line)
+		if fence != "" && (fence[0] != '`' || !strings.Contains(info, "`")) {
+			end := start + len(line)
+			for end < len(text) {
+				end++
+				line, _, _ = strings.Cut(text[end:], "\n")
+				closing, rest := postMarkdownFence(line)
+				end += len(line)
+				if len(closing) >= len(fence) && closing[0] == fence[0] && strings.TrimSpace(rest) == "" {
+					return end
+				}
+			}
+			return len(text)
+		}
+	}
+	if text[start] != '`' {
+		return start
+	}
+	end := start + 1
+	for end < len(text) && text[end] == '`' {
+		end++
+	}
+	delimiter := text[start:end]
+	for search := end; search < len(text); {
+		next := strings.Index(text[search:], delimiter)
+		if next < 0 {
+			break
+		}
+		closing := search + next
+		closingEnd := closing + len(delimiter)
+		for closingEnd < len(text) && text[closingEnd] == '`' {
+			closingEnd++
+		}
+		if closingEnd-closing == len(delimiter) {
+			return closingEnd
+		}
+		search = closingEnd
+	}
+	return start
+}
+
+func postMarkdownFence(line string) (string, string) {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return "", ""
+	}
+	end := 1
+	for end < len(trimmed) && trimmed[end] == trimmed[0] {
+		end++
+	}
+	if end < 3 {
+		return "", ""
+	}
+	return trimmed[:end], trimmed[end:]
 }
 
 func unknownPostElement(obj map[string]any, tag string) string {

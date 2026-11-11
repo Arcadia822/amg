@@ -141,7 +141,7 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		RootID:      rootID,
 		ParentID:    parentID,
 		MessageType: value(msg.MessageType),
-		Text:        renderMentions(textOf(msg), msg.Mentions),
+		Text:        textOf(msg),
 		Mentions:    mentionsOf(msg.Mentions),
 	}
 
@@ -376,7 +376,16 @@ func textOf(msg *larkim.EventMessage) string {
 		}
 		return ""
 	}
-	return readableMessageBody(value(msg.MessageType), *msg.Content)
+	if isPostType(value(msg.MessageType)) {
+		renderer := postRenderer{mentionNames: make(map[string]string, len(msg.Mentions))}
+		for _, mention := range msg.Mentions {
+			if mention != nil && value(mention.Key) != "" {
+				renderer.mentionNames[value(mention.Key)] = value(mention.Name)
+			}
+		}
+		return renderer.renderPostBody(*msg.Content)
+	}
+	return renderMentions(readableMessageBody(value(msg.MessageType), *msg.Content), msg.Mentions)
 }
 
 // renderMentions replaces the platform's @_user_N placeholders with the names the
