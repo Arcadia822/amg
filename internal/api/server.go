@@ -396,12 +396,13 @@ func (s *Server) routes() error {
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/end", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		generation := strings.TrimSpace(r.Header.Get("X-AMG-Endpoint-Generation"))
+		claim := strings.TrimSpace(r.Header.Get("X-AMG-Endpoint-Claim"))
 		access := model.AccessContextFrom(r.Context())
-		if access.SessionID != "" && (access.SessionID != id || generation == "") {
+		if access.SessionID != "" && (access.SessionID != id || (generation == "" && claim == "")) {
 			reply(w, r, nil, core.ErrForbidden)
 			return
 		}
-		err := s.Core.EndSessionGeneration(r.Context(), id, generation)
+		err := s.Core.EndSessionOwnership(r.Context(), id, generation, claim)
 		reply(w, r, map[string]any{"ok": err == nil}, err)
 	})
 	// The session endpoint is the session's one live notification stream. It is

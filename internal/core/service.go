@@ -2054,6 +2054,10 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 // EndSessionGeneration refuses a delayed finalization from a replaced transport.
 // An empty generation is reserved for explicit management/process-exit callers.
 func (s *Service) EndSessionGeneration(ctx context.Context, id, generation string) error {
+	return s.EndSessionOwnership(ctx, id, generation, "")
+}
+
+func (s *Service) EndSessionOwnership(ctx context.Context, id, generation, claim string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -2080,10 +2084,24 @@ func (s *Service) EndSessionGeneration(ctx context.Context, id, generation strin
 	if status == "ended" {
 		return ErrAlreadyEnded
 	}
-	if generation != "" {
+	if generation != "" || claim != "" {
 		var current string
 		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_generation FROM subscribers WHERE id = ?`, id).Scan(&current); err != nil {
 			return err
+		}
+		if claim != "" {
+			var claimed string
+			err := s.db.QueryRowContext(ctx, `SELECT generation FROM session_endpoint_claims WHERE session_id = ? AND claim = ?`, id, claim).Scan(&claimed)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: endpoint claim is unknown", ErrInvalid)
+			}
+			if err != nil {
+				return err
+			}
+			if generation != "" && generation != claimed {
+				return fmt.Errorf("%w: endpoint generation does not match its claim", ErrInvalid)
+			}
+			generation = claimed
 		}
 		if current != generation {
 			return fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
@@ -2206,14 +2224,18 @@ func (s *Service) AttachEndpoint(ctx context.Context, sessionID string) (*Endpoi
 // AttachEndpointGeneration reconnects only the transport which still owns the
 // last generation. An initial attach intentionally replaces the old transport.
 func (s *Service) AttachEndpointGeneration(ctx context.Context, sessionID, previous string) (*EndpointStream, error) {
+	return s.AttachEndpointOwnership(ctx, sessionID, previous, "")
+}
+
+func (s *Service) AttachEndpointOwnership(ctx context.Context, sessionID, previous, claim string) (*EndpointStream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrClosed
 	}
 
-	var kind, status string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status)
+	var kind, status, current string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status, endpoint_generation FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status, &current)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, ErrSessionNotFound
@@ -2228,33 +2250,54 @@ func (s *Service) AttachEndpointGeneration(ctx context.Context, sessionID, previ
 	if status == "ended" {
 		return nil, ErrAlreadyEnded
 	}
-	if previous != "" {
-		var current string
-		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_generation FROM subscribers WHERE id = ?`, sessionID).Scan(&current); err != nil {
-			return nil, err
-		}
-		if current != previous {
-			return nil, fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
-		}
+	if previous != "" && current != previous {
+		return nil, fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
+	}
+	if len(claim) > 128 {
+		return nil, fmt.Errorf("%w: endpoint claim is too long", ErrInvalid)
 	}
 
 	// Commit the observation before touching the live registry: the only
 	// fallible operations happen while the previous endpoint is still the live
 	// one, so a cancellation can never leave a replaced stream gone while the
 	// row still claims it is reachable.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	generation := previous
-	if generation == "" {
+	if claim != "" {
+		err := tx.QueryRowContext(ctx, `SELECT generation FROM session_endpoint_claims WHERE session_id = ? AND claim = ?`, sessionID, claim).Scan(&generation)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if previous != "" {
+				return nil, fmt.Errorf("%w: endpoint claim is unknown", ErrInvalid)
+			}
+			generation = generateID("ep")
+			if _, err := tx.ExecContext(ctx, `INSERT INTO session_endpoint_claims (session_id, claim, generation) VALUES (?, ?, ?)`, sessionID, claim, generation); err != nil {
+				return nil, err
+			}
+		case err != nil:
+			return nil, err
+		case current != generation:
+			return nil, fmt.Errorf("%w: endpoint generation is not current", ErrInvalid)
+		}
+	} else if generation == "" {
 		generation = generateID("ep")
 	}
 	seenAt := time.Now().UTC()
 	expiresAt := seenAt.Add(endpointLeaseDuration)
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE subscribers
 		SET endpoint_online = 1, endpoint_seen_at = ?, endpoint_generation = ?, endpoint_challenge = '',
 		    endpoint_challenge_at = NULL, endpoint_lease_expires_at = ?
 		WHERE id = ?
 	`, seenAt, generation, expiresAt, sessionID); err != nil {
 		return nil, fmt.Errorf("failed to record the endpoint attach of %s: %w", sessionID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit the endpoint attach of %s: %w", sessionID, err)
 	}
 	fact, err := s.sessionFactLocked(ctx, sessionID)
 	if err != nil {

@@ -95,7 +95,7 @@ import {
   SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
   SubscriptionRefresher,
 } from "../shared/hints.js";
-import { runSessionEndpoint } from "../shared/endpoint.js";
+import { createEndpointOwnership, runSessionEndpoint, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs } from "../shared/tool_specs.js";
 
 interface ToolSchemaItem {
@@ -329,7 +329,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   let endpointStopped = false;
   let endpointRunning = false;
   let currentEndpointAbort: AbortController | null = null;
-  const endpointGenerations = new Map<string, string>();
+  const endpointOwnerships = new Map<string, EndpointOwnership>();
   // Monotonic attempt epoch. Every start is its own attempt, so a draining
   // attempt can never clear the running flag of the one that replaced it, even
   // within the same session generation.
@@ -808,17 +808,17 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     // The shutdown signal joins every attempt, so a shutdown stops a live
     // stream and a pending retry alike.
     const signal = AbortSignal.any([abort.signal, shutdownAbort.signal]);
+    let ownership = endpointOwnerships.get(sessionId);
+    if (!ownership) {
+      ownership = createEndpointOwnership();
+      endpointOwnerships.set(sessionId, ownership);
+    }
     void (async () => {
       try {
         const result = await runSessionEndpoint({
           gatewayUrl,
           sessionId,
-          previousGeneration: endpointGenerations.get(sessionId),
-          onGeneration: (generation) => {
-            if (epoch === endpointEpoch && !signal.aborted) {
-              endpointGenerations.set(sessionId, generation);
-            }
-          },
+          ownership,
           // Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
           // Inbox credential reaches the reconnect without a restart.
           headers: authHeader,

@@ -51,6 +51,13 @@ const schemaTables = `
 		endpoint_lease_expires_at TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS session_endpoint_claims (
+		session_id TEXT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
+		claim TEXT NOT NULL,
+		generation TEXT NOT NULL,
+		PRIMARY KEY (session_id, claim)
+	);
+
 	CREATE TABLE IF NOT EXISTS subscriptions (
 		id TEXT PRIMARY KEY,
 		mode TEXT NOT NULL,
