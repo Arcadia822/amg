@@ -2089,7 +2089,7 @@ func (s *Service) EndSessionOwnership(ctx context.Context, id, generation, claim
 		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_generation FROM subscribers WHERE id = ?`, id).Scan(&current); err != nil {
 			return err
 		}
-		if claim != "" {
+		if claim != "" && (current != "" || generation != "") {
 			var claimed string
 			err := s.db.QueryRowContext(ctx, `SELECT generation FROM session_endpoint_claims WHERE session_id = ? AND claim = ?`, id, claim).Scan(&claimed)
 			if errors.Is(err, sql.ErrNoRows) {

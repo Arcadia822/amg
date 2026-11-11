@@ -167,3 +167,53 @@ func TestEndpointInitialAttachRequiresOwnershipClaim(t *testing.T) {
 		t.Fatalf("rejected attach changed session state: %+v %v", fact, err)
 	}
 }
+
+func TestEndpointUnacquiredClaimFinalizesOnlyNeverOwnedSession(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		name := "never-owned"
+		if owned {
+			name = "replacement-owned"
+		}
+		t.Run(name, func(t *testing.T) {
+			base, svc, call, _ := newEndpointEnv(t)
+			const id = "registered-pi"
+			if status, body := call(http.MethodPost, "/api/v1/sessions", `{"id":"registered-pi","harness":"pi"}`, ""); status != http.StatusOK {
+				t.Fatalf("session registration failed: %d %s", status, body)
+			}
+			var replacement *endpointSSE
+			if owned {
+				replacement = openClaimedEndpoint(t, base, id, "process-b", "")
+				replacement.awaitEvent(t, "ready")
+			}
+			status, body := callClaimedEndpoint(t, claimedEndpointRequest(t, http.MethodPost, base, id, "/end", "uncommitted-process-a", ""))
+			want := http.StatusOK
+			if owned {
+				want = http.StatusBadRequest
+			}
+			if status != want {
+				t.Fatalf("precommit shutdown returned %d, want %d: %s", status, want, body)
+			}
+			wantStatus := "ended"
+			if owned {
+				wantStatus = "active"
+			}
+			fact, err := svc.SessionFact(context.Background(), id)
+			if err != nil || fact.Status != wantStatus || fact.EndpointOnline != owned {
+				t.Fatalf("shutdown changed lifecycle incorrectly: %+v %v", fact, err)
+			}
+			if owned {
+				replacement.awaitEvent(t, "heartbeat")
+				generation := replacement.response.Header.Get("X-AMG-Endpoint-Generation")
+				status, body = callClaimedEndpoint(t, claimedEndpointRequest(t, http.MethodPost, base, id, "/end", "process-b", generation))
+				if status != http.StatusOK {
+					t.Fatalf("current owner shutdown failed: %d %s", status, body)
+				}
+				replacement.expectEnd(t)
+			}
+			status, body = callClaimedEndpoint(t, claimedEndpointRequest(t, http.MethodPost, base, id, "/end", "uncommitted-process-a", ""))
+			if status != http.StatusBadRequest || !strings.Contains(body, "ended") {
+				t.Fatalf("ended session accepted pre-acquisition shutdown: %d %s", status, body)
+			}
+		})
+	}
+}

@@ -50,10 +50,12 @@ async function lifecycleHarness() {
   const ends: EndRequest[] = [];
   const lostResponses: Array<{ attach: Attach; lose: () => void }> = [];
   const ended = new Set<string>();
+  const registered = new Set<string>();
   const heartbeats: Array<{ generation: string; respond: () => void }> = [];
   let nextGeneration = 0;
   let holdHeartbeat = false;
   let holdNextAttachResponse = false;
+  let nextAttachFailure: "fetch-reject" | "abort-before-commit" | undefined;
   process.env.AMG_URL = "http://gateway.test";
   delete process.env.AMG_TOKEN_FILE;
   console.error = (...args) => diagnostics.push(args.join(" "));
@@ -63,7 +65,9 @@ async function lifecycleHarness() {
     if (path === "/api/v1/tool-schemas") return Response.json([{ name: "amg_apps", description: "Apps", inputSchema: { type: "object" } }]);
     if (path === "/api/v1/sessions") {
       const { id } = JSON.parse(String(init!.body));
-      return ended.has(id) ? new Response("session already ended", { status: 400 }) : Response.json({ owner_id: "hornet" });
+      if (ended.has(id)) return new Response("session already ended", { status: 400 });
+      registered.add(id);
+      return Response.json({ owner_id: "hornet" });
     }
     const id = decodeURIComponent(path.split("/")[4] ?? "");
     if (path.endsWith("/endpoint/heartbeat")) {
@@ -80,6 +84,17 @@ async function lifecycleHarness() {
       const headers = new Headers(init!.headers);
       const previous = headers.get("X-AMG-Endpoint-Generation") ?? "";
       const claim = headers.get("X-AMG-Endpoint-Claim") ?? "";
+      if (nextAttachFailure) {
+        const failure = nextAttachFailure;
+        nextAttachFailure = undefined;
+        attaches.push({ id, claim, previous, generation: "", signal, accepted: false });
+        if (failure === "fetch-reject") throw new TypeError("attach fetch failed before Core");
+        const pending = Promise.withResolvers<Response>();
+        const abort = () => pending.reject(new DOMException("aborted before ownership commit", "AbortError"));
+        if (signal.aborted) abort();
+        else signal.addEventListener("abort", abort, { once: true });
+        return pending.promise;
+      }
       const receipt = claimReceipts.get(receiptKey(id, claim));
       const current = generations.get(id);
       const accepted = !ended.has(id) && headers.get("X-AMG-Session-ID") === id && claim !== "" &&
@@ -109,8 +124,9 @@ async function lifecycleHarness() {
       const generation = headers.get("X-AMG-Endpoint-Generation") ?? "";
       const receipt = claimReceipts.get(receiptKey(id, claim));
       const current = generations.get(id);
-      const accepted = !ended.has(id) && sessionId === id && (claim !== "" || generation !== "") &&
-        (!claim || (receipt !== undefined && receipt === current)) && (!generation || generation === current);
+      const accepted = registered.has(id) && !ended.has(id) && sessionId === id && (claim !== "" || generation !== "") &&
+        (!claim || (!current && !generation) || (receipt !== undefined && receipt === current)) &&
+        (!generation || generation === current);
       ends.push({ id, sessionId, claim, generation, accepted });
       if (!accepted) return new Response("endpoint ownership is not current", { status: 400 });
       ended.add(id);
@@ -150,6 +166,7 @@ async function lifecycleHarness() {
     requests, attaches, diagnostics, generations, ended, ends, heartbeats, lostResponses, launch, frame, task,
     generationForClaim: (id: string, claim: string) => claimReceipts.get(receiptKey(id, claim)),
     holdNextAttachResponse: () => { holdNextAttachResponse = true; },
+    failNextAttach: (mode: "fetch-reject" | "abort-before-commit") => { nextAttachFailure = mode; },
     holdHeartbeat: () => { holdHeartbeat = true; },
     releaseHeartbeats: () => { holdHeartbeat = false; for (const heartbeat of heartbeats) heartbeat.respond(); },
     async cleanup() {
@@ -367,3 +384,91 @@ test("Pi can end its committed claim before the initial response supplies a gene
     await gateway.cleanup();
   }
 });
+
+for (const mode of ["fetch-reject", "abort-before-commit"] as const) {
+  test(`Pi shutdown ends a registered never-owned session after ${mode}`, async () => {
+    const gateway = await lifecycleHarness();
+    try {
+      const process = await gateway.launch("never-owned");
+      gateway.failNextAttach(mode);
+      await process.emit("session_start");
+      await waitFor(() => gateway.attaches.length === 1);
+      const first = gateway.attaches[0];
+      assert.equal(first.id, "never-owned");
+      assert.notEqual(first.claim, "");
+      assert.equal(first.previous, "");
+      assert.equal(first.accepted, false);
+      assert.equal(first.generation, "");
+      assert.equal(gateway.generationForClaim(first.id, first.claim), undefined);
+      assert.equal(gateway.generations.has(first.id), false);
+
+      await process.emit("session_shutdown");
+      await nextTurn();
+      assert.equal(first.signal.aborted, true);
+      assert.deepEqual(gateway.ends, [{
+        id: first.id, sessionId: first.id, claim: first.claim, generation: "", accepted: true,
+      }]);
+      assert.equal(gateway.ended.has(first.id), true);
+      assert.equal(gateway.generationForClaim(first.id, first.claim), undefined);
+      assert.equal(gateway.generations.has(first.id), false);
+      assert.doesNotMatch(gateway.diagnostics.join("\n"), /Failed to report session end/);
+    } finally {
+      await gateway.cleanup();
+    }
+  });
+
+  test(`Pi old uncommitted claim cannot end a replacement owner after ${mode}`, async () => {
+    const gateway = await lifecycleHarness();
+    try {
+      const a = await gateway.launch("replacement-owned");
+      gateway.failNextAttach(mode);
+      await a.emit("session_start");
+      await waitFor(() => gateway.attaches.length === 1);
+      const first = gateway.attaches[0];
+      assert.notEqual(first.claim, "");
+      assert.equal(first.previous, "");
+      assert.equal(first.accepted, false);
+      assert.equal(first.generation, "");
+      assert.equal(gateway.generationForClaim(first.id, first.claim), undefined);
+      assert.equal(gateway.generations.has(first.id), false);
+
+      const b = await gateway.launch(first.id);
+      await b.emit("session_start");
+      await waitFor(() => gateway.attaches.length === 2);
+      const replacement = gateway.attaches[1];
+      assert.equal(replacement.accepted, true);
+      assert.notEqual(replacement.claim, first.claim);
+      assert.notEqual(replacement.generation, "");
+      assert.equal(gateway.generationForClaim(first.id, replacement.claim), replacement.generation);
+      gateway.task(replacement, "before-old-shutdown");
+      await waitFor(() => b.messages.length === 1);
+
+      await a.emit("session_shutdown");
+      await nextTurn();
+      assert.equal(first.signal.aborted, true);
+      assert.deepEqual(gateway.ends, [{
+        id: first.id, sessionId: first.id, claim: first.claim, generation: "", accepted: false,
+      }]);
+      assert.equal(gateway.ended.has(first.id), false);
+      assert.equal(gateway.generations.get(first.id), replacement.generation);
+      assert.equal(gateway.generationForClaim(first.id, first.claim), undefined);
+      assert.equal(replacement.signal.aborted, false);
+      assert.match(gateway.diagnostics.join("\n"), /Failed to report session end: 400 endpoint ownership is not current/);
+      gateway.task(replacement, "after-old-shutdown");
+      await waitFor(() => b.messages.length === 2);
+      assert.equal(a.messages.length, 0);
+
+      const refusals = gateway.diagnostics.filter((entry) => entry.includes("Failed to report session end")).length;
+      await b.emit("session_shutdown");
+      assert.equal(replacement.signal.aborted, true);
+      assert.equal(gateway.ended.has(first.id), true);
+      assert.deepEqual(gateway.ends.at(-1), {
+        id: first.id, sessionId: first.id, claim: replacement.claim, generation: replacement.generation, accepted: true,
+      });
+      assert.equal(gateway.ends.length, 2);
+      assert.equal(gateway.diagnostics.filter((entry) => entry.includes("Failed to report session end")).length, refusals);
+    } finally {
+      await gateway.cleanup();
+    }
+  });
+}
