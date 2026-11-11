@@ -340,8 +340,8 @@ func renderTaggedElement(obj map[string]any) string {
 // renderPostMention keeps the addressee readable. The structured mentions array
 // on the event still carries the platform ids and types.
 func renderPostMention(obj map[string]any) string {
-	name := firstPostString(stringValue(obj["user_name"]), stringValue(obj["name"]))
-	id := firstPostString(stringValue(obj["user_id"]), stringValue(obj["id"]))
+	name := stringValue(obj["user_name"])
+	id := stringValue(obj["user_id"])
 	if id == "all" {
 		return "@所有人"
 	}
@@ -355,15 +355,6 @@ func renderPostMention(obj map[string]any) string {
 		return "@" + id
 	}
 	return "@"
-}
-
-func firstPostString(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // postRefMarker keeps the platform reference keys an agent can act on instead of
