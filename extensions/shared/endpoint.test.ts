@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { runSessionEndpoint, type EndpointFetch } from "./endpoint.js";
+import { createEndpointOwnership, runSessionEndpoint, type EndpointFetch, type EndpointOwnership } from "./endpoint.js";
 
 /** A 200 event-stream response that writes the given chunks and then closes. */
 function streamResponse(chunks: string[], status = 200): Response {
@@ -60,6 +60,35 @@ function stringField(value: unknown, key: string): string {
 	}
 	const field = (value as Record<string, unknown>)[key];
 	return typeof field === "string" ? field : "";
+}
+
+interface EndpointStore {
+	claims: Map<string, string>;
+	currentGeneration: string;
+	nextGeneration: number;
+	ended: boolean;
+}
+
+function endpointStore(): EndpointStore {
+	return { claims: new Map(), currentGeneration: "", nextGeneration: 0, ended: false };
+}
+
+function attachOwnership(store: EndpointStore, init: RequestInit): string | undefined {
+	const headers = new Headers(init.headers);
+	const claim = headers.get("X-AMG-Endpoint-Claim") ?? "";
+	const previous = headers.get("X-AMG-Endpoint-Generation") ?? "";
+	assert.ok(claim, "every endpoint attempt carries its process claim");
+	if (store.ended || (previous && previous !== store.currentGeneration)) return undefined;
+	let generation = store.claims.get(claim);
+	if (generation !== undefined) {
+		if (generation !== store.currentGeneration) return undefined;
+	} else {
+		if (previous) return undefined;
+		generation = `generation-${++store.nextGeneration}`;
+		store.claims.set(claim, generation);
+	}
+	store.currentGeneration = generation;
+	return generation;
 }
 
 describe("AMG session endpoint client", () => {
@@ -338,16 +367,21 @@ describe("AMG session endpoint client", () => {
 	});
 
 	it("carries the last generation on reconnect and stops when replacement rejects it", async () => {
+		const ownership = createEndpointOwnership();
 		const attempts: string[] = [];
+		const claims: string[] = [];
 		const result = await runSessionEndpoint({
 			gatewayUrl: "http://gw.test",
 			sessionId: "same-real-session",
+			ownership,
 			headers: () => ({}),
 			signal: new AbortController().signal,
 			onNotification: () => {},
 			retryDelayMs: 0,
 			fetchImpl: async (_url, init) => {
-				attempts.push(new Headers(init.headers).get("X-AMG-Endpoint-Generation") ?? "");
+				const headers = new Headers(init.headers);
+				claims.push(headers.get("X-AMG-Endpoint-Claim") ?? "");
+				attempts.push(headers.get("X-AMG-Endpoint-Generation") ?? "");
 				if (attempts.length === 1) {
 					const response = streamResponse(["event: ready\ndata: {}\n\n"]);
 					response.headers.set("X-AMG-Endpoint-Generation", "generation-a");
@@ -357,25 +391,26 @@ describe("AMG session endpoint client", () => {
 			},
 		});
 		assert.deepEqual(attempts, ["", "generation-a"]);
+		assert.deepEqual(claims, [ownership.claim, ownership.claim]);
+		assert.equal(ownership.generation, "generation-a");
 		assert.deepEqual(result, { reason: "rejected", status: 400 });
 	});
 
 	it("retries a committed reconnect whose response was lost without losing generation ownership", async () => {
+		const ownership = createEndpointOwnership();
 		const attempts: string[] = [];
 		const observed: string[] = [];
 		const messages: string[] = [];
-		let currentGeneration = "";
-		let nextGeneration = 0;
+		const store = endpointStore();
 		let loseReconnectResponse = true;
-		let ended = false;
 		const fetchImpl: EndpointFetch = async (url, init) => {
 			assert.equal(url, "http://gw.test/api/v1/sessions/real-session/endpoint");
 			const headers = new Headers(init.headers);
 			assert.equal(headers.get("X-AMG-Session-ID"), "real-session");
 			const previous = headers.get("X-AMG-Endpoint-Generation") ?? "";
 			attempts.push(previous);
-			if (ended || (previous && previous !== currentGeneration)) return statusResponse(400);
-			currentGeneration = previous || `generation-${++nextGeneration}`;
+			const generation = attachOwnership(store, init);
+			if (!generation) return statusResponse(400);
 			if (previous && loseReconnectResponse) {
 				loseReconnectResponse = false;
 				throw new TypeError("response lost after reconnect committed");
@@ -383,17 +418,20 @@ describe("AMG session endpoint client", () => {
 			const response = streamResponse(attempts.length === 1 ? [] : [
 				`event: task_message\ndata: ${JSON.stringify({ event_id: `event-${attempts.length}`, content: "reachable" })}\n\n`,
 			]);
-			response.headers.set("X-AMG-Endpoint-Generation", currentGeneration);
+			response.headers.set("X-AMG-Endpoint-Generation", generation);
 			return response;
 		};
 		const stop = new AbortController();
 		const result = await runSessionEndpoint({
 			gatewayUrl: "http://gw.test",
 			sessionId: "real-session",
-			headers: () => ({}),
+			ownership,
+			headers: () => {
+				if (ownership.generation) observed.push(ownership.generation);
+				return {};
+			},
 			signal: stop.signal,
 			onNotification: () => {},
-			onGeneration: (generation) => observed.push(generation),
 			onTaskMessage: (message) => {
 				messages.push(stringField(message, "content"));
 				stop.abort();
@@ -404,13 +442,16 @@ describe("AMG session endpoint client", () => {
 		assert.deepEqual(result, { reason: "aborted" });
 		assert.deepEqual(attempts, ["", "generation-1", "generation-1"]);
 		assert.deepEqual(observed, ["generation-1", "generation-1"]);
+		assert.equal(ownership.generation, "generation-1");
 		assert.deepEqual(messages, ["reachable"]);
-		assert.equal(nextGeneration, 1);
+		assert.equal(store.nextGeneration, 1);
 
+		const replacementOwnership = createEndpointOwnership();
 		const replacement = new AbortController();
 		const replacementResult = await runSessionEndpoint({
 			gatewayUrl: "http://gw.test",
 			sessionId: "real-session",
+			ownership: replacementOwnership,
 			headers: () => ({}),
 			signal: replacement.signal,
 			onNotification: () => {},
@@ -419,11 +460,11 @@ describe("AMG session endpoint client", () => {
 			fetchImpl,
 		});
 		assert.deepEqual(replacementResult, { reason: "aborted" });
-		assert.equal(currentGeneration, "generation-2");
+		assert.equal(store.currentGeneration, "generation-2");
 		const rejected = await runSessionEndpoint({
 			gatewayUrl: "http://gw.test",
 			sessionId: "real-session",
-			previousGeneration: "generation-1",
+			ownership,
 			headers: () => ({}),
 			signal: new AbortController().signal,
 			onNotification: () => {},
@@ -431,12 +472,12 @@ describe("AMG session endpoint client", () => {
 			fetchImpl,
 		});
 		assert.deepEqual(rejected, { reason: "rejected", status: 400 });
-		assert.equal(currentGeneration, "generation-2");
-		ended = true;
+		assert.equal(store.currentGeneration, "generation-2");
+		store.ended = true;
 		const endedResult = await runSessionEndpoint({
 			gatewayUrl: "http://gw.test",
 			sessionId: "real-session",
-			previousGeneration: "generation-2",
+			ownership: replacementOwnership,
 			headers: () => ({}),
 			signal: new AbortController().signal,
 			onNotification: () => {},
@@ -445,7 +486,234 @@ describe("AMG session endpoint client", () => {
 		});
 		assert.deepEqual(endedResult, { reason: "rejected", status: 400 });
 		assert.deepEqual(attempts, ["", "generation-1", "generation-1", "", "generation-1", "generation-2"]);
-		assert.equal(nextGeneration, 2);
+		assert.equal(store.nextGeneration, 2);
+		assert.deepEqual([...store.claims], [
+			[ownership.claim, "generation-1"],
+			[replacementOwnership.claim, "generation-2"],
+		]);
+	});
+
+	it("rejects a delayed initial claim after replacement, including a forced retry with no learned generation", async () => {
+		const original = createEndpointOwnership();
+		const replacement = createEndpointOwnership();
+		const store = endpointStore();
+		const committed = Promise.withResolvers<void>();
+		const releaseLostResponse = Promise.withResolvers<void>();
+		const attempts: Array<[string, string]> = [];
+		const deliveries: string[] = [];
+		let loseInitialResponse = true;
+		const fetchImpl: EndpointFetch = async (_url, init) => {
+			const headers = new Headers(init.headers);
+			const claim = headers.get("X-AMG-Endpoint-Claim") ?? "";
+			attempts.push([claim, headers.get("X-AMG-Endpoint-Generation") ?? ""]);
+			const generation = attachOwnership(store, init);
+			if (!generation) return statusResponse(400);
+			if (claim === original.claim && loseInitialResponse) {
+				loseInitialResponse = false;
+				committed.resolve();
+				await releaseLostResponse.promise;
+				throw new TypeError("initial response lost after attach committed");
+			}
+			const response = streamResponse([
+				'event: task_message\ndata: {"content":"replacement reachable"}\n\n',
+			]);
+			response.headers.set("X-AMG-Endpoint-Generation", generation);
+			return response;
+		};
+		const originalRun = runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "same-real-session",
+			ownership: original,
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => assert.fail("obsolete owner received a notification"),
+			onTaskMessage: () => assert.fail("obsolete owner received a task message"),
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		await committed.promise;
+		assert.equal(store.currentGeneration, "generation-1");
+		assert.equal(store.claims.get(original.claim), "generation-1");
+		assert.equal(original.generation, "");
+
+		const deliverToReplacement = async (): Promise<void> => {
+			const stop = new AbortController();
+			const result = await runSessionEndpoint({
+				gatewayUrl: "http://gw.test",
+				sessionId: "same-real-session",
+				ownership: replacement,
+				headers: () => ({}),
+				signal: stop.signal,
+				onNotification: () => assert.fail("no notification frame was sent"),
+				onTaskMessage: (message) => {
+					deliveries.push(stringField(message, "content"));
+					stop.abort();
+				},
+				retryDelayMs: 0,
+				fetchImpl,
+			});
+			assert.deepEqual(result, { reason: "aborted" });
+			assert.equal(replacement.generation, "generation-2");
+		};
+		await deliverToReplacement();
+		assert.equal(store.currentGeneration, "generation-2");
+		releaseLostResponse.resolve();
+		assert.deepEqual(await originalRun, { reason: "rejected", status: 400 });
+		assert.equal(original.generation, "");
+		assert.equal(store.currentGeneration, "generation-2");
+
+		const forcedRetry = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "same-real-session",
+			ownership: original,
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => assert.fail("obsolete retry received a notification"),
+			onTaskMessage: () => assert.fail("obsolete retry received a task message"),
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(forcedRetry, { reason: "rejected", status: 400 });
+		assert.equal(original.generation, "");
+		assert.equal(store.currentGeneration, "generation-2");
+		await deliverToReplacement();
+		assert.deepEqual(deliveries, ["replacement reachable", "replacement reachable"]);
+		assert.deepEqual(attempts, [
+			[original.claim, ""],
+			[replacement.claim, ""],
+			[original.claim, ""],
+			[original.claim, ""],
+			[replacement.claim, "generation-2"],
+		]);
+		assert.equal(store.nextGeneration, 2);
+		assert.deepEqual([...store.claims], [
+			[original.claim, "generation-1"],
+			[replacement.claim, "generation-2"],
+		]);
+	});
+
+	it("recovers an initial lost response after gateway restart and retains the learned ownership on another run", async () => {
+		const ownership = createEndpointOwnership();
+		let store = endpointStore();
+		const attempts: Array<[string, string]> = [];
+		const messages: string[] = [];
+		const fetchImpl: EndpointFetch = async (_url, init) => {
+			const headers = new Headers(init.headers);
+			attempts.push([
+				headers.get("X-AMG-Endpoint-Claim") ?? "",
+				headers.get("X-AMG-Endpoint-Generation") ?? "",
+			]);
+			const generation = attachOwnership(store, init);
+			if (!generation) return statusResponse(400);
+			if (attempts.length === 1) {
+				const persisted = JSON.stringify({ ...store, claims: [...store.claims] });
+				const restored = JSON.parse(persisted) as Omit<EndpointStore, "claims"> & {
+					claims: Array<[string, string]>;
+				};
+				store = { ...restored, claims: new Map(restored.claims) };
+				throw new TypeError("gateway restarted after initial attach committed");
+			}
+			const response = streamResponse(['event: task_message\ndata: {"content":"reachable after restart"}\n\n']);
+			response.headers.set("X-AMG-Endpoint-Generation", generation);
+			return response;
+		};
+		const reconnect = async (): Promise<void> => {
+			const stop = new AbortController();
+			const result = await runSessionEndpoint({
+				gatewayUrl: "http://gw.test",
+				sessionId: "surviving-process",
+				ownership,
+				headers: () => ({}),
+				signal: stop.signal,
+				onNotification: () => {},
+				onTaskMessage: (message) => {
+					messages.push(stringField(message, "content"));
+					stop.abort();
+				},
+				retryDelayMs: 0,
+				fetchImpl,
+			});
+			assert.deepEqual(result, { reason: "aborted" });
+			assert.equal(ownership.generation, "generation-1");
+		};
+		await reconnect();
+		const unknownOwnership = { ...createEndpointOwnership(), generation: ownership.generation };
+		const unknownResult = await runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "surviving-process",
+			ownership: unknownOwnership,
+			headers: () => ({}),
+			signal: new AbortController().signal,
+			onNotification: () => assert.fail("an unknown claim cannot adopt a generation"),
+			onTaskMessage: () => assert.fail("an unknown claim cannot receive task messages"),
+			retryDelayMs: 0,
+			fetchImpl,
+		});
+		assert.deepEqual(unknownResult, { reason: "rejected", status: 400 });
+		assert.equal(store.claims.has(unknownOwnership.claim), false);
+		await reconnect();
+		assert.deepEqual(attempts, [
+			[ownership.claim, ""],
+			[ownership.claim, ""],
+			[unknownOwnership.claim, "generation-1"],
+			[ownership.claim, "generation-1"],
+		]);
+		assert.deepEqual(messages, ["reachable after restart", "reachable after restart"]);
+		assert.equal(store.currentGeneration, "generation-1");
+		assert.equal(store.nextGeneration, 1);
+		assert.deepEqual([...store.claims], [[ownership.claim, "generation-1"]]);
+	});
+
+	it("cancels a late successful response after abort without mutating ownership or delivering frames", async () => {
+		const ownership: EndpointOwnership = createEndpointOwnership();
+		const before = { ...ownership };
+		const stop = new AbortController();
+		const pendingResponse = Promise.withResolvers<Response>();
+		let calls = 0;
+		let cancelled = false;
+		const delivered: unknown[] = [];
+		const run = runSessionEndpoint({
+			gatewayUrl: "http://gw.test",
+			sessionId: "aborted-process",
+			ownership,
+			headers: () => ({}),
+			signal: stop.signal,
+			onNotification: (frame) => delivered.push(frame),
+			onTaskMessage: (frame) => delivered.push(frame),
+			onControl: (frame) => delivered.push(frame),
+			onHeartbeat: (frame) => delivered.push(frame),
+			retryDelayMs: 0,
+			fetchImpl: async (_url, init) => {
+				calls += 1;
+				assert.equal(new Headers(init.headers).get("X-AMG-Endpoint-Claim"), ownership.claim);
+				return pendingResponse.promise;
+			},
+		});
+		assert.equal(calls, 1);
+		stop.abort("transport stopped before response arrived");
+		const encoder = new TextEncoder();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const event of ["notification", "task_message", "control", "heartbeat"]) {
+					controller.enqueue(encoder.encode(`event: ${event}\ndata: {}\n\n`));
+				}
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		pendingResponse.resolve(new Response(body, {
+			status: 200,
+			headers: {
+				"Content-Type": "text/event-stream",
+				"X-AMG-Endpoint-Generation": "generation-late",
+			},
+		}));
+		assert.deepEqual(await run, { reason: "aborted" });
+		assert.deepEqual(ownership, before);
+		assert.deepEqual(delivered, []);
+		assert.equal(cancelled, true);
+		assert.equal(calls, 1);
 	});
 
 	it("targets the session endpoint path and encodes the session id", async () => {

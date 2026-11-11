@@ -47,7 +47,13 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stream, err := s.Core.AttachEndpointGeneration(r.Context(), id, r.Header.Get("X-AMG-Endpoint-Generation"))
+	generation := strings.TrimSpace(r.Header.Get("X-AMG-Endpoint-Generation"))
+	claim := strings.TrimSpace(r.Header.Get("X-AMG-Endpoint-Claim"))
+	if generation == "" && claim == "" {
+		reply(w, r, nil, errors.New("X-AMG-Endpoint-Claim is required for initial attachment"))
+		return
+	}
+	stream, err := s.Core.AttachEndpointOwnership(r.Context(), id, generation, claim)
 	if err != nil {
 		reply(w, r, nil, err)
 		return

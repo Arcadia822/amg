@@ -88,6 +88,9 @@ func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, bod
 		if sessionHeader != "" {
 			req.Header.Set("X-AMG-Session-ID", sessionHeader)
 		}
+		if method == http.MethodGet && strings.HasSuffix(path, "/endpoint") {
+			req.Header.Set("X-AMG-Endpoint-Claim", fmt.Sprintf("test-%d", time.Now().UnixNano()))
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("%s %s failed: %v", method, path, err)
@@ -113,6 +116,7 @@ func openEndpoint(t *testing.T, baseURL, sessionID, presentedID string) *endpoin
 		t.Fatalf("failed to build the endpoint request: %v", err)
 	}
 	req.Header.Set("X-AMG-Session-ID", presentedID)
+	req.Header.Set("X-AMG-Endpoint-Claim", fmt.Sprintf("test-%d", time.Now().UnixNano()))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		cancel()

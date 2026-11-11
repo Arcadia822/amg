@@ -74,7 +74,7 @@ import { createInitialAttentionState,
 	parseSubscriptionRecords,
 	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
 	SubscriptionRefresher } from "../shared/hints.js";
-import { runSessionEndpoint } from "../shared/endpoint.js";
+import { createEndpointOwnership, runSessionEndpoint, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs } from "../shared/tool_specs.js";
 interface PiExtensionContext {
 	sessionManager: {
@@ -323,7 +323,15 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	let endpointStopped = false;
 	let endpointRunning = false;
 	let currentEndpointAbort: AbortController | null = null;
-	const endpointGenerations = new Map<string, string>();
+	const endpointOwnerships = new Map<string, EndpointOwnership>();
+	const getEndpointOwnership = (sessionId: string): EndpointOwnership => {
+		let ownership = endpointOwnerships.get(sessionId);
+		if (!ownership) {
+			ownership = createEndpointOwnership();
+			endpointOwnerships.set(sessionId, ownership);
+		}
+		return ownership;
+	};
 	// Monotonic attempt epoch: a draining attempt can never clear the running
 	// flag of the one that replaced it, even within the same session generation.
 	let endpointEpoch = 0;
@@ -670,6 +678,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		if (!force && endpointRunning && endpointGeneration === gen && endpointSessionId === sessionId) {
 			return;
 		}
+		const ownership = getEndpointOwnership(sessionId);
 		// One session owns one endpoint: any attempt still running is aborted
 		// before the new one starts, so a departed generation or a superseded
 		// attempt never shares the stream with its replacement.
@@ -690,12 +699,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 				const result = await runSessionEndpoint({
 					gatewayUrl,
 					sessionId,
-					previousGeneration: endpointGenerations.get(sessionId),
-					onGeneration: (generation) => {
-						if (epoch === endpointEpoch && !signal.aborted) {
-							endpointGenerations.set(sessionId, generation);
-						}
-					},
+					ownership,
 					// Read per attempt: a rotated AMG_TOKEN_FILE or a freshly adopted
 					// Inbox credential reaches the reconnect without a restart.
 					headers: authHeader,
@@ -830,11 +834,22 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			return;
 		}
 		try {
-			await fetch(`${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`, {
+			const ownership = getEndpointOwnership(sessionId);
+			const res = await fetch(`${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/end`, {
 				method: "POST",
-				headers: { "Content-Type": "application/json", ...authHeader() },
+				headers: {
+					"Content-Type": "application/json",
+					...authHeader(),
+					"X-AMG-Session-ID": sessionId,
+					"X-AMG-Endpoint-Claim": ownership.claim,
+					...(ownership.generation ? { "X-AMG-Endpoint-Generation": ownership.generation } : {}),
+				},
 				body: JSON.stringify({}),
 			});
+			if (!res.ok) {
+				const body = await res.text().catch(() => "");
+				console.error(`[AMG-Pi] Failed to report session end: ${res.status} ${body}`);
+			}
 		} catch (err) {
 			console.error(`[AMG-Pi] Failed to report session end: ${String(err)}`);
 		}

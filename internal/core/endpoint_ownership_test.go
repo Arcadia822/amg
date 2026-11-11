@@ -109,3 +109,91 @@ func TestEndpointReconnectRetainsOwnerAndReplacesOnlyItsStream(t *testing.T) {
 		t.Fatalf("superseded process finalized the replacement: %v", err)
 	}
 }
+
+func TestEndpointClaimSurvivesRestartWithoutLearnedGeneration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	first := newTestService(t, Options{DataDir: dir})
+	const id = "unobserved-owner"
+	if _, err := first.RegisterSession(ctx, model.Subscriber{ID: id}); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := first.AttachEndpointOwnership(ctx, id, "", "process-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := newTestService(t, Options{DataDir: dir})
+	recovered, err := second.AttachEndpointOwnership(ctx, id, "", "process-a")
+	if err != nil || recovered.Generation != initial.Generation {
+		t.Fatalf("restart lost the unobserved acquisition: %+v %v", recovered, err)
+	}
+	replacement, err := second.AttachEndpointOwnership(ctx, id, "", "process-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.Generation == initial.Generation || !endpointDone(recovered) {
+		t.Fatal("replacement did not take separate ownership")
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	third := newTestService(t, Options{DataDir: dir})
+	if _, err := third.AttachEndpointOwnership(ctx, id, "", "process-a"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("superseded claim became a new acquisition after restart: %v", err)
+	}
+	if err := third.EndSessionOwnership(ctx, id, "", "process-a"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("superseded claim finalized replacement after restart: %v", err)
+	}
+	current, err := third.AttachEndpointOwnership(ctx, id, replacement.Generation, "process-b")
+	if err != nil || current.Generation != replacement.Generation {
+		t.Fatalf("current acquisition failed to reconnect: %+v %v", current, err)
+	}
+	if err := third.EndSessionOwnership(ctx, id, current.Generation, "unknown-process"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown claim finalized a current generation: %v", err)
+	}
+	if err := third.EndSessionOwnership(ctx, id, initial.Generation, "process-b"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mismatched proof finalized the current owner: %v", err)
+	}
+	if err := third.EndSessionOwnership(ctx, id, "", "process-b"); err != nil {
+		t.Fatalf("current acquisition could not finalize without learned headers: %v", err)
+	}
+	if !endpointDone(current) {
+		t.Fatal("explicit finalization left the current stream open")
+	}
+	if err := third.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fourth := newTestService(t, Options{DataDir: dir})
+	if _, err := fourth.AttachEndpointOwnership(ctx, id, "", "process-c"); !errors.Is(err, ErrAlreadyEnded) {
+		t.Fatalf("new claim revived a durably ended session: %v", err)
+	}
+}
+
+func TestEndpointClaimAndObservationCommitAtomically(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	const id = "atomic-owner"
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: id}); err != nil {
+		t.Fatal(err)
+	}
+	original := attachTestEndpoint(t, svc, id)
+	if _, err := svc.db.ExecContext(ctx, `CREATE TRIGGER fail_claim_observation BEFORE UPDATE OF endpoint_generation ON subscribers BEGIN SELECT RAISE(ABORT, 'observation failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AttachEndpointOwnership(ctx, id, "", "failed-process"); err == nil {
+		t.Fatal("acquisition ignored a failed observation commit")
+	}
+	if endpointDone(original) {
+		t.Fatal("failed acquisition replaced the live stream")
+	}
+	if _, err := svc.db.ExecContext(ctx, `DROP TRIGGER fail_claim_observation`); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := svc.AttachEndpointOwnership(ctx, id, "", "failed-process")
+	if err != nil || stream.Generation == original.Generation {
+		t.Fatalf("failed acquisition left a partial receipt: %+v %v", stream, err)
+	}
+}

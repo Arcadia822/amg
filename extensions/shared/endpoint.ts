@@ -18,12 +18,22 @@
  * - Aborting the caller's signal stops everything at once.
  */
 
+import { randomUUID } from "node:crypto";
 import { SseParser, type SseFrame } from "./sse.js";
 
 export type EndpointFetch = (
   url: string,
   init: RequestInit,
 ) => Promise<Response>;
+
+export interface EndpointOwnership {
+  readonly claim: string;
+  generation: string;
+}
+
+export function createEndpointOwnership(): EndpointOwnership {
+  return { claim: randomUUID(), generation: "" };
+}
 
 export interface EndpointOptions {
   /** Gateway base URL without a trailing slash. */
@@ -46,9 +56,7 @@ export interface EndpointOptions {
   onControl?: (control: unknown) => void;
   /** Receives each `heartbeat` payload. The caller acknowledges it. */
   onHeartbeat?: (heartbeat: unknown) => void;
-  /** Ownership retained across explicit transport retries by the same process. */
-  previousGeneration?: string;
-  onGeneration?: (generation: string) => void;
+  ownership?: EndpointOwnership;
   /** Diagnostic line, event ids only — never a token or message content. */
   log?: (message: string) => void;
   /** Delay before reconnecting after a 5xx, a transport error or a normal end. */
@@ -80,8 +88,8 @@ export async function runSessionEndpoint(
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
   const fetchImpl = options.fetchImpl ?? fetch;
   const url = `${gatewayUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/endpoint`;
-  let generation = options.previousGeneration ?? "";
-
+  const ownership = options.ownership ?? createEndpointOwnership();
+  const claim = ownership.claim;
   while (!signal.aborted) {
     try {
       const response = await fetchImpl(url, {
@@ -90,7 +98,8 @@ export async function runSessionEndpoint(
           ...headers(),
           "X-AMG-Session-ID": sessionId,
           Accept: "text/event-stream",
-          ...(generation ? { "X-AMG-Endpoint-Generation": generation } : {}),
+          "X-AMG-Endpoint-Claim": claim,
+          ...(ownership.generation ? { "X-AMG-Endpoint-Generation": ownership.generation } : {}),
         },
         signal,
       });
@@ -106,8 +115,12 @@ export async function runSessionEndpoint(
         }
         throw new Error(`HTTP ${response.status}`);
       }
-      generation = response.headers.get("X-AMG-Endpoint-Generation") || generation;
-      if (generation) options.onGeneration?.(generation);
+      const generation = response.headers.get("X-AMG-Endpoint-Generation") || "";
+      if (signal.aborted) {
+        await response.body?.cancel().catch(() => {});
+        break;
+      }
+      if (generation) ownership.generation = generation;
       if (!response.body) {
         throw new Error("the endpoint response carried no body");
       }

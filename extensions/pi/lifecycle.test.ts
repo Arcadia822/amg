@@ -20,11 +20,20 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 
 type Attach = {
   id: string;
+  claim: string;
   previous: string;
   generation: string;
   signal: AbortSignal;
   accepted: boolean;
   controller?: ReadableStreamDefaultController<Uint8Array>;
+};
+
+type EndRequest = {
+  id: string;
+  sessionId: string;
+  claim: string;
+  generation: string;
+  accepted: boolean;
 };
 
 async function lifecycleHarness() {
@@ -36,10 +45,15 @@ async function lifecycleHarness() {
   const attaches: Attach[] = [];
   const diagnostics: string[] = [];
   const generations = new Map<string, string>();
+  const claimReceipts = new Map<string, string>();
+  const receiptKey = (id: string, claim: string) => JSON.stringify([id, claim]);
+  const ends: EndRequest[] = [];
+  const lostResponses: Array<{ attach: Attach; lose: () => void }> = [];
   const ended = new Set<string>();
   const heartbeats: Array<{ generation: string; respond: () => void }> = [];
   let nextGeneration = 0;
   let holdHeartbeat = false;
+  let holdNextAttachResponse = false;
   process.env.AMG_URL = "http://gateway.test";
   delete process.env.AMG_TOKEN_FILE;
   console.error = (...args) => diagnostics.push(args.join(" "));
@@ -63,19 +77,45 @@ async function lifecycleHarness() {
     }
     if (path.endsWith("/endpoint")) {
       const signal = init!.signal!;
-      const previous = new Headers(init!.headers).get("X-AMG-Endpoint-Generation") ?? "";
-      const accepted = !ended.has(id) && (!previous || previous === generations.get(id));
-      const generation = accepted ? previous || `ep-${++nextGeneration}` : generations.get(id) ?? "";
-      const attach: Attach = { id, previous, generation, signal, accepted };
+      const headers = new Headers(init!.headers);
+      const previous = headers.get("X-AMG-Endpoint-Generation") ?? "";
+      const claim = headers.get("X-AMG-Endpoint-Claim") ?? "";
+      const receipt = claimReceipts.get(receiptKey(id, claim));
+      const current = generations.get(id);
+      const accepted = !ended.has(id) && headers.get("X-AMG-Session-ID") === id && claim !== "" &&
+        claim.length <= 128 && (!previous || previous === current) &&
+        (receipt ? receipt === current : !previous);
+      const generation = accepted ? receipt || `ep-${++nextGeneration}` : receipt || current || "";
+      const attach: Attach = { id, claim, previous, generation, signal, accepted };
       attaches.push(attach);
-      if (!accepted) return new Response("endpoint generation is not current", { status: 400 });
+      if (!accepted) return new Response("endpoint ownership is not current", { status: 400 });
+      claimReceipts.set(receiptKey(id, claim), generation);
       generations.set(id, generation);
+      if (holdNextAttachResponse) {
+        holdNextAttachResponse = false;
+        const pending = Promise.withResolvers<Response>();
+        lostResponses.push({ attach, lose: () => pending.reject(new TypeError("initial attach response lost")) });
+        return pending.promise;
+      }
       return new Response(new ReadableStream<Uint8Array>({ start(controller) {
         attach.controller = controller;
         signal.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")), { once: true });
       } }), { headers: { "Content-Type": "text/event-stream", "X-AMG-Endpoint-Generation": generation } });
     }
-    if (path.endsWith("/end")) ended.add(id);
+    if (path.endsWith("/end")) {
+      const headers = new Headers(init!.headers);
+      const sessionId = headers.get("X-AMG-Session-ID") ?? "";
+      const claim = headers.get("X-AMG-Endpoint-Claim") ?? "";
+      const generation = headers.get("X-AMG-Endpoint-Generation") ?? "";
+      const receipt = claimReceipts.get(receiptKey(id, claim));
+      const current = generations.get(id);
+      const accepted = !ended.has(id) && sessionId === id && (claim !== "" || generation !== "") &&
+        (!claim || (receipt !== undefined && receipt === current)) && (!generation || generation === current);
+      ends.push({ id, sessionId, claim, generation, accepted });
+      if (!accepted) return new Response("endpoint ownership is not current", { status: 400 });
+      ended.add(id);
+      return Response.json({ ok: true });
+    }
     return Response.json([]);
   }) as typeof fetch;
   const processes: Array<{ emit: (name: string) => Promise<void>; setID: (id: string) => void; messages: unknown[] }> = [];
@@ -98,19 +138,25 @@ async function lifecycleHarness() {
   };
   const frame = (attach: Attach, event: string, value: unknown) => {
     assert.ok(attach.controller, "attach did not deliver a stream response");
+    assert.equal(attach.signal.aborted, false, "cannot deliver to an aborted stream");
+    assert.equal(generations.get(attach.id), attach.generation, "cannot deliver to a stale owner");
+    assert.equal(ended.has(attach.id), false, "cannot deliver to an ended session");
     attach.controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
   };
   const task = (attach: Attach, eventID: string) => frame(attach, "task_message", {
     event_id: eventID, task_id: "task-1", content: eventID, from: "caller", reply_to: "agent://@amg/task-1",
   });
   return {
-    requests, attaches, diagnostics, generations, ended, heartbeats, launch, frame, task,
+    requests, attaches, diagnostics, generations, ended, ends, heartbeats, lostResponses, launch, frame, task,
+    generationForClaim: (id: string, claim: string) => claimReceipts.get(receiptKey(id, claim)),
+    holdNextAttachResponse: () => { holdNextAttachResponse = true; },
     holdHeartbeat: () => { holdHeartbeat = true; },
     releaseHeartbeats: () => { holdHeartbeat = false; for (const heartbeat of heartbeats) heartbeat.respond(); },
     async cleanup() {
       try {
         for (const process of processes) await process.emit("session_shutdown");
         for (const heartbeat of heartbeats) heartbeat.respond();
+        for (const response of lostResponses) response.lose();
         await nextTurn();
       } finally {
         globalThis.fetch = oldFetch;
@@ -128,6 +174,7 @@ test("Pi delayed heartbeat rejection carries the old generation and cannot recla
     const a = await gateway.launch("real-pi");
     await a.emit("session_start");
     const first = gateway.attaches[0];
+    assert.ok(first.claim, "initial attach must carry a claim before learning a generation");
     gateway.task(first, "initial-a");
     await waitFor(() => a.messages.length === 1);
     gateway.holdHeartbeat();
@@ -140,11 +187,13 @@ test("Pi delayed heartbeat rejection carries the old generation and cannot recla
     gateway.task(replacement, "initial-b");
     await waitFor(() => b.messages.length === 1);
     assert.notEqual(first.generation, replacement.generation);
+    assert.notEqual(first.claim, replacement.claim);
     assert.equal(gateway.attaches.length, 2, "heartbeat response must still be pending during replacement");
     gateway.releaseHeartbeats();
     await waitFor(() => gateway.attaches.length === 3);
     const refused = gateway.attaches[2];
     assert.equal(refused.previous, first.generation);
+    assert.equal(refused.claim, first.claim);
     assert.equal(refused.accepted, false);
     assert.equal(gateway.generations.get("real-pi"), replacement.generation);
     assert.equal(first.signal.aborted, true);
@@ -154,6 +203,19 @@ test("Pi delayed heartbeat rejection carries the old generation and cannot recla
     await waitFor(() => gateway.heartbeats.length === 2 && b.messages.length === 2);
     assert.equal(gateway.attaches.length, 3);
     assert.equal(gateway.requests.some((path) => path.endsWith("/end")), false);
+    await a.emit("session_shutdown");
+    assert.deepEqual(gateway.ends.at(-1), {
+      id: "real-pi", sessionId: "real-pi", claim: first.claim, generation: first.generation, accepted: false,
+    });
+    assert.equal(gateway.ended.has("real-pi"), false);
+    assert.match(gateway.diagnostics.join("\n"), /Failed to report session end: 400 endpoint ownership is not current/);
+    gateway.task(replacement, "after-stale-shutdown");
+    await waitFor(() => b.messages.length === 3);
+    await b.emit("session_shutdown");
+    assert.deepEqual(gateway.ends.at(-1), {
+      id: "real-pi", sessionId: "real-pi", claim: replacement.claim, generation: replacement.generation, accepted: true,
+    });
+    assert.equal(gateway.ended.has("real-pi"), true);
   } finally {
     await gateway.cleanup();
   }
@@ -172,6 +234,7 @@ test("Pi retains generations per session across explicit starts and keeps shutdo
     const cancelledSwitch = gateway.attaches[1];
     assert.equal(initial.signal.aborted, true);
     assert.equal(cancelledSwitch.previous, initial.generation);
+    assert.equal(cancelledSwitch.claim, initial.claim);
     assert.equal(cancelledSwitch.generation, initial.generation);
     gateway.task(cancelledSwitch, "cancelled-switch-a");
     await waitFor(() => process.messages.length === 2);
@@ -181,6 +244,7 @@ test("Pi retains generations per session across explicit starts and keeps shutdo
     const other = gateway.attaches[2];
     assert.equal(cancelledSwitch.signal.aborted, true);
     assert.equal(other.previous, "");
+    assert.notEqual(other.claim, initial.claim);
     assert.notEqual(other.generation, initial.generation);
     gateway.task(other, "initial-b");
     await waitFor(() => process.messages.length === 3);
@@ -188,6 +252,7 @@ test("Pi retains generations per session across explicit starts and keeps shutdo
     const reconnect = gateway.attaches[3];
     assert.equal(reconnect.previous, other.generation);
     assert.equal(reconnect.generation, other.generation);
+    assert.equal(reconnect.claim, other.claim);
 
     process.setID("session-a");
     await process.emit("session_start");
@@ -195,6 +260,7 @@ test("Pi retains generations per session across explicit starts and keeps shutdo
     assert.equal(reconnect.signal.aborted, true);
     assert.equal(resumed.previous, initial.generation);
     assert.equal(resumed.generation, initial.generation);
+    assert.equal(resumed.claim, initial.claim);
     gateway.task(resumed, "resumed-a");
     await waitFor(() => process.messages.length === 4);
     assert.equal(gateway.attaches.every((attach) => attach.accepted), true);
@@ -204,11 +270,99 @@ test("Pi retains generations per session across explicit starts and keeps shutdo
     assert.equal(resumed.signal.aborted, true);
     assert.equal(gateway.ended.has("session-a"), true);
     assert.equal(gateway.requests.filter((path) => path === "/api/v1/sessions/session-a/end").length, 1);
+    assert.deepEqual(gateway.ends.at(-1), {
+      id: "session-a", sessionId: "session-a", claim: initial.claim, generation: initial.generation, accepted: true,
+    });
     const ended = await gateway.launch("session-a");
     const before = gateway.attaches.length;
     await ended.emit("session_start");
     assert.equal(gateway.attaches.length, before);
     assert.match(gateway.diagnostics.join("\n"), /Failed to register session: 400 session already ended/);
+  } finally {
+    await gateway.cleanup();
+  }
+});
+
+test("Pi retains a lost initial claim when a forced retry follows a replacement", async () => {
+  const gateway = await lifecycleHarness();
+  try {
+    gateway.holdNextAttachResponse();
+    const a = await gateway.launch("lost-pi");
+    await a.emit("session_start");
+    const initial = gateway.attaches[0];
+    assert.equal(initial.accepted, true);
+    assert.ok(initial.claim);
+    assert.equal(initial.previous, "");
+    assert.equal(initial.controller, undefined, "A must not learn its committed generation");
+    assert.equal(gateway.generationForClaim("lost-pi", initial.claim), initial.generation);
+
+    const b = await gateway.launch("lost-pi");
+    await b.emit("session_start");
+    const replacement = gateway.attaches[1];
+    assert.notEqual(replacement.claim, initial.claim);
+    assert.notEqual(replacement.generation, initial.generation);
+    gateway.task(replacement, "replacement-before-retry");
+    await waitFor(() => b.messages.length === 1);
+
+    gateway.lostResponses[0].lose();
+    await nextTurn();
+    await a.emit("session_before_switch");
+    await waitFor(() => gateway.attaches.length === 3);
+    const refused = gateway.attaches[2];
+    assert.equal(initial.signal.aborted, true);
+    assert.equal(refused.claim, initial.claim);
+    assert.equal(refused.previous, "");
+    assert.equal(refused.accepted, false);
+    assert.equal(gateway.generationForClaim("lost-pi", initial.claim), initial.generation);
+    assert.equal(gateway.generations.get("lost-pi"), replacement.generation);
+    assert.equal(replacement.signal.aborted, false);
+    await waitFor(() => gateway.diagnostics.some((line) => line.includes("notification endpoint rejected (400)")));
+
+    await a.emit("session_shutdown");
+    assert.deepEqual(gateway.ends.at(-1), {
+      id: "lost-pi", sessionId: "lost-pi", claim: initial.claim, generation: "", accepted: false,
+    });
+    assert.equal(gateway.ended.has("lost-pi"), false);
+    assert.match(gateway.diagnostics.join("\n"), /Failed to report session end: 400 endpoint ownership is not current/);
+    gateway.task(replacement, "replacement-after-stale-end");
+    await waitFor(() => b.messages.length === 2);
+
+    await b.emit("session_before_switch");
+    const reconnect = gateway.attaches[3];
+    assert.equal(reconnect.accepted, true);
+    assert.equal(reconnect.claim, replacement.claim);
+    assert.equal(reconnect.previous, replacement.generation);
+    assert.equal(reconnect.generation, replacement.generation);
+    gateway.task(reconnect, "replacement-after-reconnect");
+    await waitFor(() => b.messages.length === 3);
+    assert.equal(a.messages.length, 0);
+    await b.emit("session_shutdown");
+    assert.equal(gateway.ends.at(-1)?.accepted, true);
+    assert.equal(gateway.ended.has("lost-pi"), true);
+  } finally {
+    await gateway.cleanup();
+  }
+});
+
+test("Pi can end its committed claim before the initial response supplies a generation", async () => {
+  const gateway = await lifecycleHarness();
+  try {
+    gateway.holdNextAttachResponse();
+    const process = await gateway.launch("unlearned-pi");
+    await process.emit("session_start");
+    const initial = gateway.attaches[0];
+    assert.equal(initial.controller, undefined);
+    assert.equal(gateway.generationForClaim("unlearned-pi", initial.claim), initial.generation);
+    await process.emit("session_shutdown");
+    assert.equal(initial.signal.aborted, true);
+    assert.deepEqual(gateway.ends.at(-1), {
+      id: "unlearned-pi", sessionId: "unlearned-pi", claim: initial.claim, generation: "", accepted: true,
+    });
+    assert.equal(gateway.ended.has("unlearned-pi"), true);
+    gateway.lostResponses[0].lose();
+    await nextTurn();
+    assert.equal(gateway.attaches.length, 1, "an obsolete failed attempt must not reconnect after shutdown");
+    assert.equal(gateway.diagnostics.length, 0);
   } finally {
     await gateway.cleanup();
   }
