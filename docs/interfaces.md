@@ -165,6 +165,37 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 定时任务以后可以作为内置应用加入，首版不做，多数 Agent 已在内部实现。
 
+### 具体 App 的稳定身份归属（FAC-428）
+
+`AppResource.binding_mode="explicit-owner"` 让一个具体外部实例选择 Core 的通用 owner 政策。飞书资源 ID 由平台域名与实际 App ID 确定，`lark` 仍只是逻辑 App。资源发现只返回非秘密元数据；平台凭据和人类收件人沿用已有配置。
+
+绑定通过受信任网络上的 `PUT /api/v1/apps/{app}/resources/{id}/owner`，请求体为 `{"owner_id":"<existing stable Agent ID>"}`。调用不得携带 Session 身份，Core 不能把每个 HTTP 请求都有的 `Management=true` 当作 owner 证明。重复绑定同一身份成功，已有不同 owner 时拒绝。读取、订阅或第一条消息永不认领资源；绑定也不创建订阅或选择 Runtime。
+
+`GET` 同一 `/owner` 路径读回当前非秘密资源元数据。`DELETE` 同一路径也接收 `{"owner_id":"<expected current owner>"}`，仅在期望 owner 一致时解绑；相同空状态可重复返回。解绑只改变未来事件策略，旧 owner 私有事件及工作范围仍保留原受众，不构成历史转移。资源绑定前可经 `resource.binding.validate` 调用来源 App 的只读前置检查；飞书存在无实例归属的 legacy lane 时明确拒绝绑定，未绑定的连接与原线程继续运行。
+
+Agent 经普通 `amg_subscribe` 指定 `app` 与精确 `resource_id`。已绑定资源只允许真实登记的同 owner 调用方建立接收配置，普通管理配置也须指向同一 owner。`mode=new-session` 继续使用冻结的 `new-session-setup`，每个新匹配事件交给所选 Runtime 创建全新 Session，不寻找某个「当前 owner 会话」。`card.action` 沿用仅 `in-session` 的声明。
+
+```json
+{
+  "app": "lark",
+  "resource_id": "<discovered concrete resource ID>",
+  "mode": "new-session",
+  "filters": [{"path":"type","op":"eq","value":"message.mention"}],
+  "new-session-setup": {
+    "runtime": "<registered Runtime>",
+    "harness": "omp",
+    "workspace": "<authorized workspace>",
+    "instruction": "Read the triggering event through amg_open."
+  }
+}
+```
+
+App 工具以元数据声明它使用的具体资源，Core 在插件调用和平台副作用之前检查 owner。`lark_thread_open` 代当前 Session 建立精确资源/channel 的 `session_scoped` 临时订阅。原 Session 结束或取消后不再交付，但范围保留为终态事实；晚到线程消息不落入 owner 持久订阅，同 owner 的其他 Session 也不能接管线程。未被 AMG 声明为工作范围的平台线程仍按普通实例事件处理。
+
+Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概要、未读、通知、详情与清除均使用相同受众边界，旧接收状态不能越权。替代会话可携带同一稳定 owner，通过 `amg_app {"app_id":"lark","resource_id":"<resource ID>","scope":"retained"}` 主动分页补读普通实例事件；游标绑定实例与授权范围。读取不启动会话、不回放通知，也不继承前任工作线程。
+
+未绑定实例和缺少具体实例证据的旧事件保留原有行为。迁移不根据当前配置猜测历史归属，不自动绑定、不改写历史受众、不终止旧订阅；绑定只控制之后的新实例事件。平台未送入 AMG 的断线消息不属于 retained 保证。实际部署、绑定与回退步骤见[飞书说明](../examples/plugins/channels/lark/README.md)，实施过程不更改共享网关或真实应用绑定。
+
 ### Inbox 契约（已批准，2026-10-16 已验收）
 
 Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者或 Core 绑定表。本轮按以下已批准契约实施，并已于 2026-10-16 完成实现并通过验收（专用 Inbox transport 40/40，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/inbox-transports/report.json`），真实验收结果与实现状态仍分开记录：

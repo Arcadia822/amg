@@ -995,6 +995,21 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	if call.Scope == nil || call.App != owner || call.Scope.AppID() != owner {
 		return nil, fmt.Errorf("%w: app tool %q belongs to app %q", model.ErrForbidden, name, owner)
 	}
+	if authorizer, ok := r.provider.(interface {
+		AcquireResourceTool(context.Context, string, string) (func(), error)
+	}); ok {
+		for _, definition := range r.AppTools() {
+			if definition.Name == name && definition.ResourceID != "" {
+				access := model.AccessContextFrom(ctx)
+				access.SessionID = call.Scope.Caller().SessionID
+				release, err := authorizer.AcquireResourceTool(model.WithAccessContext(ctx, access), owner, definition.ResourceID)
+				if err != nil {
+					return nil, err
+				}
+				defer release()
+			}
+		}
+	}
 	if owner == timerapp.AppID {
 		if r.timer == nil {
 			return nil, fmt.Errorf("timer app is unavailable")
@@ -1921,4 +1936,19 @@ func (r *Registry) callExternalTool(ctx context.Context, call model.AppToolCall,
 		return nil, fmt.Errorf("%w: app %q is disabled", model.ErrForbidden, call.App)
 	}
 	return host.callAppTool(ctx, call, args)
+}
+
+func (r *Registry) ValidateResourceBinding(ctx context.Context, appID, resourceID string) error {
+	r.mu.RLock()
+	compiled, known := r.compiled[appID]
+	var host *ExternalPluginHost
+	if known {
+		host = r.hosts[compiled.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !known || host == nil || !host.isEnabled() {
+		return fmt.Errorf("%w: resource binding has no enabled App provider", model.ErrForbidden)
+	}
+	var result map[string]any
+	return host.call(ctx, "resource.binding.validate", map[string]any{"app_id": appID, "resource_id": resourceID}, &result)
 }

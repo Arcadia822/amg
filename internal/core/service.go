@@ -481,12 +481,29 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		audienceMode = admission.AudienceMode
 		audienceKey = admission.AudienceKey
 	}
+	if admission != nil && admission.DispatchKind == resourceAdmissionKind {
+		var frozen model.Event
+		if err := json.Unmarshal([]byte(admission.EnvelopeJSON), &frozen); err != nil {
+			return nil, nil, nil, err
+		}
+		event.ResourceID = frozen.ResourceID
+		event.AudienceMode, event.AudienceKey = audienceMode, audienceKey
+		var audience []string
+		if err := json.Unmarshal([]byte(admission.AudienceJSON), &audience); err != nil {
+			return nil, nil, nil, err
+		}
+		for _, sessionID := range audience {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO event_audience(event_id, session_id) VALUES (?, ?)`, event.ID, sessionID); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO events (js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key, correlation_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO events (js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key, correlation_id, resource_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, jsSeq, event.ID, event.AppID, event.Type, event.Channel, event.DedupKey, event.MergeKey,
-		event.OccurredAt, event.ReceivedAt, string(summaryBytes), string(sourceBytes), audienceMode, audienceKey, event.CorrelationID)
+		event.OccurredAt, event.ReceivedAt, string(summaryBytes), string(sourceBytes), audienceMode, audienceKey, event.CorrelationID, event.ResourceID)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to insert event: %w", err)
 	}
@@ -503,7 +520,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				return nil, nil, nil, err
 			}
 			return nil, nil, nil, nil
-		case model.TargetedKindInboxProfile:
+		case model.TargetedKindInboxProfile, resourceAdmissionKind:
 			// A profile-bound Inbox Event is not a Task route. Its admission row is
 			// the durable identity that proves recovery owns the same Event; the
 			// ordinary profile-gated pipeline below creates exactly the read state,
@@ -556,6 +573,8 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		policyJSON string
 		once       bool
 		deadline   string
+		resourceID string
+		scoped     bool
 	}
 
 	var notifyTasks []notifyTask
@@ -563,6 +582,12 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	dispatchNow := time.Now().UTC()
 
 	for _, sess := range sessions {
+		if event.AudienceMode == model.AudienceModeOwner && sess.owner != event.AudienceKey {
+			continue
+		}
+		if event.ResourceID != "" && event.AudienceMode == model.AudienceModeExplicitSessions && event.AudienceKey != sess.id {
+			continue
+		}
 		// A profile-bound Event reaches only a reader whose immutable profile is
 		// exactly the bound one. The check runs before any subscription match, so
 		// no EventState, notification, unread badge or endpoint frame is created
@@ -577,7 +602,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		// received, so an older event is always matched against the configuration
 		// that actually applied at that moment.
 		qRows, err := tx.QueryContext(ctx, `
-			SELECT s.id, s.generation, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json, rv.once, rv.deadline
+			SELECT s.id, s.generation, rv.revision, rv.channel, rv.filters_json, rv.notify, rv.behaviors_json, rv.delivery_json, rv.once, rv.deadline, rv.resource_id, rv.session_scoped
 			FROM subscriptions s
 			JOIN subscription_revisions rv ON rv.subscription_id = s.id
 			WHERE s.mode = ?
@@ -602,7 +627,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			var condJSON, behavJSON string
 			var generation string
 			var revision, notifyInt, onceInt int
-			if err := qRows.Scan(&subID, &generation, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery, &onceInt, &deadline); err != nil {
+			var resourceID string
+			var scoped bool
+			if err := qRows.Scan(&subID, &generation, &revision, &ch, &condJSON, &notifyInt, &behavJSON, &delivery, &onceInt, &deadline, &resourceID, &scoped); err != nil {
 				qRows.Close()
 				return nil, nil, nil, fmt.Errorf("failed to scan subscription: %w", err)
 			}
@@ -629,6 +656,8 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				policyJSON: delivery.String,
 				once:       onceInt != 0,
 				deadline:   deadline.String,
+				resourceID: resourceID,
+				scoped:     scoped,
 			})
 		}
 		if err := qRows.Err(); err != nil {
@@ -644,6 +673,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		var matchedSubs []subRow
 
 		for _, sub := range subs {
+			if !resourceSubscriptionMatches(event, sub.resourceID, sub.scoped, sess.id) {
+				continue
+			}
 			if !subscriptionEventWithinDeadline(sub.deadline, event.ReceivedAt) {
 				// The event arrived at or after this subscription's deadline, so the
 				// window is over and the event never counts for it. The expiry is
@@ -790,7 +822,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	// precondition. A deployment that wants such a gate belongs at its own
 	// admission entry, not here.
 	var runtimeTasks []runtimeTask
-	if event.AudienceMode != model.AudienceModeProfile {
+	if event.AudienceMode != model.AudienceModeProfile && !(event.ResourceID != "" && event.AudienceMode == model.AudienceModeExplicitSessions) {
 		// A profile-bound Event belongs to one exact profile; only the in-session
 		// rules of a matching reader may serve it. A new-session launch would
 		// create a fresh Session whose profile the event never authorized.
@@ -800,7 +832,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		return nil, nil, nil, err
 	}
 
-	if admission != nil && admission.DispatchKind == model.TargetedKindInboxProfile {
+	if admission != nil && (admission.DispatchKind == model.TargetedKindInboxProfile || admission.DispatchKind == resourceAdmissionKind) {
 		// The Event, its reader state and its admission outcome commit together, so
 		// a restored Event never leaves a prepared row that a later retry mistakes
 		// for unfinished work.
@@ -808,7 +840,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			UPDATE targeted_event_admissions
 			SET admission_state = ?, result = ?, updated_at = ?
 			WHERE event_id = ? AND dispatch_kind = ?
-		`, model.TargetedAdmissionCommitted, model.TargetedResultConfirmed, time.Now().UTC(), event.ID, model.TargetedKindInboxProfile); err != nil {
+		`, model.TargetedAdmissionCommitted, model.TargetedResultConfirmed, time.Now().UTC(), event.ID, admission.DispatchKind); err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to record inbox profile admission: %w", err)
 		}
 	}
@@ -833,12 +865,13 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 		once        bool
 		deadline    string
 		setup       model.NewSessionSetup
+		resourceID  string
 		budgetJSON  string
 		policy      *model.DeliveryPolicy
 		policyJSON  string
 	}
 	nRows, err := tx.QueryContext(ctx, `
-		SELECT rv.subscription_id, s.generation, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.once, rv.deadline, rv.budget_json, rv.delivery_json
+		SELECT rv.subscription_id, s.generation, rv.revision, rv.owner_id, rv.filters_json, rv.instruction, rv.notify, rv.setup_json, rv.once, rv.deadline, rv.budget_json, rv.delivery_json, rv.resource_id
 		FROM subscription_revisions rv
 		JOIN subscriptions s ON s.id = rv.subscription_id
 		WHERE s.mode = ?
@@ -862,7 +895,7 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 		var setupJSON, deadline, budgetJSON, delivery sql.NullString
 		var generation string
 		var notifyInt, onceInt int
-		if err := nRows.Scan(&row.id, &generation, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &onceInt, &deadline, &budgetJSON, &delivery); err != nil {
+		if err := nRows.Scan(&row.id, &generation, &row.revision, &row.ownerID, &filtersJSON, &row.instruction, &notifyInt, &setupJSON, &onceInt, &deadline, &budgetJSON, &delivery, &row.resourceID); err != nil {
 			nRows.Close()
 			return nil, fmt.Errorf("failed to scan new-session subscription: %w", err)
 		}
@@ -896,6 +929,9 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 	dispatchNow := time.Now().UTC()
 
 	for _, subscription := range pending {
+		if !resourceSubscriptionMatches(event, subscription.resourceID, false, "") || (event.AudienceMode == model.AudienceModeOwner && subscription.ownerID != event.AudienceKey) {
+			continue
+		}
 		if !subscriptionEventWithinDeadline(subscription.deadline, event.ReceivedAt) {
 			// The event arrived at or after this subscription's deadline, so no
 			// session is launched for it and the expiry is recorded now.
@@ -1057,6 +1093,7 @@ func (s *Service) matchNewSessionsTx(ctx context.Context, tx *sql.Tx, event mode
 				Event: model.RuntimeEvent{
 					ID:         event.ID,
 					AppID:      event.AppID,
+					ResourceID: event.ResourceID,
 					Type:       event.Type,
 					Channel:    event.Channel,
 					Summary:    event.Summary,
@@ -1149,6 +1186,8 @@ const appSourcePlatform = "app"
 // than silently rewritten. A normalizer may shape the payload, type and summary;
 // it never gets a channel to write identity.
 func (s *Service) publishScoped(ctx context.Context, appID string, event model.Event) (model.Event, error) {
+	ctx = context.WithValue(ctx, appPublicationKey{}, appID)
+	resourceID := event.ResourceID
 	event.Source.Platform = appSourcePlatform
 	event.Source.Verified = false
 	return s.ingest(ctx, event, func(normalized model.Event) (model.Event, error) {
@@ -1156,6 +1195,9 @@ func (s *Service) publishScoped(ctx context.Context, appID string, event model.E
 			return normalized, fmt.Errorf("%w: app scope %q cannot publish an event normalized for app %q", ErrForbidden, appID, bound)
 		}
 		normalized.AppID = appID
+		if normalized.ResourceID != resourceID {
+			return normalized, fmt.Errorf("%w: normalization cannot replace concrete resource identity", ErrForbidden)
+		}
 		normalized.Source.Platform = appSourcePlatform
 		normalized.Source.Verified = false
 		return normalized, nil
@@ -1366,6 +1408,11 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	} else {
 		event = audienceEvent
 	}
+	if resourceEvent, err := s.resolveResourceAudience(ctx, event); err != nil {
+		return event, nil, err
+	} else {
+		event = resourceEvent
+	}
 
 	// The publication itself is authorized before anything is deduplicated, published
 	// or stored: the App that owns the target decides whether this caller may put an
@@ -1379,6 +1426,9 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 	protectedApp := false
 	if event.AppID != "" {
 		s.mu.Lock()
+		publishAccess := model.AccessContextFrom(ctx)
+		publishAccess.ResourceID = event.ResourceID
+		ctx = model.WithAccessContext(ctx, publishAccess)
 		_, publishErr := s.authorizePublish(ctx, event.AppID, event.Channel)
 		if app, declared := s.catalogAppLocked(event.AppID); declared {
 			protectedApp = app.Protected
@@ -1428,13 +1478,13 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		var summaryJSON, sourceJSON string
 		var jsSeq uint64
 		err := s.db.QueryRowContext(ctx, `
-			SELECT id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, js_seq
+			SELECT id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, js_seq, resource_id, audience_mode, audience_key
 			FROM events
 			WHERE app_id = ? AND dedup_key = ? AND received_at >= ?
 		`, event.AppID, event.DedupKey, cutoff).Scan(
 			&existing.ID, &existing.AppID, &existing.Type, &existing.Channel,
 			&existing.DedupKey, &existing.MergeKey, &existing.OccurredAt,
-			&existing.ReceivedAt, &summaryJSON, &sourceJSON, &jsSeq,
+			&existing.ReceivedAt, &summaryJSON, &sourceJSON, &jsSeq, &existing.ResourceID, &existing.AudienceMode, &existing.AudienceKey,
 		)
 		if err == nil {
 			_ = json.Unmarshal([]byte(summaryJSON), &existing.Summary)
@@ -1454,6 +1504,11 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
 		}
+	}
+	if frozen, err := s.ensureResourceAdmission(ctx, event); err != nil {
+		return event, nil, err
+	} else {
+		event = frozen
 	}
 
 	// The durable profile admission is written only for an Event that survived
@@ -2071,14 +2126,17 @@ func (s *Service) EndSession(ctx context.Context, id string) error {
 	}
 	rows.Close()
 
+	if _, err := tx.ExecContext(ctx, `UPDATE subscriptions SET status = ?, terminated_at = ? WHERE mode = ? AND owner_id = ? AND session_scoped = 1 AND status = ?`, model.SubscriptionStatusCancelled, storedTimestamp(endedAt), model.SubscriptionModeInSession, id, model.SubscriptionStatusActive); err != nil {
+		return fmt.Errorf("terminate worker scopes: %w", err)
+	}
 	_, err = tx.ExecContext(ctx, `
 		DELETE FROM subscription_revisions
-		WHERE subscription_id IN (SELECT id FROM subscriptions WHERE mode = ? AND owner_id = ?)
+		WHERE subscription_id IN (SELECT id FROM subscriptions WHERE mode = ? AND owner_id = ? AND session_scoped = 0)
 	`, model.SubscriptionModeInSession, id)
 	if err != nil {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE mode = ? AND owner_id = ?`, model.SubscriptionModeInSession, id)
+	_, err = tx.ExecContext(ctx, `DELETE FROM subscriptions WHERE mode = ? AND owner_id = ? AND session_scoped = 0`, model.SubscriptionModeInSession, id)
 	if err != nil {
 		return fmt.Errorf("failed to remove subscriptions on session end: %w", err)
 	}
@@ -2311,7 +2369,7 @@ func (s *Service) createSubscription(ctx context.Context, sub model.Subscription
 	// Profile binding and publication share the admission gate. Always acquire it
 	// before mu, as targeted publication does, so a bind cannot split resolution
 	// of an Inbox audience from its append and index transaction.
-	if strings.TrimSpace(sub.App) == "inbox" {
+	if strings.TrimSpace(sub.App) == "inbox" || sub.ResourceID != "" {
 		s.pipelineMu.Lock()
 		defer s.pipelineMu.Unlock()
 	}
@@ -2324,6 +2382,13 @@ func (s *Service) createSubscription(ctx context.Context, sub model.Subscription
 }
 
 func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription, accept func() (func(), error)) (model.Subscription, error) {
+	if access := model.AccessContextFrom(ctx); access.SessionID != "" {
+		if sub.CreatedBySessionID != "" && sub.CreatedBySessionID != access.SessionID {
+			return sub, fmt.Errorf("%w: subscription caller cannot be replaced", ErrForbidden)
+		}
+		sub.CreatedBySessionID = access.SessionID
+		sub.OwnerID = ""
+	}
 	sub.App = strings.TrimSpace(sub.App)
 	if sub.App == "" {
 		return sub, fmt.Errorf("%w: app is required", ErrInvalid)
@@ -2408,6 +2473,25 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	// The mode travels with the request so a resource-scoped App can authorize one
 	// lifecycle and refuse the other; Core enforces the answer generically and holds
 	// no App-specific rule of its own.
+	sub.ResourceID = strings.TrimSpace(sub.ResourceID)
+	if sub.SessionScoped && (accept == nil || sub.CreatedByApp != sub.App || sub.Mode != model.SubscriptionModeInSession || sub.ResourceID == "" || sub.Channel == "" || strings.ContainsAny(sub.Channel, "*>")) {
+		return sub, fmt.Errorf("%w: session_scoped requires an App tool scope, concrete resource and exact in-session channel", ErrForbidden)
+	}
+	authorizationAccess := model.AccessContextFrom(ctx)
+	authorizationAccess.ResourceID = sub.ResourceID
+	if session != nil {
+		authorizationAccess.SessionID = session.ID
+	}
+	ctx = model.WithAccessContext(ctx, authorizationAccess)
+	if sub.ResourceID != "" && session == nil {
+		resource, resourceErr := s.resourceLocked(ctx, sub.App, sub.ResourceID)
+		if resourceErr != nil {
+			return sub, resourceErr
+		}
+		if resource.OwnerID != "" && (!authorizationAccess.Management || authorizationAccess.SessionID != "" || resource.OwnerID != sub.OwnerID) {
+			return sub, fmt.Errorf("%w: management subscription must name the resource's stable owner", ErrForbidden)
+		}
+	}
 	_, canonicalChannel, err := s.authorizeSubscribe(ctx, sub.App, sub.Mode, sub.Channel, sub.Filters)
 	if err != nil {
 		return sub, err
@@ -2819,10 +2903,12 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
 	var prevChannel, prevSetup, prevCreatedByApp, prevDeadline, prevBudget, prevDelivery sql.NullString
 	var prevCreatedAt time.Time
+	var prevResourceID string
+	var prevScoped bool
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json
+		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json, resource_id, session_scoped
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget, &prevDelivery)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget, &prevDelivery, &prevResourceID, &prevScoped)
 	exists := false
 	if err == nil {
 		exists = true
@@ -2830,6 +2916,9 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 		return sub, fmt.Errorf("failed to read subscription: %w", err)
 	}
 	if exists {
+		if prevResourceID != sub.ResourceID || prevScoped != sub.SessionScoped || (prevResourceID != "" && prevApp != sub.App) || (prevScoped && prevChannel.String != sub.Channel) {
+			return sub, fmt.Errorf("%w: resource and session scope identity cannot change", ErrForbidden)
+		}
 		if prevMode != sub.Mode {
 			return sub, fmt.Errorf("%w: subscription %s already exists with mode %s", ErrInvalid, sub.ID, prevMode)
 		}
@@ -2913,8 +3002,8 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, generation, enabled_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions (id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, generation, enabled_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json, resource_id, session_scoped)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			app_id = excluded.app_id,
 			channel = excluded.channel,
@@ -2932,15 +3021,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			delivery_json = excluded.delivery_json,
 			generation = CASE WHEN subscriptions.generation = '' THEN excluded.generation ELSE subscriptions.generation END
 	`, sub.ID, sub.Mode, sub.OwnerID, sub.CreatedBySessionID, createdByAppArg, sub.App, channelArg, string(filtersJSON), notifyInt,
-		string(behaviorsJSON), enabledInt, sub.CreatedAt, generation, now, rev, setupArg, instruction, onceInt, deadlineArg, budgetArg, deliveryArg)
+		string(behaviorsJSON), enabledInt, sub.CreatedAt, generation, now, rev, setupArg, instruction, onceInt, deadlineArg, budgetArg, deliveryArg, sub.ResourceID, sub.SessionScoped)
 	if err != nil {
 		return sub, fmt.Errorf("failed to put subscription: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, once, deadline, setup_json, budget_json, delivery_json, effective_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, onceInt, deadlineArg, setupArg, budgetArg, deliveryArg, now)
+		INSERT INTO subscription_revisions (subscription_id, revision, owner_id, app_id, channel, filters_json, notify, behaviors_json, instruction, enabled, once, deadline, setup_json, budget_json, delivery_json, effective_at, resource_id, session_scoped)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sub.ID, rev, sub.OwnerID, sub.App, channelArg, string(filtersJSON), notifyInt, string(behaviorsJSON), instruction, enabledInt, onceInt, deadlineArg, setupArg, budgetArg, deliveryArg, now, sub.ResourceID, sub.SessionScoped)
 	if err != nil {
 		return sub, fmt.Errorf("failed to insert subscription revision: %w", err)
 	}
@@ -2969,6 +3058,9 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 // terminal record, so a re-created id can never refresh a budget it already
 // spent.
 func (s *Service) CancelSubscription(ctx context.Context, id string) error {
+	if sessionID := model.AccessContextFrom(ctx).SessionID; sessionID != "" {
+		return s.Unsubscribe(ctx, sessionID, id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -3019,7 +3111,7 @@ func (s *Service) Unsubscribe(ctx context.Context, sessionID string, subscriptio
 	return s.terminateSubscriptionLocked(ctx, subscriptionID)
 }
 
-const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, once, deadline, status, expired_at, terminated_at, terminal_event_id, budget_json, delivery_json`
+const subscriptionColumns = `id, mode, owner_id, created_by_session_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, setup_json, instruction, once, deadline, status, expired_at, terminated_at, terminal_event_id, budget_json, delivery_json, resource_id, session_scoped`
 
 func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 	defer rows.Close()
@@ -3031,7 +3123,7 @@ func scanSubscriptions(rows *sql.Rows) ([]model.Subscription, error) {
 		var filtersJSON, behaviorsJSON string
 		var notifyInt, enabledInt, onceInt int
 		if err := rows.Scan(&sub.ID, &sub.Mode, &sub.OwnerID, &createdBy, &createdByApp, &sub.App, &channel, &filtersJSON, &notifyInt,
-			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &onceInt, &deadline, &status, &expiredAt, &terminatedAt, &terminalEventID, &budget, &delivery); err != nil {
+			&behaviorsJSON, &enabledInt, &sub.CreatedAt, &setup, &instruction, &onceInt, &deadline, &status, &expiredAt, &terminatedAt, &terminalEventID, &budget, &delivery, &sub.ResourceID, &sub.SessionScoped); err != nil {
 			return nil, fmt.Errorf("failed to scan subscription: %w", err)
 		}
 		if createdBy.Valid {
@@ -3108,6 +3200,16 @@ func (s *Service) subscriptionLocked(ctx context.Context, id string) (model.Subs
 // when ownerID is empty. The owner of an in-session record is its session id; the
 // owner of a new-session record is a stable Agent identity.
 func (s *Service) Subscriptions(ctx context.Context, ownerID string) ([]model.Subscription, error) {
+	if sessionID := model.AccessContextFrom(ctx).SessionID; sessionID != "" {
+		caller, err := s.Subscriber(ctx, sessionID)
+		if err != nil || caller.Kind != "session" {
+			return nil, ErrForbidden
+		}
+		if ownerID != "" && ownerID != caller.ID && ownerID != caller.OwnerID {
+			return nil, ErrForbidden
+		}
+		return s.SubscriptionsForSubscriber(ctx, sessionID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -3375,10 +3477,12 @@ func (s *Service) Apps(ctx context.Context, subscriberID string) ([]model.AppBad
 	grants := s.resolveReadGrants(ctx)
 
 	appMap := make(map[string]model.App)
-	if s.catalog != nil {
-		for _, a := range s.catalog.Apps() {
-			appMap[a.ID] = a
-		}
+	catalogApps, err := s.catalogAppsLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range catalogApps {
+		appMap[a.ID] = a
 	}
 
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT app_id FROM events WHERE received_at >= ?`, cutoff)
@@ -3685,12 +3789,12 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 	var summaryJSON, sourceJSON string
 	var jsSeq uint64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key
+		SELECT js_seq, id, app_id, type, channel, dedup_key, merge_key, occurred_at, received_at, summary_json, source_json, audience_mode, audience_key, resource_id
 		FROM events
 		WHERE id = ? AND received_at >= ?
 	`, eventID, cutoff).Scan(
 		&jsSeq, &evt.ID, &evt.AppID, &evt.Type, &evt.Channel, &evt.DedupKey, &evt.MergeKey,
-		&evt.OccurredAt, &evt.ReceivedAt, &summaryJSON, &sourceJSON, &evt.AudienceMode, &evt.AudienceKey,
+		&evt.OccurredAt, &evt.ReceivedAt, &summaryJSON, &sourceJSON, &evt.AudienceMode, &evt.AudienceKey, &evt.ResourceID,
 	)
 	if err == nil {
 		allowed, audienceErr := eventAudienceAllows(ctx, s.db, evt.AppID, subscriberID, evt.ID, evt.AudienceMode, evt.AudienceKey)
@@ -3707,6 +3811,13 @@ func (s *Service) Detail(ctx context.Context, subscriberID string, eventID strin
 		// refused before the body is fetched from JetStream and before any seen
 		// state is written, so an unauthorized read can never change delivery state
 		// as a side effect of being refused.
+		access := model.AccessContextFrom(ctx)
+		if access.ResourceID != "" && access.ResourceID != evt.ResourceID {
+			return model.EventDetail{}, ErrForbidden
+		}
+		access.ResourceID = evt.ResourceID
+		ctx = model.WithAccessContext(ctx, access)
+		ctx = context.WithValue(ctx, resourceEventReadKey{}, true)
 		if _, authErr := s.authorizeAppRead(ctx, evt.AppID, evt.Channel, nil); authErr != nil {
 			return model.EventDetail{}, authErr
 		}
@@ -3903,6 +4014,28 @@ func (s *Service) Clear(ctx context.Context, subscriberID string, req model.Clea
 	scopePredicate, scopeArgs, err := s.authorizedEventScopeLocked(ctx, req.AppID)
 	if err != nil {
 		return err
+	}
+	audienceClause, audienceArgs, err := audiencePredicate(ctx, s.db, subscriberID, "events")
+	if err != nil {
+		return err
+	}
+	if scopePredicate == "" {
+		scopePredicate = "1=1"
+	}
+	scopePredicate += audienceClause
+	scopeArgs = append(scopeArgs, audienceArgs...)
+	if req.EventID != "" {
+		var count int
+		args := append([]any{req.EventID}, scopeArgs...)
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE id = ? AND (`+scopePredicate+`)`, args...).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			var resourceID string
+			if err := s.db.QueryRowContext(ctx, `SELECT resource_id FROM events WHERE id = ?`, req.EventID).Scan(&resourceID); err == nil && resourceID != "" {
+				return ErrForbidden
+			}
+		}
 	}
 	eventScope := ""
 	if scopePredicate != "" {

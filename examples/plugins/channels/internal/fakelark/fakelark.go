@@ -102,6 +102,8 @@ type Server struct {
 
 	tokenMode    SendMode
 	sendMode     SendMode
+	sendStarted  chan struct{}
+	sendRelease  chan struct{}
 	businessCode int
 
 	botOpenID string
@@ -181,6 +183,15 @@ func (s *Server) SetSendMode(mode SendMode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sendMode = mode
+}
+
+func (s *Server) BlockMessageSends() (<-chan struct{}, func()) {
+	s.mu.Lock()
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	s.sendStarted, s.sendRelease = started, release
+	s.mu.Unlock()
+	var once sync.Once
+	return started, func() { once.Do(func() { close(release) }) }
 }
 
 // Sends returns every recorded message call.
@@ -378,7 +389,19 @@ func (s *Server) readSendBody(w http.ResponseWriter, r *http.Request) (body map[
 	}
 	s.mu.Lock()
 	mode := s.sendMode
+	started, release := s.sendStarted, s.sendRelease
 	s.mu.Unlock()
+	if release != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return nil, false
+		}
+	}
 	if mode != SendDropAfterRead {
 		return body, false
 	}
@@ -520,6 +543,10 @@ func (s *Server) serveWebsocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) readAcks(conn *websocket.Conn) {
+	defer func() {
+		s.forgetConnection(conn)
+		_ = conn.Close()
+	}()
 	for {
 		_, payload, err := conn.ReadMessage()
 		if err != nil {
@@ -539,6 +566,19 @@ func (s *Server) readAcks(conn *websocket.Conn) {
 		s.mu.Lock()
 		s.acks = append(s.acks, Ack{Code: response.Code, Data: string(response.Data)})
 		s.mu.Unlock()
+	}
+}
+
+func (s *Server) forgetConnection(conn *websocket.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, candidate := range s.conns {
+		if candidate == conn {
+			copy(s.conns[i:], s.conns[i+1:])
+			s.conns[len(s.conns)-1] = nil
+			s.conns = s.conns[:len(s.conns)-1]
+			return
+		}
 	}
 }
 
@@ -584,10 +624,17 @@ func (s *Server) push(eventType string, event any) error {
 		return fmt.Errorf("fakelark: no live websocket to push %s", eventType)
 	}
 	var lastErr error
+	delivered := false
 	for _, conn := range conns {
 		if err := conn.WriteMessage(websocket.BinaryMessage, raw); err != nil {
 			lastErr = err
+			s.forgetConnection(conn)
+		} else {
+			delivered = true
 		}
+	}
+	if delivered {
+		return nil
 	}
 	return lastErr
 }

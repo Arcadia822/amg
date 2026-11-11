@@ -15,7 +15,7 @@ const appReadOperation = "read"
 // credential is resolved against - so a publish response and a read can never
 // disagree about who may open an Event.
 type eventReadAuthority interface {
-	MayReadEvent(ctx context.Context, appID, channel string) bool
+	MayReadEvent(ctx context.Context, event model.Event) bool
 }
 
 // publishAdmission is what a publish entry point may disclose about the event it
@@ -35,7 +35,8 @@ type eventReadAuthority interface {
 // keeps it too; Core rejects an event for an App it cannot normalize, so the only
 // successful admission of an undeclared App is a built-in public event type.
 func publishAdmission(authority eventReadAuthority, ctx context.Context, event model.Event) any {
-	if appReadable(authority, ctx, event.AppID, event.Channel) {
+	if authority != nil && authority.MayReadEvent(ctx, event) {
+		event.AudienceMode, event.AudienceKey = "", ""
 		return event
 	}
 	return map[string]any{
@@ -50,14 +51,4 @@ func publishAdmission(authority eventReadAuthority, ctx context.Context, event m
 		"occurred_at":    event.OccurredAt,
 		"received_at":    event.ReceivedAt,
 	}
-}
-
-// appReadable reports whether the request may read an event of one App and
-// channel. A missing authority authorizes nothing, so an entry point that cannot
-// ask the question discloses no content.
-func appReadable(authority eventReadAuthority, ctx context.Context, appID, channel string) bool {
-	if authority == nil {
-		return false
-	}
-	return authority.MayReadEvent(ctx, appID, channel)
 }

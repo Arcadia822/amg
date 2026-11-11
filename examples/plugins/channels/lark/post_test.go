@@ -97,15 +97,8 @@ func TestPostMessageBodyReachesTheSession(t *testing.T) {
 		t.Fatalf("the structured mentions must be retained, got %+v", data.Mentions)
 	}
 
-	// Routing, dedup and notification semantics are unchanged by the render.
 	if event.Type != channel.TypeMessageMention {
 		t.Fatalf("an addressed post is still a mention, got %q", event.Type)
-	}
-	if event.DedupKey != messageID {
-		t.Fatalf("dedup key must remain the platform message id, got %q", event.DedupKey)
-	}
-	if event.MergeKey != channel.MergeKey(data.ThreadID) {
-		t.Fatalf("merge key must still follow the thread root, got %q", event.MergeKey)
 	}
 	if event.Channel != channel.LaneChannel(threadID) {
 		t.Fatalf("a human post in a lane still carries its channel, got %q", event.Channel)
@@ -400,9 +393,6 @@ func TestPostMessageWithMissingOrUnknownContentDegradesExplicitly(t *testing.T) 
 			}
 			if data.MessageType != "post" {
 				t.Fatalf("message_type changed, got %q", data.MessageType)
-			}
-			if app.last().DedupKey != "om_degrade_"+strings.ReplaceAll(tc.name, " ", "_") {
-				t.Fatal("dedup key changed")
 			}
 		})
 	}

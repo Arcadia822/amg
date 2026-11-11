@@ -56,6 +56,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"templates":        app.Templates,
 				"title_template":   app.TitleTemplate,
 				"body_template":    app.BodyTemplate,
+				"resources":        app.Resources,
 			})
 		}
 		c.respond(id, apps, nil)
@@ -220,6 +221,27 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 		}
 		c.respond(id, result, nil)
 
+	case "resource.binding.validate":
+		var input struct {
+			AppID      string `json:"app_id"`
+			ResourceID string `json:"resource_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &input); err != nil {
+			c.respond(id, nil, invalidParams(err))
+			return
+		}
+		app := c.appByID(input.AppID)
+		if app == nil {
+			c.respond(id, nil, invalidParams(fmt.Errorf("unknown App")))
+			return
+		}
+		if app.ValidateResourceBinding != nil {
+			if err := app.ValidateResourceBinding(ctx, input.ResourceID); err != nil {
+				c.respond(id, nil, WireErrorFrom(err))
+				return
+			}
+		}
+		c.respond(id, map[string]any{}, nil)
 	case "app.tools":
 		tools := make([]map[string]any, 0)
 		for i := range c.handlers.Apps {
@@ -230,6 +252,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 					"name":         tool.Name,
 					"description":  tool.Description,
 					"input_schema": tool.InputSchema,
+					"resource_id":  tool.ResourceID,
 				})
 			}
 		}

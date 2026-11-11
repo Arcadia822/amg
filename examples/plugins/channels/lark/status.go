@@ -41,7 +41,7 @@ func (b *bridge) watchLanes(ctx context.Context, app model.AppContext) {
 // session ended is closed in the same write that records the patch: from then on
 // the thread routes nothing and the watcher stops reading it.
 func (b *bridge) refreshLanes(ctx context.Context, app model.AppContext) {
-	book := channel.NewLaneBook(app.Store())
+	book := b.laneBook(app.Store())
 	lanes, err := book.Open(ctx)
 	if err != nil {
 		b.logger.Warnf("read open lanes: %v", err)

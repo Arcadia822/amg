@@ -33,6 +33,15 @@ func (s *Service) authorizeApp(ctx context.Context, req model.AppAccessRequest) 
 	if req.App == "" {
 		return model.AppAccessScope{}, fmt.Errorf("%w: app is required", ErrInvalid)
 	}
+	if req.ResourceID == "" {
+		req.ResourceID = model.AccessContextFrom(ctx).ResourceID
+	}
+	if access := model.AccessContextFrom(ctx); access.SessionID != "" {
+		req.Caller = s.appCallerFacts(ctx, access.SessionID, req.App)
+	}
+	if scope, handled, err := s.resourceAccessLocked(ctx, req); handled {
+		return scope, err
+	}
 	if s.apps != nil {
 		if access := model.AccessContextFrom(ctx); access.SessionID != "" && s.appUsesCallerFacts(req.App) {
 			req.Caller = s.appCallerFacts(ctx, access.SessionID, req.App)
@@ -203,8 +212,9 @@ func placeholders(n int) string {
 // the column unqualified. An empty restriction means the scope restricts
 // nothing.
 func scopeChannelPredicate(scope model.AppAccessScope, alias string) (string, []any) {
+	resourcePredicate, resourceArgs := scopeResourcePredicate(scope, alias)
 	if scope.Unrestricted {
-		return "", nil
+		return resourcePredicate, resourceArgs
 	}
 	column := "channel"
 	if alias != "" {
@@ -225,9 +235,27 @@ func scopeChannelPredicate(scope model.AppAccessScope, alias string) (string, []
 		args = append(args, scope.SameOwnerSessions.Owner, scope.SameOwnerSessions.Caller)
 	}
 	if len(terms) == 0 {
+		return resourcePredicate, resourceArgs
+	}
+	return " AND (" + strings.Join(terms, " OR ") + ")" + resourcePredicate, append(args, resourceArgs...)
+}
+
+func scopeResourcePredicate(scope model.AppAccessScope, alias string) (string, []any) {
+	if scope.ResourceIDs == nil {
 		return "", nil
 	}
-	return " AND (" + strings.Join(terms, " OR ") + ")", args
+	column := "resource_id"
+	if alias != "" {
+		column = alias + ".resource_id"
+	}
+	if len(scope.ResourceIDs) == 0 {
+		return " AND 0", nil
+	}
+	args := make([]any, len(scope.ResourceIDs))
+	for i, id := range scope.ResourceIDs {
+		args[i] = id
+	}
+	return " AND " + column + " IN (" + placeholders(len(args)) + ")", args
 }
 
 // authorizedEventScopeLocked builds the SQL predicate restricting an event-keyed
@@ -353,31 +381,6 @@ func (s *Service) resolveReadGrants(ctx context.Context) readGrants {
 		for _, app := range s.catalog.Apps() {
 			declared[app.ID] = app
 		}
-	}
-	if s.apps == nil {
-		// Without an authorizer only a declared protected App is denied; every other
-		// App keeps the public behavior it had before authorization existed, and a
-		// disabled App keeps the history it still holds while a new subscription or
-		// publication into it is refused.
-		for id, app := range declared {
-			if app.Protected {
-				continue
-			}
-			grants.scopes[id] = model.AppAccessScope{App: id, Unrestricted: true}
-		}
-		// An App no catalog declares cannot be proven protected, and core owns no
-		// App-specific knowledge to decide otherwise.
-		for _, appID := range s.seenAppIDsLocked() {
-			if _, ok := grants.scopes[appID]; ok {
-				continue
-			}
-			if _, ok := declared[appID]; ok {
-				// Declared and still unauthorized: unreadable, never a fallback.
-				continue
-			}
-			grants.scopes[appID] = model.AppAccessScope{App: appID, Unrestricted: true}
-		}
-		return grants
 	}
 	for id := range declared {
 		scope, err := s.authorizeApp(ctx, model.AppAccessRequest{App: id, Operation: appReadOperation})
@@ -525,7 +528,8 @@ func (s *Service) authorizeRetained(ctx context.Context, appID, channel string, 
 // response can never disclose more about an Event than the caller could already
 // open: the same caller facts, credential, owner relation and audience rules
 // decide both questions.
-func (s *Service) MayReadEvent(ctx context.Context, appID, channel string) bool {
+func (s *Service) MayReadEvent(ctx context.Context, event model.Event) bool {
+	appID, channel := event.AppID, event.Channel
 	if strings.TrimSpace(appID) == "" {
 		return false
 	}
@@ -533,6 +537,19 @@ func (s *Service) MayReadEvent(ctx context.Context, appID, channel string) bool 
 	defer s.mu.Unlock()
 	if s.closed {
 		return false
+	}
+	access := model.AccessContextFrom(ctx)
+	if access.ResourceID != "" && access.ResourceID != event.ResourceID {
+		return false
+	}
+	access.ResourceID = event.ResourceID
+	ctx = model.WithAccessContext(ctx, access)
+	ctx = context.WithValue(ctx, resourceEventReadKey{}, true)
+	if event.AudienceMode != "" {
+		allowed, err := eventAudienceAllows(ctx, s.db, event.AppID, access.SessionID, event.ID, event.AudienceMode, event.AudienceKey)
+		if err != nil || !allowed {
+			return false
+		}
 	}
 	scope, err := s.authorizeAppRead(ctx, appID, channel, nil)
 	if err != nil || !scopeGrantsAccess(scope) {
@@ -551,6 +568,8 @@ type retainedCursor struct {
 	Channels          []string                `json:"channels,omitempty"`
 	SameOwnerSessions model.SameOwnerSessions `json:"same_owner_sessions"`
 	Seq               int64                   `json:"seq"`
+	ResourceIDs       []string                `json:"resource_ids,omitempty"`
+	OwnerID           string                  `json:"owner_id,omitempty"`
 }
 
 // encodeRetainedCursor renders one page boundary as an opaque token.
@@ -558,6 +577,8 @@ func encodeRetainedCursor(appID string, scope model.AppAccessScope, seq int64) s
 	payload, err := json.Marshal(retainedCursor{
 		App:               appID,
 		Channels:          scope.Channels,
+		ResourceIDs:       scope.ResourceIDs,
+		OwnerID:           scope.AudienceOwner,
 		SameOwnerSessions: scope.SameOwnerSessions,
 		Seq:               seq,
 	})
@@ -582,6 +603,9 @@ func decodeRetainedCursor(raw, appID string, scope model.AppAccessScope) (int64,
 	}
 	if cursor.App != appID {
 		return 0, fmt.Errorf("%w: retained cursor belongs to app %q, not %q", ErrForbidden, cursor.App, appID)
+	}
+	if !sameStringSet(cursor.ResourceIDs, scope.ResourceIDs) || cursor.OwnerID != scope.AudienceOwner {
+		return 0, fmt.Errorf("%w: retained cursor was issued for another resource or owner", ErrForbidden)
 	}
 	if !sameStringSet(cursor.Channels, scope.Channels) || cursor.SameOwnerSessions != scope.SameOwnerSessions {
 		return 0, fmt.Errorf("%w: retained cursor was issued for a different channel scope", ErrForbidden)

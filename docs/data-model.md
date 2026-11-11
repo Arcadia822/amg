@@ -19,7 +19,7 @@ title: 数据模型与 Schema 边界
 | 会话（Session） | Agent 在 Harness 中的一次工作上下文 | 人可直接启动；订阅触发的新会话由指定 Runtime 托管。Core 不运行 Harness；会话结束时仅使其自身的 `in-session` 订阅失效 |
 | 会话事件状态 | 某条事件对某个会话的独立关注和通知状态 | `seen`、通知已清除、通知已替换分别保存；红点由未看状态派生，运行期不再维护独立 `badge_cleared`。新 Session 关联事件时初始未看，Agent 打开或清红点后已看 |
 | Channel | App 声明的 canonical 作用域地址 | 由 App 在资源或授权结果里声明，不是模型可自报的自由标签：Inbox 为具名 `inbox.<id>`，Task 的 `task.message` 不按频道交付而按精确参与者受众（`event_audience`）投递。`session.<id>` / `agent.<owner>` 默认地址已随 FAC-52 停用，`channel:<name>` 与层级通配随 FAC-23 删除 |
-| App 资源（AppResource） | App 拥有的公开资源元数据 | 包含稳定 ID、名称、channel、状态、创建时间和投递信息；Inbox 是首个使用方，token 留在 App 私有存储，公开发现不含凭据，Core 不增加 Inbox 绑定表 |
+| App 资源（AppResource） | App 声明的公开资源元数据 | 包含稳定 ID、名称、channel、状态、创建时间和投递信息；`binding_mode=explicit-owner` 的具体实例由 Core 持久绑定稳定 `owner_id`，公开 owner 是该记录的投影，不是调用者凭据。Inbox 保留 App 自有的 token/profile 政策，Core 不增加 Inbox 绑定表；发现始终不含凭据 |
 | Runtime | 插件声明的执行目标 | 声明 ID、支持的 Harness 与环境约束；仅所属插件报告状态和创建结果。最后成功心跳、真实创建回执和 Harness 开始执行是不同事实 |
 | 调度条目（app_schedules） | App 经上下文 API 登记、持久化在 SQLite 的定时 | 单次（`at`/`in`）、固定周期（`interval`）与标准 cron 三种形态；停机期间错过的触发在恢复后只补发一次并标 `late: true`；每个 owner 有条目数与最小间隔上限；cron 按标准 crontab 语义在该表达式时区（`CRON_TZ=<zone>` 前缀，缺省为本地时区）的墙钟上求值，其下限不只按表达式字段集算出的墙钟间隔，还按真实 `Next` 走一遍未来两年的触发序列得到实测相邻间隔：注册据此拒绝低于下限的表达式并报出实测间隔（退钟重复的墙钟时间会把一天一次的间隔缩到退钟时长，进钟跳过的时刻会拉长），派发每次推进再按与上一次触发的实际间隔复核、跳过退钟重复的那次，因此时区数据后来变化也不会产生低于下限的相邻触发；工具调用 scope 只能登记单次，长期调度仅限后台 App scope，App 上下文已取消时拒绝开始登记；取消把条目留作 tombstone：停止未来触发、释放活跃配额，但保留 id 与 operation 身份，旧请求重放只返回原回执、不重新装定时；operation 幂等按请求身份判定（同 owner、同 operation 的 kind、提交时的时间字段与 payload 原始字节必须一致，payload 按提交字节取哈希，空白不同的同一份 JSON 属于不同请求；相对 `in` 不因重试时刻重算而失配），同键不同请求返回冲突，身份匹配先于时间校验，已过期的绝对 deadline 重试仍恢复原回执，身份随条目保留到数据保留期；触发历史保留最近若干次与迟到标记。到期回调是 at-most-once 的 claim：调度器在回调前持久推进状态，claim 只证明该 occurrence 已交付，不证明 App 已提交任何业务结果；回调内崩溃即丢这一次投递，漏掉的到期事实由 App/Task 按自身持久 deadline 与未终结状态对账补齐 |
 
@@ -79,6 +79,16 @@ Agent 设定为新订阅提供默认执行参数，展示名称沿用订阅者�
 `new-session` 订阅归属稳定 `owner_id`，而不是会话行。身份由网关解析并持久化：登记的 `owner_id` 或触发上下文优先；调用方只持临时会话身份且没有可用启动上下文时，按显式解析出的 harness 与规范化 workspace 派生并保存，解析结果回读给客户端。恢复连接不得静默替换持久化的 owner 与绑定。创建它的会话结束后订阅继续生效，同一身份的后续会话可发现并取消它；已结束的调用方可以读取历史，但不能创建或取消订阅。
 
 会话标识由 Harness 适配器或调用方显式提供，HTTP/MCP 用 X-AMG-Session-ID，CLI 用 --session 或 AMG_SESSION_ID，与传输连接 ID 分离。会话登记另用 `owner_id`、`launch_settings`（可继承的 `runtime`/`harness`/`workspace`/`args`）与 `launch_bound`（插件绑定标记），`settings` 仅保留给 Agent 级 UI 设定。OMP/pi 通过扩展登记权威 ID；Codex 托管启动从 thread.started 读取 thread_id，先成功登记再释放启动屏障，退出上报结束。上述适用链路已有实机记录，注入与模型工具支持分别见 [Harness 能力](development/harness-capabilities.md)。active 重连保留 harness、创建时间及 trigger 事实；空 title/workspace 沿用库值，库中 trigger 为 NULL 不接受调用方误绑；ended 再登记与跨 kind 登记拒绝。Agent 消息的自述 agentId 只作发送方展示，首版不把它视为成员授权。
+
+### 具体 App 实例归属（FAC-428）
+
+逻辑 App ID（例如 `lark`）标识提供事件的应用类型。具体飞书资源的 ID 由规范化平台域名与实际 Feishu App ID 确定，不使用机器人 open ID、人类收件人、Session 或凭据。事件与订阅的可选 `resource_id` 明确实例范围；空值保留旧契约。Core 的通用资源记录只保存资源元数据与稳定 owner，Runtime、Harness、workspace 与 instruction 仍由普通订阅的冻结快照决定。
+
+显式绑定只影响后续已归属该实例的新事件。Core 在原有准入边界冻结 `owner` 受众，其 key 为稳定 owner；SQL 查询与逐事件检查使用同一受众规则。未绑定资源与没有实例证据的旧事件保持原有权限，不自动绑定、不改写历史，也不为同一消息复制一份 owner 事件。解绑不改变已保存事件的受众。
+
+App 代真实调用者建立的 `session_scoped` 临时订阅同时固定资源、精确 channel 和原 Session。该范围优先于 owner 持久订阅，使用既有 `explicit_sessions` 事件受众。结束或取消只停止交付，保留范围的终态记录；晚到回复不能落到 owner 规则，同一 owner 的新 Session 也不继承旧工作线程。线程前缀和平台卡片显示不构成范围授权。
+
+owner 受众允许同一稳定身份的替代 Session 在保存期内主动补读，无需复制前任状态。工作区或 Harness 不同不改变显式稳定 owner；新会话执行目标仍须通过普通 Runtime 配置授权。实时通知重连不回放，保存期不因读取或替换接收会话延长。
 
 ## 过滤规则
 

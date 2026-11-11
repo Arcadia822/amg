@@ -36,6 +36,9 @@ func eventAudienceAllows(ctx context.Context, db rowQuerier, appID, subscriberID
 	switch mode {
 	case "":
 		return !isPrivateAudienceApp(appID), nil
+	case model.AudienceModeOwner:
+		owner, err := audienceOwner(ctx, db, subscriberID)
+		return owner != "" && owner == key, err
 	case model.AudienceModeProfile:
 		profile, ok, err := sessionProfileDB(ctx, db, subscriberID)
 		if err != nil || !ok {
@@ -96,12 +99,26 @@ func audiencePredicate(ctx context.Context, db *sql.DB, subscriberID, alias stri
 	if ok {
 		key = profile.Key
 	}
+	owner, err := audienceOwner(ctx, db, subscriberID)
+	if err != nil {
+		return "", nil, err
+	}
 	clause := fmt.Sprintf(` AND ((%s.audience_mode = '' AND %s.app_id NOT IN (%s))`+
 		` OR (%s.audience_mode = 'profile' AND %s.audience_key = ? AND ? != '')`+
+		` OR (%s.audience_mode = 'owner' AND %s.audience_key = ? AND ? != '')`+
 		` OR (%s.audience_mode = 'explicit_sessions' AND EXISTS (`+
 		`SELECT 1 FROM event_audience ea WHERE ea.event_id = %s.id AND ea.session_id = ?)))`,
-		alias, alias, privateAudienceAppSQL(), alias, alias, alias, alias)
-	return clause, []any{key, key, subscriberID}, nil
+		alias, alias, privateAudienceAppSQL(), alias, alias, alias, alias, alias, alias)
+	return clause, []any{key, key, owner, owner, subscriberID}, nil
+}
+
+func audienceOwner(ctx context.Context, db rowQuerier, subscriberID string) (string, error) {
+	var owner string
+	err := db.QueryRowContext(ctx, `SELECT CASE WHEN kind = 'agent' THEN id ELSE COALESCE(owner_id, '') END FROM subscribers WHERE id = ?`, subscriberID).Scan(&owner)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return owner, err
 }
 
 type rowQuerier interface {

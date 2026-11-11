@@ -1,6 +1,6 @@
 # 飞书渠道 App（FAC-43）
 
-把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件，为每个 Session 在人类单聊里开一条线程（`lark_thread_open`）及维护状态卡片，并在真人原消息上显示接收／已读 Reaction。任意回复和群管理由 Agent 使用 lark-cli 或 MCP 工具完成。
+把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件。可将一个具体 App 绑定给稳定 Agent 身份，通过普通订阅交给其 Runtime；临时工作 Session 继续使用 `lark_thread_open` 单聊线程与状态卡片。真人原消息保留接收／已读 Reaction，任意回复和群管理仍由 Agent 使用 lark-cli 或 MCP 工具完成。
 
 ## 目录与模块边界
 
@@ -34,6 +34,29 @@ amg plugin install examples/plugins/channels/lark --url http://127.0.0.1:17890
 `lark/domain`（`LARK_DOMAIN`）默认 `https://open.feishu.cn`，只在假平台验收时指向本地假服务。
 
 `plugin.json` 的 `command` 是 `go` + `args: ["run", "."]`，所以**从源码树安装要求本机有 Go 工具链和模块缓存**；打包（FAC-37）应改成预编译二进制。宿主会把子进程工作目录设为清单目录，`plugin.json` 以 `//go:embed` 编进进程，两边的声明不可能漂移。
+
+## 将完整 App 交给稳定身份（FAC-428）
+
+`lark` 是逻辑 App，不是用户的具体飞书实例。插件根据规范化 `LARK_DOMAIN` 与实际 `LARK_APP_ID` 声明稳定 `AppResource`，不使用 secret、机器人 open ID 或人类 `owner_open_id` 作为 AMG owner。更换同一实例的凭据不改变资源 ID；更换域名或实际 App ID 会得到另一个未绑定资源。
+
+Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执。未绑定时保持原有行为。只有受信任网络上的管理调用可以把已发现资源绑定到已存在的稳定 Agent；调用不得携带 Session 身份。绑定不创建接收规则，也不选择一个当前会话。
+
+1. 从 `GET /api/v1/apps` 找到 `lark.resources` 中的具体资源 ID，核实当前平台与 App 配置。
+2. 核实目标稳定 Agent 已登记，及其预期 Runtime 支持需要的 Harness。
+3. 对该资源调用 `PUT /api/v1/apps/lark/resources/<resource ID>/owner`，请求体为 `{"owner_id":"<stable Agent ID>"}`。同一绑定可重复读回，已有不同 owner 时拒绝，不隐式转移。
+4. 从该身份的真实登记会话调用普通 `amg_subscribe`，给出 `app=lark`、精确 `resource_id`、需要的事件过滤，以及 `mode=new-session` 的完整启动快照。`card.action` 仍只支持 `in-session`，因此持久接收规则须明确选择消息类型。
+
+新实例消息只保存一份。Core 在准入时固定其 owner 受众，随后复用订阅修订、启动限额和 Runtime 请求身份。`new-session` 每次匹配创建全新会话；不会选择或恢复一个当前 Hornet Session。替代会话显式使用同一稳定 owner，可主动读取保存期内的实例历史，不会收到重连补投的通知。
+
+工作线程优先使用原 Session 的精确受众。App 创建的 `session_scoped` 订阅固定具体资源与线程 channel，结束或取消后仍保留终态范围。晚到回复不能触发 owner 规则，同 owner 的新会话也不接管旧线程。同一 owner 的工作 Session 可使用不同 workspace 或 Harness；另一个 owner 调用线程工具会在任何平台副作用前被拒绝。
+
+### 迁移与激活边界
+
+升级增加资源元数据、实例选择和受众事实，不自动认领任何资源。没有具体实例证据的旧事件、订阅与线程继续作为 legacy 数据，不根据今天的配置改写归属。显式绑定只改变之后的新实例事件；已保存事件的受众不会因解绑、替换会话或更换配置而扩大。旧活动线程缺少实例归属时，激活前须按管理接口返回的具体要求对账，不自动将它升级成 owner 线程。
+
+部署前由协调者安排一致的数据目录备份与版本切换。引入新受众和范围事实之后，回退须同时考虑数据快照，不能只替换旧二进制。绑定、解绑与共享网关重启都由协调者执行；此功能的隔离实现与假平台验证不代表真实用户 App 已绑定或部署。平台断线期间未送入 AMG 的事件仍不在 retained 保证内。
+
+绑定读回为 `GET /api/v1/apps/lark/resources/<resource ID>/owner`。如需撤回本次绑定，先取消本次配置的持久接收规则，再对相同 `/owner` 路径执行 `DELETE`，请求体仍为 `{"owner_id":"<expected current owner>"}`，最后 GET 确认。解绑不需要换凭据或重启，不删除历史、不转移旧 owner 私有事件，也不释放旧工作线程给新会话。存在 legacy lane 时绑定前置检查返回具体拒绝；旧连接仍按未绑定模式运行，不可通过删除历史记录来绕过它。
 
 ## 事件映射
 

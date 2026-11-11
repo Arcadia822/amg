@@ -51,7 +51,8 @@ type threadArgs struct {
 // what the session subscribes to.
 func (b *bridge) threadTool() plugin.Tool {
 	return plugin.Tool{
-		Name: threadToolName,
+		Name:       threadToolName,
+		ResourceID: b.resource.ID,
 		Description: "Open the Feishu thread of this session, or append to it when it already exists. " +
 			"The thread lives in the owner's direct conversation with this bot and carries a status card " +
 			"showing whether the session can currently receive replies. The result names the thread's channel, " +
@@ -83,6 +84,8 @@ func (b *bridge) threadTool() plugin.Tool {
 // stored only after the platform returned the thread identity that makes it
 // reachable.
 func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
+	b.threadMu.Lock()
+	defer b.threadMu.Unlock()
 	var args threadArgs
 	if err := json.Unmarshal(input, &args); err != nil {
 		return nil, fmt.Errorf("%s: invalid arguments: %w", threadToolName, err)
@@ -96,7 +99,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		return nil, fmt.Errorf("%s: the call has no session caller", threadToolName)
 	}
 
-	book := channel.NewLaneBook(scope.Store())
+	book := b.laneBook(scope.Store())
 	lane, open, err := book.OpenFor(ctx, session)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", threadToolName, err)
@@ -146,7 +149,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	// The idempotency key is derived from what the call is about, so a retry after
 	// an unknown outcome lands on the message the platform already created instead
 	// of opening a second thread.
-	digest := laneRequestDigest(session, args.Title, content)
+	digest := laneRequestDigest(b.resource.ID+":"+session, args.Title, content)
 
 	content = withAMGPrefix(content)
 	rootID, chatID, err := b.sendLaneRoot(ctx, token, owner, content, "lane-"+digest)
@@ -191,6 +194,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	lane = channel.Lane{
 		ID:              laneID,
 		SessionID:       session,
+		ResourceID:      b.resource.ID,
 		ChatID:          chatID,
 		RootMessageID:   rootID,
 		ThreadMessageID: threadMessageID,
@@ -298,10 +302,11 @@ func (b *bridge) catchUpThreadReplies(ctx context.Context, scope model.ToolCallS
 		}
 		event := model.Event{
 			AppID:      b.app.ID,
+			ResourceID: lane.ResourceID,
 			Type:       channel.TypeThreadReply,
 			Channel:    lane.Channel,
-			DedupKey:   "catchup:" + msgID,
-			MergeKey:   channel.MergeKey(lane.ThreadID),
+			DedupKey:   b.messageDedup(msgID),
+			MergeKey:   b.resource.ID + ":" + channel.MergeKey(lane.ThreadID),
 			OccurredAt: time.Now().UTC(),
 			Summary:    messageSummary(channel.TypeThreadReply, data),
 			Data:       mustJSON(data),
@@ -446,11 +451,13 @@ func (b *bridge) sendLaneCard(ctx context.Context, token, rootID, card, key stri
 func (b *bridge) subscribeLane(ctx context.Context, scope model.ToolCallScope, lane channel.Lane) error {
 	notify := true
 	if _, err := scope.Subscribe(ctx, model.SubscriptionRequest{
-		ID:           laneSubscriptionID(lane.ID),
-		Mode:         model.SubscriptionModeInSession,
-		App:          b.app.ID,
-		Channel:      lane.Channel,
-		EnableNotify: &notify,
+		ID:            laneSubscriptionID(lane.ID),
+		Mode:          model.SubscriptionModeInSession,
+		App:           b.app.ID,
+		ResourceID:    lane.ResourceID,
+		SessionScoped: lane.ResourceID != "",
+		Channel:       lane.Channel,
+		EnableNotify:  &notify,
 	}); err != nil {
 		return fmt.Errorf("%s: subscribe this session to %s: %w", threadToolName, lane.Channel, err)
 	}

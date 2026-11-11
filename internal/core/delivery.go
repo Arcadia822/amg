@@ -87,6 +87,7 @@ type deliveryEventFact struct {
 	ReceivedAt   time.Time
 	AudienceMode string
 	AudienceKey  string
+	ResourceID   string
 }
 
 // normalizeDeliveryPolicy validates one requested policy and canonicalizes what
@@ -552,11 +553,13 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 
 	var instruction, setupJSON, budgetJSON string
 	var notifyInt int
+	var resourceID string
+	var sessionScoped bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT instruction, COALESCE(setup_json, ''), COALESCE(budget_json, ''), notify
+		SELECT instruction, COALESCE(setup_json, ''), COALESCE(budget_json, ''), notify, resource_id, session_scoped
 		FROM subscription_revisions
 		WHERE subscription_id = ? AND revision = ?
-	`, batch.SubscriptionID, batch.Revision).Scan(&instruction, &setupJSON, &budgetJSON, &notifyInt)
+	`, batch.SubscriptionID, batch.Revision).Scan(&instruction, &setupJSON, &budgetJSON, &notifyInt, &resourceID, &sessionScoped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, blockDeliveryBatchTx(ctx, tx, batchID, deliveryCancelledReason, now)
 	}
@@ -579,6 +582,13 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 	if err != nil {
 		return nil, err
 	}
+	eligible := events[:0]
+	for _, event := range events {
+		if resourceSubscriptionMatches(model.Event{ResourceID: event.ResourceID, AudienceMode: event.AudienceMode, AudienceKey: event.AudienceKey}, resourceID, sessionScoped, ownerID) {
+			eligible = append(eligible, event)
+		}
+	}
+	events = eligible
 	// A profile binding may land while a window is still collecting. The binding
 	// removes the reader's EventState and notification for that Inbox, so the
 	// aggregate that closes the window must not recreate either for an Event the
@@ -724,6 +734,7 @@ func (s *Service) dispatchBatchLaunchTx(
 			Event: model.RuntimeEvent{
 				ID:         last.ID,
 				AppID:      last.AppID,
+				ResourceID: last.ResourceID,
 				Type:       last.Type,
 				Channel:    last.Channel,
 				Summary:    summary,
@@ -848,7 +859,7 @@ func deliveryBatchEventsTx(ctx context.Context, tx *sql.Tx, ids []string) ([]del
 		args = append(args, id)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, app_id, type, COALESCE(channel, ''), summary_json, received_at, audience_mode, audience_key
+		SELECT id, app_id, type, COALESCE(channel, ''), summary_json, received_at, audience_mode, audience_key, resource_id
 		FROM events WHERE id IN (`+placeholders+`)
 	`, args...)
 	if err != nil {
@@ -859,7 +870,7 @@ func deliveryBatchEventsTx(ctx context.Context, tx *sql.Tx, ids []string) ([]del
 	for rows.Next() {
 		var fact deliveryEventFact
 		var summaryJSON string
-		if err := rows.Scan(&fact.ID, &fact.AppID, &fact.Type, &fact.Channel, &summaryJSON, &fact.ReceivedAt, &fact.AudienceMode, &fact.AudienceKey); err != nil {
+		if err := rows.Scan(&fact.ID, &fact.AppID, &fact.Type, &fact.Channel, &summaryJSON, &fact.ReceivedAt, &fact.AudienceMode, &fact.AudienceKey, &fact.ResourceID); err != nil {
 			return nil, fmt.Errorf("failed to scan window event: %w", err)
 		}
 		_ = json.Unmarshal([]byte(summaryJSON), &fact.Summary)

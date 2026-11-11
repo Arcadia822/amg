@@ -308,3 +308,46 @@ func TestSessionFactsRelaysAndStaysScoped(t *testing.T) {
 		t.Fatalf("cleanup must stay refused, got %v", err)
 	}
 }
+
+func TestResourcesAndBindingPreflightCrossSDKProtocol(t *testing.T) {
+	validated := make(chan string, 1)
+	resource := model.AppResource{ID: "concrete-feishu", Name: "Feishu fixture", Channel: "instance.fixture", BindingMode: "explicit-owner", Status: "active"}
+	tc := newTestConn(t, &Handlers{Apps: []App{{
+		ID: "feishu-fixture", Name: "Feishu fixture", Resources: []model.AppResource{resource},
+		ValidateResourceBinding: func(_ context.Context, id string) error {
+			validated <- id
+			return fmt.Errorf("legacy lane requires reconciliation")
+		},
+		Tools: []Tool{{Name: "thread-open", ResourceID: resource.ID, Handler: func(context.Context, model.ToolCallScope, json.RawMessage) (any, error) { return nil, nil }}},
+	}}})
+	tc.send(t, `{"jsonrpc":"2.0","id":1,"method":"apps"}`)
+	reply := tc.read(t)
+	var apps []model.App
+	if reply.Error != nil || json.Unmarshal(reply.Result, &apps) != nil || len(apps) != 1 || len(apps[0].Resources) != 1 {
+		t.Fatalf("dynamic discovery must retain concrete resources: %+v", reply)
+	}
+	if apps[0].Resources[0].ID != resource.ID || apps[0].Resources[0].BindingMode != "explicit-owner" {
+		t.Fatalf("SDK dropped concrete resource policy: %+v", apps)
+	}
+	tc.send(t, `{"jsonrpc":"2.0","id":2,"method":"app.tools"}`)
+	reply = tc.read(t)
+	var catalog struct {
+		Tools []model.AppToolDefinition `json:"tools"`
+	}
+	if reply.Error != nil || json.Unmarshal(reply.Result, &catalog) != nil || len(catalog.Tools) != 1 || catalog.Tools[0].ResourceID != resource.ID {
+		t.Fatalf("tool discovery must preserve its resource authorization metadata: %+v", reply)
+	}
+	tc.send(t, `{"jsonrpc":"2.0","id":3,"method":"resource.binding.validate","params":{"app_id":"feishu-fixture","resource_id":"concrete-feishu"}}`)
+	reply = tc.read(t)
+	if reply.Error == nil || !strings.Contains(reply.Error.Message, "reconciliation") {
+		t.Fatalf("binding preflight refusal must reach the gateway: %+v", reply)
+	}
+	select {
+	case id := <-validated:
+		if id != resource.ID {
+			t.Fatalf("preflight received another concrete resource: %q", id)
+		}
+	default:
+		t.Fatal("the App preflight was never invoked")
+	}
+}

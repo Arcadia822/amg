@@ -72,7 +72,9 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	if err != nil {
 		return err
 	}
+	b.threadMu.RLock()
 	out, err := b.messageEvent(ctx, app, ev)
+	b.threadMu.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -163,10 +165,11 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 	out := built{}
 	out.event = model.Event{
 		AppID:      b.app.ID,
+		ResourceID: b.resource.ID,
 		Type:       eventType,
 		Channel:    eventChannel,
-		DedupKey:   messageID,
-		MergeKey:   channel.MergeKey(threadRoot),
+		DedupKey:   b.messageDedup(messageID),
+		MergeKey:   b.resource.ID + ":" + channel.MergeKey(threadRoot),
 		OccurredAt: occurredAtOf(value(msg.CreateTime)),
 		Summary:    messageSummary(eventType, data),
 		Data:       mustJSON(data),
@@ -205,8 +208,9 @@ func (b *bridge) cardActionEvent(ctx context.Context, app model.AppContext, ev *
 	out := built{toast: "已收到"}
 	out.event = model.Event{
 		AppID:      b.app.ID,
+		ResourceID: b.resource.ID,
 		Type:       channel.TypeCardAction,
-		DedupKey:   cardDedupKey(eventID, operator, data.Action),
+		DedupKey:   b.resource.ID + ":action:" + cardDedupKey(eventID, operator, data.Action),
 		OccurredAt: time.Now().UTC(),
 		Summary:    messageSummary(channel.TypeCardAction, data),
 		Data:       mustJSON(data),

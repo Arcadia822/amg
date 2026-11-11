@@ -41,6 +41,9 @@ func (b *bridge) eventRead(ctx context.Context, event model.Event) error {
 }
 
 func (b *bridge) noteReceipt(ctx context.Context, app model.AppContext, event model.Event, stage receiptStage) error {
+	if event.ResourceID != b.resource.ID {
+		return nil
+	}
 	if event.Type != channel.TypeMessageMention && event.Type != channel.TypeMessageReceived && event.Type != channel.TypeThreadReply {
 		return nil
 	}
@@ -89,8 +92,8 @@ func (b *bridge) noteReceipt(ctx context.Context, app model.AppContext, event mo
 	return nil
 }
 
-func loadReceipts(ctx context.Context, app model.AppContext) (model.DocRevision, messageReceipts, error) {
-	rev, raw, err := app.Store().Read(ctx, receiptsDoc)
+func (b *bridge) loadReceipts(ctx context.Context, app model.AppContext) (model.DocRevision, messageReceipts, error) {
+	rev, raw, err := app.Store().Read(ctx, b.resourceDoc(receiptsDoc))
 	if err != nil {
 		return rev, nil, err
 	}
@@ -110,7 +113,7 @@ func (b *bridge) editReceipts(ctx context.Context, app model.AppContext, edit fu
 	b.receiptMu.Lock()
 	defer b.receiptMu.Unlock()
 	for range 4 {
-		rev, book, err := loadReceipts(ctx, app)
+		rev, book, err := b.loadReceipts(ctx, app)
 		if err != nil {
 			return err
 		}
@@ -121,7 +124,7 @@ func (b *bridge) editReceipts(ctx context.Context, app model.AppContext, edit fu
 		if err != nil {
 			return err
 		}
-		if _, err = app.Store().Commit(ctx, receiptsDoc, rev, raw); err == nil {
+		if _, err = app.Store().Commit(ctx, b.resourceDoc(receiptsDoc), rev, raw); err == nil {
 			return nil
 		} else if !errors.Is(err, model.ErrDocConflict) {
 			return err
@@ -152,7 +155,7 @@ func (b *bridge) watchReceipts(ctx context.Context, app model.AppContext) {
 }
 
 func (b *bridge) refreshReceipts(ctx context.Context, app model.AppContext) {
-	_, book, err := loadReceipts(ctx, app)
+	_, book, err := b.loadReceipts(ctx, app)
 	if err != nil {
 		b.logger.Warnf("read message receipts: %v", err)
 		return
