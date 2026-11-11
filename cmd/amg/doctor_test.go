@@ -479,6 +479,13 @@ func TestDoctorTriggerOutcomes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to encode subscribers: %v", err)
 	}
+	// The session's registered harness is probed by doctor, so a fake detector keeps
+	// this trigger test independent of whether the runner has that harness installed.
+	detector := fakeDetector{
+		binaries: map[string]string{"omp": "/usr/local/bin/omp"},
+		output:   map[string]string{"/usr/local/bin/omp": "omp 18.12.6"},
+		home:     "/home/tester",
+	}
 	routesFor := func(status string, createdAt time.Time) map[string]fixtureResponse {
 		return map[string]fixtureResponse{
 			"/api/v1/hello":       {body: helloBody(t, supportedProtocol(), "local")},
@@ -505,7 +512,7 @@ func TestDoctorTriggerOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := fixtureServer(t, routesFor(tc.status, tc.created))
 			report, code := doctor(context.Background(), doctorOptions{
-				URL: ts.URL, Session: session, Timeout: 2 * time.Second,
+				URL: ts.URL, Session: session, Detector: detector, Timeout: 2 * time.Second,
 			})
 			if code != tc.wantExit {
 				t.Fatalf("exit code = %d, want %d", code, tc.wantExit)
