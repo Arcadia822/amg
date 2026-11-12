@@ -43,6 +43,8 @@ type App struct {
 	TitleTemplate           string
 	BodyTemplate            string
 	Resources               []model.AppResource
+	Credentials             []model.CredentialSpec
+	Settings                []model.SettingSpec
 	ValidateResourceBinding func(context.Context, string) error
 	PreserveLegacyThreads   func(context.Context, string) (any, error)
 	// Tools are model-dispatchable tools owned by this App. A tool call

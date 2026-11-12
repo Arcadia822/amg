@@ -156,6 +156,8 @@ func run(logger *channel.Logger) error {
 				TitleTemplate:           b.app.TitleTemplate,
 				BodyTemplate:            b.app.BodyTemplate,
 				Resources:               []model.AppResource{b.resource},
+				Credentials:             b.app.Credentials,
+				Settings:                b.app.Settings,
 				ValidateResourceBinding: b.validateResourceBinding,
 				PreserveLegacyThreads:   b.preserveLegacyThreads,
 				Tools:                   []plugin.Tool{b.threadTool()},

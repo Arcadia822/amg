@@ -57,6 +57,8 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"title_template":   app.TitleTemplate,
 				"body_template":    app.BodyTemplate,
 				"resources":        app.Resources,
+				"credentials":      app.Credentials,
+				"settings":         app.Settings,
 			})
 		}
 		c.respond(id, apps, nil)

@@ -114,6 +114,41 @@ func TestCancelLandsBeforeHandlerRegistration(t *testing.T) {
 	}
 }
 
+func TestAppsCarryVaultDeclarations(t *testing.T) {
+	h := &Handlers{Apps: []App{{
+		ID:   "lark",
+		Name: "Lark",
+		Credentials: []model.CredentialSpec{{
+			Name:     "app_secret",
+			Env:      "LARK_APP_SECRET",
+			Required: true,
+		}},
+		Settings: []model.SettingSpec{{
+			Name: "app_id",
+			Env:  "LARK_APP_ID",
+		}},
+	}}}
+	tc := newTestConn(t, h)
+	tc.send(t, `{"jsonrpc":"2.0","id":1,"method":"apps"}`)
+	reply := tc.read(t)
+	if reply.Error != nil {
+		t.Fatalf("apps returned an error: %+v", reply.Error)
+	}
+	var apps []model.App
+	if err := json.Unmarshal(reply.Result, &apps); err != nil {
+		t.Fatalf("decode apps: %v", err)
+	}
+	if len(apps) != 1 {
+		t.Fatalf("got %d apps, want 1", len(apps))
+	}
+	if _, ok := apps[0].VaultDeclaration("app_secret"); !ok {
+		t.Error("apps response lost the app_secret credential declaration")
+	}
+	if _, ok := apps[0].VaultDeclaration("app_id"); !ok {
+		t.Error("apps response lost the app_id setting declaration")
+	}
+}
+
 // TestStoreReadKeepsStoredNullAndLargeRevision pins the payload contract: an
 // absent document has no payload, a stored JSON null keeps its bytes, and a
 // revision beyond 2^53 arrives without precision loss.
