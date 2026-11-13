@@ -581,6 +581,45 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	var dispatchTasks []dispatchTask
 	dispatchNow := time.Now().UTC()
 
+	// Whether an event launches a new session is decided by the subscription rules
+	// alone. `source.verified` records whether some boundary authenticated the
+	// source, and no inbound boundary does: it is a recorded fact, never a launch
+	// precondition. A deployment that wants such a gate belongs at its own
+	// admission entry, not here.
+	var runtimeTasks []runtimeTask
+	if event.AudienceMode != model.AudienceModeProfile && !(event.ResourceID != "" && event.AudienceMode == model.AudienceModeExplicitSessions) {
+		// A profile-bound Event belongs to one exact profile; only the in-session
+		// rules of a matching reader may serve it. A new-session launch would
+		// create a fresh Session whose profile the event never authorized.
+		runtimeTasks, err = s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Owner inbox: an Event of a concrete resource bound to a stable owner reaches
+	// that owner's current session even when no rule of it matches, the way an
+	// inbox lands in whichever session is signed in as its owner (see
+	// ownerInboxTargetTx for which one). It is visited last so a rule another
+	// session of the same owner holds claims the Event first and the inbox does
+	// not duplicate it.
+	inboxTarget := ""
+	if event.ResourceID != "" && event.AudienceMode == model.AudienceModeOwner && event.AudienceKey != "" {
+		inboxTarget, err = ownerInboxTargetTx(ctx, tx, event.AudienceKey, event.ReceivedAt, dispatchNow)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for i := range sessions {
+			if sessions[i].id == inboxTarget {
+				target := sessions[i]
+				sessions = append(append(sessions[:i:i], sessions[i+1:]...), target)
+				break
+			}
+		}
+	}
+	// A new-session rule that launches for the Event has claimed it as well.
+	ownerClaimed := len(runtimeTasks) > 0
+
 	for _, sess := range sessions {
 		if event.AudienceMode == model.AudienceModeOwner && sess.owner != event.AudienceKey {
 			continue
@@ -698,6 +737,13 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 			}
 		}
 
+		inboxWake := false
+		if sess.id == inboxTarget && !matched && !ownerClaimed {
+			matched, notify, inboxWake = true, true, true
+		} else if matched && inboxTarget != "" && sess.owner == event.AudienceKey && sess.id != inboxTarget {
+			ownerClaimed = true
+		}
+
 		// One notification per session is written here, and only for a matching
 		// notify subscription that does not aggregate: a windowed subscription
 		// defers its single wake to the batch that closes the window, so it never
@@ -742,7 +788,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				return nil, nil, nil, fmt.Errorf("failed to insert event state: %w", err)
 			}
 
-			if immediate != nil {
+			if immediate != nil || inboxWake {
 				// One writer for notifications keeps live matching and the trigger link
 				// of a launched session on identical merge and retention semantics.
 				notif, err := insertNotificationTx(ctx, tx, sess.id, event.ID, event.AppID, string(summaryBytes), event.ReceivedAt, event.MergeKey)
@@ -816,22 +862,6 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		}
 	}
 
-	// Whether an event launches a new session is decided by the subscription rules
-	// alone. `source.verified` records whether some boundary authenticated the
-	// source, and no inbound boundary does: it is a recorded fact, never a launch
-	// precondition. A deployment that wants such a gate belongs at its own
-	// admission entry, not here.
-	var runtimeTasks []runtimeTask
-	if event.AudienceMode != model.AudienceModeProfile && !(event.ResourceID != "" && event.AudienceMode == model.AudienceModeExplicitSessions) {
-		// A profile-bound Event belongs to one exact profile; only the in-session
-		// rules of a matching reader may serve it. A new-session launch would
-		// create a fresh Session whose profile the event never authorized.
-		runtimeTasks, err = s.matchNewSessionsTx(ctx, tx, event, mode, summaryBytes)
-	}
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
 	if admission != nil && (admission.DispatchKind == model.TargetedKindInboxProfile || admission.DispatchKind == resourceAdmissionKind) {
 		// The Event, its reader state and its admission outcome commit together, so
 		// a restored Event never leaves a prepared row that a later retry mistakes
@@ -846,6 +876,35 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 
 	return notifyTasks, dispatchTasks, runtimeTasks, nil
+}
+
+// ownerInboxTargetTx picks the session an owner-inbox Event lands in. Among the
+// owner's unended sessions holding a live endpoint lease, the longest-registered
+// one keeps the inbox, so a short-lived helper started in the same workspace
+// (which signs in as the same owner) never takes it from the running main
+// session; once that session's lease lapses, the next live one takes over. With
+// no live session the newest unended one is chosen, so a restored session that
+// reconnects with the same id still finds its notifications. Only sessions
+// registered by the time the Event was received are eligible.
+func ownerInboxTargetTx(ctx context.Context, tx *sql.Tx, owner string, receivedAt, now time.Time) (string, error) {
+	var id string
+	err := tx.QueryRowContext(ctx, `
+		SELECT id FROM (
+			SELECT id, created_at,
+			       (endpoint_online = 1 AND endpoint_lease_expires_at IS NOT NULL AND endpoint_lease_expires_at > ?) AS live
+			FROM subscribers
+			WHERE kind = 'session' AND status != 'ended' AND owner_id = ? AND created_at <= ?
+		)
+		ORDER BY live DESC, CASE WHEN live THEN created_at END ASC, created_at DESC, id DESC
+		LIMIT 1
+	`, now, owner, receivedAt).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to select the owner inbox session of %s: %w", owner, err)
+	}
+	return id, nil
 }
 
 // matchNewSessionsTx matches one event against the new-session subscriptions that

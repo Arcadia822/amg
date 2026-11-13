@@ -419,10 +419,7 @@ func NormalizeGitHub(ev model.Event) (model.Event, error) {
 		body = string(ev.Data)
 	}
 
-	ev.Summary = model.Summary{
-		Title: TruncateRunes(title, MaxTitleRunes),
-		Body:  TruncateRunes(body, MaxBodyRunes),
-	}
+	ev.Summary = LimitSummary(title, body)
 	if ev.MergeKey == "" {
 		ev.MergeKey = mergeKey
 	}

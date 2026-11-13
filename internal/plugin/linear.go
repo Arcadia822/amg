@@ -302,10 +302,7 @@ func NormalizeLinear(ev model.Event) (model.Event, error) {
 		mergeKey = fmt.Sprintf("linear:%s:%s", resType, id)
 	}
 
-	ev.Summary = model.Summary{
-		Title: TruncateRunes(title, MaxTitleRunes),
-		Body:  TruncateRunes(body, MaxBodyRunes),
-	}
+	ev.Summary = LimitSummary(title, body)
 	if ev.MergeKey == "" {
 		ev.MergeKey = mergeKey
 	}
