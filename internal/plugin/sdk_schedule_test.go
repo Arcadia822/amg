@@ -111,3 +111,79 @@ func TestSDKInstallAfterActivateActivatesOnce(t *testing.T) {
 		t.Fatalf("expected exactly one activation on install, got %d", got)
 	}
 }
+
+func TestSDKProbeScheduleDeliveryAndGenerationFence(t *testing.T) {
+	env := newSDKEnv(t)
+	ctx := context.Background()
+
+	res, err := env.call(t, ctx, "probe_schedule", map[string]string{"action": "schedule_due_soon"})
+	if err != nil || res["scheduled"] != true {
+		t.Fatalf("schedule_due_soon failed: %+v %v", res, err)
+	}
+
+	store, err := env.svc.AppStore("sdkprobe")
+	if err != nil {
+		t.Fatalf("open probe store: %v", err)
+	}
+	readFired := func() []map[string]any {
+		_, raw, err := store.Read(ctx, "fired_schedules.json")
+		if err != nil || len(raw) == 0 {
+			return nil
+		}
+		var list []map[string]any
+		_ = json.Unmarshal(raw, &list)
+		return list
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(readFired()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	fired := readFired()
+	if len(fired) != 1 || fired[0]["schedule_id"] != res["id"] {
+		t.Fatalf("expected active plugin to receive due fire %v, got %+v", res["id"], fired)
+	}
+
+	// Schedule a second occurrence, disable the plugin before it comes due,
+	// wait past its due time, and verify it waits pending while inactive.
+	res2, err := env.call(t, ctx, "probe_schedule", map[string]string{"action": "schedule_due_for_disabled"})
+	if err != nil || res2["scheduled"] != true {
+		t.Fatalf("schedule_due_for_disabled failed: %+v %v", res2, err)
+	}
+	if err := env.registry.SetEnabled(ctx, "sdkprobe", false); err != nil {
+		t.Fatalf("disable sdkprobe: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if got := len(readFired()); got != 1 {
+		t.Fatalf("due work must wait while plugin is inactive, got %d fires", got)
+	}
+
+	// Re-enable plugin: the new generation binds and receives the waiting fire.
+	if err := env.registry.SetEnabled(ctx, "sdkprobe", true); err != nil {
+		t.Fatalf("re-enable sdkprobe: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for len(readFired()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	fired = readFired()
+	if len(fired) != 2 || fired[1]["schedule_id"] != res2["id"] {
+		t.Fatalf("expected re-enabled plugin generation to receive waiting fire %v, got %+v", res2["id"], fired)
+	}
+
+	// A stale generation tag must never clear the active generation's handler.
+	if err := env.svc.ClearAppScheduleHandler(ctx, "sdkprobe", "stale-gen"); err != nil {
+		t.Fatalf("clear stale generation: %v", err)
+	}
+	res3, err := env.call(t, ctx, "probe_schedule", map[string]string{"action": "schedule_due_soon"})
+	if err != nil || res3["scheduled"] != true {
+		t.Fatalf("schedule after stale clear failed: %+v %v", res3, err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for len(readFired()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := len(readFired()); got != 3 {
+		t.Fatalf("stale generation clear must not unbind active schedule handler, got %d fires", got)
+	}
+}

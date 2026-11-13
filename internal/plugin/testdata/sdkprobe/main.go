@@ -42,7 +42,8 @@ func main() {
 				return event, nil
 			},
 			OnActivate: onActivate,
-			Tools: []plugin.Tool{
+			OnSchedule: onSchedule,
+			Tools:      []plugin.Tool{
 				stateTool(),
 				numbersTool(),
 				publishTool(),
@@ -364,11 +365,60 @@ func scheduleTool() plugin.Tool {
 					"forbidden": errors.Is(err, model.ErrForbidden),
 					"error":     fmt.Sprint(err),
 				}, nil
+			case "schedule_due_soon":
+				receipt, err := scope.Schedule(ctx, model.ScheduleRequest{
+					Kind:    model.ScheduleKindAt,
+					In:      1100 * time.Millisecond,
+					Payload: json.RawMessage(`{"tag":"due_soon"}`),
+				})
+				if err != nil {
+					return map[string]any{"error": err.Error()}, nil
+				}
+				return map[string]any{"id": receipt.ID, "scheduled": true}, nil
+			case "schedule_due_for_disabled":
+				receipt, err := scope.Schedule(ctx, model.ScheduleRequest{
+					Kind:    model.ScheduleKindAt,
+					In:      1200 * time.Millisecond,
+					Payload: json.RawMessage(`{"tag":"wait_while_disabled"}`),
+				})
+				if err != nil {
+					return map[string]any{"error": err.Error()}, nil
+				}
+				return map[string]any{"id": receipt.ID, "scheduled": true}, nil
 			default:
 				return nil, fmt.Errorf("unknown schedule action %q", args.Action)
 			}
 		},
 	}
+}
+
+func onSchedule(ctx context.Context, app model.AppContext, fire model.ScheduleFire) error {
+	store := app.Store()
+	for range 5 {
+		rev, raw, err := store.Read(ctx, "fired_schedules.json")
+		if err != nil {
+			return err
+		}
+		var list []map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &list)
+		}
+		list = append(list, map[string]any{
+			"schedule_id": fire.ScheduleID,
+			"payload":     string(fire.Payload),
+			"late":        fire.Late,
+		})
+		next, err := json.Marshal(list)
+		if err != nil {
+			return err
+		}
+		if _, err := store.Commit(ctx, "fired_schedules.json", rev, next); err == nil {
+			return nil
+		} else if !isConflict(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("conflict recording fired schedule")
 }
 
 // onActivate records every activation before running the background worker, so

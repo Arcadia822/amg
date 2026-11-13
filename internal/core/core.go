@@ -142,6 +142,7 @@ type Service struct {
 	schedulerWG         sync.WaitGroup
 	schedulerStartedAt  time.Time
 	scheduleHandlers    map[string]ScheduleHandler
+	scheduleHandlerGens map[string]string
 	scheduleMaxPerOwner int
 	scheduleMinInterval time.Duration
 	// factsMu guards the per-App session fact subscriptions. Each App owns one
@@ -415,6 +416,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		stopCleanup:         make(chan struct{}),
 		stopScheduler:       make(chan struct{}),
 		scheduleHandlers:    make(map[string]ScheduleHandler),
+		scheduleHandlerGens: make(map[string]string),
 		scheduleMaxPerOwner: scheduleMaxPerOwner,
 		scheduleMinInterval: scheduleMinInterval,
 		schedulerStartedAt:  time.Now().UTC(),

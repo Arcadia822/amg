@@ -51,6 +51,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"protected":        app.Protected,
 				"retained_history": app.RetainedHistory,
 				"read_receipts":    app.OnEventRead != nil,
+				"schedule_handler": app.OnSchedule != nil,
 				"delivery":         app.Delivery,
 				"schema":           app.Schema,
 				"templates":        app.Templates,
@@ -329,6 +330,64 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 		}
 		c.respond(id, map[string]any{}, nil)
 
+
+	case "app.schedule.fire":
+		var params struct {
+			AppID   string             `json:"app_id"`
+			ScopeID string             `json:"scope_id"`
+			Fire    model.ScheduleFire `json:"fire"`
+		}
+		if err := json.Unmarshal(frame.Params, &params); err != nil {
+			c.respond(id, nil, invalidParams(err))
+			return
+		}
+		app := c.appByID(params.AppID)
+		if app == nil || app.OnSchedule == nil {
+			c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("app %q has no schedule handler", params.AppID)})
+			return
+		}
+		c.mu.Lock()
+		proxy := c.active[params.ScopeID]
+		c.mu.Unlock()
+		if proxy == nil || proxy.appID != params.AppID || proxy.ctx.Err() != nil {
+			c.respond(id, nil, WireErrorFrom(fmt.Errorf("app scope %q is not active: %w", params.ScopeID, model.ErrToolCallEnded)))
+			return
+		}
+		if err := app.OnSchedule(proxy.ctx, proxy, params.Fire); err != nil {
+			c.respond(id, nil, WireErrorFrom(err))
+			return
+		}
+		c.respond(id, map[string]any{}, nil)
+
+	case "app.manage":
+		var params struct {
+			AppID   string          `json:"app_id"`
+			ScopeID string          `json:"scope_id"`
+			Action  string          `json:"action"`
+			Input   json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(frame.Params, &params); err != nil {
+			c.respond(id, nil, invalidParams(err))
+			return
+		}
+		app := c.appByID(params.AppID)
+		if app == nil || app.OnManage == nil {
+			c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("app %q has no management handler", params.AppID)})
+			return
+		}
+		c.mu.Lock()
+		proxy := c.active[params.ScopeID]
+		c.mu.Unlock()
+		if proxy == nil || proxy.appID != params.AppID || proxy.ctx.Err() != nil {
+			c.respond(id, nil, WireErrorFrom(fmt.Errorf("app scope %q is not active: %w", params.ScopeID, model.ErrToolCallEnded)))
+			return
+		}
+		res, err := app.OnManage(proxy.ctx, proxy, params.Action, params.Input)
+		if err != nil {
+			c.respond(id, nil, WireErrorFrom(err))
+			return
+		}
+		c.respond(id, res, nil)
 	case "shutdown":
 		c.respond(id, map[string]any{}, nil)
 		if c.handlers.Shutdown != nil {

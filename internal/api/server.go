@@ -598,6 +598,22 @@ func (s *Server) routes() error {
 		v, err := s.Core.PreserveLegacyThreads(r.Context(), r.PathValue("app"), r.PathValue("id"))
 		reply(w, r, v, err)
 	})
+	s.mux.HandleFunc("POST /api/v1/apps/{app}/manage", func(w http.ResponseWriter, r *http.Request) {
+		if s.Plugins == nil {
+			reply(w, r, nil, fmt.Errorf("app management unavailable"))
+			return
+		}
+		var req struct {
+			Action string          `json:"action"`
+			Input  json.RawMessage `json:"input"`
+		}
+		if err := decode(w, r, &req); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		v, err := s.Plugins.ManageApp(r.Context(), r.PathValue("app"), req.Action, req.Input)
+		reply(w, r, v, err)
+	})
 	s.mux.HandleFunc("GET /api/v1/apps/{app}/resources/{id}/owner", func(w http.ResponseWriter, r *http.Request) {
 		resource, err := s.Core.AppResourceOwner(r.Context(), r.PathValue("app"), r.PathValue("id"))
 		reply(w, r, resource, err)

@@ -211,3 +211,16 @@ type BackgroundApp interface {
 type AppEventValidator interface {
 	ValidateEvent(appID string, event Event) error
 }
+
+// AppScheduleBinder binds and unbinds an external App's generation-scoped
+// schedule due handler on Core. Clearing is fenced by generation so a stale
+// plugin process can never unbind a newer generation's handler.
+type AppScheduleBinder interface {
+	SetAppScheduleHandler(ctx context.Context, appID, generation string, handler ScheduleHandler) error
+	ClearAppScheduleHandler(ctx context.Context, appID, generation string) error
+}
+
+// AppManager handles trusted-network management actions on an App.
+type AppManager interface {
+	ManageApp(ctx context.Context, appID, action string, input json.RawMessage) (any, error)
+}
