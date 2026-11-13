@@ -1,0 +1,21 @@
+{
+  "name": "amg",
+  "version": "0.3.1",
+  "description": "AMG Agent Message Gateway plugin for Codex: registers the session, maintains a live SSE endpoint stream that wakes Codex via `codex queue`, injects throttled unread reminders, and exposes the gateway's MCP tools.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "AMG",
+    "shortDescription": "Receive Feishu/Inbox pushes, unread reminders, and AMG MCP tools in Codex",
+    "developerName": "AMG",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/Arcadia822/amg",
+    "defaultPrompt": [
+      "Check unread AMG apps and notifications",
+      "Open the latest AMG notification",
+      "Reply to an active AMG task"
+    ]
+  }
+}

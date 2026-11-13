@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "amg": {
+      "command": "python3",
+      "args": ["./scripts/amg_codex.py", "mcp"],
+      "env_vars": [
+        "AMG_URL",
+        "AMG_TOKEN_FILE",
+        "AMG_OWNER_ID",
+        "AMG_CODEX_BIN",
+        "AMG_STATE_DIR",
+        "HOME",
+        "PATH"
+      ],
+      "startup_timeout_sec": 20,
+      "tool_timeout_sec": 120
+    }
+  }
+}
