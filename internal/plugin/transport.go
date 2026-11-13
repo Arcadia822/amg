@@ -92,8 +92,10 @@ type generation struct {
 	pending  map[int64]chan rpcReply
 	retired  map[int64]struct{}
 	nextID   int64
-	scopes   map[string]*boundScope
-	scopeSeq int64
+	scopes    map[string]*boundScope
+	scopeSeq  int64
+	teardowns []func()
+	tornDown  bool
 
 	handlers chan struct{}
 }
@@ -197,6 +199,38 @@ func (g *generation) complete(id int64, reply rpcReply) {
 // fail marks the generation dead and releases every waiter exactly once. It is
 // called by the reader on stream end and by teardown; whichever runs first
 // wins, and later registrations are refused by the deadErr check.
+func (g *generation) addTeardown(fn func()) {
+	if fn == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.deadErr != nil || g.tornDown {
+		g.mu.Unlock()
+		fn()
+		return
+	}
+	g.teardowns = append(g.teardowns, fn)
+	g.mu.Unlock()
+}
+
+func (g *generation) runTeardowns() {
+	g.mu.Lock()
+	if g.tornDown {
+		g.mu.Unlock()
+		return
+	}
+	g.tornDown = true
+	fns := g.teardowns
+	g.teardowns = nil
+	g.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+// fail marks the generation dead and releases every waiter exactly once. It is
+// called by the reader on stream end and by teardown; whichever runs first
+// wins, and later registrations are refused by the deadErr check.
 func (g *generation) fail(err error) {
 	g.mu.Lock()
 	if g.deadErr == nil {
@@ -206,6 +240,7 @@ func (g *generation) fail(err error) {
 	pending := g.pending
 	g.pending = make(map[int64]chan rpcReply)
 	g.mu.Unlock()
+	g.runTeardowns()
 	for _, ch := range pending {
 		ch <- rpcReply{err: dead}
 	}

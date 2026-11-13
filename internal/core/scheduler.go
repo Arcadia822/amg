@@ -532,9 +532,52 @@ func (s *Service) SetScheduleHandler(ctx context.Context, handler ScheduleHandle
 	}
 	if handler == nil {
 		delete(s.scheduleHandlers, appID)
+		delete(s.scheduleHandlerGens, appID)
 		return nil
 	}
 	s.scheduleHandlers[appID] = handler
+	delete(s.scheduleHandlerGens, appID)
+	return nil
+}
+
+// SetAppScheduleHandler binds an external App's generation-fenced due handler.
+func (s *Service) SetAppScheduleHandler(ctx context.Context, appID, generation string, handler model.ScheduleHandler) error {
+	if handler == nil {
+		return s.ClearAppScheduleHandler(ctx, appID, generation)
+	}
+	appID = strings.TrimSpace(appID)
+	if appID == "" || internalScheduleOwners[appID] {
+		return fmt.Errorf("%w: invalid app schedule owner", ErrForbidden)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if s.scheduleHandlers == nil {
+		s.scheduleHandlers = make(map[string]ScheduleHandler)
+	}
+	if s.scheduleHandlerGens == nil {
+		s.scheduleHandlerGens = make(map[string]string)
+	}
+	s.scheduleHandlers[appID] = ModelScheduleHandler(handler)
+	s.scheduleHandlerGens[appID] = generation
+	return nil
+}
+
+// ClearAppScheduleHandler removes an external App's due handler only if it
+// still belongs to the named generation.
+func (s *Service) ClearAppScheduleHandler(ctx context.Context, appID, generation string) error {
+	appID = strings.TrimSpace(appID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if generation == "" || s.scheduleHandlerGens[appID] == generation {
+		delete(s.scheduleHandlers, appID)
+		delete(s.scheduleHandlerGens, appID)
+	}
 	return nil
 }
 

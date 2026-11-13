@@ -1136,6 +1136,7 @@ type App struct {
 	Protected       bool            `json:"protected,omitempty"`
 	RetainedHistory bool            `json:"retained_history,omitempty"`
 	ReadReceipts    bool            `json:"read_receipts,omitempty"`
+	ScheduleHandler bool            `json:"schedule_handler,omitempty"`
 	Delivery        AppDelivery     `json:"delivery"`
 	Schema          json.RawMessage `json:"schema"`
 	EventTypes      []string        `json:"event_types"`

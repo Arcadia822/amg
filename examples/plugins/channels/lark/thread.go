@@ -98,7 +98,9 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	if session == "" {
 		return nil, fmt.Errorf("%s: the call has no session caller", threadToolName)
 	}
-
+	if isGrp, err := b.isCustomerGroupOwner(ctx, scope.Store(), scope.Caller().OwnerID); err == nil && isGrp {
+		return nil, fmt.Errorf("%w: %s is unavailable to customer-group actors", model.ErrForbidden, threadToolName)
+	}
 	book := b.laneBook(scope.Store())
 	lane, open, err := book.OpenFor(ctx, session)
 	if err != nil {

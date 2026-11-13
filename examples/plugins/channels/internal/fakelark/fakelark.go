@@ -89,9 +89,11 @@ type Server struct {
 	connCh         chan struct{}
 	sends          []Send
 	patches        []Patch
-	messageChats   map[string]string
-	threadMessages map[string][]Message
-	acks           []Ack
+	messageChats    map[string]string
+	deletedMessages map[string]bool
+	chatMembership  map[string]bool
+	threadMessages  map[string][]Message
+	acks            []Ack
 	tokens         int
 	botCalls       int
 	seq            int
@@ -123,9 +125,11 @@ func New(t testing.TB) *Server {
 		businessCode: 99991672,
 		// A channel App has to know which bot it runs as; the fake platform reports
 		// one fixed bot unless a test names another.
-		botOpenID:      "ou_fake_bot",
-		messageChats:   make(map[string]string),
-		threadMessages: make(map[string][]Message),
+		botOpenID:       "ou_fake_bot",
+		messageChats:    make(map[string]string),
+		deletedMessages: make(map[string]bool),
+		chatMembership:  make(map[string]bool),
+		threadMessages:  make(map[string][]Message),
 	}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() {
@@ -257,18 +261,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveToken(w, r)
 	case r.URL.Path == "/open-apis/bot/v3/info":
 		s.serveBotInfo(w, r)
+	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/") && strings.HasSuffix(r.URL.Path, "/members/is_in_chat"):
+		s.serveIsInChat(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/"):
+		s.serveGetChat(w, r)
 	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.Contains(r.URL.Path, "/reactions"):
 		s.serveReactions(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages":
 		s.serveListMessages(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
+		s.serveGetMessage(w, r)
 	case r.URL.Path == "/open-apis/im/v1/messages":
 		s.serveCreate(w, r)
 	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
 		s.serveReply(w, r)
 	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
 		s.servePatch(w, r)
-	default:
-		http.NotFound(w, r)
 	}
 }
 
@@ -750,6 +758,98 @@ func (s *Server) PushMessage(msg Message) error {
 		s.mu.Unlock()
 	}
 	return s.push(eventTypeMessageReceive, event)
+}
+
+func (s *Server) SetBotInChat(chatID string, inChat bool) {
+	s.mu.Lock()
+	s.chatMembership[chatID] = inChat
+	s.mu.Unlock()
+}
+
+func (s *Server) SetMessageDeleted(messageID string, deleted bool) {
+	s.mu.Lock()
+	s.deletedMessages[messageID] = deleted
+	s.mu.Unlock()
+}
+
+func (s *Server) SetMessageChat(messageID, chatID string) {
+	s.mu.Lock()
+	s.messageChats[messageID] = chatID
+	s.mu.Unlock()
+}
+
+func (s *Server) PushBotAdded(chatID string) error {
+	s.SetBotInChat(chatID, true)
+	return s.push("im.chat.member.bot.added_v1", map[string]any{"chat_id": chatID})
+}
+
+func (s *Server) PushBotRemoved(chatID string) error {
+	s.SetBotInChat(chatID, false)
+	return s.push("im.chat.member.bot.deleted_v1", map[string]any{"chat_id": chatID})
+}
+
+func (s *Server) PushChatDisbanded(chatID string) error {
+	s.SetBotInChat(chatID, false)
+	return s.push("im.chat.disbanded_v1", map[string]any{"chat_id": chatID})
+}
+
+func (s *Server) PushMessageRecalled(chatID, messageID string) error {
+	s.SetMessageDeleted(messageID, true)
+	return s.push("im.message.recalled_v1", map[string]any{"chat_id": chatID, "message_id": messageID})
+}
+
+func (s *Server) serveIsInChat(w http.ResponseWriter, r *http.Request) {
+	chatID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/chats/"), "/members/is_in_chat")
+	s.mu.Lock()
+	inChat, set := s.chatMembership[chatID]
+	s.mu.Unlock()
+	if !set {
+		inChat = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code": 0,
+		"msg":  "ok",
+		"data": map[string]any{"is_in_chat": inChat},
+	})
+}
+
+func (s *Server) serveGetChat(w http.ResponseWriter, r *http.Request) {
+	chatID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/chats/")
+	s.mu.Lock()
+	inChat, set := s.chatMembership[chatID]
+	s.mu.Unlock()
+	if set && !inChat {
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": 230002, "msg": "bot cannot be outside the group"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code": 0,
+		"msg":  "ok",
+		"data": map[string]any{"chat_id": chatID, "chat_mode": "group", "name": "Fake Group " + chatID},
+	})
+}
+
+func (s *Server) serveGetMessage(w http.ResponseWriter, r *http.Request) {
+	messageID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+	s.mu.Lock()
+	chatID, known := s.messageChats[messageID]
+	deleted := s.deletedMessages[messageID]
+	s.mu.Unlock()
+	if !known {
+		writeJSON(w, http.StatusNotFound, map[string]any{"code": 230011, "msg": "message not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code": 0,
+		"msg":  "ok",
+		"data": map[string]any{
+			"items": []map[string]any{{
+				"message_id": messageID,
+				"chat_id":    chatID,
+				"deleted":    deleted,
+			}},
+		},
+	})
 }
 
 // CardAction is one card button click the fake platform delivers.

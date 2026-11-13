@@ -64,6 +64,12 @@ type App struct {
 	// AppContext it receives can Publish and use the Store, never Subscribe:
 	// there is no caller.
 	OnActivate ActivateFunc
+
+	// OnSchedule receives due occurrences for schedules this App registered.
+	OnSchedule ScheduleFunc
+
+	// OnManage handles trusted-network management actions for this App.
+	OnManage ManageFunc
 }
 
 // Tool is one model-dispatchable tool of an App.
@@ -116,6 +122,12 @@ type DispatchFunc func(ctx context.Context, event model.BehaviorEvent) error
 
 // ActivateFunc runs one App's background workers until ctx is canceled.
 type ActivateFunc func(ctx context.Context, app model.AppContext)
+
+// ScheduleFunc handles one due schedule fire in the active App background scope.
+type ScheduleFunc func(ctx context.Context, app model.AppContext, fire model.ScheduleFire) error
+
+// ManageFunc handles one trusted-network management action for an App.
+type ManageFunc func(ctx context.Context, app model.AppContext, action string, input json.RawMessage) (any, error)
 
 // RuntimeStatusFunc reports one Runtime's live state.
 type RuntimeStatusFunc func(ctx context.Context) RuntimeStatus

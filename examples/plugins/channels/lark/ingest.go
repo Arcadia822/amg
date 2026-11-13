@@ -28,15 +28,19 @@ type larkData struct {
 	// a card callback carries a conversation but no chat type, and claiming one
 	// would be a fact the event cannot support. The gateway compiles chat_type as an
 	// enum of the two real kinds, so an empty claim would fail admission.
-	ChatType    string        `json:"chat_type,omitempty"`
-	ThreadID    string        `json:"thread_id"`
-	Sender      string        `json:"sender"`
-	SenderType  string        `json:"sender_type"`
-	MentionsBot bool          `json:"mentions_bot"`
-	MessageID   string        `json:"message_id,omitempty"`
-	RootID      string        `json:"root_id,omitempty"`
-	ParentID    string        `json:"parent_id,omitempty"`
-	MessageType string        `json:"message_type,omitempty"`
+	ChatType       string        `json:"chat_type,omitempty"`
+	ThreadID       string        `json:"thread_id"`
+	NativeThreadID string        `json:"native_thread_id,omitempty"`
+	Sender         string        `json:"sender"`
+	SenderType     string        `json:"sender_type"`
+	MentionsBot    bool          `json:"mentions_bot"`
+	MessageID      string        `json:"message_id,omitempty"`
+	RootID         string        `json:"root_id,omitempty"`
+	ParentID       string        `json:"parent_id,omitempty"`
+	BatchID        string        `json:"batch_id,omitempty"`
+	WindowKey      string        `json:"window_key,omitempty"`
+	PendingCount   int           `json:"pending_count,omitempty"`
+	MessageType    string        `json:"message_type,omitempty"`
 	Text        string        `json:"text,omitempty"`
 	Mentions    []larkMention `json:"mentions,omitempty"`
 	Operator    string        `json:"operator,omitempty"`
@@ -54,6 +58,7 @@ type larkMention struct {
 // built is one normalized event plus the callback acknowledgement it owes.
 type built struct {
 	event model.Event
+	data  larkData
 	toast string
 }
 
@@ -72,6 +77,48 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	if err != nil {
 		return err
 	}
+	msg := ev.Event.Message
+	chatID := value(msg.ChatId)
+	chatType := normChatType(value(msg.ChatType))
+	messageID := value(msg.MessageId)
+	_, senderType := senderOf(ev.Event.Sender)
+
+	policyActive, bindDoc, err := b.isCustomerGroupPolicyActive(ctx, app.Store())
+	if err != nil {
+		return err
+	}
+	binding := bindDoc.Bindings[chatID]
+	if chatType == channel.ChatTypeGroup && (policyActive || binding != nil) {
+		// Malformed or bot messages in customer-group mode are dropped before storage.
+		if messageID == "" || senderType == channel.SenderTypeBot {
+			return nil
+		}
+		// Deny-by-default: unlisted, unbound, unverified, paused, revoked, or removed
+		// groups fail closed before storage and emit no reactions.
+		if binding == nil || !binding.isActive() {
+			return nil
+		}
+		b.threadMu.RLock()
+		out, err := b.messageEventForResource(ctx, app, ev, binding.ResourceID, value(msg.ThreadId))
+		b.threadMu.RUnlock()
+		if err != nil {
+			return err
+		}
+		accepted, err := b.publishAccepted(ctx, app, out.event)
+		if err != nil {
+			return err
+		}
+		if err := b.recordGroupIntake(ctx, app.Store(), binding, accepted, out.data); err != nil {
+			return err
+		}
+		if !binding.PassiveNoReaction {
+			if err := b.noteReceipt(ctx, app, accepted, receiptUnread); err != nil {
+				b.logger.Warnf("record received message receipt: %v", err)
+			}
+		}
+		return nil
+	}
+
 	b.threadMu.RLock()
 	out, err := b.messageEvent(ctx, app, ev)
 	b.threadMu.RUnlock()
@@ -113,16 +160,26 @@ func (b *bridge) onCardAction(ctx context.Context, ev *larkcallback.CardActionTr
 // publish admits one event through the activated App scope. The budget keeps the
 // handler inside the platform's three second acknowledgement window.
 func (b *bridge) publish(ctx context.Context, app model.AppContext, event model.Event) error {
+	_, err := b.publishAccepted(ctx, app, event)
+	return err
+}
+
+func (b *bridge) publishAccepted(ctx context.Context, app model.AppContext, event model.Event) (model.Event, error) {
 	publishCtx, cancel := context.WithTimeout(ctx, publishBudget)
 	defer cancel()
-	if _, err := app.Publish(publishCtx, event); err != nil {
-		return fmt.Errorf("publish feishu %s: %w", event.Type, err)
+	accepted, err := app.Publish(publishCtx, event)
+	if err != nil {
+		return model.Event{}, fmt.Errorf("publish feishu %s: %w", event.Type, err)
 	}
-	return nil
+	return accepted, nil
 }
 
 // messageEvent normalizes one platform message.
 func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *larkim.P2MessageReceiveV1) (built, error) {
+	return b.messageEventForResource(ctx, app, ev, b.resource.ID, "")
+}
+
+func (b *bridge) messageEventForResource(ctx context.Context, app model.AppContext, ev *larkim.P2MessageReceiveV1, resourceID, nativeThreadID string) (built, error) {
 	msg := ev.Event.Message
 	messageID := value(msg.MessageId)
 	chatID := value(msg.ChatId)
@@ -133,18 +190,19 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 	sender, senderType := senderOf(ev.Event.Sender)
 
 	data := larkData{
-		ChatID:      chatID,
-		ChatType:    chatType,
-		ThreadID:    threadRoot,
-		Sender:      sender,
-		SenderType:  senderType,
-		MentionsBot: chatType == channel.ChatTypeP2P || b.mentionsThisBot(ctx, msg.Mentions),
-		MessageID:   messageID,
-		RootID:      rootID,
-		ParentID:    parentID,
-		MessageType: value(msg.MessageType),
-		Text:        textOf(msg),
-		Mentions:    mentionsOf(msg.Mentions),
+		ChatID:         chatID,
+		ChatType:       chatType,
+		ThreadID:       threadRoot,
+		NativeThreadID: strings.TrimSpace(nativeThreadID),
+		Sender:         sender,
+		SenderType:     senderType,
+		MentionsBot:    chatType == channel.ChatTypeP2P || b.mentionsThisBot(ctx, msg.Mentions),
+		MessageID:      messageID,
+		RootID:         rootID,
+		ParentID:       parentID,
+		MessageType:    value(msg.MessageType),
+		Text:           textOf(msg),
+		Mentions:       mentionsOf(msg.Mentions),
 	}
 
 	eventType := channel.Classify(channel.Message{
@@ -162,14 +220,14 @@ func (b *bridge) messageEvent(ctx context.Context, app model.AppContext, ev *lar
 		eventChannel = channel.LaneChannel(value(msg.ThreadId))
 	}
 
-	out := built{}
+	out := built{data: data}
 	out.event = model.Event{
 		AppID:      b.app.ID,
-		ResourceID: b.resource.ID,
+		ResourceID: resourceID,
 		Type:       eventType,
 		Channel:    eventChannel,
-		DedupKey:   b.messageDedup(messageID),
-		MergeKey:   b.resource.ID + ":" + channel.MergeKey(threadRoot),
+		DedupKey:   b.messageDedupForResource(resourceID, messageID),
+		MergeKey:   resourceID + ":" + channel.MergeKey(threadRoot),
 		OccurredAt: occurredAtOf(value(msg.CreateTime)),
 		Summary:    messageSummary(eventType, data),
 		Data:       mustJSON(data),
@@ -443,6 +501,7 @@ var eventTypeLabels = map[string]string{
 	channel.TypeMessageReceived: "新消息",
 	channel.TypeThreadReply:     "线程回复",
 	channel.TypeCardAction:      "卡片点击",
+	groupReconcileEventType:     "客户群对账",
 }
 
 func messageSummary(eventType string, data larkData) model.Summary {

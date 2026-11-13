@@ -258,7 +258,16 @@ func (c *conn) fail(err error) {
 	dead := c.deadErr
 	pending := c.pending
 	c.pending = make(map[int64]chan rpcReply)
+	cancels := make([]context.CancelFunc, 0, len(c.backgrounds))
+	for k, cancel := range c.backgrounds {
+		cancels = append(cancels, cancel)
+		delete(c.backgrounds, k)
+		delete(c.active, k)
+	}
 	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, ch := range pending {
 		ch <- rpcReply{err: dead}
 	}

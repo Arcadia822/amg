@@ -118,6 +118,31 @@ func (h *ExternalPluginHost) activateApps(ctx context.Context, provider model.Ap
 			if !isMethodNotFound(err) {
 				h.recordErr(fmt.Errorf("activate app %q: %w", app.ID, err))
 			}
+			continue
+		}
+		if app.ScheduleHandler {
+			if binder, ok := provider.(model.AppScheduleBinder); ok {
+				genTag := fmt.Sprintf("%s:%d:%s", h.manifest.ID, g.gen, scopeID)
+				boundAppID := app.ID
+				boundScopeID := scopeID
+				boundGen := g
+				if err := binder.SetAppScheduleHandler(ctx, boundAppID, genTag, func(fireCtx context.Context, fire model.ScheduleFire) {
+					var fireResp map[string]any
+					if callErr := boundGen.call(fireCtx, "app.schedule.fire", map[string]any{
+						"app_id":   boundAppID,
+						"scope_id": boundScopeID,
+						"fire":     fire,
+					}, &fireResp); callErr != nil {
+						h.recordErr(fmt.Errorf("deliver schedule fire for app %q: %w", boundAppID, callErr))
+					}
+				}); err != nil {
+					h.recordErr(fmt.Errorf("bind app %q schedule handler: %w", boundAppID, err))
+				} else {
+					g.addTeardown(func() {
+						_ = binder.ClearAppScheduleHandler(context.Background(), boundAppID, genTag)
+					})
+				}
+			}
 		}
 	}
 	return tools, toolsErr
@@ -131,6 +156,7 @@ func (h *ExternalPluginHost) deactivateApps() {
 	if err != nil {
 		return
 	}
+	g.runTeardowns()
 	g.mu.Lock()
 	ids := make([]string, 0, len(g.scopes))
 	appIDs := make(map[string]string, len(g.scopes))
@@ -151,6 +177,44 @@ func (h *ExternalPluginHost) deactivateApps() {
 		cancel()
 		g.releaseScope(id)
 	}
+}
+
+func (h *ExternalPluginHost) manageApp(ctx context.Context, appID, action string, input json.RawMessage) (any, error) {
+	g, err := h.currentGeneration()
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	var scopeID string
+	for id, rec := range g.scopes {
+		if rec.tool == nil && rec.appID == appID {
+			scopeID = id
+			break
+		}
+	}
+	g.mu.Unlock()
+	if scopeID == "" {
+		return nil, fmt.Errorf("%w: app %q has no active background scope", model.ErrForbidden, appID)
+	}
+	var raw json.RawMessage
+	if err := g.call(ctx, "app.manage", map[string]any{
+		"app_id":   appID,
+		"scope_id": scopeID,
+		"action":   action,
+		"input":    input,
+	}, &raw); err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, fmt.Errorf("plugin %s returned an invalid management result: %w", h.manifest.ID, err)
+	}
+	return decoded, nil
 }
 
 // isMethodNotFound reports whether the peer refused a method it does not

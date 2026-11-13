@@ -1067,6 +1067,25 @@ func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, 
 	}, nil
 }
 
+// ManageApp executes a trusted-network management action on an enabled App.
+func (r *Registry) ManageApp(ctx context.Context, appID, action string, input json.RawMessage) (any, error) {
+	access := model.AccessContextFrom(ctx)
+	if !access.Management || access.SessionID != "" || access.Token != "" {
+		return nil, model.ErrForbidden
+	}
+	r.mu.RLock()
+	compiled, known := r.compiled[appID]
+	var host *ExternalPluginHost
+	if known {
+		host = r.hosts[compiled.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !known || host == nil || !host.isEnabled() {
+		return nil, fmt.Errorf("%w: app %q has no enabled provider", model.ErrForbidden, appID)
+	}
+	return host.manageApp(ctx, appID, action, input)
+}
+
 // ManageResource executes management operations on app resources.
 func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action string) (any, error) {
 	if action == "legacy-isolation" {
@@ -1690,6 +1709,16 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 			r.demoteUnavailable(host, err)
 			return err
 		}
+		r.mu.Lock()
+		for _, app := range host.CachedApps() {
+			if c, ok := r.compiled[app.ID]; ok {
+				c.App.Enabled = true
+				c.App.Resources = append([]model.AppResource(nil), app.Resources...)
+				c.App.ScheduleHandler = app.ScheduleHandler
+				c.App.ReadReceipts = app.ReadReceipts
+			}
+		}
+		r.mu.Unlock()
 		r.activateHost(host)
 	} else {
 		host.deactivateApps()

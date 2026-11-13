@@ -31,10 +31,14 @@ func concreteResource(cfg config) (model.AppResource, error) {
 }
 
 func (b *bridge) messageDedup(messageID string) string {
+	return b.messageDedupForResource(b.resource.ID, messageID)
+}
+
+func (b *bridge) messageDedupForResource(resourceID, messageID string) string {
 	if messageID == "" {
 		return ""
 	}
-	return b.resource.ID + ":message:" + messageID
+	return resourceID + ":message:" + messageID
 }
 
 func (b *bridge) laneBook(store model.DocumentStore) *channel.LaneBook {
@@ -46,6 +50,9 @@ func (b *bridge) resourceDoc(name model.DocName) model.DocName {
 }
 
 func (b *bridge) validateResourceBinding(ctx context.Context, resourceID string) error {
+	if b.isDeclaredGroupResource(resourceID) {
+		return b.validateGroupResourceBinding(ctx, resourceID)
+	}
 	if resourceID != b.resource.ID {
 		return model.ErrForbidden
 	}

@@ -49,20 +49,31 @@ const (
 // once, here, and afterwards exists only inside the SDK client: it never enters an
 // event, a document, a log line or a JSON-RPC frame.
 type config struct {
-	appID       string
-	appSecret   string
-	domain      string
-	botOpenID   string
-	ownerOpenID string
+	appID          string
+	appSecret      string
+	domain         string
+	botOpenID      string
+	ownerOpenID    string
+	customerGroups []customerGroupSeed
+	groupOptInOnly bool
 }
 
 func loadConfig() (config, error) {
 	cfg := config{
-		appID:       os.Getenv(appIDEnv),
-		appSecret:   os.Getenv(appSecretEnv),
-		domain:      os.Getenv(domainEnv),
-		botOpenID:   os.Getenv(botOpenIDEnv),
-		ownerOpenID: os.Getenv(ownerOpenIDEnv),
+		appID:          os.Getenv(appIDEnv),
+		appSecret:      os.Getenv(appSecretEnv),
+		domain:         os.Getenv(domainEnv),
+		botOpenID:      os.Getenv(botOpenIDEnv),
+		ownerOpenID:    os.Getenv(ownerOpenIDEnv),
+		groupOptInOnly: os.Getenv(customerGroupOptInOnlyEnv) == "true" || os.Getenv(customerGroupOptInOnlyEnv) == "1",
+	}
+	seeds, err := loadCustomerGroupSeeds(os.Getenv(customerGroupsEnv))
+	if err != nil {
+		return config{}, err
+	}
+	cfg.customerGroups = seeds
+	if len(cfg.customerGroups) > 0 {
+		cfg.groupOptInOnly = true
 	}
 	if cfg.domain == "" {
 		cfg.domain = defaultDomain
@@ -85,20 +96,29 @@ func loadConfig() (config, error) {
 // that arrives outside an activation is answered with the truth instead of being
 // written into a dead scope.
 type bridge struct {
-	logger     *channel.Logger
-	cfg        config
-	app        model.App
-	api        *lark.Client
-	dispatcher *larkdispatcher.EventDispatcher
-	tokens     *tokenSource
-	identity   *botIdentity
-	resource   model.AppResource
-	threadMu   sync.RWMutex
+	logger         *channel.Logger
+	cfg            config
+	app            model.App
+	api            *lark.Client
+	dispatcher     *larkdispatcher.EventDispatcher
+	tokens         *tokenSource
+	identity       *botIdentity
+	resource       model.AppResource
+	groupResources []model.AppResource
+	threadMu       sync.RWMutex
 
-	mu          sync.Mutex
-	scope       model.AppContext
-	receiptMu   sync.Mutex
-	receiptWake chan struct{}
+	mu                  sync.Mutex
+	scope               model.AppContext
+	receiptMu           sync.Mutex
+	receiptWake         chan struct{}
+	groupMu             sync.Mutex
+	batchMu             sync.Mutex
+	groupThreadMu       sync.Mutex
+	outboxMu            sync.Mutex
+	escalateMu          sync.Mutex
+	announceMu          sync.Mutex
+	announceRunMu       sync.Mutex
+	announceFanOutDelay time.Duration
 }
 
 func main() {
@@ -124,6 +144,7 @@ func run(logger *channel.Logger) error {
 	if err != nil {
 		return err
 	}
+	b.groupResources = groupResources(cfg, b.resource)
 	// The API client is built before the dispatcher for one reason: the dispatcher
 	// constructor below temporarily claims standard output, and nothing else may be
 	// constructed in that window.
@@ -144,6 +165,10 @@ func run(logger *channel.Logger) error {
 	b.dispatcher = newEventDispatcher(logger)
 	b.dispatcher.OnP2MessageReceiveV1(b.onMessage)
 	b.dispatcher.OnP2CardActionTrigger(b.onCardAction)
+	b.dispatcher.OnP2ChatMemberBotAddedV1(b.onChatBotAdded)
+	b.dispatcher.OnP2ChatMemberBotDeletedV1(b.onChatBotDeleted)
+	b.dispatcher.OnP2ChatDisbandedV1(b.onChatDisbanded)
+	b.dispatcher.OnP2MessageRecalledV1(b.onMessageRecalled)
 	// The app subscription also delivers read receipts and reaction changes (the
 	// latter mostly echoes of this plugin's own receipt reaction). They carry no
 	// channel event, but an unregistered type makes the SDK log one error line per
@@ -164,14 +189,22 @@ func run(logger *channel.Logger) error {
 				Templates:               b.app.Templates,
 				TitleTemplate:           b.app.TitleTemplate,
 				BodyTemplate:            b.app.BodyTemplate,
-				Resources:               []model.AppResource{b.resource},
+				Resources:               b.allResources(),
 				Credentials:             b.app.Credentials,
 				Settings:                b.app.Settings,
 				ValidateResourceBinding: b.validateResourceBinding,
 				PreserveLegacyThreads:   b.preserveLegacyThreads,
-				Tools:                   []plugin.Tool{b.threadTool()},
-				OnActivate:              b.activate,
-				OnEventRead:             b.eventRead,
+				Tools: []plugin.Tool{
+					b.threadTool(),
+					b.groupBatchFetchTool(),
+					b.groupBatchDecideTool(),
+					b.groupReplyTool(),
+					b.groupEscalateTool(),
+				},
+				OnActivate:  b.activate,
+				OnEventRead: b.eventRead,
+				OnSchedule:  b.handleScheduleFire,
+				OnManage:    b.handleManage,
 			},
 		},
 	})

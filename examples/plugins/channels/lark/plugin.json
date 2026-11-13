@@ -17,7 +17,8 @@
         "default_mode": "in-session",
         "default_notify": false,
         "by_event_type": {
-          "card.action": ["in-session"]
+          "card.action": ["in-session"],
+          "group.reconcile": ["in-session"]
         }
       },
       "credentials": [
@@ -49,6 +50,16 @@
           "name": "owner_open_id",
           "env": "LARK_OWNER_OPEN_ID",
           "help": "人类的 open_id（ou_ 开头）：lark_thread_open 在这个人的飞书单聊里开线程。留空时线程工具明确报错"
+        },
+        {
+          "name": "customer_groups",
+          "env": "LARK_CUSTOMER_GROUPS",
+          "help": "已授权客户群列表（JSON 数组或逗号分隔 chat_id），每群声明独立子资源与策略"
+        },
+        {
+          "name": "customer_group_opt_in_only",
+          "env": "LARK_CUSTOMER_GROUP_OPT_IN_ONLY",
+          "help": "是否启用严格群聊白名单（默认拒绝对未登记客户群的入站存储与响应）"
         }
       ],
       "schema": {
@@ -64,7 +75,8 @@
               "message.mention",
               "message.received",
               "thread.reply",
-              "card.action"
+              "card.action",
+              "group.reconcile"
             ],
             "description": "本条平台消息归一化后的唯一事件类型"
           },
@@ -83,6 +95,22 @@
               "thread_id": {
                 "type": "string",
                 "description": "归一化后的线程根：平台线程 ID，否则回复根，否则消息自身"
+              },
+              "native_thread_id": {
+                "type": "string",
+                "description": "平台原始线程 ID（omt_ 开头），仅原生话题消息存在，不与归一化 thread_id 混淆"
+              },
+              "batch_id": {
+                "type": "string",
+                "description": "客户群批量对账唤醒关联的批次标识"
+              },
+              "window_key": {
+                "type": "string",
+                "description": "客户群批量对账唤醒关联的时间窗口标识"
+              },
+              "pending_count": {
+                "type": "integer",
+                "description": "客户群当前待处理消息数量"
               },
               "sender": {
                 "type": "string",
