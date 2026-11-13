@@ -459,8 +459,12 @@ func messageSummary(eventType string, data larkData) model.Summary {
 		title += " · " + where
 	}
 	body := strings.TrimSpace(data.Text)
+	placeholder := false
 	if body == "" && data.MessageType != "" {
 		body = fmt.Sprintf("(%s 消息)", data.MessageType)
+		placeholder = true
 	}
-	return model.Summary{Title: title, Body: body}
+	// A placeholder stands in for content the summary cannot carry (image, file,
+	// card...), so readers are told to open the event, as for a cut summary.
+	return model.Summary{Title: title, Body: body, Truncated: placeholder}
 }

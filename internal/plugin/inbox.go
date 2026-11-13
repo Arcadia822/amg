@@ -686,11 +686,14 @@ func NormalizeInboxEvent(store *InboxStore, ev model.Event) (model.Event, error)
 	if title == "" {
 		title = displayName
 	}
-	if ev.Summary.Title == "" {
+	if ev.Summary.Title == "" && ev.Summary.Body == "" {
+		ev.Summary = LimitSummary(title, contentStr)
+	} else if ev.Summary.Title == "" {
 		ev.Summary.Title = TruncateRunes(title, MaxTitleRunes)
-	}
-	if ev.Summary.Body == "" {
+		ev.Summary.Truncated = ev.Summary.Truncated || ev.Summary.Title != title
+	} else if ev.Summary.Body == "" {
 		ev.Summary.Body = TruncateRunes(contentStr, MaxBodyRunes)
+		ev.Summary.Truncated = ev.Summary.Truncated || ev.Summary.Body != contentStr
 	}
 	if ev.Source.Platform == "" {
 		ev.Source.Platform = InboxAppID

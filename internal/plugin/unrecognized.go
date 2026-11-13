@@ -231,10 +231,7 @@ func NormalizeUnrecognizedEvent(ev model.Event) (model.Event, error) {
 	if body == "" {
 		body = "staged " + env.PayloadEncoding + " body (" + env.ContentType + ")"
 	}
-	ev.Summary = model.Summary{
-		Title: TruncateRunes(title, MaxTitleRunes),
-		Body:  TruncateRunes(body, MaxBodyRunes),
-	}
+	ev.Summary = LimitSummary(title, body)
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}

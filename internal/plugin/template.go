@@ -24,16 +24,22 @@ func TruncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-// RenderSummary formats title and body templates with given key-value pairs,
-// applying strict title (40 runes) and body (120 runes) truncation limits.
-func RenderSummary(titleTmpl, bodyTmpl string, vars map[string]string) model.Summary {
-	title := renderVars(titleTmpl, vars)
-	body := renderVars(bodyTmpl, vars)
-
+// LimitSummary applies the strict title (40 runes) and body (120 runes) limits
+// and marks the summary Truncated when either limit cut content.
+func LimitSummary(title, body string) model.Summary {
+	limitedTitle := TruncateRunes(title, MaxTitleRunes)
+	limitedBody := TruncateRunes(body, MaxBodyRunes)
 	return model.Summary{
-		Title: TruncateRunes(title, MaxTitleRunes),
-		Body:  TruncateRunes(body, MaxBodyRunes),
+		Title:     limitedTitle,
+		Body:      limitedBody,
+		Truncated: limitedTitle != title || limitedBody != body,
 	}
+}
+
+// RenderSummary formats title and body templates with given key-value pairs,
+// applying the LimitSummary limits.
+func RenderSummary(titleTmpl, bodyTmpl string, vars map[string]string) model.Summary {
+	return LimitSummary(renderVars(titleTmpl, vars), renderVars(bodyTmpl, vars))
 }
 
 func renderVars(tmpl string, vars map[string]string) string {

@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larksdk "github.com/larksuite/oapi-sdk-go/v3/event"
 	larkdispatcher "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 const (
@@ -142,6 +144,13 @@ func run(logger *channel.Logger) error {
 	b.dispatcher = newEventDispatcher(logger)
 	b.dispatcher.OnP2MessageReceiveV1(b.onMessage)
 	b.dispatcher.OnP2CardActionTrigger(b.onCardAction)
+	// The app subscription also delivers read receipts and reaction changes (the
+	// latter mostly echoes of this plugin's own receipt reaction). They carry no
+	// channel event, but an unregistered type makes the SDK log one error line per
+	// delivery, which buries real failures; acknowledge them silently.
+	b.dispatcher.OnP2MessageReadV1(ignoreLarkEvent[*larkim.P2MessageReadV1])
+	b.dispatcher.OnP2MessageReactionCreatedV1(ignoreLarkEvent[*larkim.P2MessageReactionCreatedV1])
+	b.dispatcher.OnP2MessageReactionDeletedV1(ignoreLarkEvent[*larkim.P2MessageReactionDeletedV1])
 
 	return plugin.Serve(&plugin.Handlers{
 		Apps: []plugin.App{
@@ -189,6 +198,9 @@ func newEventDispatcher(logger *channel.Logger) *larkdispatcher.EventDispatcher 
 	)
 	return dispatcher
 }
+
+// ignoreLarkEvent acknowledges a platform event type that has no channel meaning.
+func ignoreLarkEvent[T any](context.Context, T) error { return nil }
 
 // bindScope records the activated App scope.
 func (b *bridge) bindScope(app model.AppContext) {

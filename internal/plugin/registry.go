@@ -1231,16 +1231,16 @@ func (r *Registry) Normalize(appID string, event model.Event) (model.Event, erro
 	}
 
 	event.AppID = appID
-	if event.Summary.Title == "" {
-		event.Summary.Title = TruncateRunes(c.App.Name, MaxTitleRunes)
-	} else {
-		event.Summary.Title = TruncateRunes(event.Summary.Title, MaxTitleRunes)
+	title, body := event.Summary.Title, event.Summary.Body
+	if title == "" {
+		title = c.App.Name
 	}
-	if event.Summary.Body == "" {
-		event.Summary.Body = TruncateRunes(string(event.Data), MaxBodyRunes)
-	} else {
-		event.Summary.Body = TruncateRunes(event.Summary.Body, MaxBodyRunes)
+	if body == "" {
+		body = string(event.Data)
 	}
+	wasTruncated := event.Summary.Truncated
+	event.Summary = LimitSummary(title, body)
+	event.Summary.Truncated = event.Summary.Truncated || wasTruncated
 	return event, nil
 }
 

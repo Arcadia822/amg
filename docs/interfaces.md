@@ -132,6 +132,7 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 
 - 标题可选，缺省时使用应用名。
 - 标题与正文超出长度上限时由 AMG 截断，插件不必自己处理。实现上限为标题 40、正文 120 个 Unicode 字符（常量 `plugin.MaxTitleRunes` / `MaxBodyRunes`），对所有订阅者与通知通道一致。
+- 概要不完整时带 `summary.truncated: true`：按上限截断，或正文只是非文本内容的占位（如飞书图片的「(image 消息)」）。完整概要省略该字段。OMP/Pi 扩展只在概要不完整或正文为空时，在注入的通知后附一句改用 `amg_open` 读取全文的提示；完整概要不再附提示。
 - 完整内容通过 `amg_open` 获取。
 
 同一应用里，合并键相同的新通知替换旧通知。旧事件仍在应用的事件列表和历史中，红点不受替换影响。这样 Agent 回来时看到的是最新的 CI 结果，而不是已经过时的失败。
@@ -175,6 +176,8 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 `GET` 同一 `/owner` 路径读回当前非秘密资源元数据。`DELETE` 同一路径也接收 `{"owner_id":"<expected current owner>"}`，仅在期望 owner 一致时解绑；相同空状态可重复返回。解绑只改变未来事件策略，旧 owner 私有事件及工作范围仍保留原受众，不构成历史转移。资源绑定前可经 `resource.binding.validate` 调用来源 App 的只读前置检查；飞书对无实例归属 legacy lane 的阻止与保留例外见[旧线程保留隔离](../examples/plugins/channels/lark/README.md#旧线程保留隔离)，未绑定的连接与原线程继续运行。
 
 Agent 经普通 `amg_subscribe` 指定 `app` 与精确 `resource_id`。已绑定资源只允许真实登记的同 owner 调用方建立接收配置，普通管理配置也须指向同一 owner。`mode=new-session` 继续使用冻结的 `new-session-setup`，每个新匹配事件交给所选 Runtime 创建全新 Session，不寻找某个「当前 owner 会话」。`card.action` 沿用仅 `in-session` 的声明。
+
+**Owner 收件箱（2026-11-13）**：已绑定资源对其 owner 的作用类似收件箱。受众为 `owner` 的事件，若同 owner 没有任何 Session 的 in-session 规则或 new-session 规则匹配，仍投递给该 owner 的「当前 Session」：持有有效端点租约的 Session 中登记最早者；没有在线 Session 时取最新的未结束 Session。投递与规则命中相同：写入 `event_states`、生成通知并推送端点帧，因此 `card.action` 等事件无需订阅即可到达。长期运行的主 Session 不会被同一工作区里后起的临时 Session 接管；其租约失效后由下一个在线 Session 接手，新 Session 以同一 owner 登记即可收件。`explicit_sessions` 受众（`lark_thread_open` 等 `session_scoped` 线程）不受影响，只投递给其所属 Session。同 owner 其他 Session 的规则先命中时视为已认领，收件箱不重复投递。
 
 ```json
 {

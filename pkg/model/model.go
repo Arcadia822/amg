@@ -188,6 +188,10 @@ type ResourceDelivery struct {
 type Summary struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
+	// Truncated reports that Title/Body omit part of the event's content (cut at
+	// the summary limits, or a placeholder for non-text content), so a reader
+	// needs the full event to see it. Omitted when the summary is complete.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type Source struct {

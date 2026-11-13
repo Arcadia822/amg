@@ -107,6 +107,7 @@ interface ToolSchemaItem {
 interface AmgNotificationSummary {
   title?: string;
   body?: string;
+  truncated?: boolean;
 }
 
 interface AmgNotification {
@@ -133,10 +134,13 @@ function notificationText(notif: AmgNotification): string {
     summaryParts.push(notif.summary.body);
   }
   const summaryText = summaryParts.join(" - ");
-  if (summaryText) {
-    return `[AMG] ${notif.app_id} notification: ${summaryText}. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
-  }
-  return `[AMG] ${notif.app_id} notification. Use amg_open(event_id: "${notif.event_id}") or amg_notifications to read it.`;
+  const head = summaryText
+    ? `[AMG] ${notif.app_id} notification: ${summaryText}`
+    : `[AMG] ${notif.app_id} notification`;
+  // The summary already carries the whole message in the common case; point at
+  // the full event only when the summary is cut, a placeholder, or has no body.
+  const incomplete = notif.summary?.truncated === true || !notif.summary?.body;
+  return incomplete ? `${head} (summary incomplete; open the event with amg_open for the full content)` : head;
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
