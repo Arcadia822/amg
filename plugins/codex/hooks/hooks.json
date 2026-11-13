@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c \"import os, runpy, sys; sys.argv=[os.path.join(os.environ['PLUGIN_ROOT'],'scripts','amg_codex.py'),'hook','session-start']; runpy.run_path(sys.argv[0], run_name='__main__')\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c \"import os, runpy, sys; sys.argv=[os.path.join(os.environ['PLUGIN_ROOT'],'scripts','amg_codex.py'),'hook','user-prompt']; runpy.run_path(sys.argv[0], run_name='__main__')\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c \"import os, runpy, sys; sys.argv=[os.path.join(os.environ['PLUGIN_ROOT'],'scripts','amg_codex.py'),'hook','stop']; runpy.run_path(sys.argv[0], run_name='__main__')\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
