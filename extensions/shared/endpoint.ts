@@ -19,7 +19,25 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { SseParser, type SseFrame } from "./sse.js";
+
+/** Optional receiver diagnostics; logging must never write to the host terminal. */
+export function writeDebugLog(message: string): void {
+  const file = process.env.AMG_DEBUG_LOG_FILE?.trim();
+  if (!file) return;
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    appendFileSync(
+      file,
+      JSON.stringify({ timestamp: new Date().toISOString(), message }) + "\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+  } catch {
+    // Debug output is best-effort: do not interrupt delivery or fall back to stdout.
+  }
+}
 
 export type EndpointFetch = (
   url: string,

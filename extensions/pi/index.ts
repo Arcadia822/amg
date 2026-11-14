@@ -74,7 +74,7 @@ import { createInitialAttentionState,
 	parseSubscriptionRecords,
 	SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
 	SubscriptionRefresher } from "../shared/hints.js";
-import { createEndpointOwnership, runSessionEndpoint, type EndpointOwnership } from "../shared/endpoint.js";
+import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs } from "../shared/tool_specs.js";
 interface PiExtensionContext {
 	sessionManager: {
@@ -566,9 +566,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			);
 			// The send returned without throwing, which is not acceptance: the SDK
 			// exposes no receipt, so the outcome stays unknown.
-			console.log(
-				`[AMG-Pi] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`,
-			);
+			writeDebugLog(`[AMG-Pi] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
 		} catch (err) {
 			console.error(`[AMG-Pi] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
 		}
@@ -723,7 +721,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 					onTaskMessage: (message) => injectTaskFrame(message, sessionId, gen, "task-message"),
 					onControl: (control) => injectTaskFrame(control, sessionId, gen, "task-control"),
 					onHeartbeat: (heartbeat) => acknowledgeHeartbeat(heartbeat, sessionId, gen),
-					log: (message) => console.log(`[AMG-Pi] ${message}`),
+					log: (message) => writeDebugLog(`[AMG-Pi] ${message}`),
 				});
 				if (result.reason === "rejected" && !endpointStopped && gen === sessionGeneration) {
 					console.error(`[AMG-Pi] notification endpoint rejected (${result.status ?? "unknown"}), stopping`);
@@ -795,9 +793,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		startEndpoint(activeSessionId, sessionGeneration);
 		startBadgeChecker(activeSessionId, sessionGeneration);
 		const report = buildLocalCapabilitiesReport(true, "followUp");
-		console.log(
-			`[AMG-Pi] session ${activeSessionId} connected: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
-		);
+		writeDebugLog(`[AMG-Pi] session ${activeSessionId} connected: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`);
 	});
 
 	pi.on("session_before_switch", async (_event, ctx?: PiExtensionContext) => {

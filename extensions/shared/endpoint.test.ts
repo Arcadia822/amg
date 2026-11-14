@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createEndpointOwnership, runSessionEndpoint, type EndpointFetch, type EndpointOwnership } from "./endpoint.js";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointFetch, type EndpointOwnership } from "./endpoint.js";
 
 /** A 200 event-stream response that writes the given chunks and then closes. */
 function streamResponse(chunks: string[], status = 200): Response {
@@ -735,5 +738,71 @@ describe("AMG session endpoint client", () => {
 		});
 		assert.equal(calls, 1);
 		assert.equal(requested, "http://gw.test/base/api/v1/sessions/sess%2Fodd%20id/endpoint");
+	});
+});
+
+describe("receiver file debug logging", () => {
+	function withDebugFile(file: string | undefined, run: () => void): void {
+		const previous = process.env.AMG_DEBUG_LOG_FILE;
+		try {
+			if (file === undefined) delete process.env.AMG_DEBUG_LOG_FILE;
+			else process.env.AMG_DEBUG_LOG_FILE = file;
+			run();
+		} finally {
+			if (previous === undefined) delete process.env.AMG_DEBUG_LOG_FILE;
+			else process.env.AMG_DEBUG_LOG_FILE = previous;
+		}
+	}
+
+	function assertTerminalSilent(run: () => void): void {
+		const log = console.log;
+		const error = console.error;
+		const output: unknown[][] = [];
+		try {
+			console.log = (...args: unknown[]) => { output.push(args); };
+			console.error = (...args: unknown[]) => { output.push(args); };
+			run();
+			assert.deepEqual(output, []);
+		} finally {
+			console.log = log;
+			console.error = error;
+		}
+	}
+
+	it("is silent by default and with an empty file setting", () => {
+		for (const file of [undefined, "", "   "]) {
+			withDebugFile(file, () => assertTerminalSilent(() => writeDebugLog("notification sent")));
+		}
+	});
+
+	it("appends private JSONL records only when explicitly enabled", () => {
+		const dir = mkdtempSync(join(tmpdir(), "amg-debug-"));
+		const file = join(dir, "nested", "receiver.jsonl");
+		try {
+			withDebugFile(file, () => assertTerminalSilent(() => {
+				writeDebugLog("[AMG] notification sent");
+				writeDebugLog("[AMG-Pi] reconnect\nnext attempt");
+			}));
+			const records = readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+			assert.deepEqual(records.map((record) => record.message), ["[AMG] notification sent", "[AMG-Pi] reconnect\nnext attempt"]);
+			assert.ok(records.every((record) => !Number.isNaN(Date.parse(record.timestamp))));
+			if (process.platform !== "win32") {
+				assert.equal(statSync(file).mode & 0o777, 0o600);
+				assert.equal(statSync(join(dir, "nested")).mode & 0o777, 0o700);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not throw or fall back to the terminal when the sink is unwritable", () => {
+		const dir = mkdtempSync(join(tmpdir(), "amg-debug-failure-"));
+		try {
+			withDebugFile(dir, () => assertTerminalSilent(() => {
+				assert.doesNotThrow(() => writeDebugLog("notification delivery continues"));
+			}));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
