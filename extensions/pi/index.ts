@@ -153,8 +153,10 @@ function notificationText(notif: AmgNotification): string {
 		: `[AMG] ${notif.app_id} notification`;
 	// The summary already carries the whole message in the common case; point at
 	// the full event only when the summary is cut, a placeholder, or has no body.
-	const incomplete = notif.summary?.truncated === true || !notif.summary?.body;
-	return incomplete ? `${head} (summary incomplete; open the event with amg_open for the full content)` : head;
+	const incomplete = notif.summary?.truncated === true || !notif.summary?.body?.trim();
+	return incomplete
+		? `${head}\n\nUse amg_open(${JSON.stringify({ event_id: notif.event_id })}) for the full content.`
+		: head;
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
