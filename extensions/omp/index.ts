@@ -95,7 +95,7 @@ import {
   SUBSCRIPTION_CONTEXT_REFRESH_TIMEOUT_MS,
   SubscriptionRefresher,
 } from "../shared/hints.js";
-import { createEndpointOwnership, runSessionEndpoint, type EndpointOwnership } from "../shared/endpoint.js";
+import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs } from "../shared/tool_specs.js";
 
 interface ToolSchemaItem {
@@ -628,9 +628,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       );
       // The send returned without throwing, which is not acceptance: the SDK
       // exposes no receipt, so the outcome stays unknown.
-      console.log(
-        `[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`,
-      );
+      writeDebugLog(`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
     } catch (err) {
       console.error(
         `[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`,
@@ -844,7 +842,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
           onControl: (control) => injectControl(control, sessionId, gen),
           onHeartbeat: (heartbeat) =>
             acknowledgeHeartbeat(heartbeat, sessionId, gen),
-          log: (message) => console.log(`[AMG] ${message}`),
+          log: (message) => writeDebugLog(`[AMG] ${message}`),
         });
         if (
           result.reason === "rejected" &&
@@ -958,9 +956,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     startEndpoint(sessionId, gen);
     startBadgeChecker(sessionId, gen);
     const report = buildLocalCapabilitiesReport(true, "aside");
-    console.log(
-      `[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`,
-    );
+    writeDebugLog(`[AMG] session ${sessionId} registered: query="${report.query}", hint="${report.hint}", notification="${report.notification}"`);
   };
 
   // 1. Session Start Hook — first registration of the process's initial identity.
