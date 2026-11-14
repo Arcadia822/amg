@@ -374,3 +374,40 @@ for (const retry of ["delayed", "forced"] as const) {
     }
   });
 }
+
+test("OMP notification hints appear only when the summary needs the full event", async () => {
+  const gateway = await lifecycleHarness();
+  try {
+    const process = await gateway.launch("notification-summary");
+    await process.emit("session_start");
+    const attach = gateway.attaches.at(-1)!;
+    const cases = [
+      { summary: { title: "消息", body: "完整正文…" }, needsOpen: false },
+      { summary: { title: "消息", body: "完整正文", truncated: false }, needsOpen: false },
+      { summary: { title: "消息", body: "被截断的正文", truncated: true }, needsOpen: true },
+      { summary: { title: "被截断的标题", body: "完整正文", truncated: true }, needsOpen: true },
+      { summary: { title: "图片", body: "(image 消息)", truncated: true }, needsOpen: true },
+      { summary: { title: "附件", body: "(file 消息)", truncated: true }, needsOpen: true },
+      { summary: { title: "只有标题" }, needsOpen: true },
+      { summary: { body: "" }, needsOpen: true },
+      { summary: { body: " \n\t" }, needsOpen: true },
+      { summary: undefined, needsOpen: true },
+    ];
+    for (const [index, { summary, needsOpen }] of cases.entries()) {
+      const eventID = `evt-"summary-${index}\\test`;
+      gateway.frame(attach, "notification", { event_id: eventID, app_id: "lark", summary });
+      await waitFor(() => process.messages.length === index + 1);
+      const message = process.messages[index] as { content: string; details: { event_id: string } };
+      assert.equal(message.details.event_id, eventID);
+      assert.equal(message.content.includes("amg_open"), needsOpen, JSON.stringify(summary));
+      assert.equal(message.content.includes("amg_notifications"), false);
+      if (needsOpen) {
+        assert.ok(message.content.endsWith(`Use amg_open(${JSON.stringify({ event_id: eventID })}) for the full content.`));
+      } else {
+        assert.equal(message.content, `[AMG] lark notification: ${summary!.title} - ${summary!.body}`);
+      }
+    }
+  } finally {
+    await gateway.cleanup();
+  }
+});
