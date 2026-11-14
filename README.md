@@ -116,6 +116,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 | [Task 契约](docs/development/task-contract.md) | 派活、状态、回执恢复与 Codex 新会话验收；推荐行为 T1–T7 已确认，FAC-33 `9199bc9` 已交付 |
 | [App 存储契约](docs/development/app-storage-contract.md) | Core 存储抽象、ctx state 读写与原子快照后端；FAC-56 `77916e1` 已合入 |
 | [诊断与状态](docs/development/doctor.md) | `amg doctor` 与 `amg status` 的检查项、状态词、代码表、JSON 契约与只读边界 |
+| [OMP/Pi 扩展](extensions/README.md) | 会话接入与通知行为、环境变量，以及启动前设置 `AMG_DEBUG_LOG_FILE` 启用本地 JSONL 调试日志（默认关闭） |
 | [界面原型](https://github.com/Arcadia822/amg/blob/main/docs/prototype/app.html) | 订阅 Pad、来源与接入引导的交互演示，可在浏览器直接打开 |
 | [安装收尾演示](docs/development/install-roundtrip-demo.md) | `amg demo run/status/cleanup`：安装后由独立后台程序向当前真实会话的 Inbox 投递 nonce，会话读取并回复后后台核对同一 nonce；机器 JSON 状态、清理边界与真实宿主回执 |
 
