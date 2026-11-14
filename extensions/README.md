@@ -16,11 +16,30 @@ Canonical vocabulary; no compatibility alias exists.
 | :--- | :--- | :--- |
 | `AMG_URL` | yes | Gateway base URL. Absent → the extension registers nothing and stays inert. |
 | `AMG_TOKEN_FILE` | no | File holding the receiver credential sent as `Authorization: Bearer` on every request. Re-read per request, so a rotated file needs no restart. Absent → the extension sends the credential it adopted in-process, or no credential at all. Set but empty → no bearer. Set but unreadable → the request fails closed rather than silently switching identity. |
+| `AMG_DEBUG_LOG_FILE` | no | Append-only local JSONL file for routine OMP/Pi receiver diagnostics. Unset, empty or whitespace-only → disabled, with no routine debug output or file writes. Set it before launching the host process; see [Receiver debug logging](#receiver-debug-logging). |
 | `AMG_TRIGGER_ID` | no | Trigger that launched this session; binds the registration back to it. |
 | `AMG_EVENT_ID` | no | Event id carried into the initial input. |
 | `AMG_AGENT_ID` | no | Agent-level subscriber this session was launched for; sent as the registration's stable `owner_id`. |
 | `AMG_RUNTIME_ID` | no | Runtime target this session executes under; when set, recorded in `launch_settings` and inherited for `new-session` subscriptions. |
 | `AMG_WORKSPACE` | no | Configured Runtime workspace identity, recorded unchanged in registration and inherited launch settings. The Runtime expands `~` and relative paths; absent → use the session's current working directory. |
+
+## Receiver debug logging
+
+Set `AMG_DEBUG_LOG_FILE` in the environment **before launching OMP or Pi**. For example, from the
+directory where you want to keep the logs:
+
+```sh
+AMG_DEBUG_LOG_FILE="$PWD/.amg-debug/omp.jsonl" omp
+AMG_DEBUG_LOG_FILE="$PWD/.amg-debug/pi.jsonl" pi
+```
+
+Choose the command for your host. An already-running OMP/Pi process does not inherit later shell
+environment changes; launch a new process with the setting to enable logging.
+
+Each diagnostic appends one JSON object with `timestamp` (UTC ISO 8601) and `message`, followed by a
+newline. New files use mode `0600` and new parent directories use `0700`; existing permissions are
+left unchanged. Routine receiver diagnostics never print to the host terminal. File-write failures
+are silently ignored so event delivery continues; genuine errors still use stderr.
 
 ## Credential
 
