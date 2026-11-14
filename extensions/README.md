@@ -214,9 +214,10 @@ Delivery semantics:
   the remote process was killed. Both use the harness's delivery class above.
 - The SDK's `sendMessage` returns void, so there is no receipt and host acceptance is not observable
   from the extension. An event is recorded as attempted when the send is made; a synchronous send
-  failure and the receipt-less unknown outcome are each logged truthfully as a one-line event-ID
-  diagnostic (never token or message content), and neither is ever resent automatically: there is
-  no reliable retry queue, cursor or ack for notifications. The endpoint lease governs Task-message
+  failure is reported on stderr, while the receipt-less unknown outcome uses the optional
+  [receiver debug log](#receiver-debug-logging). Both diagnostics identify the event (never token or
+  message content), and neither outcome is ever resent automatically: there is no reliable retry
+  queue, cursor or ack for notifications. The endpoint lease governs Task-message
   reachability, not notification replay.
 
 ## Unread hints and context hook
@@ -248,8 +249,9 @@ conversation turns without triggering unsolicited turns or modifying persistent 
   `badgeGeneration`, aborts in-flight checks, and clears both the snapshot and display throttle. Shutdown
   stops all loops and aborts pending queries immediately.
 - **Local capabilities reporting**: On successful session registration, the extension inspects its verified
-  bindings and logs a truthful local capabilities report (`query`, `hint`, `notification`). Failed registration
-  does not start badge checking or the endpoint and does not report active capabilities.
+  bindings and records its local capabilities (`query`, `hint`, `notification`) through the optional
+  [receiver debug log](#receiver-debug-logging). Failed registration does not start badge checking or
+  the endpoint and does not report active capabilities.
 
 ## Active subscriptions and context hook
 
