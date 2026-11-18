@@ -36,6 +36,58 @@ amg tool amg_send --session <session> --json '{"format":"amg.message.v1","target
 
 Opening the event is not the result. The result is what you actually did.
 
+## Answer a human in the bot channel
+
+This is the default path for a real person's message. `lark_thread_open` is not a substitute: it opens a temporary session thread instead of answering the conversation the person wrote in.
+
+1. Find the message event.
+
+```sh
+amg tool amg_apps --session <session> --json '{}'
+amg tool amg_app --session <session> --json '{"app_id":"lark","resource_id":"<resource>","limit":20}'
+```
+
+Pass `resource_id` when the App has more than one concrete instance; without it the listing stays inside this session's own audience.
+
+2. Open the event you will answer and keep its `id`.
+
+```sh
+amg tool amg_open --session <session> --json '{"event_id":"<event>","limit":20000}'
+```
+
+Do not build an `event_id` from a summary or from the platform `message_id`. Answer an event that actually reached this session: the preflight checks the recorded wake, so an event you only found by paging retained history is usually not answerable. If the preflight refuses, that is the fact to report, not a reason to pick another lane.
+
+3. Confirm the channel facts, then reply.
+
+```sh
+amg tool amg_channels --session <session> --json '{}'
+amg tool lark_reply --session <session> --json '{"event_id":"<event>","content":"..."}'
+```
+
+`amg_channels` is read-only and keeps three facts apart: `supported` is the provider declaration in the App's manifest, `bound` is the explicit-owner binding of that concrete resource, and `verified` exists only after one recorded inbound wake plus a same-conversation send receipt. Choose a resource whose `bound` is true; `verified` tells you whether an exchange was already recorded, not whether this one is allowed. `lark_reply` takes the conversation from the event and sends plain text in that same direct chat, with no thread.
+
+4. Read the receipt. `{"message_id":"...","conversation_id":"...","verified":true}` means the platform accepted the message and Core recorded this exchange as verification. `verified: false` with `verification_problem` means the message may have been sent but the exchange was not recorded: keep the `message_id`, report the problem, and do not resend. A refused preflight (`nothing was sent`) leaves no platform side effect; do not route the same text through `lark_thread_open` instead.
+
+A transport error, a 5xx or an unparseable response is not a definite non-send. Core keeps the claim and turns it `ambiguous` after the attempt lease, and the person may already have the message; check before any new attempt.
+
+## Report orchestration progress in channel mode
+
+Multi-task progress, ongoing status and checkpoints are reports to a person, so they default to channel mode: answer in the conversation the person is already in.
+
+- With an inbound event, answer it:
+
+```sh
+amg tool lark_reply --session <session> --json '{"event_id":"<event>","content":"..."}'
+```
+
+- Without an inbound event there is nothing to reply to. Say that explicitly ("you have no message here for me to answer") and only then choose the thread lane on purpose:
+
+```sh
+amg tool lark_thread_open --session <session> --json '{"content":"...","title":"status"}'
+```
+
+Silently opening a thread, or using one as if it answered a message, is the wrong lane: the report lands in a temporary session thread the person is not reading, and thread replies never count as channel evidence. Cards and interactive buttons exist only in that thread; channel replies are plain text.
+
 ## Watch CI or review feedback in the current session
 
 1. Discover the real filter paths.

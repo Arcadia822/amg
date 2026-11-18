@@ -40,6 +40,14 @@ The gateway's own tool catalog is authoritative. Discover it with ` + "`amg_apps
 - ` + "`amg_subscribe`" + ` defaults to the App's declared mode. Pass ` + "`mode`" + ` and ` + "`enable-notify`" + ` explicitly when the lifecycle matters.
 - Opening or clearing an event is not proof that the business task completed. Report the actual result.
 
+## Human channel
+
+- A bot channel answers a real person. Read ` + "`amg_channels`" + ` before choosing a lane: ` + "`supported`" + ` is the provider declaration, each resource's ` + "`bound`" + ` is an explicit-owner binding, and ` + "`verified`" + ` exists only after one recorded inbound wake plus a same-conversation send receipt. A bound resource is not a verified channel.
+- Answer an inbound human message with that App's channel reply tool, never a thread tool: for the lark App it is ` + "`lark_reply`" + ` with ` + "`event_id`" + ` and ` + "`content`" + `. The answer lands in the same conversation the person wrote in.
+- A thread tool such as ` + "`lark_thread_open`" + ` opens this session's temporary work lane in the owner's direct chat. It is not the human-facing main channel: orchestration progress, ongoing reports and checkpoints default to channel mode, and a thread reply does not answer the message.
+- Cards and interactive buttons exist only in that thread lane. A channel reply is plain text; never claim a card or a button arrives in channel mode.
+- A refused preflight sends nothing and leaves no platform side effect. Do not open a thread to route the same text around the refusal. An unknown result (transport error, 5xx, unreadable response) is not a definite non-send, so do not resend blindly.
+
 ## Failure
 
 If the gateway is unreachable or the session is not registered, say so plainly. Never invent message content, a session ID, or a successful send.

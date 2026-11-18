@@ -1,6 +1,6 @@
 # 飞书渠道 App（FAC-43）
 
-把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件。可将一个具体 App 绑定给稳定 Agent 身份，通过普通订阅交给其 Runtime；临时工作 Session 继续使用 `lark_thread_open` 单聊线程与状态卡片。真人原消息保留接收／已读 Reaction，任意回复和群管理仍由 Agent 使用 lark-cli 或 MCP 工具完成。
+把飞书（Lark）企业自建应用的长连接事件转换成 AMG 事件。可将一个具体 App 绑定给稳定 Agent 身份，通过普通订阅交给其 Runtime；对真人来信的回复默认用 `lark_reply` 落在同一个私聊会话（channel mode），`lark_thread_open` 的单聊线程与状态卡片只用于 Session 的临时工作线程。真人原消息保留接收／已读 Reaction，群管理与其它平台操作仍由 Agent 使用 lark-cli 或 MCP 工具完成。
 
 ## 目录与模块边界
 
@@ -148,6 +148,16 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 - 发送成功即返回 message id；只有在 Core 核对过投递、认领与会话一致后，回执才同时标记 `verified: true`。若发送成功但核对被拒，回执返回 `verification_problem`，不把「已送达」说成「已验证」，也不建议重发。
 - 幂等键由 `(app, resource, event_id)` 派生，不含正文；同一事件只允许一个存活 Session 回复，接管沿用同一键，已回复的事件预检返回 `replay` 与既有 message id，App 不再发送。
 
+### 使用顺序：channel mode 优先
+
+编排、多任务进度、持续汇报与 checkpoint 都是对人说的话，默认走 `lark_reply` 的 channel mode：先用只读的 `amg_channels` 看该 App 的 `supported` 与具体资源的 `bound` / `verified`，选定已绑定资源，再对真人来信的 `event_id` 回复。回复落在原私聊会话，不新开线程。
+
+`lark_thread_open` 只用于当前 Session 的临时工作线程（thread mode），不是人机主通道，也不能替代「回答某一条来信」：线程消息不会被当成 channel 证据，编排汇报也不该静默开一条人不会去读的线程。
+
+- 三级事实分开看：`supported` 只是 manifest 的提供方声明；`bound` 是 `explicit-owner` 绑定；`verified` 只有一次真实的「入站已唤醒本 Session + 同会话发送回执」被 Core 记录后才成立。`bound` 不等于 `verified`，只出站、临时线程与手动补读都不算。
+- 卡片和交互按钮只存在于 `lark_thread_open` 的线程卡片里；bot_channel 回复只有普通文本，不得声称 channel mode 能发卡片。
+- 预检被拒（未绑定、事件没有真正唤醒本 Session、不是单聊）时没有任何平台副作用，不得改用线程工具把同一段话发出去；传输失败、5xx 与无法解析的应答属于结果未知，不得盲目重发，认领会按租约转为 `ambiguous`。
+
 `lark_thread_open` 建立的会话线程是临时工作通道，**不构成** bot_channel 验证证据。真实飞书双向收发仍需在已授权的真实应用上按验收脚本执行；本仓库的假平台测试只证明逻辑与判定，不代表真实通道已通过。
 
 ## 真实限制（必须知道）
@@ -157,7 +167,7 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 3. **3 秒确认窗口**：Core 慢时平台会重推；去重靠 `dedup_key`。若 Core 长时间不可用，平台重推耗尽后该事件丢失。
 4. **身份解析失败**：见上节；这是有意的 fail-closed，代价是群里的 @ 不唤醒。
 6. **旁听范围取决于租户审批**：全量群消息需要 `im:message.group_msg`（敏感权限，需管理员批准）。没有该权限时插件仍可用，但只能收到 @ 与单聊。
-8. **会话线程**：本插件不声明 behaviors；唯一工具 `lark_thread_open` 管理 owner 单聊里的线程和状态卡片。
+8. **工具**：本插件不声明 behaviors；`lark_reply` 回答真人私聊来信（普通文本，channel mode），`lark_thread_open` 管理 owner 单聊里的临时工作线程和状态卡片。
 9. **卡片回调版本**：只用新版 `card.action.trigger`（旧版「消息卡片回传交互」不支持长连接）。
 10. **`source.verified=false`**：长连接没有可校验的签名；不要把渠道事件当作可信入站。
 
