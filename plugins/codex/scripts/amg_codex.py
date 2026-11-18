@@ -513,7 +513,7 @@ def thread_is_idle(session_id: str) -> bool:
         cmd += ["--sock", remote.removeprefix("unix://")]
     try:
         return asyncio.run(read_thread_status(session_id, cmd)) == "idle"
-    except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+    except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         return False
 
 
