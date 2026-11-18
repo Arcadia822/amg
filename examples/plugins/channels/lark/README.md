@@ -142,10 +142,11 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 
 `lark_reply` 是对人的直接回复工具：
 
-- 输入 `event_id`（要回复的入站事件）与 `content`；平台会话与消息身份不接受调用方指定。
-- 用本 bot 向 `lark/owner_open_id` 的单聊发送**普通文本**（不是线程、不是群发）；平台返回的 `chat_id` 与 `message_id` 构成回执。
-- 发送成功即返回 message id；只有在 Core 核对过事件投递与会话一致后，回执才同时标记 `verified: true`。若发送成功但核对被拒，回执返回 `verification_problem`，不把「已送达」说成「已验证」，也不建议重发。
-- 平台幂等键由 `event_id + content` 派生，重试复用同一条已接受的消息。
+- 输入 `event_id`（要回复的入站事件）与 `content`；平台会话与消息身份不接受调用方指定，也不会用配置里的 owner open_id 顶替。
+- 发送前必须通过 Core 预检（`PrepareBotChannelReply`）：工具调用被派发时绑定的 App 与具体资源、`explicit-owner` 绑定、入站事件已**真的唤醒**本 Session、事件是直接对话；任一不满足就拒绝，且**不发生任何平台调用**。
+- 预检返回事件里的 `chat_id` 与幂等键，`lark_reply` 用 `chat_id` 发**普通文本**（不是线程、不是群发），平台返回的 `chat_id` 与 `message_id` 构成回执。
+- 发送成功即返回 message id；只有在 Core 核对过投递、认领与会话一致后，回执才同时标记 `verified: true`。若发送成功但核对被拒，回执返回 `verification_problem`，不把「已送达」说成「已验证」，也不建议重发。
+- 幂等键由 `(app, resource, event_id)` 派生，不含正文；同一事件只允许一个存活 Session 回复，接管沿用同一键，已回复的事件预检返回 `replay` 与既有 message id，App 不再发送。
 
 `lark_thread_open` 建立的会话线程是临时工作通道，**不构成** bot_channel 验证证据。真实飞书双向收发仍需在已授权的真实应用上按验收脚本执行；本仓库的假平台测试只证明逻辑与判定，不代表真实通道已通过。
 
