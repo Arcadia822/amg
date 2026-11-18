@@ -588,11 +588,18 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				if err := validateAppToolArguments(appTool.InputSchema, args); err != nil {
 					return nil, err
 				}
-				// The catalog decided which App owns this tool; Core binds that
-				// App, the registered session and the transport operation into a
-				// scope the tool cannot restate. Release retires it when the call
-				// returns, so nothing the tool kept stays usable afterwards.
-				scope, err := t.Core.ToolCall(ctx, appTool.App)
+				// The catalog decided which App owns this tool and which concrete
+				// resource it is bound to; Core binds that App, the resource, the
+				// registered session and the transport operation into a scope the
+				// tool cannot restate. Release retires it when the call returns, so
+				// nothing the tool kept stays usable afterwards.
+				callCtx := ctx
+				if resourceID := strings.TrimSpace(appTool.ResourceID); resourceID != "" {
+					resourceAccess := model.AccessContextFrom(ctx)
+					resourceAccess.ResourceID = resourceID
+					callCtx = model.WithAccessContext(ctx, resourceAccess)
+				}
+				scope, err := t.Core.ToolCall(callCtx, appTool.App)
 				if err != nil {
 					return nil, err
 				}

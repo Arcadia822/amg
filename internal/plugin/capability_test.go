@@ -118,3 +118,110 @@ func TestBotChannelCapabilityRequiresInSessionDelivery(t *testing.T) {
 		t.Fatalf("a channel that cannot reach an active session must not claim bot_channel, got %v", err)
 	}
 }
+
+// channelSchemaApp compiles one App with an explicit delivery declaration and a
+// schema that really carries a direct/group field, so each negative case differs
+// only in the capability it declares.
+func channelSchemaApp(t *testing.T, delivery model.AppDelivery, capability model.AppCapability) error {
+	t.Helper()
+	_, err := CompileApp(model.App{
+		ID:           "channel_probe",
+		Delivery:     delivery,
+		Capabilities: []model.AppCapability{capability},
+		Schema: json.RawMessage(`{
+		  "$schema": "https://json-schema.org/draft/2020-12/schema",
+		  "type": "object",
+		  "properties": {
+		    "type": {"type": "string", "enum": ["message.received", "message.mention"]},
+		    "data": {
+		      "type": "object",
+		      "properties": {
+		        "chat_id": {"type": "string"},
+		        "chat_type": {"type": "string", "enum": ["p2p", "group"]},
+		        "thread": {"type": "object", "properties": {"id": {"type": "string"}}},
+		        "count": {"type": "integer"}
+		      }
+		    }
+		  }
+		}`),
+	})
+	return err
+}
+
+func mixedDelivery() model.AppDelivery {
+	return model.AppDelivery{
+		Modes:       []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession},
+		DefaultMode: model.SubscriptionModeInSession,
+	}
+}
+
+func TestBotChannelDeclaresADirectConversation(t *testing.T) {
+	capability := validBotChannel()
+	capability.DirectField = "data.chat_type"
+	capability.DirectValues = []string{"p2p"}
+	if err := channelSchemaApp(t, mixedDelivery(), capability); err != nil {
+		t.Fatalf("a complete direct declaration must compile: %v", err)
+	}
+}
+
+func TestBotChannelRejectsAnInboundTypeThatCannotWakeASession(t *testing.T) {
+	delivery := mixedDelivery()
+	delivery.ByEventType = map[string][]string{"message.received": {model.SubscriptionModeNewSession}}
+	capability := validBotChannel()
+	capability.InboundEventTypes = []string{"message.received"}
+	err := channelSchemaApp(t, delivery, capability)
+	if err == nil || !strings.Contains(err.Error(), "in-session") {
+		t.Fatalf("a type overridden to new-session-only cannot carry bot_channel, got %v", err)
+	}
+}
+
+func TestBotChannelRejectsAConversationFieldThatCannotBeAString(t *testing.T) {
+	cases := map[string]model.AppCapability{}
+	object := validBotChannel()
+	object.ConversationField = "data.thread"
+	cases["object"] = object
+	number := validBotChannel()
+	number.ConversationField = "data.count"
+	cases["integer"] = number
+	top := validBotChannel()
+	top.ConversationField = "type"
+	cases["outside data"] = top
+	spaced := validBotChannel()
+	spaced.ConversationField = " data.chat_id"
+	cases["leading space"] = spaced
+	gap := validBotChannel()
+	gap.ConversationField = "data..chat_id"
+	cases["empty segment"] = gap
+	for name, capability := range cases {
+		if err := channelSchemaApp(t, mixedDelivery(), capability); err == nil {
+			t.Errorf("%s: a conversation field Core cannot read as a string must be refused", name)
+		}
+	}
+}
+
+func TestBotChannelDirectDeclarationMustBeConsistent(t *testing.T) {
+	fieldOnly := validBotChannel()
+	fieldOnly.DirectField = "data.chat_type"
+	valuesOnly := validBotChannel()
+	valuesOnly.DirectValues = []string{"p2p"}
+	emptyValue := validBotChannel()
+	emptyValue.DirectField = "data.chat_type"
+	emptyValue.DirectValues = []string{"p2p", " "}
+	objectField := validBotChannel()
+	objectField.DirectField = "data.thread"
+	objectField.DirectValues = []string{"p2p"}
+	duplicate := validBotChannel()
+	duplicate.DirectField = "data.chat_type"
+	duplicate.DirectValues = []string{"p2p", "p2p"}
+	for name, capability := range map[string]model.AppCapability{
+		"field without values": fieldOnly,
+		"values without field": valuesOnly,
+		"empty value":          emptyValue,
+		"non-string field":     objectField,
+		"duplicate value":      duplicate,
+	} {
+		if err := channelSchemaApp(t, mixedDelivery(), capability); err == nil {
+			t.Errorf("%s: an inconsistent direct declaration must be refused", name)
+		}
+	}
+}

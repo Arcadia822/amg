@@ -561,6 +561,27 @@ func (g *generation) serveInbound(frame wireFrame) {
 			return
 		}
 		_ = g.writeResponse(ctx, id, verification, nil)
+	case "ctx.channel.prepare":
+		if rec.tool == nil {
+			g.replyErr(ctx, id, fmt.Errorf("background app scope has no called session, so it cannot answer a bot channel: %w", model.ErrForbidden))
+			return
+		}
+		responder, ok := rec.tool.(model.BotChannelResponder)
+		if !ok {
+			g.replyErr(ctx, id, fmt.Errorf("app scope cannot authorize a bot channel reply: %w", model.ErrForbidden))
+			return
+		}
+		var req model.BotChannelReplyRequest
+		if err := json.Unmarshal(params.Input, &req); err != nil {
+			g.replyErr(ctx, id, fmt.Errorf("invalid bot channel reply request: %w", err))
+			return
+		}
+		plan, err := responder.PrepareBotChannelReply(ctx, req)
+		if err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		_ = g.writeResponse(ctx, id, plan, nil)
 	case "ctx.subscribe":
 		if rec.tool == nil {
 			g.replyErr(ctx, id, fmt.Errorf("background app scope cannot subscribe: %w", model.ErrForbidden))

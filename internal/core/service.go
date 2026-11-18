@@ -42,6 +42,10 @@ type notifyTask struct {
 	sessionID      string
 	subscriptionID string
 	notification   model.Notification
+	// eventIDs are the events this wake actually carries. An immediate wake
+	// carries one; a closed window carries every event in its batch, so the
+	// positive receipt is written for each of them, not just the representative.
+	eventIDs []string
 	// suppress records the notification without waking a waiter: the event stays
 	// visible on the notification and badge surfaces, and a quiet period never
 	// injects it into a running session later.
@@ -800,6 +804,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 					sessionID:      sess.id,
 					subscriptionID: notifySubscriptionID,
 					notification:   notif,
+					eventIDs:       []string{event.ID},
 					// A quiet period records the notification without a wake: the event
 					// keeps its badge and stays readable, and nothing is injected later.
 					suppress: immediateQuiet,
@@ -1403,7 +1408,9 @@ func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) 
 			if task.suppress {
 				continue
 			}
-			s.notifyWaiters(task.sessionID, &task.notification)
+			if s.notifyWaiters(task.sessionID, &task.notification) {
+				s.markWakeDelivered(task.sessionID, task.eventIDs)
+			}
 		}
 		s.runBehaviors(turnCtx, batch.behavior)
 		s.deliverRuntimeRequests(batch.runtime)

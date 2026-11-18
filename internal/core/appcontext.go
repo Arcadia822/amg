@@ -87,12 +87,16 @@ func (c *appContext) Publish(ctx context.Context, event model.Event) (model.Even
 
 // toolCallScope is one App tool call. Core resolves the caller from the registered
 // session row and the transport's operation identity; the tool arguments never
-// supply either. Release retires it, and the call context bounds it as well.
+// supply either. resourceID is the concrete resource the catalog dispatched the
+// tool for, also never taken from arguments, so a bot channel receipt is judged
+// against the scope the call was authorized with. Release retires it, and the
+// call context bounds it as well.
 type toolCallScope struct {
 	appContext
-	caller model.CallerRef
-	ctx    context.Context
-	cancel context.CancelFunc
+	caller     model.CallerRef
+	resourceID string
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu       sync.Mutex
 	released bool
@@ -107,6 +111,7 @@ func (s *Service) ToolCall(ctx context.Context, appID string) (model.ToolCallSco
 	if sessionID == "" {
 		return nil, fmt.Errorf("%w: an app tool call requires a registered session", ErrInvalid)
 	}
+	resourceID := strings.TrimSpace(access.ResourceID)
 
 	s.mu.Lock()
 	if s.closed {
@@ -114,6 +119,13 @@ func (s *Service) ToolCall(ctx context.Context, appID string) (model.ToolCallSco
 		return nil, ErrClosed
 	}
 	session, err := s.subscriberLocked(ctx, sessionID)
+	if err == nil && resourceID != "" {
+		// A tool bound to a concrete resource can only narrow authority: the
+		// resource must be one this App declares before the scope carries it.
+		if _, declared := s.declaredResourceLocked(appID, resourceID); !declared {
+			err = fmt.Errorf("%w: resource %q is not declared by app %q", ErrForbidden, resourceID, appID)
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -137,8 +149,9 @@ func (s *Service) ToolCall(ctx context.Context, appID string) (model.ToolCallSco
 			OwnerID:     session.OwnerID,
 			OperationID: strings.TrimSpace(access.OperationID),
 		},
-		ctx:    callCtx,
-		cancel: cancel,
+		resourceID: resourceID,
+		ctx:        callCtx,
+		cancel:     cancel,
 	}, nil
 }
 
@@ -178,11 +191,28 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 	return t.appContext.Publish(ctx, event)
 }
 
+// PrepareBotChannelReply asks Core to authorize one outbound answer before the
+// provider sends it. The App and the concrete resource are the ones this tool
+// call was dispatched for; the request names only the inbound event. Core
+// validates the bound owner, the caller's real wake delivery and the direct
+// conversation, then claims the event exclusively for this session.
+func (t *toolCallScope) PrepareBotChannelReply(ctx context.Context, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
+	if err := t.valid(ctx); err != nil {
+		return model.BotChannelReplyPlan{}, err
+	}
+	access := model.AccessContextFrom(t.ctx)
+	access.SessionID = t.caller.SessionID
+	access.OperationID = t.caller.OperationID
+	ctx = model.WithAccessContext(ctx, access)
+	return t.svc.PrepareBotChannelReply(ctx, t.appID, t.resourceID, req)
+}
+
 // RecordBotChannelReply submits one reply receipt for an App that declares
-// bot_channel. The caller is the bound session; Core re-checks the delivery,
-// the declared inbound type and the conversation before storing any evidence,
-// and this method never binds a resource, creates a subscription or picks a
-// runtime.
+// bot_channel. The App identity and authorized resource come from the scope, so
+// another App or another resource can never be evidenced through this call.
+// Core re-checks the delivery, the declared inbound type, the claim and the
+// conversation before storing any evidence, and this method never binds a
+// resource, creates a subscription or picks a runtime.
 func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model.BotChannelReply) (model.BotChannelVerification, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.BotChannelVerification{}, err
@@ -191,7 +221,7 @@ func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model
 	access.SessionID = t.caller.SessionID
 	access.OperationID = t.caller.OperationID
 	ctx = model.WithAccessContext(ctx, access)
-	return t.svc.RecordBotChannelReply(ctx, receipt)
+	return t.svc.RecordBotChannelReply(ctx, t.appID, t.resourceID, receipt)
 }
 
 // Subscribe creates a subscription for the bound caller. The caller and the

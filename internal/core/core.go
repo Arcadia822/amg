@@ -593,21 +593,45 @@ func (s *Service) Close() error {
 // because an attached endpoint is the session's live signal and must not depend
 // on a long-poll also being registered. Both sends are non-blocking: a full
 // mailbox drops the frame, and the notification row stays durable.
-func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) {
-	s.pushEndpoint(subscriberID, model.EndpointFrame{Kind: model.EndpointFrameNotification, Notification: notif})
+//
+// It reports whether at least one live signal accepted the frame. That boolean
+// is the only positive wake receipt Core has: a dropped frame, an offline
+// session or a suppressed notification returns false and must never be turned
+// into a delivered fact.
+func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) bool {
+	delivered := s.pushEndpoint(subscriberID, model.EndpointFrame{Kind: model.EndpointFrameNotification, Notification: notif})
 
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
 
-	chs := s.waiters[subscriberID]
-	if len(chs) == 0 {
-		return
-	}
-
-	for _, ch := range chs {
+	for _, ch := range s.waiters[subscriberID] {
 		select {
 		case ch <- notif:
+			delivered = true
 		default:
+		}
+	}
+	return delivered
+}
+
+// markWakeDelivered records the event-specific receipt a live wake produced.
+// It runs after the notification committed, so its own failure is logged by the
+// caller and never rolls back durable state; the rows stay eligible for a later
+// real wake instead of claiming one that did not happen.
+func (s *Service) markWakeDelivered(sessionID string, eventIDs []string) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, eventID := range eventIDs {
+		if eventID == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE event_states SET wake_delivered = 1 WHERE subscriber_id = ? AND event_id = ?
+		`, sessionID, eventID); err != nil {
+			return
 		}
 	}
 }

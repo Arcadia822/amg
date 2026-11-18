@@ -188,6 +188,13 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 		if len(capability.InboundEventTypes) == 0 {
 			return fmt.Errorf("capability %q requires inbound_event_types: the event types that carry a human's message", name)
 		}
+		// A bot channel can only be advertised for event types that can reach a
+		// running session. An App that overrides every advertised type to
+		// new-session-only cannot answer in the conversation the human already
+		// wrote in, so it must not compile as bot_channel.
+		if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, "") {
+			return fmt.Errorf("capability %q requires in-session delivery: an active session must be reachable", name)
+		}
 		inbound := make(map[string]bool, len(capability.InboundEventTypes))
 		for _, eventType := range capability.InboundEventTypes {
 			eventType = strings.TrimSpace(eventType)
@@ -201,19 +208,88 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 			if len(eventTypes) > 0 && !slices.Contains(eventTypes, eventType) {
 				return fmt.Errorf("capability %q inbound event type %q is not declared by the App schema", name, eventType)
 			}
+			if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, eventType) {
+				return fmt.Errorf("capability %q inbound event type %q cannot be delivered in-session, so an active session cannot be woken by it", name, eventType)
+			}
 		}
-		field := strings.TrimSpace(capability.ConversationField)
-		if field == "" {
-			return fmt.Errorf("capability %q requires conversation_field: the data path naming the platform conversation", name)
+		if err := validateDataStringPath(capability.ConversationField, validators); err != nil {
+			return fmt.Errorf("capability %q conversation_field: %w", name, err)
 		}
-		if _, ok := validators[field]; !ok {
-			return fmt.Errorf("capability %q conversation_field %q is not a declared schema property", name, field)
+		directField := strings.TrimSpace(capability.DirectField)
+		if directField != "" {
+			if err := validateDataStringPath(capability.DirectField, validators); err != nil {
+				return fmt.Errorf("capability %q direct_field: %w", name, err)
+			}
 		}
-		if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, "") {
-			return fmt.Errorf("capability %q requires in-session delivery: an active session must be reachable", name)
+		if (directField == "") != (len(capability.DirectValues) == 0) {
+			return fmt.Errorf("capability %q direct_field and direct_values must be declared together", name)
+		}
+		directValues := make(map[string]bool, len(capability.DirectValues))
+		for _, value := range capability.DirectValues {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				return fmt.Errorf("capability %q direct_values contains an empty value", name)
+			}
+			if directValues[value] {
+				return fmt.Errorf("capability %q declares direct value %q twice", name, value)
+			}
+			directValues[value] = true
 		}
 	}
 	return nil
+}
+
+// validateDataStringPath accepts one capability field path. It must be a dotted
+// path below "data", declared by the App schema, and typed so it can actually
+// yield the string Core compares. Whitespace is trimmed once and a path with
+// inner whitespace or an empty segment is refused, so validation and
+// consumption read the same value instead of one trimming what the other keeps.
+func validateDataStringPath(raw string, validators map[string]*FieldValidator) error {
+	path := strings.TrimSpace(raw)
+	if path == "" {
+		return fmt.Errorf("requires a data path naming a string property")
+	}
+	if path != raw || strings.ContainsAny(path, " \t\r\n") {
+		return fmt.Errorf("%q must not contain whitespace", path)
+	}
+	if !strings.HasPrefix(path, "data.") {
+		return fmt.Errorf("%q must be a data path below \"data\"", path)
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "data."), ".") {
+		if part == "" {
+			return fmt.Errorf("%q has an empty path segment", path)
+		}
+	}
+	validator, ok := validators[path]
+	if !ok {
+		return fmt.Errorf("%q is not a declared schema property", path)
+	}
+	if !validatorAllowsString(validator) {
+		return fmt.Errorf("%q is not declared as a string property", path)
+	}
+	return nil
+}
+
+// validatorAllowsString reports whether every conjunctive schema admits a
+// string and, when a union exists, at least one member does too.
+func validatorAllowsString(validator *FieldValidator) bool {
+	allows := func(sch *jsonschema.Schema) bool {
+		return slices.Contains(schemaTypes(sch), "string")
+	}
+	for _, sch := range validator.All {
+		if !allows(sch) {
+			return false
+		}
+	}
+	if len(validator.Any) == 0 {
+		return len(validator.All) > 0
+	}
+	for _, sch := range validator.Any {
+		if allows(sch) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {

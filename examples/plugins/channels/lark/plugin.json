@@ -25,7 +25,9 @@
         {
           "name": "bot_channel",
           "inbound_event_types": ["message.mention", "message.received"],
-          "conversation_field": "data.chat_id"
+          "conversation_field": "data.chat_id",
+          "direct_field": "data.chat_type",
+          "direct_values": ["p2p"]
         }
       ],
       "credentials": [

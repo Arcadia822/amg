@@ -618,7 +618,17 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 		`, model.DeliveryBatchDispatched, notif.ID, now, batchID); err != nil {
 			return nil, fmt.Errorf("failed to close delivery batch: %w", err)
 		}
-		return func() { s.notifyWaiters(ownerID, &notif) }, nil
+		// The closed window is one wake that carries every member of the batch,
+		// so a real delivery receipts each event, not only the representative.
+		eventIDs := make([]string, 0, len(events))
+		for _, event := range events {
+			eventIDs = append(eventIDs, event.ID)
+		}
+		return func() {
+			if s.notifyWaiters(ownerID, &notif) {
+				s.markWakeDelivered(ownerID, eventIDs)
+			}
+		}, nil
 	}
 
 	return s.dispatchBatchLaunchTx(ctx, tx, batch, ownerID, appID, instruction, setupJSON, budgetJSON, notifyInt, events, summary, now)

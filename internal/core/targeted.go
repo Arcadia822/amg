@@ -335,7 +335,9 @@ func (s *Service) PublishToReceivers(ctx context.Context, req model.TargetedPubl
 		s.deliverRuntimeRequests([]runtimeTask{*launchTask})
 	}
 	if notif != nil {
-		s.notifyWaiters(notif.SubscriberID, &notif.Notification)
+		if s.notifyWaiters(notif.SubscriberID, &notif.Notification) {
+			s.markWakeDelivered(notif.SubscriberID, []string{notif.Notification.EventID})
+		}
 	}
 
 	result := model.TargetedPublishResult{Status: model.TargetedResultConfirmed, EventID: event.ID}

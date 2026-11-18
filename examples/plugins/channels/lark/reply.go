@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -62,10 +60,14 @@ func (b *bridge) replyTool() plugin.Tool {
 	}
 }
 
-// handleReply sends one plain text answer into the owner's direct conversation
-// and submits the resulting receipt. The send happens first: a delivery that
-// already occurred is reported even when verification is refused, because
-// hiding it would invite a duplicate reply.
+// handleReply answers the exact direct message the human wrote, using the
+// conversation Core resolved from the inbound event. Nothing is sent before
+// Core authorizes that event: the tool call's App and concrete resource, the
+// bound owner, the caller's real wake receipt and the direct conversation are
+// all checked first, and the event is claimed exclusively so a second session
+// cannot answer it twice. The send happens before the receipt: a delivery that
+// already occurred is reported even when recording the evidence is refused,
+// because hiding it would invite a duplicate reply.
 func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
 	var args replyArgs
 	if err := json.Unmarshal(input, &args); err != nil {
@@ -83,6 +85,19 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	if !userIDPattern.MatchString(owner) {
 		return nil, fmt.Errorf("%s: lark/owner_open_id is not configured, so there is no direct conversation to answer", replyToolName)
 	}
+	responder, ok := scope.(model.BotChannelResponder)
+	if !ok {
+		return nil, fmt.Errorf("%s: this gateway cannot authorize a bot channel answer before sending: %w", replyToolName, model.ErrForbidden)
+	}
+	plan, err := responder.PrepareBotChannelReply(ctx, model.BotChannelReplyRequest{InboundEventID: eventID})
+	if err != nil {
+		return nil, fmt.Errorf("%s: nothing was sent: %w", replyToolName, err)
+	}
+	if plan.Replay {
+		// This event was already answered; report the accepted message instead of
+		// sending a second copy, however this session would have worded it.
+		return replyReceipt{MessageID: plan.MessageID, ConversationID: plan.ConversationID, Verified: plan.MessageID != ""}, nil
+	}
 	token, err := b.tokens.get(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", replyToolName, err)
@@ -91,12 +106,12 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	defer cancel()
 	resp, err := b.api.Im.Message.Create(sendCtx,
 		larkim.NewCreateMessageReqBuilder().
-			ReceiveIdType(receiveIDTypeOpen).
+			ReceiveIdType(receiveIDTypeChat).
 			Body(larkim.NewCreateMessageReqBodyBuilder().
-				ReceiveId(owner).
+				ReceiveId(plan.ConversationID).
 				MsgType(msgTypeText).
 				Content(textMessageContent(content)).
-				Uuid(replyKey(eventID, content)).
+				Uuid(plan.IdempotencyKey).
 				Build()).
 			Build(),
 		tenantTokenOption(token),
@@ -118,9 +133,9 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	if result.messageID == "" {
 		return nil, missingReceipt("reply in the direct conversation")
 	}
-	receipt := replyReceipt{MessageID: result.messageID, ConversationID: result.chatID}
-	if result.chatID == "" {
-		receipt.VerificationProblem = "the platform accepted the message without returning its conversation, so the exchange cannot be matched to the inbound event"
+	receipt := replyReceipt{MessageID: result.messageID, ConversationID: plan.ConversationID}
+	if result.chatID != "" && result.chatID != plan.ConversationID {
+		receipt.VerificationProblem = "the platform accepted the message in a different conversation than the inbound event's, so the exchange cannot be recorded as verified"
 		return receipt, nil
 	}
 	replier, ok := scope.(model.BotChannelReplier)
@@ -131,7 +146,7 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	verification, err := replier.RecordBotChannelReply(ctx, model.BotChannelReply{
 		ResourceID:     b.resource.ID,
 		InboundEventID: eventID,
-		ConversationID: result.chatID,
+		ConversationID: plan.ConversationID,
 		MessageID:      result.messageID,
 	})
 	if err != nil {
@@ -142,12 +157,4 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	receipt.Verified = true
 	receipt.ConversationID = verification.ConversationID
 	return receipt, nil
-}
-
-// replyKey is the platform idempotency key of one direct reply. It is derived
-// from the answered event and the body, so a retried call reuses the message the
-// platform already accepted instead of sending a second answer.
-func replyKey(eventID, content string) string {
-	sum := sha256.Sum256([]byte(eventID + "\x00" + content))
-	return "channel-reply-" + hex.EncodeToString(sum[:])[:32]
 }
