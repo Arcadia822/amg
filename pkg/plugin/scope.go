@@ -174,6 +174,29 @@ func (t *remoteToolCall) Publish(ctx context.Context, event model.Event) (model.
 	return t.remoteApp.Publish(ctx, event)
 }
 
+// RecordBotChannelReply submits one reply receipt to Core for an App that
+// declares bot_channel. The gateway checks that the inbound event was really
+// delivered to this call's session and that the receipt names the same
+// conversation; a refusal leaves no verification behind.
+func (t *remoteToolCall) RecordBotChannelReply(ctx context.Context, receipt model.BotChannelReply) (model.BotChannelVerification, error) {
+	if err := t.alive(); err != nil {
+		return model.BotChannelVerification{}, err
+	}
+	input, err := json.Marshal(receipt)
+	if err != nil {
+		return model.BotChannelVerification{}, fmt.Errorf("marshal bot channel reply: %w", err)
+	}
+	var verification model.BotChannelVerification
+	if err := t.conn.request(ctx, "ctx.channel.reply", reverseParams{
+		ScopeID: t.scopeID,
+		AppID:   t.appID,
+		Input:   input,
+	}, &verification); err != nil {
+		return model.BotChannelVerification{}, err
+	}
+	return verification, nil
+}
+
 // SessionFacts keeps the tool scope's own liveness guard: the embedded App
 // method would answer for a released call, because a Go method on the embedded
 // value never sees the wrapper's release.

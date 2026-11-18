@@ -178,6 +178,22 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 	return t.appContext.Publish(ctx, event)
 }
 
+// RecordBotChannelReply submits one reply receipt for an App that declares
+// bot_channel. The caller is the bound session; Core re-checks the delivery,
+// the declared inbound type and the conversation before storing any evidence,
+// and this method never binds a resource, creates a subscription or picks a
+// runtime.
+func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model.BotChannelReply) (model.BotChannelVerification, error) {
+	if err := t.valid(ctx); err != nil {
+		return model.BotChannelVerification{}, err
+	}
+	access := model.AccessContextFrom(t.ctx)
+	access.SessionID = t.caller.SessionID
+	access.OperationID = t.caller.OperationID
+	ctx = model.WithAccessContext(ctx, access)
+	return t.svc.RecordBotChannelReply(ctx, receipt)
+}
+
 // Subscribe creates a subscription for the bound caller. The caller and the
 // creating App come from the scope; a request that names another owner or another
 // creating session is refused rather than quietly rewritten. Delivery defaults,

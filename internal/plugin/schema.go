@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -112,6 +113,9 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 			}
 		}
 	}
+	if err := validateAppCapabilities(app, validators, eventTypes); err != nil {
+		return nil, fmt.Errorf("app %q: %w", app.ID, err)
+	}
 	return &CompiledApp{
 		App:          app,
 		RootSchema:   root,
@@ -158,6 +162,55 @@ func validateAppDelivery(app model.App) error {
 				return fmt.Errorf("by_event_type[%q]: duplicate mode %q", et, m)
 			}
 			etSeen[m] = true
+		}
+	}
+	return nil
+}
+
+// validateAppCapabilities checks every declared capability against the App's
+// own compiled schema and delivery. An unknown name is an error instead of a
+// silently ignored promise, and bot_channel must name the concrete inbound
+// event types and conversation field Core needs to judge a reply receipt.
+func validateAppCapabilities(app model.App, validators map[string]*FieldValidator, eventTypes []string) error {
+	seen := make(map[string]bool, len(app.Capabilities))
+	for _, capability := range app.Capabilities {
+		name := strings.TrimSpace(capability.Name)
+		if name == "" {
+			return fmt.Errorf("capability declaration requires a name")
+		}
+		if seen[name] {
+			return fmt.Errorf("duplicate capability %q", name)
+		}
+		seen[name] = true
+		if name != model.BotChannelCapability {
+			return fmt.Errorf("unsupported capability %q: only %q is defined", name, model.BotChannelCapability)
+		}
+		if len(capability.InboundEventTypes) == 0 {
+			return fmt.Errorf("capability %q requires inbound_event_types: the event types that carry a human's message", name)
+		}
+		inbound := make(map[string]bool, len(capability.InboundEventTypes))
+		for _, eventType := range capability.InboundEventTypes {
+			eventType = strings.TrimSpace(eventType)
+			if eventType == "" {
+				return fmt.Errorf("capability %q has an empty inbound event type", name)
+			}
+			if inbound[eventType] {
+				return fmt.Errorf("capability %q declares inbound event type %q twice", name, eventType)
+			}
+			inbound[eventType] = true
+			if len(eventTypes) > 0 && !slices.Contains(eventTypes, eventType) {
+				return fmt.Errorf("capability %q inbound event type %q is not declared by the App schema", name, eventType)
+			}
+		}
+		field := strings.TrimSpace(capability.ConversationField)
+		if field == "" {
+			return fmt.Errorf("capability %q requires conversation_field: the data path naming the platform conversation", name)
+		}
+		if _, ok := validators[field]; !ok {
+			return fmt.Errorf("capability %q conversation_field %q is not a declared schema property", name, field)
+		}
+		if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, "") {
+			return fmt.Errorf("capability %q requires in-session delivery: an active session must be reachable", name)
 		}
 	}
 	return nil

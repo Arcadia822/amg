@@ -31,6 +31,8 @@ Harness 是运行 Agent、管理会话与工具调用的宿主环境。新会话
 
 具体渠道实例可通过 `AppResource.binding_mode=explicit-owner` 声明稳定身份归属（FAC-428）。Core 持久保存 `(app_id, resource_id)` 的唯一 owner，App 保留平台连接与业务状态；逻辑插件名不等于某个用户的实际机器人。绑定经受信任的资源管理入口显式执行，不由第一条订阅或读取建立。Inbox 继续使用自身的 token/profile 授权。
 
+通道提供方可在 manifest 的 `capabilities` 中声明 `bot_channel`（FAC-439）：具体 IM 通道由持久身份掌控，活动 Session 被普通来信唤醒并可用同一 bot 在原对话回复。Core 分开记录三层事实——提供方声明、`explicit-owner` 绑定、以及由真实「已投递入站 + 同会话发送回执」构成的双向验证；单向通知、临时线程与手动补读不构成验证证据。完整契约见[接口语义](interfaces.md)。
+
 统一准入按顺序确定新事件受众：已建立的工作线程固定到原 Session，其余已绑定实例固定到稳定 owner，未绑定或无实例证据的旧路径保持原策略。随后仍由同一 JetStream、索引、订阅修订和 Runtime 触发链交付。owner 级订阅通过已冻结的 Runtime 创建新 Session，不新增「当前 Hornet 会话」注册表；替代会话的历史接续通过显式 retained 查询完成。
 
 绑定和解绑与该资源的 App 工具操作互斥。工具从 owner 授权开始到平台副作用及临时范围提交完成始终持有资源操作权限，身份变更等待其结束；准入仍使用原有 pipeline 顺序。资源事件按稳定 Event ID 重试时复用已准备的原信封与受众，冲突载荷明确拒绝，不重复创建准入记录。

@@ -195,6 +195,7 @@ func run(logger *channel.Logger) error {
 				ValidateResourceBinding: b.validateResourceBinding,
 				PreserveLegacyThreads:   b.preserveLegacyThreads,
 				Tools: []plugin.Tool{
+					b.replyTool(),
 					b.threadTool(),
 					b.groupBatchFetchTool(),
 					b.groupBatchDecideTool(),

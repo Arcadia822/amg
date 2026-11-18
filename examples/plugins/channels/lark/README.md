@@ -135,6 +135,20 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 
 群消息只有**被 @ 者的 open_id 与上述身份完全相等**才算 `message.mention`；解析不出身份时群里的 @ 一律不算（宁可少唤醒一次，也不能因为别的机器人被 @ 就冷启动会话），单聊不受影响。日志会写明「identity unresolved」，修法是声明 `lark/bot_open_id`。
 
+
+## 机器人通道（bot_channel，FAC-439）
+
+本应用的 manifest 声明 `bot_channel`：入站类型是 `message.mention` 与 `message.received`，会话路径是 `data.chat_id`。声明本身只说明提供方支持；资源要经 `explicit-owner` 绑定才算 `bound`，要等真实的一次「入站消息已投递 + 同一会话的发送回执」被 Core 记录后才是 `verified`。
+
+`lark_reply` 是对人的直接回复工具：
+
+- 输入 `event_id`（要回复的入站事件）与 `content`；平台会话与消息身份不接受调用方指定。
+- 用本 bot 向 `lark/owner_open_id` 的单聊发送**普通文本**（不是线程、不是群发）；平台返回的 `chat_id` 与 `message_id` 构成回执。
+- 发送成功即返回 message id；只有在 Core 核对过事件投递与会话一致后，回执才同时标记 `verified: true`。若发送成功但核对被拒，回执返回 `verification_problem`，不把「已送达」说成「已验证」，也不建议重发。
+- 平台幂等键由 `event_id + content` 派生，重试复用同一条已接受的消息。
+
+`lark_thread_open` 建立的会话线程是临时工作通道，**不构成** bot_channel 验证证据。真实飞书双向收发仍需在已授权的真实应用上按验收脚本执行；本仓库的假平台测试只证明逻辑与判定，不代表真实通道已通过。
+
 ## 真实限制（必须知道）
 
 1. **集群/多消费者分流**：同一个飞书应用只要还有别的消费者（另一台 AMG、`lark-cli event consume`），长连接事件会被随机分给其中一个。必须用**专用**企业自建应用。

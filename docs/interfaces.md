@@ -200,6 +200,39 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 
 未绑定实例和缺少具体实例证据的旧事件保留原有行为。迁移不根据当前配置猜测历史归属，不自动绑定、不改写历史受众、不终止旧订阅；绑定只控制之后的新实例事件。平台未送入 AMG 的断线消息不属于 retained 保证。实际部署、绑定与回退步骤见[飞书说明](../examples/plugins/channels/lark/README.md)，实施过程不更改共享网关或真实应用绑定。
 
+## 机器人通道能力（bot_channel，FAC-439）
+
+一个 App 可以在 manifest 的 `capabilities` 里声明 `bot_channel`：它的提供方能让某个持久身份掌控**一个具体 IM 通道**，活动 Session 被普通来信唤醒，并用同一个 bot 在原对话回复；换 Session 不要求用户换聊天。声明是提供方能力事实，不包含任何 provider 名单：Core 只校验名字与随声明给出的契约字段，不识别飞书、Slack 或任何具体产品。
+
+```json
+{
+  "capabilities": [{
+    "name": "bot_channel",
+    "inbound_event_types": ["message.mention", "message.received"],
+    "conversation_field": "data.chat_id"
+  }]
+}
+```
+
+- `inbound_event_types` 是承载**真人入站消息**的事件类型；只有这些类型能作为一次双向交换的入站事实。线程回复、卡片回调、通知类事件不在此列，不能当作通过证据。
+- `conversation_field` 是事件 `data` 中命名平台会话的点分路径。Core 用它比对回执里的会话 ID，不自行解析 provider 载荷。
+- 声明还要求该 App 支持 `in-session` 交付：活动 Session 必须能被这条通道送达。缺少任一字段、名字不在已知集合、事件类型或路径不在 schema 中，`CompileApp` 直接拒绝，不静默忽略。
+
+**三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`）：
+
+1. `supported`：提供方声明了能力（manifest 事实）。
+2. `bound`：该具体资源以 `binding_mode="explicit-owner"` 绑定到 owner；绑定仍只经受信任的资源管理入口执行，不因订阅、读取或第一条消息产生。
+3. `verified`：存在**已记录的双向收发**证据。只有同时满足以下条件，Core 才写入 `bot_channel_replies`：
+   - 回执的调用方是当前绑定的 owner 的未结束 Session；
+   - 入站事件属于该 App 与该具体资源，类型在 `inbound_event_types` 中；
+   - 该事件**已投递**给这个 Session（`event_states.notify=1`，即投递路径写过通知）；手动读取 retained 事件只会写入 `notify=0` 的读取状态，不算投递；
+   - 回执声明的平台会话等于事件 `conversation_field` 的值（同一对话，不是临时线程或另一个群）；
+   - 平台已接受发送并返回 message id。
+
+回执由 App 在自己的工具调用作用域里提交（插件协议 `ctx.channel.reply`，SDK `ToolCallScope.RecordBotChannelReply`）。Core 记录的是「这一次观察到的交换」：单向通知、临时线程、手动补读、仅出站发送都不能通过。重新绑定到另一个 owner 后旧证据不计入新 owner 的 `verified`。
+
+读取 `amg_channels` 不绑定资源、不创建订阅、不选择 Runtime；下一步动作仍需各自显式授权。真实 IM 收发仍需在已授权的真实应用上验收：本地隔离夹具只能证明判定逻辑，不能宣称真实通道已通过。
+
 ### Inbox 契约（已批准，2026-10-16 已验收）
 
 Inbox 是内置 App，其命名收件箱是 App 资源，不是新的订阅者或 Core 绑定表。本轮按以下已批准契约实施，并已于 2026-10-16 完成实现并通过验收（专用 Inbox transport 40/40，证据见 `.amg/logs/verify-amg/inbox-runtime-1792062490154/inbox-transports/report.json`），真实验收结果与实现状态仍分开记录：

@@ -1145,6 +1145,11 @@ type App struct {
 	TitleTemplate   string          `json:"title_template,omitempty"`
 	BodyTemplate    string          `json:"body_template,omitempty"`
 	Resources       []AppResource   `json:"resources,omitempty"`
+	// Capabilities are the behaviors this App's provider implements end to end.
+	// A declaration is a provider fact only: it never means a resource is bound,
+	// a subscription exists, a runtime is selected or a session has been
+	// verified. Core keeps those levels separate in BotChannel.
+	Capabilities []AppCapability `json:"capabilities,omitempty"`
 	// Credentials and Settings are the values this App needs from the vault. They are
 	// declared per App, never per plugin, so a value belongs to exactly one App and is
 	// only ever injected into a process for the plugin that declares that App. A
@@ -1154,6 +1159,86 @@ type App struct {
 	// must stay secret is declared as a credential instead of a default here.
 	Credentials []CredentialSpec `json:"credentials,omitempty"`
 	Settings    []SettingSpec    `json:"settings,omitempty"`
+}
+
+// AppCapability names one end-to-end behavior an App's provider implements.
+// BotChannelCapability is the only name Core validates today: an App that
+// declares it can let one persistent identity own one concrete messaging
+// channel, be woken by an ordinary incoming message, and answer the same
+// conversation with the same bot account.
+type AppCapability struct {
+	Name string `json:"name"`
+	// InboundEventTypes are the event types that carry a human's incoming
+	// message for this capability. A verification receipt must answer one of
+	// them, so a notification-only or thread-only event cannot pass as a
+	// two-way exchange.
+	InboundEventTypes []string `json:"inbound_event_types,omitempty"`
+	// ConversationField is the dotted data path naming the platform
+	// conversation an inbound event belongs to (for example "data.chat_id").
+	// Core compares that value with a reply receipt; it never parses provider
+	// payloads of its own.
+	ConversationField string `json:"conversation_field,omitempty"`
+}
+
+// BotChannelCapability is the capability name for a two-way bot channel.
+const BotChannelCapability = "bot_channel"
+
+// BotChannelReply is one provider-side receipt of a message that answered a
+// delivered inbound event in the conversation that event came from. The App
+// submits it only after the platform accepted the send; Core then checks the
+// event, its delivery and the conversation before recording any verification.
+type BotChannelReply struct {
+	ResourceID     string `json:"resource_id"`
+	InboundEventID string `json:"inbound_event_id"`
+	ConversationID string `json:"conversation_id"`
+	MessageID      string `json:"message_id"`
+}
+
+// BotChannelVerification is the durable evidence that one bound resource
+// carried a real exchange: an inbound event of a declared type was delivered
+// to the owning session, and that session answered in the same conversation.
+// It is evidence of one observed exchange, never a claim about future ones.
+type BotChannelVerification struct {
+	AppID          string    `json:"app_id"`
+	ResourceID     string    `json:"resource_id"`
+	OwnerID        string    `json:"owner_id"`
+	SessionID      string    `json:"session_id"`
+	InboundEventID string    `json:"inbound_event_id"`
+	ConversationID string    `json:"conversation_id"`
+	MessageID      string    `json:"message_id"`
+	VerifiedAt     time.Time `json:"verified_at"`
+}
+
+// BotChannelResource is one concrete channel resource and the three facts Core
+// keeps apart: the provider supports the capability, this resource is bound to
+// an owner, and a real two-way exchange has been verified.
+type BotChannelResource struct {
+	ResourceID   string                  `json:"resource_id"`
+	Name         string                  `json:"name,omitempty"`
+	OwnerID      string                  `json:"owner_id,omitempty"`
+	Bound        bool                    `json:"bound"`
+	Verified     bool                    `json:"verified"`
+	Verification *BotChannelVerification `json:"verification,omitempty"`
+}
+
+// BotChannel is one App's bot-channel capability with its resources. Supported
+// is the provider declaration; a resource's Bound and Verified facts never
+// upgrade it on their own.
+type BotChannel struct {
+	AppID             string               `json:"app_id"`
+	AppName           string               `json:"app_name"`
+	Supported         bool                 `json:"supported"`
+	InboundEventTypes []string             `json:"inbound_event_types,omitempty"`
+	ConversationField string               `json:"conversation_field,omitempty"`
+	Resources         []BotChannelResource `json:"resources"`
+}
+
+// BotChannelReplier is implemented by a tool-call scope whose App declares
+// bot_channel. The caller is already bound: a receipt can never name a session
+// or an owner. Recording a receipt creates no subscription, binds no resource
+// and selects no runtime.
+type BotChannelReplier interface {
+	RecordBotChannelReply(ctx context.Context, receipt BotChannelReply) (BotChannelVerification, error)
 }
 
 type PluginInfo struct {
