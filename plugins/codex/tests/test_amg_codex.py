@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import runpy
 import socketserver
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "amg_codex.py"
 
@@ -20,7 +22,10 @@ class MockState:
         self.heartbeat_acks: list[dict] = []
         self.ended: list[dict] = []
         self.tool_calls: list[dict] = []
+        self.endpoint_auth: list[tuple[str, str | None]] = []
         self.unread = 2
+        self.subscriptions: list[dict] = []
+        self.inbox_token = "mock-token-a"
         self.sse_frames: list[tuple[str, dict | None]] = [
             ("ready", None),
             ("heartbeat", {"generation": "ep_gen_1", "challenge_id": "chal_1"}),
@@ -86,7 +91,8 @@ def make_handler(state: MockState):
             if self.path == "/api/v1/tool-schemas":
                 self._send_json(
                     200,
-                    [{"name": "amg_apps", "description": "List apps", "inputSchema": {"type": "object"}}],
+                    [{"name": name, "inputSchema": {"type": "object"}}
+                     for name in ("amg_apps", "amg_task_create", "amg_task_message")],
                 )
                 return
             if self.path.endswith("/endpoint"):
@@ -97,6 +103,7 @@ def make_handler(state: MockState):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 with state.lock:
+                    state.endpoint_auth.append((self.path, self.headers.get("Authorization")))
                     frames = list(state.sse_frames)
                 try:
                     for ev, data in frames:
@@ -144,8 +151,15 @@ def make_handler(state: MockState):
                         "tool": self.path.rsplit("/", 1)[-1],
                         "session": self.headers.get("X-AMG-Session-ID"),
                         "arguments": body.get("arguments"),
+                        "authorization": self.headers.get("Authorization"),
                     })
-                self._send_json(200, {"apps": []})
+                tool_name = self.path.rsplit("/", 1)[-1]
+                if tool_name == "amg_subscriptions":
+                    self._send_json(200, state.subscriptions)
+                elif tool_name == "amg_inbox_create":
+                    self._send_json(200, {"inbox_id": "inbox_test", "token": state.inbox_token})
+                else:
+                    self._send_json(200, {"apps": []})
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -174,6 +188,7 @@ import json, sys
 args = sys.argv[1:]
 with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\\n")
+print("Queued message mock-submission for thread " + args[args.index("--thread") + 1] + ".")
 """,
             encoding="utf-8",
         )
@@ -184,6 +199,9 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
             "AMG_URL": f"http://127.0.0.1:{self.port}",
             "AMG_STATE_DIR": str(self.root / "state"),
             "AMG_CODEX_BIN": str(self.fake_codex),
+            "AMG_TOKEN_FILE": "",
+            "AMG_CODEX_REMOTE": "",
+            "AMG_TRIGGER_ID": "",
             "AMG_OWNER_ID": "agent_4389d9635f5c4d7e",
         }
         (self.root / "home").mkdir(parents=True, exist_ok=True)
@@ -194,6 +212,13 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
         self.tmp.cleanup()
 
     def test_session_start_and_user_prompt_hooks(self) -> None:
+        active = {"app": "lark", "mode": "in-session", "enabled": True, "status": "active"}
+        self.state.subscriptions = [
+            {**active, "owner_id": "sess_12345678", "channel": "start-scope"},
+            {**active, "owner_id": "sess_prompt", "channel": "prompt-scope"},
+            {**active, "owner_id": "sess_prompt", "channel": "expired-scope", "deadline": "2020-01-01T00:00:00Z"},
+            {**active, "owner_id": "other", "channel": "other-scope"},
+        ]
         res = subprocess.run(
             [sys.executable, str(SCRIPT), "hook", "session-start"],
             input=json.dumps({"session_id": "sess_12345678", "cwd": "/tmp/ws"}),
@@ -206,6 +231,7 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
         out = json.loads(res.stdout)
         self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
         self.assertIn("2 条未读", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("start-scope", out["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.state.sessions[0]["harness"], "codex")
         self.assertEqual(self.state.sessions[0]["owner_id"], "agent_4389d9635f5c4d7e")
 
@@ -241,7 +267,10 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
             env=self.env,
             timeout=10,
         )
-        self.assertEqual(up2.stdout.strip(), "")
+        context = json.loads(up2.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("prompt-scope", context)
+        for missing in ("2 条未读", "start-scope", "expired-scope", "other-scope"):
+            self.assertNotIn(missing, context)
 
         wp2 = self.root / "state" / "sess_prompt" / "watch.pid"
         if wp2.exists():
@@ -252,7 +281,7 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
                 except OSError:
                     pass
 
-    def test_sse_watcher_acks_heartbeat_queues_messages_and_ends_on_parent_exit(self) -> None:
+    def test_sse_watcher_acks_heartbeat_queues_messages_and_detaches_on_parent_exit(self) -> None:
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
         try:
             watcher = subprocess.Popen(
@@ -263,37 +292,31 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
                 text=True,
             )
             self.assertTrue(self.state.sse_sent.wait(5.0), "SSE frames were not sent")
-            deadline = time.time() + 5.0
-            lines: list[list[str]] = []
-            while time.time() < deadline:
-                if self.queue_log.exists():
-                    lines = [json.loads(l) for l in self.queue_log.read_text(encoding="utf-8").splitlines() if l.strip()]
-                    if len(lines) >= 3 and self.state.heartbeat_acks:
-                        break
-                time.sleep(0.05)
+            self.assertFalse(self.queue_log.exists(), "business events must not enter the user queue")
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "hook", "post-tool-use"], input=json.dumps({"session_id": "sess_watch"}),
+                text=True, capture_output=True, env=self.env, timeout=5, check=True,
+            )
+            output = json.loads(res.stdout)["hookSpecificOutput"]
+            self.assertEqual(output["hookEventName"], "PostToolUse")
+            text = output["additionalContext"]
+            entries = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
 
             self.assertEqual(self.state.heartbeat_acks, [{"generation": "ep_gen_1", "challenge_id": "chal_1"}])
-            self.assertEqual(len(lines), 3, f"expected 3 queued messages (deduped), got {lines}")
+            self.assertEqual(len(entries), 3)
+            self.assertIn("完整正文", entries[0]["text"])
+            self.assertNotIn("amg_open", entries[0]["text"])
+            self.assertIn("截断正文", entries[1]["text"])
+            self.assertIn('amg_open({"event_id": "evt_trunc"})', entries[1]["text"])
+            self.assertIn("task tsk_1 message from agent_a: hi", entries[2]["text"])
+            self.assertNotIn("重复投递", text)
 
-            msg_complete = lines[0][lines[0].index("--message") + 1]
-            self.assertIn("完整正文", msg_complete)
-            self.assertNotIn("amg_open", msg_complete)
-
-            msg_trunc = lines[1][lines[1].index("--message") + 1]
-            self.assertIn("截断正文", msg_trunc)
-            self.assertIn("amg_open", msg_trunc)
-            self.assertNotIn("event_id:", msg_trunc)
-
-            msg_task = lines[2][lines[2].index("--message") + 1]
-            self.assertIn("task tsk_1 message from agent_a: hi", msg_task)
-
-            # Kill fake codex parent; watcher must end the session cleanly.
+            # Killing the host closes the stream without ending the durable session.
             parent.terminate()
             parent.wait(timeout=3)
             watcher.communicate(timeout=8)
             self.assertEqual(watcher.returncode, 0)
-            self.assertEqual(len(self.state.ended), 1)
-            self.assertEqual(self.state.ended[0]["generation"], "ep_gen_1")
+            self.assertEqual(self.state.ended, [])
         finally:
             if parent.poll() is None:
                 parent.kill()
@@ -330,6 +353,105 @@ with open({str(self.queue_log)!r}, "a", encoding="utf-8") as f:
         self.assertTrue(replies[2]["result"]["isError"])
         self.assertFalse(replies[3]["result"].get("isError"))
         self.assertEqual(self.state.tool_calls[0]["session"], "sess_mcp_1")
+
+    def mcp_calls(self, calls: list[tuple[str, str, dict]], extra_env: dict | None = None) -> list[dict]:
+        messages = [{
+            "jsonrpc": "2.0", "id": i, "method": "tools/call",
+            "params": {"name": name, "arguments": args, "_meta": {"x-codex-turn-metadata": {"session_id": thread}}},
+        } for i, (thread, name, args) in enumerate(calls)]
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "mcp"],
+            input="\n".join(map(json.dumps, messages)) + "\n", text=True,
+            capture_output=True, env={**self.env, **(extra_env or {})}, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return [json.loads(line)["result"] for line in res.stdout.splitlines()]
+
+    def test_task_aliases_use_gateway_and_reject_local_targets(self) -> None:
+        calls = self.mcp_calls([
+            ("task_thread", "amg_delegate", {"agent": "amg:agent_1", "instruction": "summarize", "title": "summary"}),
+            ("task_thread", "amg_reply", {"path": "agent://@amg/tsk_1", "content": "done"}),
+            ("task_thread", "amg_reply", {"path": "/tmp/file", "content": "not a reply"}),
+        ])
+        self.assertFalse(calls[0].get("isError"))
+        self.assertFalse(calls[1].get("isError"))
+        self.assertTrue(calls[2]["isError"])
+        self.assertEqual([(x["tool"], x["arguments"]) for x in self.state.tool_calls], [
+            ("amg_task_create", {"receiver": "agent:agent_1", "instruction": "summarize", "title": "summary"}),
+            ("amg_task_message", {"task_id": "tsk_1", "content": "done"}),
+        ])
+
+    def test_first_inbox_token_is_private_and_scoped_to_its_thread(self) -> None:
+        self.mcp_calls([("inbox_thread", "amg_inbox_create", {})])
+        token_path = self.root / "state" / "inbox_thread" / "inbox-credential.json"
+        self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+        self.state.inbox_token = "mock-token-b"
+        self.mcp_calls([
+            ("inbox_thread", "amg_inbox_create", {}),
+            ("inbox_thread", "amg_apps", {}),
+            ("other_thread", "amg_apps", {}),
+        ])
+        token_file = self.root / "configured-token"
+        token_file.write_text("explicit-token\n")
+        self.mcp_calls([("inbox_thread", "amg_apps", {})], {"AMG_TOKEN_FILE": str(token_file)})
+        self.assertEqual([x["authorization"] for x in self.state.tool_calls], [
+            None, "Bearer mock-token-a", "Bearer mock-token-a", None, "Bearer explicit-token",
+        ])
+
+    def test_only_session_start_can_switch_a_single_thread_host(self) -> None:
+        globals_ = runpy.run_path(str(SCRIPT))["ensure_watcher"].__globals__
+        with patch.dict(os.environ, self.env), patch.dict(globals_, {
+            "spawn_watcher": lambda *args: True,
+        }):
+            ensure = globals_["ensure_watcher"]
+            marker = globals_["active_thread_file"](1234)
+            self.assertTrue(ensure("thread_a", 1234, False, activate=True))
+            self.assertTrue(ensure("thread_b", 1234, False, activate=True))
+            self.assertFalse(ensure("thread_a", 1234, False, activate=False))
+            self.assertEqual(json.loads(marker.read_text())["session_id"], "thread_b")
+            self.assertTrue(ensure("shared_a", 1234, True, activate=True))
+            self.assertTrue(ensure("shared_b", 1234, True, activate=True))
+            self.assertEqual(json.loads(marker.read_text())["session_id"], "thread_b")
+
+    def test_sse_reconnects_with_first_adopted_credential(self) -> None:
+        self.state.sse_frames = [("ready", None)]
+        watcher = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "watch", "--session", "reauth_thread", "--codex-pid", str(os.getpid())],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.assertTrue(self.state.sse_sent.wait(4))
+            self.mcp_calls([("reauth_thread", "amg_inbox_create", {})])
+            target = ("/api/v1/sessions/reauth_thread/endpoint", "Bearer mock-token-a")
+            deadline = time.monotonic() + 6
+            while target not in self.state.endpoint_auth and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIn(target, self.state.endpoint_auth)
+        finally:
+            watcher.terminate()
+            watcher.wait(timeout=5)
+
+    def test_wake_only_after_idle_and_never_queues_event_text(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["wake_if_needed"].__globals__
+        queued = []
+        idle = False
+        with patch.dict(os.environ, self.env), patch.dict(g, {
+            "thread_is_idle": lambda session: idle,
+            "queue_wake_marker": lambda session, log: queued.append((session, g["WAKE_MARKER"])) or True,
+        }):
+            g["buffer_context"]("thread_x", "event", "notification", "private </amg-live-events> text")
+            g["wake_if_needed"]("thread_x", lambda: True, self.fail)
+            self.assertEqual(queued, [])
+            idle = True
+            g["wake_if_needed"]("thread_x", lambda: False, self.fail)
+            self.assertEqual(queued, [])
+            for _ in range(2):
+                g["wake_if_needed"]("thread_x", lambda: True, self.fail)
+            self.assertEqual(queued, [("thread_x", g["WAKE_MARKER"])])
+            self.assertNotIn("private", queued[0][1])
+            self.assertEqual(g["take_live_context"]("thread_y"), "")
+            self.assertIn(r"private \u003c/amg-live-events> text", g["take_live_context"]("thread_x"))
+            self.assertEqual(g["take_live_context"]("thread_x"), "")
 
 
 if __name__ == "__main__":

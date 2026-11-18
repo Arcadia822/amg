@@ -1,7 +1,7 @@
 {
   "name": "amg",
   "version": "0.3.1",
-  "description": "AMG Agent Message Gateway plugin for Codex: registers the session, maintains a live SSE endpoint stream that wakes Codex via `codex queue`, injects throttled unread reminders, and exposes the gateway's MCP tools.",
+  "description": "AMG Agent Message Gateway plugin for Codex: live event and subscription context, an optional payload-free idle wake marker, and gateway MCP tools.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "hooks": "./hooks/hooks.json",
