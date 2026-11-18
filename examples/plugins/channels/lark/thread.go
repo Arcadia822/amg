@@ -32,9 +32,12 @@ const msgTypeText = "text"
 type threadReceipt struct {
 	LaneID          string `json:"lane_id"`
 	ThreadID        string `json:"thread_id"`
+	ChatID          string `json:"chat_id,omitempty"`
 	Channel         string `json:"channel"`
 	RootMessageID   string `json:"root_message_id"`
+	MessageID       string `json:"message_id,omitempty"`
 	ThreadMessageID string `json:"thread_message_id"`
+	CardMessageID   string `json:"card_message_id,omitempty"`
 	Reused          bool   `json:"reused"`
 }
 
@@ -43,6 +46,7 @@ type threadReceipt struct {
 type threadArgs struct {
 	Content string `json:"content"`
 	Title   string `json:"title"`
+	Card    string `json:"card"`
 }
 
 // threadTool declares lark_thread_open. It is the only way a session gets a Feishu
@@ -67,6 +71,10 @@ func (b *bridge) threadTool() plugin.Tool {
 				"title": map[string]any{
 					"type":        "string",
 					"description": "状态卡片的标题；留空时用线程标识",
+				},
+				"card": map[string]any{
+					"type":        "string",
+					"description": "可选的 Feishu Schema 2.0 交互卡片 JSON；发送到本会话自己的线程里，调用方拥有卡片内容",
 				},
 			},
 			"required": []string{"content"},
@@ -94,6 +102,10 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	if content == "" {
 		return nil, fmt.Errorf("%s: content is required: it is the message the human reads", threadToolName)
 	}
+	cardPayload, err := normalizeCard(args.Card)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", threadToolName, err)
+	}
 	session := strings.TrimSpace(scope.Caller().SessionID)
 	if session == "" {
 		return nil, fmt.Errorf("%s: the call has no session caller", threadToolName)
@@ -107,8 +119,20 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		return nil, fmt.Errorf("%s: %w", threadToolName, err)
 	}
 	if open {
-		if err := b.appendToLane(ctx, lane, withAMGPrefix(content)); err != nil {
+		messageID, err := b.appendToLane(ctx, lane, withAMGPrefix(content))
+		if err != nil {
 			return nil, err
+		}
+		cardMessageID := ""
+		if cardPayload != "" {
+			token, tokenErr := b.tokens.get(ctx)
+			if tokenErr != nil {
+				return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, tokenErr)
+			}
+			cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, laneCardKey(lane, cardPayload))
+			if err != nil {
+				return nil, err
+			}
 		}
 		// The subscription is re-stated on every call under the lane's own id: a
 		// retry after a partial failure converges on the one record instead of
@@ -116,7 +140,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 		if err := b.subscribeLane(ctx, scope, lane); err != nil {
 			return nil, err
 		}
-		return laneReceipt(lane, true), nil
+		return laneReceipt(lane, true, messageID, cardMessageID), nil
 	}
 
 	// A thread whose record cannot be stored could never be reached again, so the
@@ -151,7 +175,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	// The idempotency key is derived from what the call is about, so a retry after
 	// an unknown outcome lands on the message the platform already created instead
 	// of opening a second thread.
-	digest := laneRequestDigest(b.resource.ID+":"+session, args.Title, content)
+	digest := laneRequestDigest(b.resource.ID+":"+session, args.Title, content+"\x00"+cardPayload)
 
 	content = withAMGPrefix(content)
 	rootID, chatID, err := b.sendLaneRoot(ctx, token, owner, content, "lane-"+digest)
@@ -224,7 +248,14 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 			_, _ = book.MarkRendered(ctx, lane.ID, realState)
 		}
 	}
-	return laneReceipt(lane, false), nil
+	cardMessageID := ""
+	if cardPayload != "" {
+		cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, "lane-cardmsg-"+digest)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return laneReceipt(lane, false, rootID, cardMessageID), nil
 }
 
 // sessionState reads the session's reachability right before the card is
@@ -339,10 +370,10 @@ func extractMessageText(msg *larkim.Message) string {
 // appendToLane writes one message into an existing lane thread. The reply targets
 // the thread's card so the platform keeps it inside the thread the human already
 // reads.
-func (b *bridge) appendToLane(ctx context.Context, lane channel.Lane, content string) error {
+func (b *bridge) appendToLane(ctx context.Context, lane channel.Lane, content string) (string, error) {
 	token, err := b.tokens.get(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, err)
+		return "", fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, err)
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
@@ -359,17 +390,23 @@ func (b *bridge) appendToLane(ctx context.Context, lane channel.Lane, content st
 		tenantTokenOption(token),
 	)
 	if err != nil {
-		return laneSendError("append to thread "+lane.Channel, failedSend(err))
+		return "", laneSendError("append to thread "+lane.Channel, failedSend(err))
 	}
 	if resp == nil || resp.ApiResp == nil {
-		return laneSendError("append to thread "+lane.Channel, unreadableSend("reply"))
+		return "", laneSendError("append to thread "+lane.Channel, unreadableSend("reply"))
 	}
 	result := classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg,
 		replyMessageIDOf(resp.Data), replyChatIDOf(resp.Data))
 	if tokenRejectedCodes[result.facts.BusinessCode] {
 		b.tokens.invalidate()
 	}
-	return laneSendError("append to thread "+lane.Channel, result)
+	if err := laneSendError("append to thread "+lane.Channel, result); err != nil {
+		return "", err
+	}
+	if result.messageID == "" {
+		return "", missingReceipt("append to thread " + lane.Channel)
+	}
+	return result.messageID, nil
 }
 
 // sendLaneRoot creates the conversation the thread lives in: one plain text
@@ -466,13 +503,47 @@ func (b *bridge) subscribeLane(ctx context.Context, scope model.ToolCallScope, l
 	return nil
 }
 
-func laneReceipt(lane channel.Lane, reused bool) threadReceipt {
+// maxCardBytes bounds one card payload before it is written to the platform.
+// Feishu rejects oversized interactive content; refusing here keeps the failure
+// a provable non-send instead of an opaque provider error.
+const maxCardBytes = 30000
+
+// normalizeCard validates that the optional card is one JSON object within the
+// platform budget. The tool never interprets the card: schema, buttons and
+// callback values belong to the caller.
+func normalizeCard(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxCardBytes {
+		return "", fmt.Errorf("card is %d bytes, over the %d byte budget", len(trimmed), maxCardBytes)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return "", fmt.Errorf("card must be a JSON object: %v", err)
+	}
+	return trimmed, nil
+}
+
+// laneCardKey is the platform idempotency key of one card sent into a lane. It is
+// derived from the card itself, so a retry after an unknown outcome reuses the
+// message the platform already created.
+func laneCardKey(lane channel.Lane, card string) string {
+	sum := sha256.Sum256([]byte(lane.ID + "\x00card\x00" + card))
+	return "lane-cardmsg-" + hex.EncodeToString(sum[:])[:32]
+}
+
+func laneReceipt(lane channel.Lane, reused bool, messageID, cardMessageID string) threadReceipt {
 	return threadReceipt{
 		LaneID:          lane.ID,
 		ThreadID:        lane.ThreadID,
+		ChatID:          lane.ChatID,
 		Channel:         lane.Channel,
 		RootMessageID:   lane.RootMessageID,
+		MessageID:       messageID,
 		ThreadMessageID: lane.ThreadMessageID,
+		CardMessageID:   cardMessageID,
 		Reused:          reused,
 	}
 }

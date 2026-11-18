@@ -41,6 +41,70 @@ func callThreadTool(t *testing.T, b *bridge, scope model.ToolCallScope, args thr
 	return receipt, nil
 }
 
+// TestThreadToolSendsCallerCardIntoOwnLane proves the optional card rides the
+// same owned lane: a new thread creates the text root, the status card and the
+// caller's card; a reused thread appends text and the caller's card, never a
+// second thread.
+func TestThreadToolSendsCallerCardIntoOwnLane(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	app.setFact(model.SessionFact{SessionID: "sess_worker", Status: "active", EndpointOnline: true})
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	payload := `{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"FAC-446"}}}`
+
+	first, err := callThreadTool(t, b, scope, threadArgs{Content: "process card", Title: "Process", Card: payload})
+	if err != nil {
+		t.Fatalf("open thread with card: %v", err)
+	}
+	if first.CardMessageID == "" || first.MessageID == "" || first.ChatID == "" {
+		t.Fatalf("the receipt must carry the text/card message ids and chat, got %+v", first)
+	}
+	sends := platform.Sends()
+	if len(sends) != 3 {
+		t.Fatalf("opening with a card is text + status card + caller card, got %d: %+v", len(sends), sends)
+	}
+	last := sends[len(sends)-1]
+	if last.MsgType != msgTypeInteractive || last.Content != payload {
+		t.Fatalf("the last send must be the caller card unchanged, got %+v", last)
+	}
+	if last.MessageID != first.ThreadMessageID {
+		t.Fatalf("the card must reply into the lane thread %s, got %s", first.ThreadMessageID, last.MessageID)
+	}
+	if !strings.HasPrefix(last.UUID, "lane-cardmsg-") {
+		t.Fatalf("the card needs a stable idempotency key, got %q", last.UUID)
+	}
+
+	second, err := callThreadTool(t, b, scope, threadArgs{Content: "next", Title: "Process", Card: payload})
+	if err != nil {
+		t.Fatalf("reuse thread with card: %v", err)
+	}
+	if !second.Reused || second.CardMessageID == "" {
+		t.Fatalf("the reused receipt must carry its own card id, got %+v", second)
+	}
+	after := platform.Sends()
+	if len(after) != 5 {
+		t.Fatalf("reuse appends text + card, got %d total sends", len(after))
+	}
+	if after[len(after)-1].Content != payload {
+		t.Fatalf("the reused card must be the caller payload, got %+v", after[len(after)-1])
+	}
+}
+
+func TestThreadToolRejectsMalformedCardBeforeAnySend(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	_, err := callThreadTool(t, b, scope, threadArgs{Content: "summary", Card: "not-json"})
+	if err == nil || !strings.Contains(err.Error(), "card must be a JSON object") {
+		t.Fatalf("want a card validation error, got %v", err)
+	}
+	if len(platform.Sends()) != 0 {
+		t.Fatalf("an invalid card must be refused before any platform write, got %+v", platform.Sends())
+	}
+}
+
 // TestThreadToolOpensLaneAndSubscribesSession proves the whole creation contract:
 // one text message in the owner's direct conversation, one status card replied into
 // that message's thread, the lane recorded with the platform's thread identity, and
