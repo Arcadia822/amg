@@ -18,7 +18,7 @@ AMG delivers external events (CI, reviews, platform webhooks, agent messages, In
 | `amg_wait` | block for the next notification, bounded | no |
 | `amg_send` | send a message (`format`, `target`, `title`, `content`, `data`) | publishes an event |
 
-Every other served tool is on demand: `amg_notifications`, `amg_clear`, `amg_subscriptions`, `amg_unsubscribe`, `amg_runtimes`, `amg_catalog`, `amg_validate`, and installed app tools such as `amg_inbox_create`. Discover them through the served catalog and call them explicitly. [Tool tiers and contracts](references/tool-tiers.md) has each one.
+Every other served tool is on demand: `amg_notifications`, `amg_clear`, `amg_subscriptions`, `amg_unsubscribe`, `amg_runtimes`, `amg_catalog`, `amg_validate`, `amg_channels`, and installed app tools such as `amg_inbox_create`. Discover them through the served catalog and call them explicitly. [Tool tiers and contracts](references/tool-tiers.md) has each one.
 
 This skill changes behavior, not exposure: the gateway keeps serving the full catalog and every tool stays callable. The tiers on this page tell you which tools to reach for first; they are not a reduced surface.
 
@@ -54,6 +54,32 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 
 `amg_send` takes exactly five arguments: `format` (`amg.message.v1`), `target`, `title`, `content`, `data`. Sender identity comes from the session registration. `target` is `session.<id>`, `agent.<owner>`, `inbox.<id>`, or a bare resource ID for a named Inbox; a bare session ID and `channel:<name>` are refused. Do not pass `from`, `app`, `channel`, `dedup_key` or `mentions`; the gateway rejects them.
 
+## Talking to a human: channel mode first
+
+When the other side is a real person in an IM App, the bot channel is the human-facing main lane; a work thread is the exception.
+
+- Choose the lane from facts. `amg_channels` (read-only) reports each App's provider declaration `supported` and, per concrete resource, `bound` and `verified`. Pick a resource already bound to this session's owner. Reading this tool binds nothing, creates no subscription and selects no runtime.
+- Answer a human's inbound message with `lark_reply` (`event_id` plus `content`). Core resolves the conversation from that event, so the answer lands in the same direct chat the person wrote in and opens no thread.
+- `lark_thread_open` opens or appends this session's temporary thread in the owner's direct chat (thread mode). It is a work lane for the current session, not the human-facing main channel. Orchestration reports (multi-task progress, ongoing status, checkpoints) default to channel mode: answer where the human already is instead of starting a side thread.
+
+Keep the three facts apart; they never merge:
+
+| Fact | Means | Does not mean |
+|---|---|---|
+| `supported` | the App's manifest declares `bot_channel` with its inbound types, conversation field and direct-chat values | this build can reach a human today |
+| `bound` | that one concrete resource is bound to a stable owner through the managed resource entry | the channel was ever exercised |
+| `verified` | one recorded exchange: an inbound message really woke this session **and** a send receipt came back for the same conversation | an earlier binding or another owner's history, an outbound-only send, a thread reply, a notification, or a manual retained read |
+
+A binding is not verification. Only an inbound wake plus a same-conversation send receipt is.
+
+Boundary: channel replies are plain text only. Cards, status panels and interactive buttons still go through `lark_thread_open`'s thread card. Never claim that a card or a button arrives in channel mode.
+
+Failure semantics:
+
+- `lark_reply` runs Core's preflight before any platform call: bound resource, an event that really woke this session, and a direct conversation. A refused preflight sends nothing and leaves no platform side effect. Do not answer through `lark_thread_open` to get the same text out; that is a different lane and it does not answer the message.
+- An unknown outcome (transport error, 5xx, unparseable response) is not proof that nothing was sent. Do not resend blindly: Core keeps the claim and turns it ambiguous after the attempt lease, and the human may already have the message.
+- A receipt with `verified: false` and a `verification_problem` means the send may have happened but the exchange was not recorded. Report the message id and the problem, and do not describe the channel as verified.
+
 ## Anti-patterns
 
 | Wrong | Right |
@@ -65,6 +91,8 @@ Opening an event, clearing a badge, or receiving a notification does not mean th
 | Assuming missed notifications arrive after reconnect | `amg_app(scope: "retained")` for Apps with `retained_history`, or `received` for others (fallback on 403) |
 | Calling tools named by a future milestone (for example Task or completion tools) | Use only tools in the served catalog; report missing ones as unavailable |
 | Passing deprecated `amg_send` fields | Only the five documented arguments |
+| Answering a real person's direct message with `lark_thread_open` | `lark_reply` with that event's `event_id` answers in the conversation they wrote in |
+| Reporting a resource as `verified` because it is `bound` | `verified` needs one recorded inbound wake plus a same-conversation send receipt; a binding alone proves nothing |
 
 ## CLI and MCP
 
@@ -97,5 +125,5 @@ amg tool amg_send --session "$AMG_SESSION_ID" --json '{"format":"amg.message.v1"
 ## Deeper references
 
 - [Tool tiers and contracts](references/tool-tiers.md): every served tool, its state effect, and the profile rules.
-- [Workflows](references/workflows.md): read and reply, watch CI, program-only handoff, new-session dispatch, reconnect.
+- [Workflows](references/workflows.md): read and reply, answer a human in the bot channel, orchestration reports, watch CI, program-only handoff, new-session dispatch, reconnect.
 - `scripts/catalog_profile.py` prints the live tiered profile and reports drift from this skill.
