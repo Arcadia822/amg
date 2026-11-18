@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "AMG Agent Message Gateway plugins for Claude Code",
-    "version": "0.3.1"
+    "version": "0.3.2"
   },
   "plugins": [
     {
       "name": "amg",
       "source": "./plugins/claude",
       "description": "Registers the Claude Code session with an AMG gateway, shows one unread status line at session start, attaches throttled unread hints on normal turns, and exposes the gateway's own MCP tool surface.",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "author": {
         "name": "AMG"
       },

@@ -13,7 +13,7 @@ claude plugin marketplace add Arcadia822/amg
 claude plugin install amg@amg
 ```
 
-`marketplace add` 默认取仓库默认分支；需要固定版本时在地址后加 tag，如 `Arcadia822/amg#amg--v0.3.1`。
+`marketplace add` 默认取仓库默认分支；需要固定版本时在地址后加 tag，如 `Arcadia822/amg#amg--v0.3.2`。
 
 直接用当前检出（本地路径）也行：
 
