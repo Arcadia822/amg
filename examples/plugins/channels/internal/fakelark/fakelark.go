@@ -83,27 +83,30 @@ type Ack struct {
 type Server struct {
 	http *httptest.Server
 
-	mu             sync.Mutex
-	upgrader       websocket.Upgrader
-	conns          []*websocket.Conn
-	connCh         chan struct{}
-	sends          []Send
-	patches        []Patch
+	mu              sync.Mutex
+	upgrader        websocket.Upgrader
+	conns           []*websocket.Conn
+	connCh          chan struct{}
+	sends           []Send
+	uuidData        map[string]map[string]any
+	dedupSends      bool
+	patches         []Patch
 	messageChats    map[string]string
 	deletedMessages map[string]bool
 	chatMembership  map[string]bool
 	threadMessages  map[string][]Message
 	acks            []Ack
-	tokens         int
-	botCalls       int
-	seq            int
-	appID          string
-	reactions      []Reaction
-	reactionSeq    int
-	reactionError  bool
+	tokens          int
+	botCalls        int
+	seq             int
+	appID           string
+	reactions       []Reaction
+	reactionSeq     int
+	reactionError   bool
 
 	tokenMode    SendMode
 	sendMode     SendMode
+	sendModes    map[string]SendMode
 	sendStarted  chan struct{}
 	sendRelease  chan struct{}
 	patchStarted chan struct{}
@@ -130,6 +133,8 @@ func New(t testing.TB) *Server {
 		deletedMessages: make(map[string]bool),
 		chatMembership:  make(map[string]bool),
 		threadMessages:  make(map[string][]Message),
+		uuidData:        make(map[string]map[string]any),
+		sendModes:       make(map[string]SendMode),
 	}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() {
@@ -185,6 +190,23 @@ func (s *Server) SetTokenMode(mode SendMode) {
 }
 
 // SetSendMode selects how the next message calls are answered.
+// SetUUIDDedup makes the fake platform answer a repeated uuid with the first
+// response instead of recording a second send. Real Feishu dedupes this way inside
+// its own window; tests that exercise a lost receipt enable it explicitly.
+func (s *Server) SetUUIDDedup(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dedupSends = enabled
+}
+
+// SetSendModeFor overrides the send mode for one message type, so a test can
+// lose only the interactive card answer while text messages still succeed.
+func (s *Server) SetSendModeFor(msgType string, mode SendMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendModes[msgType] = mode
+}
+
 func (s *Server) SetSendMode(mode SendMode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -351,22 +373,31 @@ func (s *Server) serveCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	receiveID := stringField(body, "receive_id")
 	receiveType := r.URL.Query().Get("receive_id_type")
+	uuid := stringField(body, "uuid")
+	if data, ok := s.uuidResponse(uuid); ok {
+		s.answerRecorded(w, data)
+		return
+	}
 	s.recordSend(Send{
 		Kind:        "create",
 		ReceiveID:   receiveID,
 		ReceiveType: receiveType,
 		MsgType:     stringField(body, "msg_type"),
 		Content:     stringField(body, "content"),
-		UUID:        stringField(body, "uuid"),
+		UUID:        uuid,
 	})
 	if drop {
+		if s.dedupSends && uuid != "" {
+			s.rememberUUID(uuid, s.droppedResponse("om_sent_", fakeChatID, false))
+		}
 		return
 	}
 	chatID := fakeChatID
 	if receiveType == "chat_id" && receiveID != "" {
 		chatID = receiveID
 	}
-	s.answerSend(w, "om_sent_", false, chatID)
+	data := s.answerSend(w, "om_sent_", false, chatID)
+	s.rememberUUID(uuid, data)
 }
 
 func (s *Server) serveReply(w http.ResponseWriter, r *http.Request) {
@@ -375,21 +406,33 @@ func (s *Server) serveReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	messageID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
+	uuid := stringField(body, "uuid")
+	if data, ok := s.uuidResponse(uuid); ok {
+		s.answerRecorded(w, data)
+		return
+	}
 	s.recordSend(Send{
 		Kind:      "reply",
 		MessageID: messageID,
 		MsgType:   stringField(body, "msg_type"),
 		Content:   stringField(body, "content"),
-		UUID:      stringField(body, "uuid"),
+		UUID:      uuid,
 		InThread:  boolField(body, "reply_in_thread"),
 	})
 	if drop {
+		if s.dedupSends && uuid != "" {
+			s.mu.Lock()
+			parentChat := s.messageChats[messageID]
+			s.mu.Unlock()
+			s.rememberUUID(uuid, s.droppedResponse("om_reply_", parentChat, boolField(body, "reply_in_thread")))
+		}
 		return
 	}
 	s.mu.Lock()
 	parentChat := s.messageChats[messageID]
 	s.mu.Unlock()
-	s.answerSend(w, "om_reply_", boolField(body, "reply_in_thread"), parentChat)
+	data := s.answerSend(w, "om_reply_", boolField(body, "reply_in_thread"), parentChat)
+	s.rememberUUID(uuid, data)
 }
 
 // readSendBody reads one message request body. A nil body means the request was
@@ -408,6 +451,9 @@ func (s *Server) readSendBody(w http.ResponseWriter, r *http.Request) (body map[
 	}
 	s.mu.Lock()
 	mode := s.sendMode
+	if perType, ok := s.sendModes[stringField(body, "msg_type")]; ok {
+		mode = perType
+	}
 	started, release := s.sendStarted, s.sendRelease
 	s.mu.Unlock()
 	if release != nil {
@@ -437,7 +483,54 @@ func (s *Server) readSendBody(w http.ResponseWriter, r *http.Request) (body map[
 	return body, true
 }
 
-func (s *Server) answerSend(w http.ResponseWriter, prefix string, threaded bool, chatID string) {
+func (s *Server) uuidResponse(uuid string) (map[string]any, bool) {
+	if uuid == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dedupSends {
+		return nil, false
+	}
+	data, ok := s.uuidData[uuid]
+	return data, ok
+}
+
+func (s *Server) rememberUUID(uuid string, data map[string]any) {
+	if uuid == "" || data == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dedupSends {
+		s.uuidData[uuid] = data
+	}
+}
+
+func (s *Server) droppedResponse(prefix, chatID string, threaded bool) map[string]any {
+	s.mu.Lock()
+	s.seq++
+	seq := s.seq
+	s.mu.Unlock()
+	messageID := fmt.Sprintf("%s%d", prefix, seq)
+	data := map[string]any{"message_id": messageID}
+	if chatID != "" {
+		data["chat_id"] = chatID
+		s.mu.Lock()
+		s.messageChats[messageID] = chatID
+		s.mu.Unlock()
+	}
+	if threaded {
+		data["thread_id"] = fakeThreadID(messageID)
+	}
+	return data
+}
+
+func (s *Server) answerRecorded(w http.ResponseWriter, data map[string]any) {
+	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": data})
+}
+
+func (s *Server) answerSend(w http.ResponseWriter, prefix string, threaded bool, chatID string) map[string]any {
 	s.mu.Lock()
 	mode := s.sendMode
 	s.seq++
@@ -448,11 +541,15 @@ func (s *Server) answerSend(w http.ResponseWriter, prefix string, threaded bool,
 	switch mode {
 	case SendBusinessRefusal:
 		writeJSON(w, http.StatusOK, map[string]any{"code": code, "msg": "the bot is not a member of the conversation"})
+		return nil
 	case SendServerError:
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, "internal error")
+		return nil
 	case SendNoMessageID:
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+		data := map[string]any{}
+		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": data})
+		return data
 	default:
 		// A real send answers with the message, the conversation it landed in and -
 		// for a threaded reply - the thread it joined. The fake reports all three
@@ -469,6 +566,7 @@ func (s *Server) answerSend(w http.ResponseWriter, prefix string, threaded bool,
 			data["thread_id"] = fakeThreadID(messageID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "ok", "data": data})
+		return data
 	}
 }
 

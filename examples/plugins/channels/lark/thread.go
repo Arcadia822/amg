@@ -118,6 +118,9 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", threadToolName, err)
 	}
+	// One logical card send has one key, whether this call creates or reuses the
+	// lane: a retry after a lost receipt targets the same platform message.
+	cardKey := laneCardRequestKey(b.resource.ID+":"+session, args.Title, content, cardPayload)
 	if open {
 		messageID, err := b.appendToLane(ctx, lane, withAMGPrefix(content))
 		if err != nil {
@@ -129,9 +132,9 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 			if tokenErr != nil {
 				return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", threadToolName, tokenErr)
 			}
-			cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, laneCardKey(lane, cardPayload))
+			cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, cardKey)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s: text message %s was already sent, but the card failed: %w", threadToolName, messageID, err)
 			}
 		}
 		// The subscription is re-stated on every call under the lane's own id: a
@@ -205,7 +208,7 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 
 	threadMessageID, threadID, repliedChatID, err := b.sendLaneCard(ctx, token, rootID, card, "lane-card-"+digest)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: text message %s was already sent, but the thread card failed: %w", threadToolName, rootID, err)
 	}
 	if threadID == "" {
 		// Without the platform's thread identity the thread can never be
@@ -250,9 +253,9 @@ func (b *bridge) openThread(ctx context.Context, scope model.ToolCallScope, inpu
 	}
 	cardMessageID := ""
 	if cardPayload != "" {
-		cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, "lane-cardmsg-"+digest)
+		cardMessageID, _, _, err = b.sendLaneCard(ctx, token, lane.ThreadMessageID, cardPayload, cardKey)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: thread %s and text message %s were already sent, but the card failed: %w", threadToolName, lane.ThreadID, rootID, err)
 		}
 	}
 	return laneReceipt(lane, false, rootID, cardMessageID), nil
@@ -526,12 +529,12 @@ func normalizeCard(raw string) (string, error) {
 	return trimmed, nil
 }
 
-// laneCardKey is the platform idempotency key of one card sent into a lane. It is
-// derived from the card itself, so a retry after an unknown outcome reuses the
-// message the platform already created.
-func laneCardKey(lane channel.Lane, card string) string {
-	sum := sha256.Sum256([]byte(lane.ID + "\x00card\x00" + card))
-	return "lane-cardmsg-" + hex.EncodeToString(sum[:])[:32]
+// laneCardRequestKey is the platform idempotency key of one logical card send.
+// It depends only on what the caller asked for, not on whether this call created
+// or reused the lane: a retry after a lost receipt therefore lands on the same
+// platform message instead of sending a second card.
+func laneCardRequestKey(resourceSession, title, content, card string) string {
+	return "lane-cardmsg-" + laneRequestDigest(resourceSession, title, content+"\x00"+card)
 }
 
 func laneReceipt(lane channel.Lane, reused bool, messageID, cardMessageID string) threadReceipt {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 	"github.com/arcadia/amg/examples/plugins/channels/internal/fakelark"
@@ -39,6 +40,71 @@ func callThreadTool(t *testing.T, b *bridge, scope model.ToolCallScope, args thr
 		t.Fatalf("the tool must report a receipt, got %T", result)
 	}
 	return receipt, nil
+}
+
+// TestThreadToolCardRetryAfterLostReceiptSendsOneCard is the failure the platform
+// actually has: the card request is written, the answer is lost, and the caller
+// retries. The first and retry call must use one idempotency key, the fake must
+// dedupe it, and the tool must not claim the earlier text was never sent.
+func TestThreadToolCardRetryAfterLostReceiptSendsOneCard(t *testing.T) {
+	platform := fakelark.New(t)
+	platform.SetUUIDDedup(true)
+	app := newFakeApp()
+	app.setFact(model.SessionFact{SessionID: "sess_worker", Status: "active", EndpointOnline: true})
+	b := newThreadBridge(t, platform, app)
+	ctx := context.Background()
+	lane := channel.Lane{
+		ID:              "lane_retry",
+		SessionID:       "sess_worker",
+		ResourceID:      b.resource.ID,
+		ChatID:          "oc_fake_chat",
+		RootMessageID:   "om_root",
+		ThreadMessageID: "om_status",
+		ThreadID:        "omt_retry",
+		Channel:         channel.LaneChannel("omt_retry"),
+		Status:          channel.LaneStatusOpen,
+		CreatedAt:       time.Now().UTC(),
+		UpdatedAt:       time.Now().UTC(),
+	}
+	if err := b.laneBook(app.store).Create(ctx, lane); err != nil {
+		t.Fatalf("seed lane: %v", err)
+	}
+	scope := newFakeToolCall(app, "sess_worker")
+	payload := `{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"FAC-446"}}}`
+
+	platform.SetSendModeFor(msgTypeInteractive, fakelark.SendDropAfterRead)
+	_, err := callThreadTool(t, b, scope, threadArgs{Content: "process", Title: "Process", Card: payload})
+	if err == nil || !strings.Contains(err.Error(), "already sent") {
+		t.Fatalf("a lost card receipt must report the text as sent, got %v", err)
+	}
+	if countCards(platform.Sends()) != 1 {
+		t.Fatalf("the first attempt writes one card, got %+v", platform.Sends())
+	}
+
+	platform.SetSendModeFor(msgTypeInteractive, fakelark.SendOK)
+	receipt, err := callThreadTool(t, b, scope, threadArgs{Content: "process", Title: "Process", Card: payload})
+	if err != nil {
+		t.Fatalf("retry after lost receipt: %v", err)
+	}
+	if receipt.CardMessageID == "" {
+		t.Fatalf("retry must return the original card receipt, got %+v", receipt)
+	}
+	if countCards(platform.Sends()) != 1 {
+		t.Fatalf("a retry must not write a second card, got %+v", platform.Sends())
+	}
+	if len(platform.Sends()) != 2 {
+		t.Fatalf("one text and one card are the only sends, got %+v", platform.Sends())
+	}
+}
+
+func countCards(sends []fakelark.Send) int {
+	n := 0
+	for _, send := range sends {
+		if send.MsgType == msgTypeInteractive {
+			n++
+		}
+	}
+	return n
 }
 
 // TestThreadToolSendsCallerCardIntoOwnLane proves the optional card rides the
