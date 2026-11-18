@@ -81,7 +81,7 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	chatID := value(msg.ChatId)
 	chatType := normChatType(value(msg.ChatType))
 	messageID := value(msg.MessageId)
-	_, senderType := senderOf(ev.Event.Sender)
+	senderID, senderType := senderOf(ev.Event.Sender)
 
 	policyActive, bindDoc, err := b.isCustomerGroupPolicyActive(ctx, app.Store())
 	if err != nil {
@@ -117,6 +117,19 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 			}
 		}
 		return nil
+	}
+
+	// channel mode opens exactly one conversation to the outside: the owner's direct
+	// one. The session this App wakes answers with the owner's authority, so a tenant
+	// member who can message the bot must not reach it at all - no event, no receipt,
+	// and nothing rendered as a delivered message. Without a configured owner there is
+	// nothing to compare against: that boundary is stated in the README and the thread
+	// tool refuses to open a lane.
+	if chatType == channel.ChatTypeP2P && senderType == channel.SenderTypeUser {
+		if owner := strings.TrimSpace(b.cfg.ownerOpenID); owner != "" && senderID != owner {
+			b.logger.Warnf("drop direct message %q from %q: p2p inbound is restricted to the owner declared by lark/owner_open_id", messageID, senderID)
+			return nil
+		}
 	}
 
 	b.threadMu.RLock()

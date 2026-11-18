@@ -1257,8 +1257,9 @@ type BotChannel struct {
 // text it is about to send: the App identity and concrete resource are the ones
 // the authenticated tool call was dispatched for, never fields the App can
 // restate. Core persists the text with the claim, so a later attempt - after a
-// restart or from a replacement session - resends the same request instead of
-// trusting newly supplied wording.
+// restart or from a replacement session - resends that request instead of
+// trusting newly supplied wording; only a claim the provider reported unsent may
+// adopt new text, because nothing was created to duplicate.
 type BotChannelReplyRequest struct {
 	InboundEventID string `json:"inbound_event_id"`
 	Content        string `json:"content,omitempty"`
@@ -1268,9 +1269,10 @@ type BotChannelReplyRequest struct {
 // provider must send exactly once, to ConversationID, with IdempotencyKey and
 // the persisted Content, and only after this call returned without error.
 // Replay reports that this event was already answered: no send may happen and
-// MessageID is the accepted one. State says which fact the plan rests on:
-// "send" (a fresh claim), "resend_safe" (a previous attempt's outcome is
-// unknown but the provider still guarantees deduplication), or "replay".
+// MessageID is the accepted one. State names the fact the plan rests on, using
+// the recorded claim states: "in_flight" (a fresh or reclaimed attempt),
+// "resend_safe" (a previous attempt's outcome is unknown but the provider still
+// guarantees deduplication), or "completed".
 type BotChannelReplyPlan struct {
 	AppID          string `json:"app_id"`
 	ResourceID     string `json:"resource_id"`
@@ -1289,11 +1291,14 @@ type BotChannelReplyPlan struct {
 // BotChannelReply states as Core records them. In-flight is set by the
 // pre-flight; unsent is a provider's definite "nothing was created"; ambiguous
 // is an attempt whose outcome was never recorded; completed carries a message id.
+// ResendSafe is the one plan-only state: a new attempt was started over an
+// ambiguous claim inside the provider's deduplication window.
 const (
-	BotChannelReplyStateInFlight  = "in_flight"
-	BotChannelReplyStateUnsent    = "unsent"
-	BotChannelReplyStateAmbiguous = "ambiguous"
-	BotChannelReplyStateCompleted = "completed"
+	BotChannelReplyStateInFlight   = "in_flight"
+	BotChannelReplyStateUnsent     = "unsent"
+	BotChannelReplyStateAmbiguous  = "ambiguous"
+	BotChannelReplyStateCompleted  = "completed"
+	BotChannelReplyStateResendSafe = "resend_safe"
 )
 
 // BotChannelAbandonment is the provider's report that a claimed send definitely

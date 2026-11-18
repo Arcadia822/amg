@@ -283,8 +283,9 @@ type botChannelClaim struct {
 }
 
 // botChannelRequestDigest identifies the exact outbound request a claim owns:
-// the conversation and the text, never the session that would send it. Two
-// attempts of one event may only differ in who sends them, not in what is sent.
+// the conversation and the text, never the session that would send it. An
+// in-flight, ambiguous or completed claim only ever changes hands, not text; an
+// unsent claim may adopt new text because nothing was created to duplicate.
 func botChannelRequestDigest(conversationID, content string) string {
 	sum := sha256.Sum256([]byte(conversationID + "\x00" + content))
 	return hex.EncodeToString(sum[:])[:32]
@@ -321,10 +322,11 @@ func (s *Service) readBotChannelClaimLocked(ctx context.Context, appID, resource
 // The claim is a small state machine, because an unfinished send is not a free
 // claim: in_flight means "an attempt is running now" and fences every other
 // session, unsent means "the provider proved nothing was created" and may be
-// claimed again, ambiguous means "an attempt ended without a receipt" and is
-// resent only inside the provider's own deduplication window, and completed
-// replays the accepted message. Takeover of another session's claim requires
-// that session to be unreachable by AMG, not merely still present.
+// claimed again with newly worded text under the same key, ambiguous means "an
+// attempt ended without a receipt" and resends the persisted request verbatim
+// only inside the provider's own deduplication window, and completed replays the
+// accepted message. Takeover of another session's claim requires that session to
+// be unreachable by AMG, not merely still present.
 func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID string, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
 	appID = strings.TrimSpace(appID)
 	resourceID = strings.TrimSpace(resourceID)
@@ -383,9 +385,14 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 	if claim.conversationID != target.conversation {
 		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s was claimed in conversation %q, not the event's %q", ErrForbidden, eventID, claim.conversationID, target.conversation)
 	}
-	// The persisted request is the answer: a retry resends it verbatim. A claim
-	// written before the request was persisted adopts this one once.
-	if claim.requestDigest == "" {
+	// The persisted request is the answer for every claim the platform may
+	// already hold: an in-flight, ambiguous or completed retry resends it
+	// verbatim. An abandoned claim is the one exception, because the provider
+	// proved nothing was created: the next attempt may word the answer anew and
+	// adopts that text under the same key. A claim written before the request was
+	// persisted adopts one once.
+	switch {
+	case claim.requestDigest == "":
 		if _, err := s.db.ExecContext(ctx, `
 			UPDATE bot_channel_reply_claims SET content = ?, request_digest = ?
 			WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
@@ -393,8 +400,18 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 			return model.BotChannelReplyPlan{}, fmt.Errorf("persist bot channel request: %w", err)
 		}
 		claim.content, claim.requestDigest = content, digest
-	} else if content != "" && digest != claim.requestDigest {
-		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s already has a claimed answer; a retry must resend that request, not newly supplied text", ErrForbidden, eventID)
+	case claim.messageID == "" && claim.sendState == model.BotChannelReplyStateUnsent && content != "" && digest != claim.requestDigest:
+		// Nothing was ever created for this claim, so new wording cannot
+		// duplicate a message; the key and the claim stay the same.
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE bot_channel_reply_claims SET content = ?, request_digest = ?
+			WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+		`, content, digest, appID, resourceID, eventID); err != nil {
+			return model.BotChannelReplyPlan{}, fmt.Errorf("rewrite bot channel request: %w", err)
+		}
+		claim.content, claim.requestDigest = content, digest
+	case content != "" && digest != claim.requestDigest:
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s already has a claimed answer; only an unsent claim may be reworded, every other retry must resend that request", ErrForbidden, eventID)
 	}
 	plan.Content = claim.content
 
@@ -433,7 +450,7 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 		case model.BotChannelReplyStateAmbiguous:
 			window := time.Duration(target.capability.IdempotencyWindowSeconds) * time.Second
 			if window <= 0 || now.Sub(attemptAt) > window {
-				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: the send for event %s ended without a receipt and the provider's deduplication window has passed (%s); do not resend, resolve it with the platform instead", ErrForbidden, eventID, claim.attemptAt.Time.UTC())
+				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: the send for event %s ended without a receipt and the provider's deduplication window has passed (%s); do not resend, resolve it with the platform instead", ErrForbidden, eventID, attemptAt.UTC())
 			}
 			if claim.sessionID != sessionID {
 				usable, err := s.botChannelClaimHolderUsableLocked(ctx, claim.sessionID)
@@ -447,11 +464,12 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 			if err := s.startBotChannelAttempt(ctx, appID, resourceID, eventID, sessionID); err != nil {
 				return model.BotChannelReplyPlan{}, err
 			}
-			plan.State = "resend_safe"
+			plan.State = model.BotChannelReplyStateResendSafe
 			return plan, nil
 		case model.BotChannelReplyStateUnsent:
 			// The provider proved nothing was created: any authorized session may
-			// send the persisted request now, with the same key.
+			// send the claim's request now, with the same key, and an abandoned
+			// claim carries whatever wording its last pre-flight adopted.
 			if _, err := s.db.ExecContext(ctx, `
 				UPDATE bot_channel_reply_claims
 				SET session_id = ?, send_state = ?, attempt_at = ?, attempt_count = attempt_count + 1, abandon_reason = ''
@@ -616,11 +634,12 @@ func (s *Service) RecordBotChannelReply(ctx context.Context, appID, resourceID s
 
 // AbandonBotChannelReply records the one fact only the provider knows: a claimed
 // send definitely never reached the platform. The claim is released as unsent
-// with the same key and the same persisted request, so the next attempt - from
-// this session, a replacement, or after a restart - is still the same message.
-// It is refused once a message was accepted, and it is never the right report
-// for a transport failure whose outcome is unknown: that case stays in flight
-// until Core's attempt lease turns it ambiguous.
+// with the same key, so the next attempt - from this session, a replacement, or
+// after a restart - is still the same answer, and because nothing was created it
+// may adopt newly worded text at its next pre-flight. It is refused once a
+// message was accepted, and it is never the right report for a transport failure
+// whose outcome is unknown: that case stays in flight until Core's attempt lease
+// turns it ambiguous.
 func (s *Service) AbandonBotChannelReply(ctx context.Context, appID, resourceID string, abandonment model.BotChannelAbandonment) error {
 	appID = strings.TrimSpace(appID)
 	resourceID = strings.TrimSpace(resourceID)

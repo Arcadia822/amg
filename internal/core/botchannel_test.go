@@ -471,7 +471,7 @@ func TestBotChannelClaimIsExclusiveAcrossOverlappingSessions(t *testing.T) {
 	if taken.ConversationID != first.ConversationID {
 		t.Fatalf("a takeover must keep the event's conversation, got %+v", taken)
 	}
-	if taken.State != "resend_safe" {
+	if taken.State != model.BotChannelReplyStateResendSafe {
 		t.Fatalf("an ambiguous attempt inside the dedup window is a safe resend, got %+v", taken)
 	}
 	if taken.Content != first.Content || taken.Content == "" {
@@ -671,6 +671,54 @@ func TestBotChannelUnsentClaimIsReleased(t *testing.T) {
 		ResourceID: "bot", InboundEventID: event.ID, ConversationID: retry.ConversationID, MessageID: "om_retry",
 	}); err != nil {
 		t.Fatalf("the retried send records its answer: %v", err)
+	}
+}
+
+// TestBotChannelUnsentClaimMayBeReworded proves the definite non-send is the
+// only state that may adopt new text: nothing was created, so a reworded retry
+// cannot duplicate a message and keeps the same idempotency key, while an
+// in-flight claim still resends the persisted request verbatim.
+func TestBotChannelUnsentClaimMayBeReworded(t *testing.T) {
+	svc := openResourceCore(t, t.TempDir(), botChannelCatalog(), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "owner-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, svc, owner.ID)
+	event := deliverChannelEvent(t, svc, owner.ID, "reword")
+	scope := botChannelReplier(t, svc, owner.ID)
+
+	first := prepareReply(t, scope, event.ID)
+	if _, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "a different wording while the send may still be running",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("an in-flight claim must not adopt new wording, got %v", err)
+	}
+	if err := scope.AbandonBotChannelReply(context.Background(), model.BotChannelAbandonment{
+		InboundEventID: event.ID, Reason: "the platform rejected the request before creating anything",
+	}); err != nil {
+		t.Fatalf("a definite non-send must release the claim: %v", err)
+	}
+
+	// Nothing was created, so the retry may word the answer anew under the same
+	// key; the claim, not the caller, now owns the reworded request.
+	reworded := "the platform refused the first attempt, so here is the same answer in clearer words"
+	retry, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: reworded,
+	})
+	if err != nil {
+		t.Fatalf("an unsent claim must accept new wording: %v", err)
+	}
+	if retry.IdempotencyKey != first.IdempotencyKey {
+		t.Fatalf("rewording must keep the idempotency key, got %q vs %q", retry.IdempotencyKey, first.IdempotencyKey)
+	}
+	if retry.Content != reworded || retry.State != model.BotChannelReplyStateInFlight {
+		t.Fatalf("the retry must send the reworded request, got %+v", retry)
+	}
+	state, content, key, attempts := botChannelClaimOf(t, svc, event.ID)
+	if state != model.BotChannelReplyStateInFlight || content != reworded || key != first.IdempotencyKey || attempts != 2 {
+		t.Fatalf("the reworded request must be persisted on the same claim, got state=%q content=%q key=%q attempts=%d", state, content, key, attempts)
 	}
 }
 
