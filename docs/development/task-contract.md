@@ -192,6 +192,6 @@ FAC-52 在既有 Task App 上收敛了一条 trial 路径，不新增 Task 存�
 - **端点租约**：租约与重连遵循[扩展端点契约](../../extensions/README.md#notification-path)。租约过期或干净断开只阻断 Task 消息，不把 Task 变成终态；同一 Session 恢复端点后可在 Task 仍 `accepted` 时继续收发，替代 Session 不能继承。
 - **取消**：在每 Task 的 gate 下先提交终态与待发父回执 effect，再关闭 `TaskParticipantGrant`，之后才尝试一次 `task_cancelled` 控制帧；提交失败不发帧，发帧失败不回滚终态也不重放。Runtime 没有硬取消能力，因此只承诺协作式取消。
 - **恢复与迁移**：TaskStore v2 持久化 receiver route、grant 与 `legacy_fanout` 分类，且在 `TaskApp.Recover` 或任何待发发布之前完成 CAS 迁移。v1 effect 只在能证明“一个被接受子会话 + 精确父回执”时才补发 grant；多执行 receiver、未决额外启动或无法分类的任务标记 fanout/unknown 并拒绝消息，绝不重新发布已准入 effect。
-- **Harness 映射**：OMP 扩展把 `task_message` 帧以全文 `aside` 注入，把 `control` 帧作为协作取消提示；`write agent://@amg/<task_id>` 映射到 `amg_task_message`，其余 `agent://` 与文件写入仍走原生工具。其他 Harness 直接调用 `amg_task_message`，或显式报告不支持 Task 帧。
+- **Harness 映射**：OMP 扩展把 `task_message` 帧以全文注入（空闲会话用裸 `triggerTurn` 起轮，忙碌会话用 `aside` 在下一 step 边界注入），把 `control` 帧作为协作取消提示；`write agent://@amg/<task_id>` 映射到 `amg_task_message`，其余 `agent://` 与文件写入仍走原生工具。其他 Harness 直接调用 `amg_task_message`，或显式报告不支持 Task 帧。
 
 该 trial 仍以设计检查点的 Verification plan 为验收清单；统一验证通过前，本文不宣称远程 Task 已交付。
