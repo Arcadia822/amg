@@ -216,6 +216,9 @@ type fakeToolCall struct {
 	subs     []model.SubscriptionRequest
 	subErr   error
 	released bool
+	// recorder captures bot channel reply receipts; nil means the scope
+	// predates that capability, which is how an older gateway is simulated.
+	recorder *replyRecorder
 }
 
 func newFakeToolCall(app *fakeApp, sessionID string) *fakeToolCall {

@@ -67,6 +67,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 	specs := []ToolSpec{
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
+		{"amg_channels", "只读读取 bot_channel 能力：分别给出提供方声明（supported）、显式 owner 绑定（bound）与已记录的双向收发验证（verified）；不绑定资源、不创建订阅、不选择 runtime。", map[string]any{}, nil, nil, nil},
 		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
 			"app_id":      str("应用标识"),
 			"cursor":      str("上一页 next_cursor"),
@@ -623,6 +624,8 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		return t.Core.Apps(ctx, sessionID)
 	case "amg_runtimes":
 		return t.Core.Runtimes(), nil
+	case "amg_channels":
+		return t.Core.BotChannels(ctx)
 	case "amg_app":
 		var p struct {
 			AppID      string `json:"app_id"`

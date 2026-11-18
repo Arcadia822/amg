@@ -514,6 +514,10 @@ func (s *Server) routes() error {
 		apps, err := s.Core.CatalogApps(r.Context())
 		reply(w, r, apps, err)
 	})
+	s.mux.HandleFunc("GET /api/v1/channels", func(w http.ResponseWriter, r *http.Request) {
+		channels, err := s.Core.BotChannels(r.Context())
+		reply(w, r, channels, err)
+	})
 	s.mux.HandleFunc("GET /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Plugins.Plugins(), nil) })
 	s.mux.HandleFunc("POST /api/v1/plugins", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {

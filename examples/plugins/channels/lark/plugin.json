@@ -21,6 +21,13 @@
           "group.reconcile": ["in-session"]
         }
       },
+      "capabilities": [
+        {
+          "name": "bot_channel",
+          "inbound_event_types": ["message.mention", "message.received"],
+          "conversation_field": "data.chat_id"
+        }
+      ],
       "credentials": [
         {
           "name": "app_secret",

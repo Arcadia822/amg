@@ -270,6 +270,17 @@ const schemaTables = `
 		version TEXT PRIMARY KEY,
 		applied_at TIMESTAMP NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS bot_channel_replies (
+		app_id TEXT NOT NULL,
+		resource_id TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		inbound_event_id TEXT NOT NULL,
+		conversation_id TEXT NOT NULL,
+		message_id TEXT NOT NULL,
+		verified_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (app_id, resource_id)
+	);
 `
 
 const schemaIndexes = `

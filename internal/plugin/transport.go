@@ -87,11 +87,11 @@ type generation struct {
 	// announced ctx.cancel support receives cancellation notifications.
 	cancelCapable bool
 
-	mu       sync.Mutex
-	deadErr  error
-	pending  map[int64]chan rpcReply
-	retired  map[int64]struct{}
-	nextID   int64
+	mu        sync.Mutex
+	deadErr   error
+	pending   map[int64]chan rpcReply
+	retired   map[int64]struct{}
+	nextID    int64
 	scopes    map[string]*boundScope
 	scopeSeq  int64
 	teardowns []func()
@@ -540,6 +540,27 @@ func (g *generation) serveInbound(frame wireFrame) {
 		}
 		_ = g.writeResponse(ctx, id, accepted, nil)
 
+	case "ctx.channel.reply":
+		if rec.tool == nil {
+			g.replyErr(ctx, id, fmt.Errorf("background app scope has no called session, so it cannot verify a bot channel: %w", model.ErrForbidden))
+			return
+		}
+		replier, ok := rec.tool.(model.BotChannelReplier)
+		if !ok {
+			g.replyErr(ctx, id, fmt.Errorf("app scope does not record bot channel replies: %w", model.ErrForbidden))
+			return
+		}
+		var receipt model.BotChannelReply
+		if err := json.Unmarshal(params.Input, &receipt); err != nil {
+			g.replyErr(ctx, id, fmt.Errorf("invalid bot channel reply: %w", err))
+			return
+		}
+		verification, err := replier.RecordBotChannelReply(ctx, receipt)
+		if err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		_ = g.writeResponse(ctx, id, verification, nil)
 	case "ctx.subscribe":
 		if rec.tool == nil {
 			g.replyErr(ctx, id, fmt.Errorf("background app scope cannot subscribe: %w", model.ErrForbidden))
