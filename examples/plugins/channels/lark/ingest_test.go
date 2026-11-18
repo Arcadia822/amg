@@ -185,6 +185,80 @@ func TestDirectMessageIsAnAddress(t *testing.T) {
 	}
 }
 
+// TestDirectMessageFromNonOwnerIsDropped pins who channel mode is open to: the
+// session this App wakes answers with the owner's authority, so a tenant member who
+// can message the bot must not wake it. The message is acknowledged and then dropped,
+// which leaves no event and no receipt behind; the owner's own message still
+// publishes, and a group conversation is not the owner's direct one.
+func TestDirectMessageFromNonOwnerIsDropped(t *testing.T) {
+	app := newFakeApp()
+	b := newBridge(t, app)
+	b.cfg.ownerOpenID = "ou_owner"
+	ctx := context.Background()
+
+	direct := func(messageID, sender string) *larkim.P2MessageReceiveV1 {
+		return messageEnvelope(userSender(sender), larkim.EventMessage{
+			MessageId:   new(messageID),
+			ChatId:      new("oc_direct"),
+			ChatType:    new("p2p"),
+			MessageType: new("text"),
+			Content:     textContent("read my mailbox"),
+			CreateTime:  new("1700000000000"),
+		})
+	}
+
+	if err := b.onMessage(ctx, direct("om_200", "ou_colleague")); err != nil {
+		t.Fatalf("a dropped direct message must still be acknowledged, got %v", err)
+	}
+	if events := app.events(); len(events) != 0 {
+		t.Fatalf("a direct message from a non-owner must not be published, got %d events", len(events))
+	}
+	_, dropped, err := b.loadReceipts(ctx, app)
+	if err != nil {
+		t.Fatalf("read receipts: %v", err)
+	}
+	if len(dropped) != 0 {
+		t.Fatalf("a dropped direct message must leave no receipt, got %+v", dropped)
+	}
+
+	if err := b.onMessage(ctx, direct("om_201", "ou_owner")); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if events := app.events(); len(events) != 1 {
+		t.Fatalf("the owner's direct message must still be published, got %d events", len(events))
+	}
+	if got := app.dataOf(t).Sender; got != "ou_owner" {
+		t.Fatalf("the published direct message must be the owner's, got sender %q", got)
+	}
+	_, receipts, err := b.loadReceipts(ctx, app)
+	if err != nil {
+		t.Fatalf("read receipts: %v", err)
+	}
+	if _, ok := receipts["om_201"]; !ok {
+		t.Fatalf("the owner's direct message must be receipted, got %+v", receipts)
+	}
+
+	// A group conversation is not the owner's direct one, so the same sender still
+	// reaches the group path.
+	if err := b.onMessage(ctx, messageEnvelope(userSender("ou_colleague"), larkim.EventMessage{
+		MessageId:   new("om_300"),
+		ChatId:      new("oc_group"),
+		ChatType:    new("group"),
+		MessageType: new("text"),
+		Content:     textContent("@_user_1 status"),
+		CreateTime:  new("1700000000000"),
+		Mentions:    []*larkim.MentionEvent{botMention("ou_bot", "AMG")},
+	})); err != nil {
+		t.Fatalf("onMessage: %v", err)
+	}
+	if events := app.events(); len(events) != 2 {
+		t.Fatalf("a group message must still be published, got %d events", len(events))
+	}
+	if got := app.dataOf(t).ChatID; got != "oc_group" {
+		t.Fatalf("the group message must keep its own conversation, got %q", got)
+	}
+}
+
 // TestThreadReplyMergesOnTheRoot proves a thread continues one notification: the
 // merge key is the root, not the reply.
 func TestThreadReplyMergesOnTheRoot(t *testing.T) {

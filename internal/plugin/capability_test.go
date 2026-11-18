@@ -237,3 +237,38 @@ func TestBotChannelDirectDeclarationMustBeConsistent(t *testing.T) {
 		}
 	}
 }
+
+// TestBotChannelDeduplicationWindowIsBounded proves the declared deduplication
+// window is treated as an authorization rather than a hint: a real window
+// compiles and survives into the catalog, while a negative value and a window
+// past one day are refused because Core would otherwise resend an ambiguous
+// attempt far beyond any provider guarantee.
+func TestBotChannelDeduplicationWindowIsBounded(t *testing.T) {
+	declared := validBotChannel()
+	declared.IdempotencyWindowSeconds = 3600
+	compiled, err := botChannelApp(t, []model.AppCapability{declared})
+	if err != nil {
+		t.Fatalf("a one-hour deduplication window must compile: %v", err)
+	}
+	if got := compiled.App.Capabilities[0].IdempotencyWindowSeconds; got != 3600 {
+		t.Fatalf("the compiled capability must keep the declared window, got %d", got)
+	}
+
+	atCap := validBotChannel()
+	atCap.IdempotencyWindowSeconds = maxBotChannelIdempotencyWindowSeconds
+	if _, err := botChannelApp(t, []model.AppCapability{atCap}); err != nil {
+		t.Fatalf("the maximum window must still compile: %v", err)
+	}
+
+	for name, window := range map[string]int{
+		"negative":       -1,
+		"beyond one day": maxBotChannelIdempotencyWindowSeconds + 1,
+	} {
+		refused := validBotChannel()
+		refused.IdempotencyWindowSeconds = window
+		_, err := botChannelApp(t, []model.AppCapability{refused})
+		if err == nil || !strings.Contains(err.Error(), "idempotency_window_seconds") {
+			t.Errorf("%s: an unbounded deduplication window must be refused, got %v", name, err)
+		}
+	}
+}

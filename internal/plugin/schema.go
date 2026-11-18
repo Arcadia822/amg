@@ -15,6 +15,12 @@ import (
 // Draft202012 is the only supported dialect. Apps must declare it explicitly.
 const Draft202012 = "https://json-schema.org/draft/2020-12/schema"
 
+// maxBotChannelIdempotencyWindowSeconds caps the deduplication window a
+// bot_channel provider may declare. Core resends an ambiguous attempt only
+// inside that window, so the declaration is an authorization to duplicate a
+// message; one day is the longest guarantee Core will act on.
+const maxBotChannelIdempotencyWindowSeconds = 86400
+
 // FieldValidator holds the compiled subschemas governing one field path.
 // Every entry in All must validate (intersection: allOf, $ref plus siblings);
 // if Any is non-empty at least one entry must validate (union: oneOf/anyOf).
@@ -169,8 +175,10 @@ func validateAppDelivery(app model.App) error {
 
 // validateAppCapabilities checks every declared capability against the App's
 // own compiled schema and delivery. An unknown name is an error instead of a
-// silently ignored promise, and bot_channel must name the concrete inbound
-// event types and conversation field Core needs to judge a reply receipt.
+// silently ignored promise, bot_channel must name the concrete inbound event
+// types and conversation field Core needs to judge a reply receipt, and its
+// deduplication window is bounded so a manifest cannot authorize resends past
+// any real provider guarantee.
 func validateAppCapabilities(app model.App, validators map[string]*FieldValidator, eventTypes []string) error {
 	seen := make(map[string]bool, len(app.Capabilities))
 	for _, capability := range app.Capabilities {
@@ -236,6 +244,17 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 				return fmt.Errorf("capability %q declares direct value %q twice", name, value)
 			}
 			directValues[value] = true
+		}
+		// The deduplication window is what lets Core resend an attempt whose
+		// outcome is unknown, so it is an authorization rather than a hint: a
+		// negative value means nothing and a window beyond a day would outlive
+		// any provider guarantee the declaration claims to rest on.
+		window := capability.IdempotencyWindowSeconds
+		if window < 0 {
+			return fmt.Errorf("capability %q idempotency_window_seconds must not be negative, got %d", name, window)
+		}
+		if window > maxBotChannelIdempotencyWindowSeconds {
+			return fmt.Errorf("capability %q idempotency_window_seconds %d exceeds the %d-second maximum", name, window, maxBotChannelIdempotencyWindowSeconds)
 		}
 	}
 	return nil

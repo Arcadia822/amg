@@ -140,6 +140,14 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 
 本应用的 manifest 声明 `bot_channel`：入站类型是 `message.mention` 与 `message.received`，会话路径是 `data.chat_id`。声明本身只说明提供方支持；资源要经 `explicit-owner` 绑定才算 `bound`，要等真实的一次「入站消息已投递 + 同一会话的发送回执」被 Core 记录后才是 `verified`。
 
+### 单聊仅 owner
+
+`bot_channel` 的 channel mode 只代表 **owner 的私聊**：唤醒的 Session 带着 owner 的权限上下文，`lark_reply` 也以 owner 的身份作答。因此入站就该把范围收窄到 owner 本人：
+
+- **过滤点**：`chat_type == p2p` 且发送者为真人。配置了 `lark/owner_open_id` 时，发送者 open_id 必须与它完全相等；不相等就丢弃该消息——**不发布事件、不记录回执、不产生任何平台调用**，只写一行 stderr 日志说明被拒，平台侧仍按已接收确认（不触发重推）。
+- **未配置 owner 时不做归属过滤**：`lark/owner_open_id` 为空时 p2p 入站保持原样投递（`lark_thread_open` 会因为没有 owner 而报错，但入站本身不会被拒）。这是**当前的安全边界**：部署 channel mode 必须配置 owner，否则任何能给机器人发私聊的租户成员都能唤醒 owner 的 Session。
+- **群聊与客户群不受影响**：群 @、群旁听与客户群白名单走各自的判定，不因这条规则变化。
+
 `lark_reply` 是对人的直接回复工具：
 
 - 输入 `event_id`（要回复的入站事件）与 `content`；平台会话与消息身份不接受调用方指定，也不会用配置里的 owner open_id 顶替。

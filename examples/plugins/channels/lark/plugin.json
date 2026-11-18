@@ -27,7 +27,8 @@
           "inbound_event_types": ["message.mention", "message.received"],
           "conversation_field": "data.chat_id",
           "direct_field": "data.chat_type",
-          "direct_values": ["p2p"]
+          "direct_values": ["p2p"],
+          "idempotency_window_seconds": 3600
         }
       ],
       "credentials": [
