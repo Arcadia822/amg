@@ -1178,6 +1178,13 @@ type AppCapability struct {
 	// Core compares that value with a reply receipt; it never parses provider
 	// payloads of its own.
 	ConversationField string `json:"conversation_field,omitempty"`
+	// DirectField and DirectValues declare how an inbound event proves it came
+	// from a one-to-one direct conversation. A bot channel answers a human, not
+	// a group, so Core resolves DirectField out of the event payload and
+	// requires its value to be one of DirectValues before it authorizes a send.
+	// Core holds no provider vocabulary: the values are the App's own.
+	DirectField  string   `json:"direct_field,omitempty"`
+	DirectValues []string `json:"direct_values,omitempty"`
 }
 
 // BotChannelCapability is the capability name for a two-way bot channel.
@@ -1230,13 +1237,46 @@ type BotChannel struct {
 	Supported         bool                 `json:"supported"`
 	InboundEventTypes []string             `json:"inbound_event_types,omitempty"`
 	ConversationField string               `json:"conversation_field,omitempty"`
+	DirectField       string               `json:"direct_field,omitempty"`
+	DirectValues      []string             `json:"direct_values,omitempty"`
 	Resources         []BotChannelResource `json:"resources"`
 }
 
+// BotChannelReplyRequest asks Core to authorize one outbound answer before the
+// provider touches its platform. The App names only the inbound event: the App
+// identity and concrete resource are the ones the authenticated tool call was
+// dispatched for, never fields the App can restate.
+type BotChannelReplyRequest struct {
+	InboundEventID string `json:"inbound_event_id"`
+}
+
+// BotChannelReplyPlan is Core's authorization of one outbound answer. The
+// provider must send exactly once, to ConversationID, with IdempotencyKey, and
+// only after this call returned without error. Replay reports that this event
+// was already answered: no send may happen and MessageID is the accepted one.
+type BotChannelReplyPlan struct {
+	AppID          string `json:"app_id"`
+	ResourceID     string `json:"resource_id"`
+	InboundEventID string `json:"inbound_event_id"`
+	ConversationID string `json:"conversation_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	Replay         bool   `json:"replay,omitempty"`
+	MessageID      string `json:"message_id,omitempty"`
+}
+
+// BotChannelResponder is implemented by a tool-call scope whose App declares
+// bot_channel and whose tool is bound to one concrete resource. Prepare is the
+// pre-flight a provider must pass before any send: it validates the inbound
+// event, the caller's real wake delivery, the bound owner and the direct
+// conversation, then claims the event exclusively for this responder.
+type BotChannelResponder interface {
+	PrepareBotChannelReply(ctx context.Context, req BotChannelReplyRequest) (BotChannelReplyPlan, error)
+}
+
 // BotChannelReplier is implemented by a tool-call scope whose App declares
-// bot_channel. The caller is already bound: a receipt can never name a session
-// or an owner. Recording a receipt creates no subscription, binds no resource
-// and selects no runtime.
+// bot_channel. The caller is already bound: a receipt can never name a session,
+// an owner or another App's resource. Recording a receipt creates no
+// subscription, binds no resource and selects no runtime.
 type BotChannelReplier interface {
 	RecordBotChannelReply(ctx context.Context, receipt BotChannelReply) (BotChannelVerification, error)
 }

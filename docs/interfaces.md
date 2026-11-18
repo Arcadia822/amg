@@ -209,27 +209,37 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
   "capabilities": [{
     "name": "bot_channel",
     "inbound_event_types": ["message.mention", "message.received"],
-    "conversation_field": "data.chat_id"
+    "conversation_field": "data.chat_id",
+    "direct_field": "data.chat_type",
+    "direct_values": ["p2p"]
   }]
 }
 ```
 
 - `inbound_event_types` 是承载**真人入站消息**的事件类型；只有这些类型能作为一次双向交换的入站事实。线程回复、卡片回调、通知类事件不在此列，不能当作通过证据。
 - `conversation_field` 是事件 `data` 中命名平台会话的点分路径。Core 用它比对回执里的会话 ID，不自行解析 provider 载荷。
-- 声明还要求该 App 支持 `in-session` 交付：活动 Session 必须能被这条通道送达。缺少任一字段、名字不在已知集合、事件类型或路径不在 schema 中，`CompileApp` 直接拒绝，不静默忽略。
+- `direct_field` / `direct_values` 声明「这条事件来自一对一对话」的判定：Core 从事件载荷取出该路径，值必须是声明集合之一。群聊事件因此永远不能被授权成一次 bot channel 回复。Core 不写死 provider 词汇，值由 App 自己给出；缺少这对声明时，Core 无法证明是单聊，于是拒绝发送预检（fail closed）。
+- 声明要求该 App 的每个 `inbound_event_types` 都支持 `in-session` 交付：只被 `by_event_type` 改成 `new-session` 的类型不能承载 bot_channel。`conversation_field` 与 `direct_field` 必须是 `data` 下、schema 声明为字符串的点分路径，且不含空白或空段——校验与消费读同一个值。缺少字段、名字不在已知集合、类型或路径不合格，`CompileApp` 直接拒绝，不静默忽略。
 
-**三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`）：
+**三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`，输出含上述判定字段）：
 
 1. `supported`：提供方声明了能力（manifest 事实）。
 2. `bound`：该具体资源以 `binding_mode="explicit-owner"` 绑定到 owner；绑定仍只经受信任的资源管理入口执行，不因订阅、读取或第一条消息产生。
 3. `verified`：存在**已记录的双向收发**证据。只有同时满足以下条件，Core 才写入 `bot_channel_replies`：
+   - 调用工具调用的 App 与具体资源，就是 Core 在派发该工具时绑定的一对；回执不能点名另一个 App 或另一个资源；
    - 回执的调用方是当前绑定的 owner 的未结束 Session；
-   - 入站事件属于该 App 与该具体资源，类型在 `inbound_event_types` 中；
-   - 该事件**已投递**给这个 Session（`event_states.notify=1`，即投递路径写过通知）；手动读取 retained 事件只会写入 `notify=0` 的读取状态，不算投递；
+   - 入站事件属于该 App 与该具体资源，类型在 `inbound_event_types` 中，且是直接对话（`direct_field` 命中 `direct_values`）；
+   - 该事件**真的唤醒过**这个 Session：`event_states.wake_delivered=1`，只由一次成功的实时投递（端点帧入队或长轮询 waiter 收到）写入。通知意图、DND 抑制、尚未关闭的窗口、离线回退到没有实时端点的 Session，以及手动读取 retained 事件，都不会写这个事实；
    - 回执声明的平台会话等于事件 `conversation_field` 的值（同一对话，不是临时线程或另一个群）；
    - 平台已接受发送并返回 message id。
 
-回执由 App 在自己的工具调用作用域里提交（插件协议 `ctx.channel.reply`，SDK `ToolCallScope.RecordBotChannelReply`）。Core 记录的是「这一次观察到的交换」：单向通知、临时线程、手动补读、仅出站发送都不能通过。重新绑定到另一个 owner 后旧证据不计入新 owner 的 `verified`。
+**发送前必须先预检**（插件协议 `ctx.channel.prepare`，SDK `ToolCallScope.PrepareBotChannelReply`）：Core 校验上面除「平台已接受」以外的全部事实，然后为该事件写入一条**独占认领**（`bot_channel_reply_claims`），返回从事件解析出的会话 ID 与幂等键。App 只允许用这个会话和这个键发送一次；预检被拒时不得发生任何平台调用。
+
+- 幂等键由 `(app_id, resource_id, inbound_event_id)` 推导，不含回复正文：同一事件无论哪个 Session 回复、正文怎么改写，平台看到的都是同一个键。
+- 认领跨重启与交接保留。同一 owner 的另一个**存活** Session 不能再次回复同一事件；持有者已结束时新 Session 可以接管，但继续使用原幂等键，因此重试不会产生第二条消息。已记录 message id 的事件再次预检会返回 `replay=true` 与既有 message id，要求 App 不再发送。
+- 发送后的回执走 `ctx.channel.reply` / `ToolCallScope.RecordBotChannelReply`，只用于记录证据；未预检的事件、会话不符或第二条 message id 都会被拒绝。
+
+Core 记录的是「这一次观察到的交换」：单向通知、临时线程、手动补读、仅出站发送、群聊都不是通过证据。重新绑定到另一个 owner 后旧证据不计入新 owner 的 `verified`。
 
 读取 `amg_channels` 不绑定资源、不创建订阅、不选择 Runtime；下一步动作仍需各自显式授权。真实 IM 收发仍需在已授权的真实应用上验收：本地隔离夹具只能证明判定逻辑，不能宣称真实通道已通过。
 

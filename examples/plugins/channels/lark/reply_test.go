@@ -74,8 +74,8 @@ func TestReplyToolAnswersTheDirectConversationAndRecordsIt(t *testing.T) {
 		t.Fatalf("one reply is one platform send, got %d: %+v", len(sends), sends)
 	}
 	send := sends[0]
-	if send.Kind != "create" || send.ReceiveType != receiveIDTypeOpen || send.ReceiveID != "ou_owner" {
-		t.Fatalf("the answer must go to the owner's direct conversation with this bot, got %+v", send)
+	if send.Kind != "create" || send.ReceiveType != receiveIDTypeChat || send.ReceiveID != fakeDirectChatID {
+		t.Fatalf("the answer must go to the conversation the inbound event came from, got %+v", send)
 	}
 	if send.MsgType != msgTypeText || send.InThread {
 		t.Fatalf("the answer must be a plain message, not a thread, got %+v", send)
@@ -94,6 +94,75 @@ func TestReplyToolAnswersTheDirectConversationAndRecordsIt(t *testing.T) {
 		t.Fatalf("the receipt must name the resource, event, conversation and message, got %+v", got)
 	}
 }
+
+// TestReplyToolRefusesBeforeSendingWhenCoreDoesNotAuthorize proves the pre-flight
+// is a real gate: a missing, foreign, retained-only or group event refuses the
+// call with zero platform traffic, so no outbound message can precede evidence.
+func TestReplyToolRefusesBeforeSendingWhenCoreDoesNotAuthorize(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	scope.prepareErr = errors.New("event was never delivered to session sess_worker; a manual read is not delivery")
+
+	if _, err := callReplyTool(t, b, scope, replyArgs{EventID: "evt_retained_only", Content: "在的"}); err == nil {
+		t.Fatal("an unauthorized inbound event must refuse the answer")
+	}
+	if sends := platform.Sends(); len(sends) != 0 {
+		t.Fatalf("a refused pre-flight must not touch the platform, got %+v", sends)
+	}
+	if scope.prepareN != 1 {
+		t.Fatalf("the pre-flight must run exactly once, got %d", scope.prepareN)
+	}
+}
+
+// TestReplyToolReplaysAnAlreadyAnsweredEventWithoutSending proves the exclusive
+// claim: when Core reports the event was already answered, the tool returns the
+// accepted message and sends nothing, even if this session would word it
+// differently.
+func TestReplyToolReplaysAnAlreadyAnsweredEventWithoutSending(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	scope.preparePlan = &model.BotChannelReplyPlan{
+		AppID: "lark", ResourceID: b.resource.ID, InboundEventID: "evt_inbound_1",
+		ConversationID: fakeDirectChatID, IdempotencyKey: "stable-key",
+		Replay: true, MessageID: "om_first_answer",
+	}
+
+	receipt, err := callReplyTool(t, b, scope, replyArgs{EventID: "evt_inbound_1", Content: "换一种说法再回一次"})
+	if err != nil {
+		t.Fatalf("a replay is a successful answer, not a failure: %v", err)
+	}
+	if sends := platform.Sends(); len(sends) != 0 {
+		t.Fatalf("a replay must not send a second copy, got %+v", sends)
+	}
+	if !receipt.Verified || receipt.MessageID != "om_first_answer" || receipt.ConversationID != fakeDirectChatID {
+		t.Fatalf("the replay must report the accepted message, got %+v", receipt)
+	}
+}
+
+// TestReplyToolRefusesAnOlderGatewayWithoutPreflight makes the new contract
+// explicit: a gateway that cannot authorize the send before it happens is not
+// allowed to send at all.
+func TestReplyToolRefusesAnOlderGatewayWithoutPreflight(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := legacyToolCall{newFakeToolCall(app, "sess_worker")}
+
+	if _, err := callReplyTool(t, b, scope, replyArgs{EventID: "evt_inbound_1", Content: "hi"}); err == nil {
+		t.Fatal("a scope without the pre-flight must be refused")
+	}
+	if sends := platform.Sends(); len(sends) != 0 {
+		t.Fatalf("no pre-flight means no send, got %+v", sends)
+	}
+}
+
+// legacyToolCall is a tool scope from a gateway written before the pre-flight
+// existed: it still records receipts, but it cannot authorize a send first.
+type legacyToolCall struct{ model.ToolCallScope }
 
 // TestReplyToolReportsASentMessageWithoutEvidence keeps the two outcomes
 // separate: the human really received the message even when Core refuses the

@@ -132,7 +132,30 @@ const schemaTables = `
 		notification_cleared INTEGER NOT NULL DEFAULT 0,
 		notification_replaced INTEGER NOT NULL DEFAULT 0,
 		notify INTEGER NOT NULL DEFAULT 0,
+		-- wake_delivered is a positive, event-specific receipt: it is written
+		-- only when a live wake carrying this event reached the session's
+		-- endpoint or a parked waiter. notify stays the notification-intent bit
+		-- and never stands in for delivery.
+		wake_delivered INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (subscriber_id, event_id)
+	);
+
+	-- bot_channel_reply_claims is one outbound answer's exclusive claim, taken
+	-- before the provider sends anything. It survives a handoff or restart so a
+	-- second session cannot send a duplicate, and its idempotency key is derived
+	-- once from App, resource and inbound event - never from the reply text.
+	CREATE TABLE IF NOT EXISTS bot_channel_reply_claims (
+		app_id TEXT NOT NULL,
+		resource_id TEXT NOT NULL,
+		inbound_event_id TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		conversation_id TEXT NOT NULL,
+		idempotency_key TEXT NOT NULL,
+		message_id TEXT NOT NULL DEFAULT '',
+		claimed_at TIMESTAMP NOT NULL,
+		sent_at TIMESTAMP,
+		PRIMARY KEY (app_id, resource_id, inbound_event_id)
 	);
 
 	CREATE TABLE IF NOT EXISTS notifications (
@@ -371,6 +394,7 @@ func initSchema(db *sql.DB) error {
 		{"subscriptions", "session_scoped", "INTEGER NOT NULL DEFAULT 0"},
 		{"subscription_revisions", "resource_id", "TEXT NOT NULL DEFAULT ''"},
 		{"subscription_revisions", "session_scoped", "INTEGER NOT NULL DEFAULT 0"},
+		{"event_states", "wake_delivered", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err
@@ -492,10 +516,11 @@ func dropEventStateBadgeColumn(ctx context.Context, tx *sql.Tx) error {
 			notification_cleared INTEGER NOT NULL DEFAULT 0,
 			notification_replaced INTEGER NOT NULL DEFAULT 0,
 			notify INTEGER NOT NULL DEFAULT 0,
+			wake_delivered INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (subscriber_id, event_id)
 		)`,
-		`INSERT INTO event_states_migrated (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify)
-		 SELECT subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify FROM event_states`,
+		`INSERT INTO event_states_migrated (subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify, wake_delivered)
+		 SELECT subscriber_id, event_id, seen, notification_cleared, notification_replaced, notify, wake_delivered FROM event_states`,
 		`DROP TABLE event_states`,
 		`ALTER TABLE event_states_migrated RENAME TO event_states`,
 		`CREATE INDEX IF NOT EXISTS idx_event_states_sub ON event_states(subscriber_id, event_id)`,

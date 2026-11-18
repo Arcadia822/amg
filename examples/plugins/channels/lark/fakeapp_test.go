@@ -219,12 +219,39 @@ type fakeToolCall struct {
 	// recorder captures bot channel reply receipts; nil means the scope
 	// predates that capability, which is how an older gateway is simulated.
 	recorder *replyRecorder
+	// prepareErr makes the Core pre-flight refuse, and preparePlan overrides the
+	// authorization it returns, which is how a replay is driven.
+	prepareErr  error
+	preparePlan *model.BotChannelReplyPlan
+	prepareN    int
 }
 
 func newFakeToolCall(app *fakeApp, sessionID string) *fakeToolCall {
 	return &fakeToolCall{fakeApp: app, caller: model.CallerRef{SessionID: sessionID, OwnerID: sessionID}}
 }
 
+// PrepareBotChannelReply stands in for the Core pre-flight: the real gateway
+// resolves the conversation from the inbound event and refuses before any send.
+func (c *fakeToolCall) PrepareBotChannelReply(_ context.Context, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
+	c.toolMu.Lock()
+	c.prepareN++
+	err := c.prepareErr
+	plan := c.preparePlan
+	c.toolMu.Unlock()
+	if err != nil {
+		return model.BotChannelReplyPlan{}, err
+	}
+	if plan != nil {
+		return *plan, nil
+	}
+	return model.BotChannelReplyPlan{
+		AppID:          "lark",
+		ResourceID:     "lark-fake",
+		InboundEventID: req.InboundEventID,
+		ConversationID: fakeDirectChatID,
+		IdempotencyKey: "channel-reply-test-key",
+	}, nil
+}
 func (c *fakeToolCall) Caller() model.CallerRef { return c.caller }
 
 func (c *fakeToolCall) Subscribe(_ context.Context, req model.SubscriptionRequest) (model.Subscription, error) {

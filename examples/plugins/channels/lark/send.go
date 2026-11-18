@@ -18,6 +18,7 @@ var userIDPattern = regexp.MustCompile(`^ou_[A-Za-z0-9_-]+$`)
 
 const (
 	receiveIDTypeOpen  = "open_id"
+	receiveIDTypeChat  = "chat_id"
 	msgTypeInteractive = "interactive"
 )
 

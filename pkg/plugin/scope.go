@@ -174,6 +174,29 @@ func (t *remoteToolCall) Publish(ctx context.Context, event model.Event) (model.
 	return t.remoteApp.Publish(ctx, event)
 }
 
+// PrepareBotChannelReply asks Core to authorize one outbound answer before this
+// provider sends it. The App and the concrete resource are the gateway's, bound
+// when the tool was dispatched; the plan names the conversation and idempotency
+// key the one send must use, or already reports the accepted message.
+func (t *remoteToolCall) PrepareBotChannelReply(ctx context.Context, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
+	if err := t.alive(); err != nil {
+		return model.BotChannelReplyPlan{}, err
+	}
+	input, err := json.Marshal(req)
+	if err != nil {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("marshal bot channel reply request: %w", err)
+	}
+	var plan model.BotChannelReplyPlan
+	if err := t.conn.request(ctx, "ctx.channel.prepare", reverseParams{
+		ScopeID: t.scopeID,
+		AppID:   t.appID,
+		Input:   input,
+	}, &plan); err != nil {
+		return model.BotChannelReplyPlan{}, err
+	}
+	return plan, nil
+}
+
 // RecordBotChannelReply submits one reply receipt to Core for an App that
 // declares bot_channel. The gateway checks that the inbound event was really
 // delivered to this call's session and that the receipt names the same

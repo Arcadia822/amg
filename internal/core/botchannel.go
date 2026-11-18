@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +69,8 @@ func (s *Service) BotChannels(ctx context.Context) ([]model.BotChannel, error) {
 			Supported:         true,
 			InboundEventTypes: append([]string(nil), entry.Capability.InboundEventTypes...),
 			ConversationField: entry.Capability.ConversationField,
+			DirectField:       entry.Capability.DirectField,
+			DirectValues:      append([]string(nil), entry.Capability.DirectValues...),
 			Resources:         []model.BotChannelResource{},
 		}
 		var resources []model.AppResource
@@ -124,115 +128,316 @@ func (s *Service) botChannelVerificationLocked(ctx context.Context, appID, resou
 	return &verification, nil
 }
 
+// botChannelTarget is everything Core can prove about one inbound event and the
+// calling session before any outbound effect: the App that declares the
+// capability, the concrete resource bound to the caller's owner, the event and
+// the direct conversation it came from.
+type botChannelTarget struct {
+	app          model.App
+	capability   model.AppCapability
+	resource     model.AppResource
+	event        model.Event
+	conversation string
+}
+
+// botChannelCapabilityOf returns the App's bot_channel declaration.
+func botChannelCapabilityOf(app model.App) (model.AppCapability, bool) {
+	for _, capability := range app.Capabilities {
+		if capability.Name == model.BotChannelCapability {
+			return capability, true
+		}
+	}
+	return model.AppCapability{}, false
+}
+
+// botChannelReplyKey is the platform idempotency key of one answer. It is
+// derived from the App, the concrete resource and the inbound event only: two
+// sessions answering the same event - or a replacement session that words the
+// answer differently - produce the same key, so the platform refuses the
+// duplicate instead of trusting comparable text.
+func botChannelReplyKey(appID, resourceID, eventID string) string {
+	sum := sha256.Sum256([]byte(appID + "\x00" + resourceID + "\x00" + eventID))
+	return "channel-reply-" + hex.EncodeToString(sum[:])[:32]
+}
+
+// resolveBotChannelTargetLocked validates one reply against the authenticated
+// App and resource. The App identity and resource are the scope's, never the
+// receipt's: another App cannot record evidence for a channel it does not
+// implement, and a receipt for a different resource is refused before any
+// effect. The caller must hold s.mu.
+func (s *Service) resolveBotChannelTargetLocked(ctx context.Context, appID, resourceID, eventID, sessionID string) (botChannelTarget, error) {
+	var target botChannelTarget
+	app, ok := s.catalogAppLocked(appID)
+	if !ok || !app.Enabled {
+		return target, fmt.Errorf("%w: app %q is not an enabled App", ErrForbidden, appID)
+	}
+	capability, ok := botChannelCapabilityOf(app)
+	if !ok {
+		return target, fmt.Errorf("%w: app %q does not declare %q", ErrForbidden, appID, model.BotChannelCapability)
+	}
+	session, err := s.subscriberLocked(ctx, sessionID)
+	if err != nil {
+		return target, err
+	}
+	if session.Kind != "session" {
+		return target, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, session.Kind)
+	}
+	if session.Status == "ended" {
+		return target, fmt.Errorf("%w: session %s has ended", ErrAlreadyEnded, sessionID)
+	}
+	if err := s.reconcileResourcesLocked(ctx, appID); err != nil {
+		return target, err
+	}
+	resource, err := s.resourceLocked(ctx, appID, resourceID)
+	if err != nil {
+		return target, err
+	}
+	ownerID := strings.TrimSpace(resource.OwnerID)
+	if ownerID == "" {
+		return target, fmt.Errorf("%w: resource %q is not bound to an owner; binding is a separate authorized action", ErrForbidden, resourceID)
+	}
+	if strings.TrimSpace(session.OwnerID) != ownerID {
+		return target, fmt.Errorf("%w: only the bound owner may answer resource %q", ErrForbidden, resourceID)
+	}
+	event, err := s.botChannelEventLocked(ctx, eventID)
+	if err != nil {
+		return target, err
+	}
+	if event.AppID != appID || event.ResourceID != resourceID {
+		return target, fmt.Errorf("%w: event %s does not belong to resource %q", ErrForbidden, event.ID, resourceID)
+	}
+	if !containsString(capability.InboundEventTypes, event.Type) {
+		return target, fmt.Errorf("%w: event type %q is not a declared inbound type of %q", ErrInvalid, event.Type, appID)
+	}
+	// Only a positive wake receipt counts: a stored notification or a manual
+	// retained read is not evidence that this session was reached.
+	delivered, err := s.eventDeliveredLocked(ctx, sessionID, event.ID)
+	if err != nil {
+		return target, err
+	}
+	if !delivered {
+		return target, fmt.Errorf("%w: event %s was never delivered to session %s; a manual read is not delivery", ErrForbidden, event.ID, sessionID)
+	}
+	conversation, err := conversationValue(event.Data, capability.ConversationField)
+	if err != nil {
+		return target, err
+	}
+	if conversation == "" {
+		return target, fmt.Errorf("%w: event %s carries no conversation at %q", ErrInvalid, event.ID, capability.ConversationField)
+	}
+	direct, err := botChannelDirectConversation(event.Data, capability)
+	if err != nil {
+		return target, err
+	}
+	if !direct {
+		return target, fmt.Errorf("%w: event %s is not a direct conversation, so a bot channel cannot answer it", ErrForbidden, event.ID)
+	}
+	target.app = app
+	target.capability = capability
+	target.resource = resource
+	target.event = event
+	target.conversation = conversation
+	return target, nil
+}
+
+// botChannelDirectConversation reports whether the inbound event declares the
+// capability's direct-conversation value. A group or unknown conversation can
+// never be the one-to-one channel a bot channel is verified on.
+func botChannelDirectConversation(data json.RawMessage, capability model.AppCapability) (bool, error) {
+	field := strings.TrimSpace(capability.DirectField)
+	if field == "" || len(capability.DirectValues) == 0 {
+		return false, fmt.Errorf("%w: %q does not declare direct_field and direct_values, so a direct conversation cannot be proven", ErrInvalid, model.BotChannelCapability)
+	}
+	value, err := conversationValue(data, field)
+	if err != nil {
+		return false, err
+	}
+	if value == "" {
+		return false, nil
+	}
+	for _, allowed := range capability.DirectValues {
+		if strings.TrimSpace(allowed) == value {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// PrepareBotChannelReply is the pre-flight a provider must pass before it sends
+// anything. It validates and claims the inbound event exclusively for this
+// session, and returns the conversation and idempotency key the one send must
+// use. A refused call leaves zero platform effects.
+func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID string, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
+	appID = strings.TrimSpace(appID)
+	resourceID = strings.TrimSpace(resourceID)
+	eventID := strings.TrimSpace(req.InboundEventID)
+	if appID == "" || resourceID == "" {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: a bot channel reply requires the tool's App and concrete resource", ErrForbidden)
+	}
+	if eventID == "" {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: inbound_event_id is required", ErrInvalid)
+	}
+	sessionID := strings.TrimSpace(model.AccessContextFrom(ctx).SessionID)
+	if sessionID == "" {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: a bot channel reply requires the calling session", ErrInvalid)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return model.BotChannelReplyPlan{}, ErrClosed
+	}
+	target, err := s.resolveBotChannelTargetLocked(ctx, appID, resourceID, eventID, sessionID)
+	if err != nil {
+		return model.BotChannelReplyPlan{}, err
+	}
+	key := botChannelReplyKey(appID, resourceID, eventID)
+	plan := model.BotChannelReplyPlan{
+		AppID:          appID,
+		ResourceID:     resourceID,
+		InboundEventID: eventID,
+		ConversationID: target.conversation,
+		IdempotencyKey: key,
+	}
+
+	var holder, storedConversation, storedMessageID string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT session_id, conversation_id, message_id
+		FROM bot_channel_reply_claims
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, appID, resourceID, eventID).Scan(&holder, &storedConversation, &storedMessageID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("read bot channel claim: %w", err)
+	}
+	if err == nil {
+		// The event was already answered: report the accepted message and let no
+		// second send happen.
+		if storedMessageID != "" {
+			plan.Replay = true
+			plan.MessageID = storedMessageID
+			plan.ConversationID = storedConversation
+			return plan, nil
+		}
+		if holder != sessionID {
+			live, liveErr := s.botChannelClaimHolderLiveLocked(ctx, holder)
+			if liveErr != nil {
+				return model.BotChannelReplyPlan{}, liveErr
+			}
+			// A live overlapping session keeps its claim: two sessions must never
+			// both answer one event. A vanished holder is taken over with the same
+			// key, so a retry after restart cannot duplicate the send.
+			if live {
+				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s is already claimed by live session %s", ErrForbidden, eventID, holder)
+			}
+			if _, err := s.db.ExecContext(ctx, `
+				UPDATE bot_channel_reply_claims
+				SET session_id = ?, claimed_at = ?
+				WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+			`, sessionID, time.Now().UTC(), appID, resourceID, eventID); err != nil {
+				return model.BotChannelReplyPlan{}, fmt.Errorf("take over bot channel claim: %w", err)
+			}
+		}
+		return plan, nil
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_channel_reply_claims(app_id, resource_id, inbound_event_id, owner_id, session_id, conversation_id, idempotency_key, message_id, claimed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)
+	`, appID, resourceID, eventID, strings.TrimSpace(target.resource.OwnerID), sessionID, target.conversation, key, time.Now().UTC()); err != nil {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("claim bot channel reply: %w", err)
+	}
+	return plan, nil
+}
+
+// botChannelClaimHolderLiveLocked reports whether the session holding a claim
+// is still a live session of the same owner. The caller must hold s.mu.
+func (s *Service) botChannelClaimHolderLiveLocked(ctx context.Context, sessionID string) (bool, error) {
+	session, err := s.subscriberLocked(ctx, sessionID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return session.Kind == "session" && session.Status != "ended", nil
+}
+
 // RecordBotChannelReply records the one fact Core cannot derive on its own: the
-// platform accepted a message that answered a delivered inbound event in the
-// conversation that event came from. Everything else is checked, not trusted:
-// the caller must be the bound owner's live session, the event must be a
-// declared inbound type of this App and resource, it must have actually been
-// delivered to that session, and the receipt's conversation must equal the
-// event's declared conversation field. A one-way notification, a temporary
-// thread or a manual retained read cannot satisfy these checks.
-func (s *Service) RecordBotChannelReply(ctx context.Context, receipt model.BotChannelReply) (model.BotChannelVerification, error) {
+// platform accepted a message that answered a claimed inbound event in the
+// conversation that event came from. The App and resource are the scope's, the
+// event must have been wake-delivered to this exact session, and a prior claim
+// with a different message is a duplicate rather than fresh evidence.
+func (s *Service) RecordBotChannelReply(ctx context.Context, appID, resourceID string, receipt model.BotChannelReply) (model.BotChannelVerification, error) {
+	appID = strings.TrimSpace(appID)
+	scopeResource := strings.TrimSpace(resourceID)
 	receipt.ResourceID = strings.TrimSpace(receipt.ResourceID)
 	receipt.InboundEventID = strings.TrimSpace(receipt.InboundEventID)
 	receipt.ConversationID = strings.TrimSpace(receipt.ConversationID)
 	receipt.MessageID = strings.TrimSpace(receipt.MessageID)
-	if receipt.ResourceID == "" || receipt.InboundEventID == "" || receipt.ConversationID == "" || receipt.MessageID == "" {
-		return model.BotChannelVerification{}, fmt.Errorf("%w: resource_id, inbound_event_id, conversation_id and message_id are required", ErrInvalid)
+	if appID == "" || scopeResource == "" {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: a bot channel reply requires the tool's App and concrete resource", ErrForbidden)
 	}
-
-	access := model.AccessContextFrom(ctx)
-	sessionID := strings.TrimSpace(access.SessionID)
+	if receipt.ResourceID != "" && receipt.ResourceID != scopeResource {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: the receipt names resource %q, not the tool's %q", ErrForbidden, receipt.ResourceID, scopeResource)
+	}
+	receipt.ResourceID = scopeResource
+	if receipt.InboundEventID == "" || receipt.ConversationID == "" || receipt.MessageID == "" {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: inbound_event_id, conversation_id and message_id are required", ErrInvalid)
+	}
+	sessionID := strings.TrimSpace(model.AccessContextFrom(ctx).SessionID)
 	if sessionID == "" {
 		return model.BotChannelVerification{}, fmt.Errorf("%w: a bot channel reply requires the calling session", ErrInvalid)
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return model.BotChannelVerification{}, ErrClosed
 	}
-	session, err := s.subscriberLocked(ctx, sessionID)
+	target, err := s.resolveBotChannelTargetLocked(ctx, appID, scopeResource, receipt.InboundEventID, sessionID)
 	if err != nil {
-		s.mu.Unlock()
 		return model.BotChannelVerification{}, err
 	}
-	if session.Kind != "session" {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, session.Kind)
-	}
-	if session.Status == "ended" {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: session %s has ended", ErrAlreadyEnded, sessionID)
+	if target.conversation != receipt.ConversationID {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: reply conversation %q is not the conversation of event %s", ErrForbidden, receipt.ConversationID, target.event.ID)
 	}
 
-	app, capability, err := s.botChannelForResourceLocked(receipt.ResourceID)
+	var holder, claimedConversation, claimedMessageID string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT session_id, conversation_id, message_id
+		FROM bot_channel_reply_claims
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, appID, scopeResource, receipt.InboundEventID).Scan(&holder, &claimedConversation, &claimedMessageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was never claimed; a receipt needs the authorized pre-flight before the send", ErrForbidden, receipt.InboundEventID)
+	}
 	if err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
+		return model.BotChannelVerification{}, fmt.Errorf("read bot channel claim: %w", err)
 	}
-	if err := s.reconcileResourcesLocked(ctx, app.ID); err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
+	if claimedConversation != receipt.ConversationID {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: the claim's conversation is not the receipt's", ErrForbidden)
 	}
-	resource, err := s.resourceLocked(ctx, app.ID, receipt.ResourceID)
-	if err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
-	}
-	ownerID := strings.TrimSpace(resource.OwnerID)
-	if ownerID == "" {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: resource %q is not bound to an owner; binding is a separate authorized action", ErrForbidden, receipt.ResourceID)
-	}
-	if strings.TrimSpace(session.OwnerID) != ownerID {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: only the bound owner may verify resource %q", ErrForbidden, receipt.ResourceID)
+	if claimedMessageID != "" && claimedMessageID != receipt.MessageID {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was already answered by message %s", ErrForbidden, receipt.InboundEventID, claimedMessageID)
 	}
 
-	event, err := s.botChannelEventLocked(ctx, receipt.InboundEventID)
-	if err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
-	}
-	if event.AppID != app.ID || event.ResourceID != receipt.ResourceID {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s does not belong to resource %q", ErrForbidden, event.ID, receipt.ResourceID)
-	}
-	if !containsString(capability.InboundEventTypes, event.Type) {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: event type %q is not a declared inbound type of %q", ErrInvalid, event.Type, app.ID)
-	}
-	delivered, err := s.eventDeliveredLocked(ctx, sessionID, event.ID)
-	if err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
-	}
-	if !delivered {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was never delivered to session %s; a manual read is not delivery", ErrForbidden, event.ID, sessionID)
-	}
-	conversation, err := conversationValue(event.Data, capability.ConversationField)
-	if err != nil {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, err
-	}
-	if conversation == "" || conversation != receipt.ConversationID {
-		s.mu.Unlock()
-		return model.BotChannelVerification{}, fmt.Errorf("%w: reply conversation %q is not the conversation of event %s", ErrForbidden, receipt.ConversationID, event.ID)
-	}
-
+	ownerID := strings.TrimSpace(target.resource.OwnerID)
 	verification := model.BotChannelVerification{
-		AppID:          app.ID,
-		ResourceID:     receipt.ResourceID,
+		AppID:          appID,
+		ResourceID:     scopeResource,
 		OwnerID:        ownerID,
 		SessionID:      sessionID,
-		InboundEventID: event.ID,
+		InboundEventID: target.event.ID,
 		ConversationID: receipt.ConversationID,
 		MessageID:      receipt.MessageID,
 		VerifiedAt:     time.Now().UTC(),
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.BotChannelVerification{}, fmt.Errorf("record bot channel reply: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO bot_channel_replies(app_id, resource_id, owner_id, session_id, inbound_event_id, conversation_id, message_id, verified_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(app_id, resource_id) DO UPDATE SET
@@ -243,9 +448,16 @@ func (s *Service) RecordBotChannelReply(ctx context.Context, receipt model.BotCh
 			message_id = excluded.message_id,
 			verified_at = excluded.verified_at
 	`, verification.AppID, verification.ResourceID, verification.OwnerID, verification.SessionID,
-		verification.InboundEventID, verification.ConversationID, verification.MessageID, verification.VerifiedAt)
-	s.mu.Unlock()
-	if err != nil {
+		verification.InboundEventID, verification.ConversationID, verification.MessageID, verification.VerifiedAt); err != nil {
+		return model.BotChannelVerification{}, fmt.Errorf("record bot channel reply: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bot_channel_reply_claims SET message_id = ?, sent_at = ?
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, receipt.MessageID, verification.VerifiedAt, appID, scopeResource, receipt.InboundEventID); err != nil {
+		return model.BotChannelVerification{}, fmt.Errorf("record bot channel claim: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
 		return model.BotChannelVerification{}, fmt.Errorf("record bot channel reply: %w", err)
 	}
 	return verification, nil
@@ -313,21 +525,22 @@ func (s *Service) botChannelEventLocked(ctx context.Context, eventID string) (mo
 	return event, nil
 }
 
-// eventDeliveredLocked reports whether the event was actually delivered to the
-// session. notify=1 is written only by the delivery path; a manual Detail read
-// inserts its own state with notify=0, so a retained manual read cannot pass.
+// eventDeliveredLocked reports whether a live wake carrying this event actually
+// reached the session. Only wake_delivered=1 counts: notification intent, a DND
+// suppression, an unflushed window or a manual retained read all leave it 0, so
+// a session that was never woken cannot answer as if it had been.
 func (s *Service) eventDeliveredLocked(ctx context.Context, sessionID, eventID string) (bool, error) {
-	var notify int
+	var delivered int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT notify FROM event_states WHERE subscriber_id = ? AND event_id = ?
-	`, sessionID, eventID).Scan(&notify)
+		SELECT wake_delivered FROM event_states WHERE subscriber_id = ? AND event_id = ?
+	`, sessionID, eventID).Scan(&delivered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read event delivery: %w", err)
 	}
-	return notify == 1, nil
+	return delivered == 1, nil
 }
 
 // conversationValue reads the provider-declared conversation path out of the
