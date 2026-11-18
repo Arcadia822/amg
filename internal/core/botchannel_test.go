@@ -326,6 +326,13 @@ func TestBotChannelRefusesAnotherAppAndAnotherResource(t *testing.T) {
 	if _, err := unboundScope.(model.BotChannelResponder).PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{InboundEventID: event.ID}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("an app-wide tool has no resource to answer, got %v", err)
 	}
+	// A tool call cannot even bind another App's resource: the scope itself is
+	// refused before any handler runs.
+	if _, err := svc.ToolCall(model.WithAccessContext(context.Background(), model.AccessContext{
+		SessionID: owner.ID, ResourceID: "other-bot",
+	}), "resource-source"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("an app cannot bind another app's resource, got %v", err)
+	}
 }
 
 // TestBotChannelClaimIsExclusiveAcrossOverlappingSessions proves that two live
