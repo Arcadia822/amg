@@ -35,13 +35,18 @@
  *    reconnect never replays what it missed (the durable notification rows stay
  *    readable through the tools). Each injected message carries the event's own
  *    summary (title/body) plus its Event ID, and is sent into the live session
- *    with pi.sendMessage(..., { deliverAs: "aside", triggerTurn: true }): an idle
- *    session starts a turn; a busy session keeps every foreground tool running but
- *    injects the message at its next step boundary, and it ends a running
- *    interruptible `wait` instead of leaving the turn blocked. followUp cannot do
- *    that: `wait` races only owned jobs, IRC, services and its own 30-minute cap,
- *    so a queued follow-up would stay unseen until the turn ends. Only `wait` and
- *    `vibe` are interruptible, so no other tool is cut short.
+ *    with pi.sendMessage(...). The delivery class is read from the session at
+ *    send time: an idle session is woken with `{ triggerTurn: true }`, the host
+ *    path that starts a turn even while a user interrupt has set the host's
+ *    auto-resume suppression — the host queues every `aside` in that state, so a
+ *    notification after an Esc would otherwise sit unseen until the user typed
+ *    again. A busy session keeps `{ deliverAs: "aside", triggerTurn: true }`,
+ *    which leaves every foreground tool running, injects the message at its next
+ *    step boundary, and ends a running interruptible `wait` instead of leaving the
+ *    turn blocked. followUp cannot do that: `wait` races only owned jobs, IRC,
+ *    services and its own 30-minute cap, so a queued follow-up would stay unseen
+ *    until the turn ends. Only `wait` and `vibe` are interruptible, so no other
+ *    tool is cut short.
  *    sendMessage returns void, so host acceptance is not observable
  *    from the extension: every event is recorded as attempted before the send, a
  *    synchronous failure and the receipt-less unknown outcome are logged
@@ -583,6 +588,19 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   };
   notifyEndpointRestart = restartEndpoint;
 
+  // Delivery class for one injected frame, read from the live session at send
+  // time. A user interrupt sets the host's auto-resume suppression; in that state
+  // the host queues every `aside` instead of starting a turn, so a notification
+  // arriving after an Esc sat unseen until the user typed again. A bare
+  // `triggerTurn` is the host path that starts the turn regardless of that
+  // suppression; a busy session keeps `aside`, which lands at the next step
+  // boundary and ends a running interruptible tool without cutting any other
+  // foreground tool short.
+  const injectionDelivery = (): { deliverAs?: "aside"; triggerTurn: true } =>
+    typeof liveCtx?.isIdle === "function" && liveCtx.isIdle() === true
+      ? { triggerTurn: true }
+      : { deliverAs: "aside", triggerTurn: true };
+
   const injectNotification = (
     notif: AmgNotification,
     sessionId: string,
@@ -618,13 +636,12 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
             ...(notif.summary ? { summary: notif.summary } : {}),
           },
         },
-        // aside, not followUp: a follow-up only drains where the turn yields,
-        // so a notification arriving while this session blocks a job in `wait`
-        // would sit unseen for the wait's whole 30-minute cap. An aside is
-        // delivered at the next step boundary and ends a running interruptible
-        // tool (only `wait` and `vibe` declare that), leaving every other
-        // foreground tool untouched; an idle session still starts a turn.
-        { deliverAs: "aside", triggerTurn: true },
+        // The delivery class is read from the live session: an idle one is woken
+        // with a bare triggerTurn, a busy one keeps aside. followUp cannot serve
+        // either case: a follow-up only drains where the turn yields, so a
+        // notification arriving while this session blocks a job in `wait` would
+        // sit unseen for the wait's whole 30-minute cap.
+        injectionDelivery(),
       );
       // The send returned without throwing, which is not acceptance: the SDK
       // exposes no receipt, so the outcome stays unknown.
@@ -726,9 +743,8 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       typeof frame.reply_to === "string"
         ? frame.reply_to
         : "agent://@amg/unknown";
-    // Full content, not a summary: the durable frame is the message. It is
-    // injected as an aside at the next step boundary; the send carries no host
-    // receipt, so success here never claims the model read it.
+    // Full content, not a summary: the durable frame is the message. The send
+    // carries no host receipt, so success here never claims the model read it.
     try {
       pi.sendMessage(
         {
@@ -742,7 +758,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
             reply_to: frame.reply_to,
           },
         },
-        { deliverAs: "aside", triggerTurn: true },
+        injectionDelivery(),
       );
     } catch (err) {
       console.error(
@@ -774,7 +790,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
           display: true,
           details: { task_id: frame.task_id, kind: frame.kind },
         },
-        { deliverAs: "aside", triggerTurn: true },
+        injectionDelivery(),
       );
     } catch (err) {
       console.error(`[AMG] task control injection failed: ${String(err)}`);

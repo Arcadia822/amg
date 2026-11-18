@@ -123,20 +123,24 @@ async function lifecycleHarness() {
     }
     return Response.json([]);
   }) as typeof fetch;
-  const processes: Array<{ emit: (name: string, event?: unknown) => Promise<void>; setID: (id: string) => void; messages: unknown[] }> = [];
+  const processes: Array<{ emit: (name: string, event?: unknown) => Promise<void>; setID: (id: string) => void; setIdle: (idle: boolean) => void; messages: unknown[]; deliveries: unknown[] }> = [];
   const launch = async (initialID: string) => {
     let currentID = initialID;
+    let idle = true;
     const handlers = new Map<string, Function>();
     const messages: unknown[] = [];
-    const ctx = { cwd: "/worker", sessionManager: { getSessionId: () => currentID }, hasUI: false };
-    await extension({ on: (name: string, handler: Function) => handlers.set(name, handler), registerTool() {}, getAllTools: () => [], sendMessage: (message: unknown) => messages.push(message) } as any);
+    const deliveries: unknown[] = [];
+    const ctx = { cwd: "/worker", sessionManager: { getSessionId: () => currentID }, hasUI: false, isIdle: () => idle };
+    await extension({ on: (name: string, handler: Function) => handlers.set(name, handler), registerTool() {}, getAllTools: () => [], sendMessage: (message: unknown, options: unknown) => { messages.push(message); deliveries.push(options); } } as any);
     const process = {
       emit: async (name: string, event: unknown = {}) => {
         assert.ok(handlers.has(name), `missing real hook: ${name}`);
         await handlers.get(name)!(event, ctx);
       },
       setID: (id: string) => { currentID = id; },
+      setIdle: (value: boolean) => { idle = value; },
       messages,
+      deliveries,
     };
     processes.push(process);
     return process;
@@ -407,6 +411,24 @@ test("OMP notification hints appear only when the summary needs the full event",
         assert.equal(message.content, `[AMG] lark notification: ${summary!.title} - ${summary!.body}`);
       }
     }
+  } finally {
+    await gateway.cleanup();
+  }
+});
+
+test("an idle session is woken on the unsuppressed path; a busy one keeps the step-boundary aside", async () => {
+  const gateway = await lifecycleHarness();
+  try {
+    const process = await gateway.launch("wake-delivery");
+    await process.emit("session_start");
+    const attach = gateway.attaches.at(-1)!;
+    gateway.frame(attach, "notification", { event_id: "evt-idle", app_id: "lark", summary: { title: "空闲", body: "唤醒" } });
+    await waitFor(() => process.deliveries.length === 1);
+    assert.deepEqual(process.deliveries[0], { triggerTurn: true });
+    process.setIdle(false);
+    gateway.frame(attach, "notification", { event_id: "evt-busy", app_id: "lark", summary: { title: "忙碌", body: "注入" } });
+    await waitFor(() => process.deliveries.length === 2);
+    assert.deepEqual(process.deliveries[1], { deliverAs: "aside", triggerTurn: true });
   } finally {
     await gateway.cleanup();
   }

@@ -190,12 +190,17 @@ the only wake path, and a process that runs without the extension is the one tha
 Delivery semantics:
 
 - Each notification frame is injected into the live session via
-  `pi.sendMessage(..., { deliverAs, triggerTurn: true })`. The delivery class is the harness's own:
-  - **OMP uses `aside`.** An idle session starts a turn; a session in the middle of a turn keeps every
-    foreground tool running and receives the message at its next step boundary; a running interruptible
-    `wait` is ended instead of staying blocked. `wait` races only owned jobs, IRC, services and its own
-    30-minute cap, so a `followUp` queued behind it could sit unseen for the whole cap. Only `wait` and
-    `vibe` declare `interruptible`, so no other tool is cut short. A keepalive never starts a turn.
+  `pi.sendMessage(..., delivery)`. The delivery class is read from the live session at send time and
+  is the harness's own:
+  - **OMP idle uses a bare `triggerTurn`.** A user interrupt makes the host suppress agent-initiated
+    resumes; in that state the host queues every `aside` instead of starting a turn, so an injected
+    notification stayed unseen until the user typed again. A bare `triggerTurn` starts the turn
+    regardless of that suppression.
+  - **OMP busy uses `aside`.** A session in the middle of a turn keeps every foreground tool running
+    and receives the message at its next step boundary; a running interruptible `wait` is ended
+    instead of staying blocked. `wait` races only owned jobs, IRC, services and its own 30-minute cap,
+    so a `followUp` queued behind it could sit unseen for the whole cap. Only `wait` and `vibe`
+    declare `interruptible`, so no other tool is cut short. A keepalive never starts a turn.
   - **Pi (0.84.1) uses `followUp`.** That SDK exposes only `steer`, `followUp` and `nextTurn`: an idle
     session starts a turn and a busy one queues the message until the turn's next yield. Nothing there
     ends a running tool, and the queue is not replayed.
