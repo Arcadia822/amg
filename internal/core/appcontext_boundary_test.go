@@ -500,7 +500,7 @@ func TestConcurrentIngestDispatchesBehaviorsInEventOrder(t *testing.T) {
 type observingCatalog struct {
 	stubCatalog
 	observed      string
-	notifications chan *model.Notification
+	notifications chan notificationWake
 	mu            sync.Mutex
 	seen          []string
 }
@@ -513,7 +513,7 @@ func (c *observingCatalog) Dispatch(ctx context.Context, be model.BehaviorEvent)
 	for {
 		select {
 		case notif := <-c.notifications:
-			seen = append(seen, notif.EventID)
+			seen = append(seen, notif.Notification.EventID)
 			continue
 		default:
 		}
@@ -538,7 +538,7 @@ func (c *observingCatalog) observedIDs() []string {
 // guarantees.
 func TestGapCatchUpKeepsNotificationBeforeItsOwnBehavior(t *testing.T) {
 	ctx := context.Background()
-	notifications := make(chan *model.Notification, 8)
+	notifications := make(chan notificationWake, 8)
 	cat := &observingCatalog{observed: "evt_gap", notifications: notifications}
 	svc := newTestService(t, Options{Catalog: cat})
 	sess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_gap", Title: "Gap"})
@@ -596,7 +596,7 @@ func TestGapCatchUpKeepsNotificationBeforeItsOwnBehavior(t *testing.T) {
 	for {
 		select {
 		case notif := <-notifications:
-			delivered = append(delivered, notif.EventID)
+			delivered = append(delivered, notif.Notification.EventID)
 			continue
 		default:
 		}

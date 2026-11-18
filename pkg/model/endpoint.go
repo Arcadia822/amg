@@ -21,6 +21,12 @@ type EndpointFrame struct {
 	TaskMessage  *TaskMessageFrame   `json:"task_message,omitempty"`
 	Heartbeat    *EndpointHeartbeat  `json:"heartbeat,omitempty"`
 	Control      *TaskControlPayload `json:"control,omitempty"`
+	// DeliveryEventIDs is every event a notification frame carries - the whole
+	// closed window, not only the representative the summary names. It is
+	// transport metadata and is never serialized: the harness receives the
+	// notification, while the receipt the transport writes after (or about to
+	// make) the frame visible covers each member.
+	DeliveryEventIDs []string `json:"-"`
 }
 
 // TaskMessageFrame is the full-content amg.task.message.v1 frame a recipient

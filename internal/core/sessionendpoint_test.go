@@ -23,13 +23,18 @@ func attachTestEndpoint(t *testing.T, svc *Service, sessionID string) *EndpointS
 	return stream
 }
 
-// awaitEndpointNotification reads one notification frame off an attached stream.
-func awaitEndpointNotification(t *testing.T, stream *EndpointStream) *model.Notification {
+// awaitEndpointNotification reads one notification frame off an attached stream
+// and claims the wake receipt exactly as the SSE handler does: the test is the
+// transport here, so the receipt exists only after the frame is handed over.
+func awaitEndpointNotification(t *testing.T, svc *Service, stream *EndpointStream) *model.Notification {
 	t.Helper()
 	select {
 	case frame := <-stream.Frames:
 		if frame.Notification == nil {
 			t.Fatalf("the endpoint delivered a %q frame, not a notification", frame.Kind)
+		}
+		if _, err := svc.ClaimEndpointWake(context.Background(), stream, frame.DeliveryEventIDs); err != nil {
+			t.Fatalf("the transport boundary must claim the wake receipt: %v", err)
 		}
 		return frame.Notification
 	case <-time.After(5 * time.Second):
@@ -157,8 +162,8 @@ func TestSessionEndpointReplacementClosesOldStream(t *testing.T) {
 		t.Fatalf("expected the replacement to publish an online fact, got %+v", replaced)
 	}
 
-	svc.notifyWaiters(session.ID, &model.Notification{ID: "notif_first", EventID: "evt_first", AppID: "inbox"})
-	delivered := awaitEndpointNotification(t, second)
+	svc.notifyWaiters(session.ID, &model.Notification{ID: "notif_first", EventID: "evt_first", AppID: "inbox"}, []string{"evt_first"})
+	delivered := awaitEndpointNotification(t, svc, second)
 	if delivered.EventID != "evt_first" {
 		t.Fatalf("the live endpoint must receive the frame, got %+v", delivered)
 	}
@@ -201,7 +206,7 @@ func TestSessionEndpointDeliversInSessionNotificationWithoutWaiter(t *testing.T)
 
 	stream := attachTestEndpoint(t, svc, session.ID)
 	event := ingestDeliveryEvents(t, svc, 1)[0]
-	delivered := awaitEndpointNotification(t, stream)
+	delivered := awaitEndpointNotification(t, svc, stream)
 	if delivered.EventID != event {
 		t.Fatalf("expected the admitted event %s, got %+v", event, delivered)
 	}
@@ -213,7 +218,7 @@ func TestSessionEndpointDeliversInSessionNotificationWithoutWaiter(t *testing.T)
 	again := attachTestEndpoint(t, svc, session.ID)
 	expectEndpointSilence(t, again, 150*time.Millisecond)
 	next := ingestDeliveryEvents(t, svc, 1)[0]
-	delivered = awaitEndpointNotification(t, again)
+	delivered = awaitEndpointNotification(t, svc, again)
 	if delivered.EventID != next {
 		t.Fatalf("a reconnect must only carry new signals, got %+v", delivered)
 	}
@@ -378,5 +383,133 @@ func TestSessionEndpointOnlineIsResetAtStartup(t *testing.T) {
 	fact, err := second.SessionFact(ctx, "sess_restart")
 	if err != nil || fact.EndpointOnline {
 		t.Fatalf("a restart must reset the endpoint observation, got %+v (err %v)", fact, err)
+	}
+}
+
+// wakeDelivered reads the stored receipt of one event.
+func wakeDelivered(t *testing.T, svc *Service, sessionID, eventID string) int {
+	t.Helper()
+	var delivered int
+	err := svc.db.QueryRow(`
+		SELECT wake_delivered FROM event_states WHERE subscriber_id = ? AND event_id = ?
+	`, sessionID, eventID).Scan(&delivered)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("failed to read the wake receipt: %v", err)
+	}
+	return delivered
+}
+
+// TestWakeReceiptBelongsToTheTransportBoundary pins the distinction the review
+// demanded: queueing a frame is not delivery. A frame still in the mailbox
+// receipts nothing, a frame handed to the live generation receipts every member
+// of its wake, a replaced generation can never claim, and a failed write's claim
+// is abandoned instead of leaving a delivered fact behind.
+func TestWakeReceiptBelongsToTheTransportBoundary(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_receipt", Title: "Receipt"})
+	if err != nil {
+		t.Fatalf("failed to register the session: %v", err)
+	}
+	subscribeInSession(t, svc, session.ID, model.Subscription{App: "github", EnableNotify: true})
+
+	stream := attachTestEndpoint(t, svc, session.ID)
+	ids := ingestDeliveryEvents(t, svc, 1)
+	eventID := ids[0]
+
+	// Queued, not delivered: the frame waits in the mailbox and no receipt exists
+	// yet, so a session cannot answer an event only its queue has seen.
+	select {
+	case frame := <-stream.Frames:
+		if frame.Notification == nil || frame.Notification.EventID != eventID {
+			t.Fatalf("expected the admitted notification frame, got %+v", frame)
+		}
+		if got := wakeDelivered(t, svc, session.ID, eventID); got != 0 {
+			t.Fatalf("queueing a frame must not receipt it, got wake_delivered=%d", got)
+		}
+
+		// The transport hands the frame over: the receipt is written for the
+		// whole wake before the harness can answer.
+		receipt, claimErr := svc.ClaimEndpointWake(ctx, stream, frame.DeliveryEventIDs)
+		if claimErr != nil {
+			t.Fatalf("the live generation must be able to claim its frame: %v", claimErr)
+		}
+		if got := wakeDelivered(t, svc, session.ID, eventID); got != 1 {
+			t.Fatalf("a claimed wake must be receipted before the consumer answers, got wake_delivered=%d", got)
+		}
+
+		// A failed write abandons exactly its own claim.
+		svc.AbandonEndpointWake(receipt)
+		if got := wakeDelivered(t, svc, session.ID, eventID); got != 0 {
+			t.Fatalf("a failed write must leave no delivered fact, got wake_delivered=%d", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the admitted event never reached the attached endpoint")
+	}
+
+	// A replacement owns delivery now: the replaced generation's frame was handed
+	// to nobody, so it can never claim a receipt.
+	replacement := attachTestEndpoint(t, svc, session.ID)
+	if _, err := svc.ClaimEndpointWake(ctx, stream, []string{eventID}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a replaced generation must not claim delivery, got %v", err)
+	}
+	if got := wakeDelivered(t, svc, session.ID, eventID); got != 0 {
+		t.Fatalf("a replaced generation must leave no receipt, got wake_delivered=%d", got)
+	}
+
+	// The live generation claims the same event: now it is delivered and a later
+	// failure of another attempt cannot erase it.
+	claimed, err := svc.ClaimEndpointWake(ctx, replacement, []string{eventID})
+	if err != nil {
+		t.Fatalf("the live generation must claim the event: %v", err)
+	}
+	if len(claimed.EventIDs) != 1 {
+		t.Fatalf("the first claim must report the receipt it wrote, got %+v", claimed)
+	}
+	again, err := svc.ClaimEndpointWake(ctx, replacement, []string{eventID})
+	if err != nil || len(again.EventIDs) != 0 {
+		t.Fatalf("an already delivered event must not be claimed twice, got %+v (err %v)", again, err)
+	}
+	svc.AbandonEndpointWake(again)
+	if got := wakeDelivered(t, svc, session.ID, eventID); got != 1 {
+		t.Fatalf("abandoning a later attempt must not erase an earlier delivery, got wake_delivered=%d", got)
+	}
+}
+
+// TestWakeReceiptCoversEveryWindowMember proves the aggregated wake receipts
+// each member of the closed window, not only the representative the summary
+// names, so every event of the wake can be answered.
+func TestWakeReceiptCoversEveryWindowMember(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, Options{})
+	session, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_window_receipt", Title: "Window"})
+	if err != nil {
+		t.Fatalf("failed to register the session: %v", err)
+	}
+	subscribeInSession(t, svc, session.ID, model.Subscription{
+		App: "github", EnableNotify: true, DeliveryPolicy: deliveryPolicy(1),
+	})
+	stream := attachTestEndpoint(t, svc, session.ID)
+	ids := ingestDeliveryEvents(t, svc, 3)
+
+	var wake model.EndpointFrame
+	select {
+	case wake = <-stream.Frames:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivery window never woke the attached endpoint")
+	}
+	if len(wake.DeliveryEventIDs) != len(ids) {
+		t.Fatalf("the wake must carry every member, got %v for %v", wake.DeliveryEventIDs, ids)
+	}
+	if _, err := svc.ClaimEndpointWake(ctx, stream, wake.DeliveryEventIDs); err != nil {
+		t.Fatalf("claim the window wake: %v", err)
+	}
+	for _, id := range ids {
+		if got := wakeDelivered(t, svc, session.ID, id); got != 1 {
+			t.Fatalf("every window member must be receipted, %s has wake_delivered=%d", id, got)
+		}
 	}
 }

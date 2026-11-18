@@ -215,14 +215,16 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 		if err := validateDataStringPath(capability.ConversationField, validators); err != nil {
 			return fmt.Errorf("capability %q conversation_field: %w", name, err)
 		}
+		// Core refuses every reply of a channel that cannot prove a one-to-one
+		// conversation, so the declaration it judges must be complete: a
+		// manifest that names neither a direct field nor its values would be
+		// discoverable and bindable while no event could ever qualify.
 		directField := strings.TrimSpace(capability.DirectField)
-		if directField != "" {
-			if err := validateDataStringPath(capability.DirectField, validators); err != nil {
-				return fmt.Errorf("capability %q direct_field: %w", name, err)
-			}
+		if directField == "" || len(capability.DirectValues) == 0 {
+			return fmt.Errorf("capability %q requires direct_field and direct_values: without both, no inbound event can prove a direct conversation and every reply is refused", name)
 		}
-		if (directField == "") != (len(capability.DirectValues) == 0) {
-			return fmt.Errorf("capability %q direct_field and direct_values must be declared together", name)
+		if err := validateDataStringPath(capability.DirectField, validators); err != nil {
+			return fmt.Errorf("capability %q direct_field: %w", name, err)
 		}
 		directValues := make(map[string]bool, len(capability.DirectValues))
 		for _, value := range capability.DirectValues {

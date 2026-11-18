@@ -107,6 +107,8 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 		case frame := <-stream.Frames:
 			select {
 			case <-stream.Done:
+				// Replaced before the frame could be written: the generation that
+				// owns delivery now never saw it, so no receipt is claimed.
 				return
 			default:
 			}
@@ -114,7 +116,15 @@ func (s *Server) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
+			// The receipt is claimed before the bytes reach the consumer, so an
+			// immediate reply finds it, and abandoned when the write fails: a
+			// queued or undelivered frame never becomes delivery evidence.
+			receipt, err := s.Core.ClaimEndpointWake(r.Context(), stream, frame.DeliveryEventIDs)
+			if err != nil {
+				return
+			}
 			if err := writeEndpointFrame(w, flusher, rc, event, payload); err != nil {
+				s.Core.AbandonEndpointWake(receipt)
 				return
 			}
 		}

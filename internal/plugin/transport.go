@@ -582,6 +582,26 @@ func (g *generation) serveInbound(frame wireFrame) {
 			return
 		}
 		_ = g.writeResponse(ctx, id, plan, nil)
+	case "ctx.channel.abandon":
+		if rec.tool == nil {
+			g.replyErr(ctx, id, fmt.Errorf("background app scope has no called session, so it cannot release a bot channel claim: %w", model.ErrForbidden))
+			return
+		}
+		abandoner, ok := rec.tool.(model.BotChannelReplyAbandoner)
+		if !ok {
+			g.replyErr(ctx, id, fmt.Errorf("app scope does not release bot channel claims: %w", model.ErrForbidden))
+			return
+		}
+		var abandonment model.BotChannelAbandonment
+		if err := json.Unmarshal(params.Input, &abandonment); err != nil {
+			g.replyErr(ctx, id, fmt.Errorf("invalid bot channel abandonment: %w", err))
+			return
+		}
+		if err := abandoner.AbandonBotChannelReply(ctx, abandonment); err != nil {
+			g.replyErr(ctx, id, err)
+			return
+		}
+		_ = g.writeResponse(ctx, id, map[string]any{"released": true}, nil)
 	case "ctx.subscribe":
 		if rec.tool == nil {
 			g.replyErr(ctx, id, fmt.Errorf("background app scope cannot subscribe: %w", model.ErrForbidden))

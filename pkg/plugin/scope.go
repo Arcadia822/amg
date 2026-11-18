@@ -220,6 +220,25 @@ func (t *remoteToolCall) RecordBotChannelReply(ctx context.Context, receipt mode
 	return verification, nil
 }
 
+// AbandonBotChannelReply reports a definite non-send for a claim this tool call
+// holds. The gateway keeps the persisted request and idempotency key, so the
+// next attempt is still the same message; a claim with an accepted message is
+// refused instead of being released.
+func (t *remoteToolCall) AbandonBotChannelReply(ctx context.Context, abandonment model.BotChannelAbandonment) error {
+	if err := t.alive(); err != nil {
+		return err
+	}
+	input, err := json.Marshal(abandonment)
+	if err != nil {
+		return fmt.Errorf("marshal bot channel abandonment: %w", err)
+	}
+	return t.conn.request(ctx, "ctx.channel.abandon", reverseParams{
+		ScopeID: t.scopeID,
+		AppID:   t.appID,
+		Input:   input,
+	}, nil)
+}
+
 // SessionFacts keeps the tool scope's own liveness guard: the embedded App
 // method would answer for a released call, because a Go method on the embedded
 // value never sees the wrapper's release.

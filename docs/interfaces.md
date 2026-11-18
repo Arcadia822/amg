@@ -218,7 +218,7 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 
 - `inbound_event_types` 是承载**真人入站消息**的事件类型；只有这些类型能作为一次双向交换的入站事实。线程回复、卡片回调、通知类事件不在此列，不能当作通过证据。
 - `conversation_field` 是事件 `data` 中命名平台会话的点分路径。Core 用它比对回执里的会话 ID，不自行解析 provider 载荷。
-- `direct_field` / `direct_values` 声明「这条事件来自一对一对话」的判定：Core 从事件载荷取出该路径，值必须是声明集合之一。群聊事件因此永远不能被授权成一次 bot channel 回复。Core 不写死 provider 词汇，值由 App 自己给出；缺少这对声明时，Core 无法证明是单聊，于是拒绝发送预检（fail closed）。
+- `direct_field` / `direct_values` 声明「这条事件来自一对一对话」的判定：Core 从事件载荷取出该路径，值必须是声明集合之一。群聊事件因此永远不能被授权成一次 bot channel 回复。Core 不写死 provider 词汇，值由 App 自己给出。这对声明**必须同时存在**：缺少任一字段时 `CompileApp` 直接拒绝，因为这样的提供方可以被发现、被绑定，却永远无法证明单聊，任何回复都会被拒。
 - 声明要求该 App 的每个 `inbound_event_types` 都支持 `in-session` 交付：只被 `by_event_type` 改成 `new-session` 的类型不能承载 bot_channel。`conversation_field` 与 `direct_field` 必须是 `data` 下、schema 声明为字符串的点分路径，且不含空白或空段——校验与消费读同一个值。缺少字段、名字不在已知集合、类型或路径不合格，`CompileApp` 直接拒绝，不静默忽略。
 
 **三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`，输出含上述判定字段）：
@@ -229,15 +229,19 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
    - 调用工具调用的 App 与具体资源，就是 Core 在派发该工具时绑定的一对；回执不能点名另一个 App 或另一个资源；
    - 回执的调用方是当前绑定的 owner 的未结束 Session；
    - 入站事件属于该 App 与该具体资源，类型在 `inbound_event_types` 中，且是直接对话（`direct_field` 命中 `direct_values`）；
-   - 该事件**真的唤醒过**这个 Session：`event_states.wake_delivered=1`，只由一次成功的实时投递（端点帧入队或长轮询 waiter 收到）写入。通知意图、DND 抑制、尚未关闭的窗口、离线回退到没有实时端点的 Session，以及手动读取 retained 事件，都不会写这个事实；
+   - 该事件**真的唤醒过**这个 Session：`event_states.wake_delivered=1`，只由**投递边界**写入。端点 SSE handler 在把帧交给当前 generation 之前写入该事件的回执（因此 harness 收到帧后立刻回复也能通过），写失败则撤销这一条；长轮询在把通知交还给调用方时写入。入队、通知意图、DND 抑制、尚未关闭的窗口、被替换的 endpoint generation、离线 Session，以及手动读取 retained 事件，都不会写这个事实；被替换的 generation 与写失败的帧都不留下回执。一个窗口唤醒为**每个成员事件**都写回执，而不只是摘要里那个代表事件；
    - 回执声明的平台会话等于事件 `conversation_field` 的值（同一对话，不是临时线程或另一个群）；
    - 平台已接受发送并返回 message id。
 
-**发送前必须先预检**（插件协议 `ctx.channel.prepare`，SDK `ToolCallScope.PrepareBotChannelReply`）：Core 校验上面除「平台已接受」以外的全部事实，然后为该事件写入一条**独占认领**（`bot_channel_reply_claims`），返回从事件解析出的会话 ID 与幂等键。App 只允许用这个会话和这个键发送一次；预检被拒时不得发生任何平台调用。
+**发送前必须先预检**（插件协议 `ctx.channel.prepare`，SDK `ToolCallScope.PrepareBotChannelReply`）：Core 校验上面除「平台已接受」以外的全部事实，然后为该事件写入一条**独占认领**（`bot_channel_reply_claims`），持久化**这次要发送的正文**，返回从事件解析出的会话 ID、幂等键与必须原样发送的 `content`。App 只允许用这个会话、这个键和这段正文发送一次；预检被拒时不得发生任何平台调用。
 
-- 幂等键由 `(app_id, resource_id, inbound_event_id)` 推导，不含回复正文：同一事件无论哪个 Session 回复、正文怎么改写，平台看到的都是同一个键。
-- 认领跨重启与交接保留。同一 owner 的另一个**存活** Session 不能再次回复同一事件；持有者已结束时新 Session 可以接管，但继续使用原幂等键，因此重试不会产生第二条消息。已记录 message id 的事件再次预检会返回 `replay=true` 与既有 message id，要求 App 不再发送。
-- 发送后的回执走 `ctx.channel.reply` / `ToolCallScope.RecordBotChannelReply`，只用于记录证据；未预检的事件、会话不符或第二条 message id 都会被拒绝。
+- 幂等键由 `(app_id, resource_id, inbound_event_id)` 推导，不含回复正文：同一事件无论哪个 Session 回复、正文怎么改写，平台看到的都是同一个键。正文与 `(conversation, content)` 摘要随认领持久化：重试可以换 Session，但不能换措辞；与已存摘要不符的正文在发送前被拒。
+- 认领是有状态的，跨重启与交接保留：`in_flight`（一次发送正在进行，任何其他 Session 都被挡住）、`unsent`（App 证明这次发送肯定没有创建消息，可安全重试同一请求）、`ambiguous`（尝试结束却没有回执）、`completed`（已有 message id）。已记录 message id 的事件再次预检返回 `replay=true` 与既有 message id，要求 App 不再发送。
+- `in_flight` 超过尝试租约（2 分钟）没有任何回执即转为 `ambiguous`。`ambiguous` 只在提供方声明的去重窗口内（capability 的 `idempotency_window_seconds`）允许用同一请求重发，平台按键去重；窗口缺失或已过则拒绝并提示与平台核对，绝不盲目重发。接管另一个 Session 的认领还要求该 Session 经 AMG **不可达**（无新鲜 endpoint 租约、也没有停着的长轮询），仅有会话记录不算存活。
+- App 在**确定没有创建消息**时（例如平台 4xx、业务错误码、请求根本没写出）调用 `ctx.channel.abandon` / `ToolCallScope.AbandonBotChannelReply` 释放认领；传输失败、5xx、无法解析的应答属于结果未知，不得释放，只能等租约把认领变成 `ambiguous`。已接受消息的认领不能被释放。
+- 发送后的回执走 `ctx.channel.reply` / `ToolCallScope.RecordBotChannelReply`，只用于记录证据并把认领置为 `completed`；未预检的事件、会话不符、第二条 message id，或对 `unsent` 认领提交的回执都会被拒绝。
+
+只读查询当前 Session 自身事实可用工具 `amg_session_facts`（不接受会话 ID，只回答调用方自己），返回 `{"session":{"id","kind","owner_id","status","endpoint_online","lease_expires_at","registered_at"}}`：供上岗/恢复判定「本会话是否仍活动、是否为预期 owner、endpoint 是否仍可投递」，不绑定、不订阅、不改状态。
 
 Core 记录的是「这一次观察到的交换」：单向通知、临时线程、手动补读、仅出站发送、群聊都不是通过证据。重新绑定到另一个 owner 后旧证据不计入新 owner 的 `verified`。
 
