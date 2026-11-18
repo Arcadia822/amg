@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 	"github.com/arcadia/amg/pkg/model"
 	plugin "github.com/arcadia/amg/pkg/plugin"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -65,9 +66,18 @@ func (b *bridge) replyTool() plugin.Tool {
 // Core authorizes that event: the tool call's App and concrete resource, the
 // bound owner, the caller's real wake receipt and the direct conversation are
 // all checked first, and the event is claimed exclusively so a second session
-// cannot answer it twice. The send happens before the receipt: a delivery that
-// already occurred is reported even when recording the evidence is refused,
-// because hiding it would invite a duplicate reply.
+// cannot answer it twice. The claim also persists the exact outbound text, so
+// every retry - after a restart or from a replacement session - sends the same
+// request with the same idempotency key.
+//
+// A platform refusal (4xx or a business code) proves nothing was created, so the
+// claim is released as unsent and a later attempt starts clean. A transport
+// failure, an unreadable answer or a 5xx does not: the message may already
+// exist, so the claim is left in flight and Core turns it ambiguous after the
+// attempt lease instead of allowing a blind resend. The send still happens
+// before the receipt: a delivery that already occurred is reported even when
+// recording the evidence is refused, because hiding it would invite a duplicate
+// reply.
 func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, input json.RawMessage) (any, error) {
 	var args replyArgs
 	if err := json.Unmarshal(input, &args); err != nil {
@@ -89,7 +99,7 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	if !ok {
 		return nil, fmt.Errorf("%s: this gateway cannot authorize a bot channel answer before sending: %w", replyToolName, model.ErrForbidden)
 	}
-	plan, err := responder.PrepareBotChannelReply(ctx, model.BotChannelReplyRequest{InboundEventID: eventID})
+	plan, err := responder.PrepareBotChannelReply(ctx, model.BotChannelReplyRequest{InboundEventID: eventID, Content: content})
 	if err != nil {
 		return nil, fmt.Errorf("%s: nothing was sent: %w", replyToolName, err)
 	}
@@ -98,8 +108,15 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 		// sending a second copy, however this session would have worded it.
 		return replyReceipt{MessageID: plan.MessageID, ConversationID: plan.ConversationID, Verified: plan.MessageID != ""}, nil
 	}
+	// The persisted request wins: a retry or a takeover must resend the answer
+	// Core already claimed, not text supplied for this attempt.
+	if plan.Content != "" {
+		content = plan.Content
+	}
 	token, err := b.tokens.get(ctx)
 	if err != nil {
+		// A missing credential is a definite non-send: the claim can be released.
+		abandonReply(ctx, scope, eventID, "credential unavailable")
 		return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", replyToolName, err)
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
@@ -117,9 +134,12 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 		tenantTokenOption(token),
 	)
 	if err != nil {
-		return nil, laneSendError("reply in the direct conversation", failedSend(err))
+		result := failedSend(err)
+		releaseRefused(ctx, scope, eventID, result)
+		return nil, laneSendError("reply in the direct conversation", result)
 	}
 	if resp == nil || resp.ApiResp == nil {
+		// No readable answer: the message may exist. Never release this claim.
 		return nil, laneSendError("reply in the direct conversation", unreadableSend("create"))
 	}
 	result := classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg,
@@ -128,6 +148,7 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 		b.tokens.invalidate()
 	}
 	if err := laneSendError("reply in the direct conversation", result); err != nil {
+		releaseRefused(ctx, scope, eventID, result)
 		return nil, err
 	}
 	if result.messageID == "" {
@@ -157,4 +178,24 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	receipt.Verified = true
 	receipt.ConversationID = verification.ConversationID
 	return receipt, nil
+}
+
+// releaseRefused releases a claim only when the platform's own answer proves
+// nothing was created. An unknown outcome keeps the claim in flight so Core can
+// reconcile it instead of permitting a duplicate send.
+func releaseRefused(ctx context.Context, scope model.ToolCallScope, eventID string, result sendResult) {
+	if channel.Judge(result.facts) != channel.OutcomeRefused {
+		return
+	}
+	abandonReply(ctx, scope, eventID, result.detail)
+}
+
+// abandonReply reports a definite non-send to Core. A gateway that cannot
+// release claims simply leaves the attempt in flight; it never guesses.
+func abandonReply(ctx context.Context, scope model.ToolCallScope, eventID, reason string) {
+	abandoner, ok := scope.(model.BotChannelReplyAbandoner)
+	if !ok {
+		return
+	}
+	_ = abandoner.AbandonBotChannelReply(ctx, model.BotChannelAbandonment{InboundEventID: eventID, Reason: reason})
 }

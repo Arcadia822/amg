@@ -117,7 +117,11 @@ type Service struct {
 	dataDir        string
 	closed         bool
 	waitersMu      sync.Mutex
-	waiters        map[string][]chan *model.Notification
+	waiters        map[string][]chan notificationWake
+	// now is the clock the bot channel claim state machine judges attempt
+	// leases and provider deduplication windows by. Production always uses the
+	// wall clock; a test moves it instead of sleeping through a lease.
+	now func() time.Time
 	// gatewayURL is what a creation request tells a Runtime to register its created
 	// session back to.
 	gatewayURL  string
@@ -412,7 +416,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		retention:           retention,
 		dataDir:             dataDir,
 		gatewayURL:          opts.GatewayURL,
-		waiters:             make(map[string][]chan *model.Notification),
+		waiters:             make(map[string][]chan notificationWake),
+		now:                 func() time.Time { return time.Now().UTC() },
 		stopCleanup:         make(chan struct{}),
 		stopScheduler:       make(chan struct{}),
 		scheduleHandlers:    make(map[string]ScheduleHandler),
@@ -587,6 +592,16 @@ func (s *Service) Close() error {
 	return errors.Join(errs...)
 }
 
+// notificationWake is one queued wake as a transport receives it: the
+// notification the harness sees plus every event the wake carries. A window
+// summary names one representative event, while a real delivery receipts each
+// member, so the membership travels with the wake instead of being recovered
+// from the notification.
+type notificationWake struct {
+	Notification *model.Notification
+	EventIDs     []string
+}
+
 // notifyWaiters is the single live-notification fanout of one session: the
 // endpoint stream an attached plugin holds and, additionally, every waiter the
 // same session has parked. The endpoint push runs before the waiter fast path,
@@ -594,46 +609,31 @@ func (s *Service) Close() error {
 // on a long-poll also being registered. Both sends are non-blocking: a full
 // mailbox drops the frame, and the notification row stays durable.
 //
-// It reports whether at least one live signal accepted the frame. That boolean
-// is the only positive wake receipt Core has: a dropped frame, an offline
-// session or a suppressed notification returns false and must never be turned
-// into a delivered fact.
-func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification) bool {
-	delivered := s.pushEndpoint(subscriberID, model.EndpointFrame{Kind: model.EndpointFrameNotification, Notification: notif})
+// It reports whether at least one live transport accepted the frame. That is a
+// queueing fact only: the frame can still be dropped by a replaced endpoint or
+// a failed write, so no wake receipt is written here. The transport that
+// actually hands the frame over writes the receipt (ClaimEndpointWake for the
+// endpoint stream, Wait for a parked long-poll), and only that boundary may
+// turn queueing into delivery evidence.
+func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification, eventIDs []string) bool {
+	queued := s.pushEndpoint(subscriberID, model.EndpointFrame{
+		Kind:             model.EndpointFrameNotification,
+		Notification:     notif,
+		DeliveryEventIDs: eventIDs,
+	})
 
+	wake := notificationWake{Notification: notif, EventIDs: eventIDs}
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
 
 	for _, ch := range s.waiters[subscriberID] {
 		select {
-		case ch <- notif:
-			delivered = true
+		case ch <- wake:
+			queued = true
 		default:
 		}
 	}
-	return delivered
-}
-
-// markWakeDelivered records the event-specific receipt a live wake produced.
-// It runs after the notification committed, so its own failure is logged by the
-// caller and never rolls back durable state; the rows stay eligible for a later
-// real wake instead of claiming one that did not happen.
-func (s *Service) markWakeDelivered(sessionID string, eventIDs []string) {
-	if len(eventIDs) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	for _, eventID := range eventIDs {
-		if eventID == "" {
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, `
-			UPDATE event_states SET wake_delivered = 1 WHERE subscriber_id = ? AND event_id = ?
-		`, sessionID, eventID); err != nil {
-			return
-		}
-	}
+	return queued
 }
 
 // addEndpoint registers one attached endpoint generation for a session and
@@ -725,7 +725,7 @@ func (s *Service) closeEndpoints() {
 // timeout that nothing would ever wake. A waiter registered just before Close is
 // released by Close itself; one registered just after is released by the service
 // context, which Wait also selects on.
-func (s *Service) addWaiter(subscriberID string, ch chan *model.Notification) bool {
+func (s *Service) addWaiter(subscriberID string, ch chan notificationWake) bool {
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
@@ -739,7 +739,7 @@ func (s *Service) addWaiter(subscriberID string, ch chan *model.Notification) bo
 	return true
 }
 
-func (s *Service) removeWaiter(subscriberID string, ch chan *model.Notification) {
+func (s *Service) removeWaiter(subscriberID string, ch chan notificationWake) {
 	s.waitersMu.Lock()
 	defer s.waitersMu.Unlock()
 	chs := s.waiters[subscriberID]

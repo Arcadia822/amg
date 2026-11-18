@@ -132,10 +132,12 @@ const schemaTables = `
 		notification_cleared INTEGER NOT NULL DEFAULT 0,
 		notification_replaced INTEGER NOT NULL DEFAULT 0,
 		notify INTEGER NOT NULL DEFAULT 0,
-		-- wake_delivered is a positive, event-specific receipt: it is written
-		-- only when a live wake carrying this event reached the session's
-		-- endpoint or a parked waiter. notify stays the notification-intent bit
-		-- and never stands in for delivery.
+		-- wake_delivered is a positive, event-specific receipt written by a
+		-- transport boundary, never by queueing: the SSE handler claims it for
+		-- the live generation right before the frame becomes visible and
+		-- abandons the claim when the write fails, and the long poll writes it
+		-- for the notification it hands back. notify stays the
+		-- notification-intent bit and never stands in for delivery.
 		wake_delivered INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (subscriber_id, event_id)
 	);
@@ -144,6 +146,10 @@ const schemaTables = `
 	-- before the provider sends anything. It survives a handoff or restart so a
 	-- second session cannot send a duplicate, and its idempotency key is derived
 	-- once from App, resource and inbound event - never from the reply text.
+	-- The row also persists the exact outbound request (content + digest) and
+	-- which send state it reached: in_flight, unsent, ambiguous or completed.
+	-- A resend is only ever authorized inside the provider's deduplication
+	-- window and always reuses the persisted request and key.
 	CREATE TABLE IF NOT EXISTS bot_channel_reply_claims (
 		app_id TEXT NOT NULL,
 		resource_id TEXT NOT NULL,
@@ -152,6 +158,12 @@ const schemaTables = `
 		session_id TEXT NOT NULL,
 		conversation_id TEXT NOT NULL,
 		idempotency_key TEXT NOT NULL,
+		content TEXT NOT NULL DEFAULT '',
+		request_digest TEXT NOT NULL DEFAULT '',
+		send_state TEXT NOT NULL DEFAULT 'in_flight',
+		attempt_at TIMESTAMP,
+		attempt_count INTEGER NOT NULL DEFAULT 1,
+		abandon_reason TEXT NOT NULL DEFAULT '',
 		message_id TEXT NOT NULL DEFAULT '',
 		claimed_at TIMESTAMP NOT NULL,
 		sent_at TIMESTAMP,
@@ -395,6 +407,12 @@ func initSchema(db *sql.DB) error {
 		{"subscription_revisions", "resource_id", "TEXT NOT NULL DEFAULT ''"},
 		{"subscription_revisions", "session_scoped", "INTEGER NOT NULL DEFAULT 0"},
 		{"event_states", "wake_delivered", "INTEGER NOT NULL DEFAULT 0"},
+		{"bot_channel_reply_claims", "content", "TEXT NOT NULL DEFAULT ''"},
+		{"bot_channel_reply_claims", "request_digest", "TEXT NOT NULL DEFAULT ''"},
+		{"bot_channel_reply_claims", "send_state", "TEXT NOT NULL DEFAULT 'in_flight'"},
+		{"bot_channel_reply_claims", "attempt_at", "TIMESTAMP"},
+		{"bot_channel_reply_claims", "attempt_count", "INTEGER NOT NULL DEFAULT 1"},
+		{"bot_channel_reply_claims", "abandon_reason", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.definition); err != nil {
 			return err

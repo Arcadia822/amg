@@ -224,6 +224,20 @@ func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model
 	return t.svc.RecordBotChannelReply(ctx, t.appID, t.resourceID, receipt)
 }
 
+// AbandonBotChannelReply reports a definite non-send for a claim this scope
+// holds. The scope's App and resource are authoritative, so a provider can
+// release only its own claim and only before any message was accepted.
+func (t *toolCallScope) AbandonBotChannelReply(ctx context.Context, abandonment model.BotChannelAbandonment) error {
+	if err := t.valid(ctx); err != nil {
+		return err
+	}
+	access := model.AccessContextFrom(t.ctx)
+	access.SessionID = t.caller.SessionID
+	access.OperationID = t.caller.OperationID
+	ctx = model.WithAccessContext(ctx, access)
+	return t.svc.AbandonBotChannelReply(ctx, t.appID, t.resourceID, abandonment)
+}
+
 // Subscribe creates a subscription for the bound caller. The caller and the
 // creating App come from the scope; a request that names another owner or another
 // creating session is refused rather than quietly rewritten. Delivery defaults,

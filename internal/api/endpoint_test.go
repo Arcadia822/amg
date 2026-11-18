@@ -3,12 +3,14 @@ package api
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,14 @@ type sseFrame struct {
 // newEndpointEnv serves the real gateway surface on an isolated listener and
 // returns its base URL with a plain HTTP call helper.
 func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, body, sessionHeader string) (int, string), *plugin.Registry) {
+	t.Helper()
+	baseURL, svc, call, registry, _ := newEndpointEnvWithDir(t)
+	return baseURL, svc, call, registry
+}
+
+// newEndpointEnvWithDir also returns the state directory, so a test can read the
+// durable rows the gateway wrote without adding a test-only surface to Core.
+func newEndpointEnvWithDir(t *testing.T) (string, *core.Service, func(method, path, body, sessionHeader string) (int, string), *plugin.Registry, string) {
 	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -102,7 +112,7 @@ func newEndpointEnv(t *testing.T) (string, *core.Service, func(method, path, bod
 		}
 		return resp.StatusCode, string(payload)
 	}
-	return baseURL, svc, call, registry
+	return baseURL, svc, call, registry, dataDir
 }
 
 // openEndpoint opens the session endpoint stream of one session.
@@ -413,5 +423,75 @@ func waitSessionFact(t *testing.T, svc *core.Service, sessionID string, ok func(
 			t.Fatalf("session %s never reached the expected fact (last: %+v, err %v)", sessionID, fact, err)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestSessionEndpointReceiptPrecedesTheHarness proves the wake receipt is
+// already durable when the notification frame reaches the client: no polling,
+// no grace period. A harness that answers the message immediately therefore
+// finds the evidence, and a frame the transport never handed over would have
+// left none.
+func TestSessionEndpointReceiptPrecedesTheHarness(t *testing.T) {
+	ctx := context.Background()
+	baseURL, svc, call, registry, dataDir := newEndpointEnvWithDir(t)
+
+	status, payload := call(http.MethodPost, "/api/v1/sessions", `{"id":"sess_receipt_wire","title":"Receipt","harness":"omp","workspace":"/tmp/receipt"}`, "")
+	if status != http.StatusOK {
+		t.Fatalf("session registration failed: HTTP %d %s", status, payload)
+	}
+	profile, ok, err := svc.SessionProfile(ctx, "sess_receipt_wire")
+	if err != nil || !ok {
+		t.Fatalf("failed to resolve the session profile: %v", err)
+	}
+	inbox, token, err := registry.Inbox().CreateInbox("receipt-inbox", profile, "sess_receipt_wire")
+	if err != nil {
+		t.Fatalf("failed to create the named inbox: %v", err)
+	}
+	if _, err := svc.CreateSubscription(model.WithAccessContext(ctx, model.AccessContext{SessionID: "sess_receipt_wire", Token: token}), model.Subscription{
+		Mode:               model.SubscriptionModeInSession,
+		OwnerID:            "sess_receipt_wire",
+		CreatedBySessionID: "sess_receipt_wire",
+		App:                "inbox",
+		Channel:            inbox.Channel,
+		EnableNotify:       true,
+		Enabled:            true,
+	}); err != nil {
+		t.Fatalf("failed to subscribe the session to its inbox: %v", err)
+	}
+
+	stream := openEndpoint(t, baseURL, "sess_receipt_wire", "sess_receipt_wire")
+	if ready := stream.nextFrame(t); ready.event != "ready" {
+		t.Fatalf("the stream must start with one ready event, got %+v", ready)
+	}
+	if _, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_receipt_sender", Title: "Sender", Harness: "omp", Workspace: "/tmp/receipt-sender"}); err != nil {
+		t.Fatalf("failed to register the sender: %v", err)
+	}
+	admitted, err := svc.Send(ctx, "sess_receipt_sender", model.SendRequest{Target: inbox.ID, Content: "hello"})
+	if err != nil {
+		t.Fatalf("failed to send the inbox message: %v", err)
+	}
+
+	var notif model.Notification
+	frame := stream.awaitEvent(t, "notification")
+	if err := json.Unmarshal([]byte(frame.data), &notif); err != nil {
+		t.Fatalf("the notification frame must carry the notification JSON: %v", err)
+	}
+	if notif.EventID != admitted.ID {
+		t.Fatalf("expected the admitted event %s, got %+v", admitted.ID, notif)
+	}
+
+	raw, err := sql.Open("sqlite", fmt.Sprintf("%s?_pragma=busy_timeout(5000)", filepath.Join(dataDir, "amg.db")))
+	if err != nil {
+		t.Fatalf("failed to open the database directly: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	var delivered int
+	if err := raw.QueryRow(`
+		SELECT wake_delivered FROM event_states WHERE subscriber_id = ? AND event_id = ?
+	`, "sess_receipt_wire", admitted.ID).Scan(&delivered); err != nil {
+		t.Fatalf("failed to read the wake receipt: %v", err)
+	}
+	if delivered != 1 {
+		t.Fatalf("the receipt must exist by the time the frame reaches the harness, got wake_delivered=%d", delivered)
 	}
 }

@@ -27,6 +27,7 @@ func botChannelApp(t *testing.T, capabilities []model.AppCapability) (*CompiledA
 		      "type": "object",
 		      "properties": {
 		        "chat_id": {"type": "string"},
+		        "chat_type": {"type": "string", "enum": ["p2p", "group"]},
 		        "text": {"type": "string"}
 		      }
 		    }
@@ -40,6 +41,8 @@ func validBotChannel() model.AppCapability {
 		Name:              model.BotChannelCapability,
 		InboundEventTypes: []string{"message.received", "message.mention"},
 		ConversationField: "data.chat_id",
+		DirectField:       "data.chat_type",
+		DirectValues:      []string{"p2p"},
 	}
 }
 
@@ -85,6 +88,13 @@ func TestBotChannelCapabilityRefusesIncompleteDeclarations(t *testing.T) {
 			Name:              model.BotChannelCapability,
 			InboundEventTypes: []string{"message.received"},
 			ConversationField: "data.thread_id",
+		},
+		// Without both direct fields no inbound event could ever prove a direct
+		// conversation, so discovery would advertise an unusable provider.
+		"missing direct declaration": {
+			Name:              model.BotChannelCapability,
+			InboundEventTypes: []string{"message.received"},
+			ConversationField: "data.chat_id",
 		},
 		"empty name": {},
 	}
@@ -202,7 +212,9 @@ func TestBotChannelRejectsAConversationFieldThatCannotBeAString(t *testing.T) {
 func TestBotChannelDirectDeclarationMustBeConsistent(t *testing.T) {
 	fieldOnly := validBotChannel()
 	fieldOnly.DirectField = "data.chat_type"
+	fieldOnly.DirectValues = nil
 	valuesOnly := validBotChannel()
+	valuesOnly.DirectField = ""
 	valuesOnly.DirectValues = []string{"p2p"}
 	emptyValue := validBotChannel()
 	emptyValue.DirectField = "data.chat_type"

@@ -1408,9 +1408,7 @@ func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) 
 			if task.suppress {
 				continue
 			}
-			if s.notifyWaiters(task.sessionID, &task.notification) {
-				s.markWakeDelivered(task.sessionID, task.eventIDs)
-			}
+			s.notifyWaiters(task.sessionID, &task.notification, task.eventIDs)
 		}
 		s.runBehaviors(turnCtx, batch.behavior)
 		s.deliverRuntimeRequests(batch.runtime)
@@ -4273,12 +4271,18 @@ func appScopeClause(predicate string) string {
 // timeout and by both the caller context and the service lifetime. It always
 // returns: a shutdown or a cancelled caller context ends the wait instead of
 // leaving a waiter that only a never-arriving timer could release.
-//
 // A notification whose App and channel the request does not authorize is never
 // handed out: it is skipped and the wait continues, so a credential that lost its
 // authority cannot be handed a signal through a long poll.
+//
+// The long poll's own response is a delivery boundary: the wake receipt is
+// written for every event the returned notification carries before Wait returns,
+// so the harness that answers right after receiving it finds the evidence. A
+// response that never reaches the client cannot be observed from here; the
+// process still handed an authorized wake to its transport, which is the
+// strongest fact a long poll can prove on its own.
 func (s *Service) Wait(ctx context.Context, subscriberID string, timeout time.Duration) (*model.Notification, error) {
-	ch := make(chan *model.Notification, 1)
+	ch := make(chan notificationWake, 1)
 	if !s.addWaiter(subscriberID, ch) {
 		return nil, ErrClosed
 	}
@@ -4296,15 +4300,18 @@ func (s *Service) Wait(ctx context.Context, subscriberID string, timeout time.Du
 		}
 		timer := time.NewTimer(remaining)
 		select {
-		case notif, ok := <-ch:
+		case wake, ok := <-ch:
 			timer.Stop()
 			if !ok {
 				return nil, ErrClosed
 			}
-			if !s.notificationAuthorized(ctx, notif) {
+			if !s.notificationAuthorized(ctx, wake.Notification) {
 				continue
 			}
-			return notif, nil
+			if _, err := s.recordWakeDelivery(ctx, subscriberID, wake.EventIDs); err != nil {
+				return nil, err
+			}
+			return wake.Notification, nil
 		case <-timer.C:
 			return nil, nil
 		case <-s.ctx.Done():

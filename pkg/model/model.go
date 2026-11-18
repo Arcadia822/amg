@@ -316,6 +316,10 @@ type SessionFact struct {
 	EndedAt        *time.Time `json:"ended_at,omitempty"`
 	EndpointOnline bool       `json:"endpoint_online"`
 	EndpointSeenAt *time.Time `json:"endpoint_seen_at,omitempty"`
+	// EndpointLeaseExpiresAt is when the live endpoint must next acknowledge its
+	// one-use challenge. An online endpoint whose lease has expired is no longer
+	// a usable delivery path, so a reader must judge both facts together.
+	EndpointLeaseExpiresAt *time.Time `json:"endpoint_lease_expires_at,omitempty"`
 }
 
 // SessionFactUpdate is one committed lifecycle transition, delivered on the
@@ -1185,6 +1189,12 @@ type AppCapability struct {
 	// Core holds no provider vocabulary: the values are the App's own.
 	DirectField  string   `json:"direct_field,omitempty"`
 	DirectValues []string `json:"direct_values,omitempty"`
+	// IdempotencyWindowSeconds is how long the provider guarantees that a
+	// repeated send with the same idempotency key cannot create a second
+	// message. Core only authorizes a resend of an ambiguous attempt inside
+	// this window; zero means no guarantee, so an ambiguous outcome is never
+	// resent automatically.
+	IdempotencyWindowSeconds int `json:"idempotency_window_seconds,omitempty"`
 }
 
 // BotChannelCapability is the capability name for a two-way bot channel.
@@ -1243,25 +1253,55 @@ type BotChannel struct {
 }
 
 // BotChannelReplyRequest asks Core to authorize one outbound answer before the
-// provider touches its platform. The App names only the inbound event: the App
-// identity and concrete resource are the ones the authenticated tool call was
-// dispatched for, never fields the App can restate.
+// provider touches its platform. The App names the inbound event and the exact
+// text it is about to send: the App identity and concrete resource are the ones
+// the authenticated tool call was dispatched for, never fields the App can
+// restate. Core persists the text with the claim, so a later attempt - after a
+// restart or from a replacement session - resends the same request instead of
+// trusting newly supplied wording.
 type BotChannelReplyRequest struct {
 	InboundEventID string `json:"inbound_event_id"`
+	Content        string `json:"content,omitempty"`
 }
 
 // BotChannelReplyPlan is Core's authorization of one outbound answer. The
-// provider must send exactly once, to ConversationID, with IdempotencyKey, and
-// only after this call returned without error. Replay reports that this event
-// was already answered: no send may happen and MessageID is the accepted one.
+// provider must send exactly once, to ConversationID, with IdempotencyKey and
+// the persisted Content, and only after this call returned without error.
+// Replay reports that this event was already answered: no send may happen and
+// MessageID is the accepted one. State says which fact the plan rests on:
+// "send" (a fresh claim), "resend_safe" (a previous attempt's outcome is
+// unknown but the provider still guarantees deduplication), or "replay".
 type BotChannelReplyPlan struct {
 	AppID          string `json:"app_id"`
 	ResourceID     string `json:"resource_id"`
 	InboundEventID string `json:"inbound_event_id"`
 	ConversationID string `json:"conversation_id"`
 	IdempotencyKey string `json:"idempotency_key"`
-	Replay         bool   `json:"replay,omitempty"`
-	MessageID      string `json:"message_id,omitempty"`
+	// Content is the outbound text persisted with the claim. When it is
+	// non-empty the provider must send it verbatim, even when it supplied
+	// different text for this attempt.
+	Content   string `json:"content,omitempty"`
+	State     string `json:"state,omitempty"`
+	Replay    bool   `json:"replay,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+}
+
+// BotChannelReply states as Core records them. In-flight is set by the
+// pre-flight; unsent is a provider's definite "nothing was created"; ambiguous
+// is an attempt whose outcome was never recorded; completed carries a message id.
+const (
+	BotChannelReplyStateInFlight  = "in_flight"
+	BotChannelReplyStateUnsent    = "unsent"
+	BotChannelReplyStateAmbiguous = "ambiguous"
+	BotChannelReplyStateCompleted = "completed"
+)
+
+// BotChannelAbandonment is the provider's report that a claimed send definitely
+// never reached the platform, so the claim may be released for a safe retry.
+// It must never be used for a transport failure whose outcome is unknown.
+type BotChannelAbandonment struct {
+	InboundEventID string `json:"inbound_event_id"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // BotChannelResponder is implemented by a tool-call scope whose App declares
@@ -1271,6 +1311,14 @@ type BotChannelReplyPlan struct {
 // conversation, then claims the event exclusively for this responder.
 type BotChannelResponder interface {
 	PrepareBotChannelReply(ctx context.Context, req BotChannelReplyRequest) (BotChannelReplyPlan, error)
+}
+
+// BotChannelReplyAbandoner is implemented by a tool-call scope whose App
+// declares bot_channel. It reports a definite non-send so the claim does not
+// hold the event for a reply that will never exist; the idempotency key and the
+// persisted request stay, so the next attempt is still the same message.
+type BotChannelReplyAbandoner interface {
+	AbandonBotChannelReply(ctx context.Context, abandonment BotChannelAbandonment) error
 }
 
 // BotChannelReplier is implemented by a tool-call scope whose App declares

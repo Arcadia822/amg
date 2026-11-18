@@ -2296,7 +2296,7 @@ func TestRecoveryDoesNotWakeLiveWaiters(t *testing.T) {
 		t.Fatalf("failed to publish orphan: %v", err)
 	}
 
-	waiter := make(chan *model.Notification, 1)
+	waiter := make(chan notificationWake, 1)
 	if !svc.addWaiter(sess.ID, waiter) {
 		t.Fatalf("failed to register waiter")
 	}

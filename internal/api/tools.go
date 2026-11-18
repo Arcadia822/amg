@@ -67,6 +67,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 	specs := []ToolSpec{
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
+		{"amg_session_facts", "只读读取当前会话自身的事实：状态、稳定 owner、endpoint 在线与租约到期时间、注册时间。只能读调用方自己的会话；不绑定、不订阅、不改变任何状态。", map[string]any{}, nil, nil, nil},
 		{"amg_channels", "只读读取 bot_channel 能力：分别给出提供方声明（supported）、显式 owner 绑定（bound）与已记录的双向收发验证（verified）；不绑定资源、不创建订阅、不选择 runtime。", map[string]any{}, nil, nil, nil},
 		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
 			"app_id":      str("应用标识"),
@@ -631,6 +632,22 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		return t.Core.Apps(ctx, sessionID)
 	case "amg_runtimes":
 		return t.Core.Runtimes(), nil
+	case "amg_session_facts":
+		// The calling session is the only subject: the tool takes no id, so a
+		// caller cannot ask for another session's owner or endpoint facts.
+		fact, err := t.Core.SessionFact(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		return sessionFactsAnswer{Session: sessionFactsWire{
+			ID:             fact.SessionID,
+			Kind:           "session",
+			OwnerID:        fact.OwnerID,
+			Status:         fact.Status,
+			EndpointOnline: fact.EndpointOnline,
+			LeaseExpiresAt: fact.EndpointLeaseExpiresAt,
+			RegisteredAt:   fact.RegisteredAt,
+		}}, nil
 	case "amg_channels":
 		return t.Core.BotChannels(ctx)
 	case "amg_app":
@@ -1196,4 +1213,23 @@ func toolHandler(name string, call func(context.Context, *mcp.CallToolRequest, s
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
 	}
+}
+
+// sessionFactsAnswer is the published shape of the amg_session_facts tool: one
+// object under "session", always the caller's own, with the exact field names a
+// host probes for (id, kind, owner_id, status, endpoint_online,
+// lease_expires_at, registered_at). The internal SessionFact carries more; the
+// wire answer stays narrow so an onboarding probe reads one stable contract.
+type sessionFactsAnswer struct {
+	Session sessionFactsWire `json:"session"`
+}
+
+type sessionFactsWire struct {
+	ID             string     `json:"id"`
+	Kind           string     `json:"kind"`
+	OwnerID        string     `json:"owner_id"`
+	Status         string     `json:"status"`
+	EndpointOnline bool       `json:"endpoint_online"`
+	LeaseExpiresAt *time.Time `json:"lease_expires_at"`
+	RegisteredAt   time.Time  `json:"registered_at"`
 }

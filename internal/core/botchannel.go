@@ -263,10 +263,68 @@ func botChannelDirectConversation(data json.RawMessage, capability model.AppCapa
 	return false, nil
 }
 
+// botChannelAttemptLease bounds one provider send as far as Core can observe it.
+// A claim whose attempt is older than this never recorded a receipt, so its
+// outcome is ambiguous instead of still in flight.
+const botChannelAttemptLease = 2 * time.Minute
+
+// botChannelClaim is the persisted state of one outbound answer.
+type botChannelClaim struct {
+	sessionID      string
+	conversationID string
+	idempotencyKey string
+	content        string
+	requestDigest  string
+	sendState      string
+	messageID      string
+	attemptAt      sql.NullTime
+	attemptCount   int
+	abandonReason  string
+}
+
+// botChannelRequestDigest identifies the exact outbound request a claim owns:
+// the conversation and the text, never the session that would send it. Two
+// attempts of one event may only differ in who sends them, not in what is sent.
+func botChannelRequestDigest(conversationID, content string) string {
+	sum := sha256.Sum256([]byte(conversationID + "\x00" + content))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+// readBotChannelClaimLocked reads one claim. The caller must hold s.mu.
+func (s *Service) readBotChannelClaimLocked(ctx context.Context, appID, resourceID, eventID string) (botChannelClaim, bool, error) {
+	var claim botChannelClaim
+	err := s.db.QueryRowContext(ctx, `
+		SELECT session_id, conversation_id, idempotency_key, content, request_digest,
+		       send_state, message_id, attempt_at, attempt_count, abandon_reason
+		FROM bot_channel_reply_claims
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, appID, resourceID, eventID).Scan(
+		&claim.sessionID, &claim.conversationID, &claim.idempotencyKey, &claim.content,
+		&claim.requestDigest, &claim.sendState, &claim.messageID, &claim.attemptAt,
+		&claim.attemptCount, &claim.abandonReason,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return botChannelClaim{}, false, nil
+	}
+	if err != nil {
+		return botChannelClaim{}, false, fmt.Errorf("read bot channel claim: %w", err)
+	}
+	return claim, true, nil
+}
+
 // PrepareBotChannelReply is the pre-flight a provider must pass before it sends
 // anything. It validates and claims the inbound event exclusively for this
-// session, and returns the conversation and idempotency key the one send must
-// use. A refused call leaves zero platform effects.
+// session, persists the exact outbound request, and returns the conversation,
+// key and text the one send must use. A refused call leaves zero platform
+// effects.
+//
+// The claim is a small state machine, because an unfinished send is not a free
+// claim: in_flight means "an attempt is running now" and fences every other
+// session, unsent means "the provider proved nothing was created" and may be
+// claimed again, ambiguous means "an attempt ended without a receipt" and is
+// resent only inside the provider's own deduplication window, and completed
+// replays the accepted message. Takeover of another session's claim requires
+// that session to be unreachable by AMG, not merely still present.
 func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID string, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
 	appID = strings.TrimSpace(appID)
 	resourceID = strings.TrimSpace(resourceID)
@@ -292,6 +350,7 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 		return model.BotChannelReplyPlan{}, err
 	}
 	key := botChannelReplyKey(appID, resourceID, eventID)
+	now := s.now()
 	plan := model.BotChannelReplyPlan{
 		AppID:          appID,
 		ResourceID:     resourceID,
@@ -299,59 +358,137 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 		ConversationID: target.conversation,
 		IdempotencyKey: key,
 	}
+	content := req.Content
+	digest := botChannelRequestDigest(target.conversation, content)
 
-	var holder, storedConversation, storedMessageID string
-	err = s.db.QueryRowContext(ctx, `
-		SELECT session_id, conversation_id, message_id
-		FROM bot_channel_reply_claims
-		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
-	`, appID, resourceID, eventID).Scan(&holder, &storedConversation, &storedMessageID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return model.BotChannelReplyPlan{}, fmt.Errorf("read bot channel claim: %w", err)
+	claim, found, err := s.readBotChannelClaimLocked(ctx, appID, resourceID, eventID)
+	if err != nil {
+		return model.BotChannelReplyPlan{}, err
 	}
-	if err == nil {
-		// The event was already answered: report the accepted message and let no
-		// second send happen.
-		if storedMessageID != "" {
-			plan.Replay = true
-			plan.MessageID = storedMessageID
-			plan.ConversationID = storedConversation
-			return plan, nil
+	if !found {
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO bot_channel_reply_claims(
+				app_id, resource_id, inbound_event_id, owner_id, session_id, conversation_id,
+				idempotency_key, content, request_digest, send_state, attempt_at, attempt_count, message_id, claimed_at
+			)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '', ?)
+		`, appID, resourceID, eventID, strings.TrimSpace(target.resource.OwnerID), sessionID,
+			target.conversation, key, content, digest, model.BotChannelReplyStateInFlight, now, now); err != nil {
+			return model.BotChannelReplyPlan{}, fmt.Errorf("claim bot channel reply: %w", err)
 		}
-		if holder != sessionID {
-			live, liveErr := s.botChannelClaimHolderLiveLocked(ctx, holder)
-			if liveErr != nil {
-				return model.BotChannelReplyPlan{}, liveErr
-			}
-			// A live overlapping session keeps its claim: two sessions must never
-			// both answer one event. A vanished holder is taken over with the same
-			// key, so a retry after restart cannot duplicate the send.
-			if live {
-				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s is already claimed by live session %s", ErrForbidden, eventID, holder)
-			}
-			if _, err := s.db.ExecContext(ctx, `
-				UPDATE bot_channel_reply_claims
-				SET session_id = ?, claimed_at = ?
-				WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
-			`, sessionID, time.Now().UTC(), appID, resourceID, eventID); err != nil {
-				return model.BotChannelReplyPlan{}, fmt.Errorf("take over bot channel claim: %w", err)
-			}
+		plan.Content = content
+		plan.State = model.BotChannelReplyStateInFlight
+		return plan, nil
+	}
+	if claim.conversationID != target.conversation {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s was claimed in conversation %q, not the event's %q", ErrForbidden, eventID, claim.conversationID, target.conversation)
+	}
+	// The persisted request is the answer: a retry resends it verbatim. A claim
+	// written before the request was persisted adopts this one once.
+	if claim.requestDigest == "" {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE bot_channel_reply_claims SET content = ?, request_digest = ?
+			WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+		`, content, digest, appID, resourceID, eventID); err != nil {
+			return model.BotChannelReplyPlan{}, fmt.Errorf("persist bot channel request: %w", err)
 		}
+		claim.content, claim.requestDigest = content, digest
+	} else if content != "" && digest != claim.requestDigest {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s already has a claimed answer; a retry must resend that request, not newly supplied text", ErrForbidden, eventID)
+	}
+	plan.Content = claim.content
+
+	// An accepted message is the end of the story: no second send, whatever the
+	// caller would word now.
+	if claim.messageID != "" {
+		plan.Replay = true
+		plan.MessageID = claim.messageID
+		plan.State = model.BotChannelReplyStateCompleted
 		return plan, nil
 	}
 
-	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO bot_channel_reply_claims(app_id, resource_id, inbound_event_id, owner_id, session_id, conversation_id, idempotency_key, message_id, claimed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)
-	`, appID, resourceID, eventID, strings.TrimSpace(target.resource.OwnerID), sessionID, target.conversation, key, time.Now().UTC()); err != nil {
-		return model.BotChannelReplyPlan{}, fmt.Errorf("claim bot channel reply: %w", err)
+	attemptAt := now
+	if claim.attemptAt.Valid {
+		attemptAt = claim.attemptAt.Time
 	}
-	return plan, nil
+	for {
+		switch claim.sendState {
+		case model.BotChannelReplyStateInFlight:
+			if now.Sub(attemptAt) < botChannelAttemptLease {
+				if claim.sessionID == sessionID {
+					return model.BotChannelReplyPlan{}, fmt.Errorf("%w: this session's answer to event %s is still in flight; wait for its receipt instead of sending a second copy", ErrForbidden, eventID)
+				}
+				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s has an answer in flight from session %s", ErrForbidden, eventID, claim.sessionID)
+			}
+			// The lease expired without a receipt: the outcome is unknown, never
+			// "still sending". Recording that fact is what lets a safe resend or a
+			// deliberate refusal follow.
+			if _, err := s.db.ExecContext(ctx, `
+				UPDATE bot_channel_reply_claims SET send_state = ? WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+			`, model.BotChannelReplyStateAmbiguous, appID, resourceID, eventID); err != nil {
+				return model.BotChannelReplyPlan{}, fmt.Errorf("mark bot channel claim ambiguous: %w", err)
+			}
+			claim.sendState = model.BotChannelReplyStateAmbiguous
+			continue
+		case model.BotChannelReplyStateAmbiguous:
+			window := time.Duration(target.capability.IdempotencyWindowSeconds) * time.Second
+			if window <= 0 || now.Sub(attemptAt) > window {
+				return model.BotChannelReplyPlan{}, fmt.Errorf("%w: the send for event %s ended without a receipt and the provider's deduplication window has passed (%s); do not resend, resolve it with the platform instead", ErrForbidden, eventID, claim.attemptAt.Time.UTC())
+			}
+			if claim.sessionID != sessionID {
+				usable, err := s.botChannelClaimHolderUsableLocked(ctx, claim.sessionID)
+				if err != nil {
+					return model.BotChannelReplyPlan{}, err
+				}
+				if usable {
+					return model.BotChannelReplyPlan{}, fmt.Errorf("%w: event %s is claimed by reachable session %s", ErrForbidden, eventID, claim.sessionID)
+				}
+			}
+			if err := s.startBotChannelAttempt(ctx, appID, resourceID, eventID, sessionID); err != nil {
+				return model.BotChannelReplyPlan{}, err
+			}
+			plan.State = "resend_safe"
+			return plan, nil
+		case model.BotChannelReplyStateUnsent:
+			// The provider proved nothing was created: any authorized session may
+			// send the persisted request now, with the same key.
+			if _, err := s.db.ExecContext(ctx, `
+				UPDATE bot_channel_reply_claims
+				SET session_id = ?, send_state = ?, attempt_at = ?, attempt_count = attempt_count + 1, abandon_reason = ''
+				WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+			`, sessionID, model.BotChannelReplyStateInFlight, now, appID, resourceID, eventID); err != nil {
+				return model.BotChannelReplyPlan{}, fmt.Errorf("claim unsent bot channel reply: %w", err)
+			}
+			plan.State = model.BotChannelReplyStateInFlight
+			return plan, nil
+		default:
+			// A legacy row without a recorded state: treat it like an expired
+			// in-flight attempt so it is reconciled instead of resent blindly.
+			claim.sendState = model.BotChannelReplyStateInFlight
+			continue
+		}
+	}
 }
 
-// botChannelClaimHolderLiveLocked reports whether the session holding a claim
-// is still a live session of the same owner. The caller must hold s.mu.
-func (s *Service) botChannelClaimHolderLiveLocked(ctx context.Context, sessionID string) (bool, error) {
+// startBotChannelAttempt fences the claim to a new in-flight attempt.
+func (s *Service) startBotChannelAttempt(ctx context.Context, appID, resourceID, eventID, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bot_channel_reply_claims
+		SET session_id = ?, send_state = ?, attempt_at = ?, attempt_count = attempt_count + 1
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, sessionID, model.BotChannelReplyStateInFlight, s.now(), appID, resourceID, eventID)
+	if err != nil {
+		return fmt.Errorf("start bot channel attempt: %w", err)
+	}
+	return nil
+}
+
+// botChannelClaimHolderUsableLocked reports whether the session holding a claim
+// can still be reached by AMG: it exists, has not ended, and either holds a
+// fresh endpoint lease or has a parked long poll. A session that merely has a
+// row is not usable - a disconnected holder must not stall recovery. The caller
+// must hold s.mu.
+func (s *Service) botChannelClaimHolderUsableLocked(ctx context.Context, sessionID string) (bool, error) {
 	session, err := s.subscriberLocked(ctx, sessionID)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
@@ -359,7 +496,20 @@ func (s *Service) botChannelClaimHolderLiveLocked(ctx context.Context, sessionID
 	if err != nil {
 		return false, err
 	}
-	return session.Kind == "session" && session.Status != "ended", nil
+	if session.Kind != "session" || session.Status == "ended" {
+		return false, nil
+	}
+	fresh, err := s.endpointLeaseFresh(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if fresh {
+		return true, nil
+	}
+	s.waitersMu.Lock()
+	parked := len(s.waiters[sessionID])
+	s.waitersMu.Unlock()
+	return parked > 0, nil
 }
 
 // RecordBotChannelReply records the one fact Core cannot derive on its own: the
@@ -402,23 +552,21 @@ func (s *Service) RecordBotChannelReply(ctx context.Context, appID, resourceID s
 		return model.BotChannelVerification{}, fmt.Errorf("%w: reply conversation %q is not the conversation of event %s", ErrForbidden, receipt.ConversationID, target.event.ID)
 	}
 
-	var holder, claimedConversation, claimedMessageID string
-	err = s.db.QueryRowContext(ctx, `
-		SELECT session_id, conversation_id, message_id
-		FROM bot_channel_reply_claims
-		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
-	`, appID, scopeResource, receipt.InboundEventID).Scan(&holder, &claimedConversation, &claimedMessageID)
-	if errors.Is(err, sql.ErrNoRows) {
+	claim, found, err := s.readBotChannelClaimLocked(ctx, appID, scopeResource, receipt.InboundEventID)
+	if err != nil {
+		return model.BotChannelVerification{}, err
+	}
+	if !found {
 		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was never claimed; a receipt needs the authorized pre-flight before the send", ErrForbidden, receipt.InboundEventID)
 	}
-	if err != nil {
-		return model.BotChannelVerification{}, fmt.Errorf("read bot channel claim: %w", err)
-	}
-	if claimedConversation != receipt.ConversationID {
+	if claim.conversationID != receipt.ConversationID {
 		return model.BotChannelVerification{}, fmt.Errorf("%w: the claim's conversation is not the receipt's", ErrForbidden)
 	}
-	if claimedMessageID != "" && claimedMessageID != receipt.MessageID {
-		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was already answered by message %s", ErrForbidden, receipt.InboundEventID, claimedMessageID)
+	if claim.messageID != "" && claim.messageID != receipt.MessageID {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was already answered by message %s; recording a different one would hide the duplicate", ErrForbidden, receipt.InboundEventID, claim.messageID)
+	}
+	if claim.sendState == model.BotChannelReplyStateUnsent {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: event %s was reported unsent; a receipt for a send that never happened is not evidence", ErrForbidden, receipt.InboundEventID)
 	}
 
 	ownerID := strings.TrimSpace(target.resource.OwnerID)
@@ -451,16 +599,82 @@ func (s *Service) RecordBotChannelReply(ctx context.Context, appID, resourceID s
 		verification.InboundEventID, verification.ConversationID, verification.MessageID, verification.VerifiedAt); err != nil {
 		return model.BotChannelVerification{}, fmt.Errorf("record bot channel reply: %w", err)
 	}
+	// The receipt closes the claim: the state becomes completed in the same
+	// transaction that records the evidence, so a crash cannot leave an
+	// ambiguous claim beside a verified exchange.
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE bot_channel_reply_claims SET message_id = ?, sent_at = ?
+		UPDATE bot_channel_reply_claims SET message_id = ?, sent_at = ?, send_state = ?
 		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
-	`, receipt.MessageID, verification.VerifiedAt, appID, scopeResource, receipt.InboundEventID); err != nil {
+	`, receipt.MessageID, verification.VerifiedAt, model.BotChannelReplyStateCompleted, appID, scopeResource, receipt.InboundEventID); err != nil {
 		return model.BotChannelVerification{}, fmt.Errorf("record bot channel claim: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return model.BotChannelVerification{}, fmt.Errorf("record bot channel reply: %w", err)
 	}
 	return verification, nil
+}
+
+// AbandonBotChannelReply records the one fact only the provider knows: a claimed
+// send definitely never reached the platform. The claim is released as unsent
+// with the same key and the same persisted request, so the next attempt - from
+// this session, a replacement, or after a restart - is still the same message.
+// It is refused once a message was accepted, and it is never the right report
+// for a transport failure whose outcome is unknown: that case stays in flight
+// until Core's attempt lease turns it ambiguous.
+func (s *Service) AbandonBotChannelReply(ctx context.Context, appID, resourceID string, abandonment model.BotChannelAbandonment) error {
+	appID = strings.TrimSpace(appID)
+	resourceID = strings.TrimSpace(resourceID)
+	eventID := strings.TrimSpace(abandonment.InboundEventID)
+	if appID == "" || resourceID == "" {
+		return fmt.Errorf("%w: a bot channel abandonment requires the tool's App and concrete resource", ErrForbidden)
+	}
+	if eventID == "" {
+		return fmt.Errorf("%w: inbound_event_id is required", ErrInvalid)
+	}
+	sessionID := strings.TrimSpace(model.AccessContextFrom(ctx).SessionID)
+	if sessionID == "" {
+		return fmt.Errorf("%w: a bot channel abandonment requires the calling session", ErrInvalid)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if _, err := s.resolveBotChannelTargetLocked(ctx, appID, resourceID, eventID, sessionID); err != nil {
+		return err
+	}
+	claim, found, err := s.readBotChannelClaimLocked(ctx, appID, resourceID, eventID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: event %s was never claimed", ErrForbidden, eventID)
+	}
+	if claim.sessionID != sessionID {
+		return fmt.Errorf("%w: only the claiming session may report its own send as unsent", ErrForbidden)
+	}
+	if claim.messageID != "" {
+		return fmt.Errorf("%w: event %s already has an accepted message; a definite non-send cannot be reported", ErrForbidden, eventID)
+	}
+	if claim.sendState == model.BotChannelReplyStateUnsent {
+		return nil
+	}
+	if claim.sendState == model.BotChannelReplyStateAmbiguous {
+		return fmt.Errorf("%w: the outcome of event %s is unknown; only the send attempt that owns it can report a definite non-send", ErrForbidden, eventID)
+	}
+	reason := strings.TrimSpace(abandonment.Reason)
+	if len(reason) > 200 {
+		reason = reason[:200]
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE bot_channel_reply_claims
+		SET send_state = ?, attempt_at = NULL, abandon_reason = ?
+		WHERE app_id = ? AND resource_id = ? AND inbound_event_id = ?
+	`, model.BotChannelReplyStateUnsent, reason, appID, resourceID, eventID); err != nil {
+		return fmt.Errorf("abandon bot channel claim: %w", err)
+	}
+	return nil
 }
 
 // botChannelForResourceLocked finds the App that declares both the capability

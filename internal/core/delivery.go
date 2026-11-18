@@ -624,10 +624,11 @@ func (s *Service) finishDeliveryBatchTx(ctx context.Context, tx *sql.Tx, batchID
 		for _, event := range events {
 			eventIDs = append(eventIDs, event.ID)
 		}
+		// Queueing the frame is not delivery: the endpoint handler and the
+		// long-poll each write the receipt for the generation they actually hand
+		// the wake to, and cover every member, not only the representative.
 		return func() {
-			if s.notifyWaiters(ownerID, &notif) {
-				s.markWakeDelivered(ownerID, eventIDs)
-			}
+			s.notifyWaiters(ownerID, &notif, eventIDs)
 		}, nil
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,10 @@ func botsChannelCapability() model.AppCapability {
 		ConversationField: "data.chat_id",
 		DirectField:       "data.chat_type",
 		DirectValues:      []string{"p2p"},
+		// The provider guarantees that one idempotency key cannot create a
+		// second message inside this window, which is what makes a resend of an
+		// ambiguous attempt safe.
+		IdempotencyWindowSeconds: 3600,
 	}
 }
 
@@ -54,15 +59,67 @@ func botChannelScope(t *testing.T, svc *Service, sessionID, resourceID string) m
 	return scope
 }
 
-// liveWaiter parks one real waiter for a session, so a delivered notification is
-// a positive wake receipt instead of a stored row nobody received.
+// liveWaiter parks one real long poll for a session. The long poll is the
+// transport: only the call that actually hands a notification over writes the
+// wake receipt, so queueing into a raw channel would prove nothing.
 func liveWaiter(t *testing.T, svc *Service, sessionID string) {
 	t.Helper()
-	ch := make(chan *model.Notification, 8)
-	if !svc.addWaiter(sessionID, ch) {
-		t.Fatal("register live waiter")
+	stop := liveWaiterHandle(t, svc, sessionID)
+	t.Cleanup(stop)
+}
+
+// liveWaiterHandle is liveWaiter with an explicit stop, so a test can model a
+// session that is still registered but no longer reachable.
+func liveWaiterHandle(t *testing.T, svc *Service, sessionID string) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			if _, err := svc.Wait(ctx, sessionID, time.Second); err != nil {
+				return
+			}
+		}
+	}()
+	waitForWaiter(t, svc, sessionID)
+	stopped := false
+	return func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		cancel()
+		<-done
 	}
-	t.Cleanup(func() { svc.removeWaiter(sessionID, ch) })
+}
+
+// awaitWakeReceipt waits until every event of one wake carries a written
+// receipt. Publishing returns as soon as the frame is queued; the transport
+// hands it over afterwards, so a reply prepared before the handoff would race a
+// receipt that does not exist yet.
+func awaitWakeReceipt(t *testing.T, svc *Service, sessionID string, eventIDs ...string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		missing := false
+		for _, eventID := range eventIDs {
+			var delivered int
+			if err := svc.db.QueryRow(`
+				SELECT wake_delivered FROM event_states WHERE subscriber_id = ? AND event_id = ?
+			`, sessionID, eventID).Scan(&delivered); err != nil || delivered != 1 {
+				missing = true
+				break
+			}
+		}
+		if !missing {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no wake receipt for %v on session %s", eventIDs, sessionID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func channelStatus(t *testing.T, svc *Service, appID, resourceID string) model.BotChannelResource {
@@ -91,6 +148,7 @@ type botChannelTool interface {
 	model.ToolCallScope
 	model.BotChannelResponder
 	model.BotChannelReplier
+	model.BotChannelReplyAbandoner
 }
 
 func botChannelReplier(t *testing.T, svc *Service, sessionID string) botChannelTool {
@@ -105,7 +163,10 @@ func botChannelReplier(t *testing.T, svc *Service, sessionID string) botChannelT
 
 func prepareReply(t *testing.T, scope botChannelTool, eventID string) model.BotChannelReplyPlan {
 	t.Helper()
-	plan, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{InboundEventID: eventID})
+	plan, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: eventID,
+		Content:        "acknowledged",
+	})
 	if err != nil {
 		t.Fatalf("prepare reply for %s: %v", eventID, err)
 	}
@@ -178,6 +239,7 @@ func TestBotChannelSeparatesSupportBindingAndVerification(t *testing.T) {
 	if notifications := notifiedEvents(t, svc, owner.ID); !notifications[delivered.ID] {
 		t.Fatal("the bound resource's event must reach the owner's live session")
 	}
+	awaitWakeReceipt(t, svc, owner.ID, delivered.ID)
 	if afterDelivery := channelStatus(t, svc, "resource-source", "bot"); afterDelivery.Verified {
 		t.Fatal("delivery without a reply is a one-way notification, not verification")
 	}
@@ -252,6 +314,7 @@ func TestBotChannelRefusesAGroupOrUndeliveredEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish group message: %v", err)
 	}
+	awaitWakeReceipt(t, svc, owner.ID, group.ID)
 	if _, err := responder.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{InboundEventID: group.ID}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a group conversation is not a human bot channel, got %v", err)
 	}
@@ -259,6 +322,7 @@ func TestBotChannelRefusesAGroupOrUndeliveredEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish direct message: %v", err)
 	}
+	awaitWakeReceipt(t, svc, owner.ID, direct.ID)
 	if _, err := responder.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{InboundEventID: direct.ID}); err != nil {
 		t.Fatalf("a woken direct message must be answerable: %v", err)
 	}
@@ -292,6 +356,7 @@ func TestBotChannelRefusesAnotherAppAndAnotherResource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish message: %v", err)
 	}
+	awaitWakeReceipt(t, svc, owner.ID, event.ID)
 
 	// Another App declares bot_channel, but not this resource or this event.
 	foreignScope, err := svc.ToolCall(model.WithAccessContext(context.Background(), model.AccessContext{
@@ -370,16 +435,34 @@ func TestBotChannelClaimIsExclusiveAcrossOverlappingSessions(t *testing.T) {
 		t.Fatalf("publish message: %v", err)
 	}
 
+	awaitWakeReceipt(t, svc, old.ID, event.ID)
+	awaitWakeReceipt(t, svc, replacement.ID, event.ID)
 	first := prepareReply(t, botChannelReplier(t, svc, old.ID), event.ID)
 	overlapping := botChannelReplier(t, svc, replacement.ID)
 	if _, err := overlapping.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{InboundEventID: event.ID}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a live overlapping session must not answer the same event, got %v", err)
 	}
 
-	// The old session goes away; the replacement takes the claim over, but the
-	// key is the same one, so a platform retry is still the same message.
+	// Ending the old session does not by itself hand over a send that is still
+	// in flight: the replacement is fenced until the attempt lease expires.
 	if err := svc.EndSession(context.Background(), old.ID); err != nil {
 		t.Fatalf("end old session: %v", err)
+	}
+	if _, err := overlapping.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "a different wording",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("an in-flight attempt must be fenced even after its session ended, got %v", err)
+	}
+
+	// Past the attempt lease the outcome is ambiguous. The provider declares a
+	// deduplication window, so a resend is safe - but only of the persisted
+	// request, with the same key.
+	clock := svc.now
+	svc.now = func() time.Time { return clock().Add(botChannelAttemptLease + time.Second) }
+	if _, err := overlapping.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "a different wording",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a retry must resend the persisted request, not new text, got %v", err)
 	}
 	taken := prepareReply(t, overlapping, event.ID)
 	if taken.IdempotencyKey != first.IdempotencyKey {
@@ -387,6 +470,12 @@ func TestBotChannelClaimIsExclusiveAcrossOverlappingSessions(t *testing.T) {
 	}
 	if taken.ConversationID != first.ConversationID {
 		t.Fatalf("a takeover must keep the event's conversation, got %+v", taken)
+	}
+	if taken.State != "resend_safe" {
+		t.Fatalf("an ambiguous attempt inside the dedup window is a safe resend, got %+v", taken)
+	}
+	if taken.Content != first.Content || taken.Content == "" {
+		t.Fatalf("a resend must carry the persisted request, got %+v vs %+v", taken, first)
 	}
 	if _, err := overlapping.RecordBotChannelReply(context.Background(), model.BotChannelReply{
 		ResourceID: "bot", InboundEventID: event.ID, ConversationID: taken.ConversationID, MessageID: "om_takeover",
@@ -443,5 +532,258 @@ func TestBotChannelWakeReceiptIsNotTheNotificationIntent(t *testing.T) {
 			t.Fatal("a suppressed notification must never write a wake receipt")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// deliverChannelEvent publishes one inbound direct message and waits for the
+// transport to hand the wake over, so the reply pre-flight has real evidence.
+func deliverChannelEvent(t *testing.T, svc *Service, ownerID, key string) model.Event {
+	t.Helper()
+	app, err := svc.AppContext("resource-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := app.Publish(context.Background(), channelDraft("bot", key, "oc_dm"))
+	if err != nil {
+		t.Fatalf("publish %s: %v", key, err)
+	}
+	awaitWakeReceipt(t, svc, ownerID, event.ID)
+	return event
+}
+
+// botChannelClaimOf reads one claim's persisted state.
+func botChannelClaimOf(t *testing.T, svc *Service, eventID string) (state, content, key string, attempts int) {
+	t.Helper()
+	err := svc.db.QueryRow(`
+		SELECT send_state, content, idempotency_key, attempt_count
+		FROM bot_channel_reply_claims
+		WHERE app_id = 'resource-source' AND resource_id = 'bot' AND inbound_event_id = ?
+	`, eventID).Scan(&state, &content, &key, &attempts)
+	if err != nil {
+		t.Fatalf("read claim of %s: %v", eventID, err)
+	}
+	return state, content, key, attempts
+}
+
+// TestBotChannelSameSessionOverlapIsFenced proves an unfinished send is not a
+// free claim: a second call from the same session while the first is in flight
+// is refused instead of sending a second copy.
+func TestBotChannelSameSessionOverlapIsFenced(t *testing.T) {
+	svc := openResourceCore(t, t.TempDir(), botChannelCatalog(), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "owner-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, svc, owner.ID)
+	event := deliverChannelEvent(t, svc, owner.ID, "overlap")
+	scope := botChannelReplier(t, svc, owner.ID)
+
+	first := prepareReply(t, scope, event.ID)
+	if first.State != model.BotChannelReplyStateInFlight || first.Content != "acknowledged" {
+		t.Fatalf("the first pre-flight must claim and persist the request, got %+v", first)
+	}
+	if _, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "acknowledged",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("an overlapping call from the same session must be refused, got %v", err)
+	}
+	state, content, key, attempts := botChannelClaimOf(t, svc, event.ID)
+	if state != model.BotChannelReplyStateInFlight || content != "acknowledged" || key != first.IdempotencyKey || attempts != 1 {
+		t.Fatalf("the refused overlap must change nothing, got state=%q content=%q attempts=%d", state, content, attempts)
+	}
+}
+
+// TestBotChannelAmbiguityOutsideTheDedupWindowIsNeverResent proves Core does not
+// resend an attempt whose outcome is unknown once the provider's deduplication
+// guarantee has passed: the only safe answer then is to reconcile with the
+// platform.
+func TestBotChannelAmbiguousOutsideTheDedupWindowIsNeverResent(t *testing.T) {
+	catalog := botChannelCatalog()
+	capability := botsChannelCapability()
+	capability.IdempotencyWindowSeconds = 60
+	catalog.apps[0].Capabilities = []model.AppCapability{capability}
+	svc := openResourceCore(t, t.TempDir(), catalog, newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "owner-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, svc, owner.ID)
+	event := deliverChannelEvent(t, svc, owner.ID, "ambiguous")
+	scope := botChannelReplier(t, svc, owner.ID)
+	prepareReply(t, scope, event.ID)
+
+	// The attempt lease expires without a receipt, and the dedup window has also
+	// passed: resending could create a second reply.
+	clock := svc.now
+	svc.now = func() time.Time { return clock().Add(botChannelAttemptLease + 61*time.Second) }
+	if _, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "acknowledged",
+	}); err == nil || !strings.Contains(err.Error(), "deduplication window") {
+		t.Fatalf("an ambiguous attempt outside the dedup window must be refused, got %v", err)
+	}
+	if state, _, _, _ := botChannelClaimOf(t, svc, event.ID); state != model.BotChannelReplyStateAmbiguous {
+		t.Fatalf("the expired attempt must be recorded ambiguous, got %q", state)
+	}
+}
+
+// TestBotChannelUnsentClaimIsReleased proves a definite non-send releases the
+// claim for a safe retry with the identical request, and that a receipt cannot
+// be recorded for a send that never happened.
+func TestBotChannelUnsentClaimIsReleased(t *testing.T) {
+	svc := openResourceCore(t, t.TempDir(), botChannelCatalog(), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "owner-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, svc, owner.ID)
+	event := deliverChannelEvent(t, svc, owner.ID, "unsent")
+	scope := botChannelReplier(t, svc, owner.ID)
+
+	first := prepareReply(t, scope, event.ID)
+	if err := scope.AbandonBotChannelReply(context.Background(), model.BotChannelAbandonment{
+		InboundEventID: event.ID, Reason: "platform refused the request before creating anything",
+	}); err != nil {
+		t.Fatalf("a definite non-send must release the claim: %v", err)
+	}
+	if state, _, _, _ := botChannelClaimOf(t, svc, event.ID); state != model.BotChannelReplyStateUnsent {
+		t.Fatalf("the released claim must be recorded unsent, got %q", state)
+	}
+	if _, err := scope.RecordBotChannelReply(context.Background(), model.BotChannelReply{
+		ResourceID: "bot", InboundEventID: event.ID, ConversationID: first.ConversationID, MessageID: "om_ghost",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a receipt for a definite non-send is not evidence, got %v", err)
+	}
+
+	// The retry is a fresh attempt of the same persisted request and key.
+	retry, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "acknowledged",
+	})
+	if err != nil {
+		t.Fatalf("a released claim must be claimable again: %v", err)
+	}
+	if retry.IdempotencyKey != first.IdempotencyKey || retry.Content != first.Content || retry.State != model.BotChannelReplyStateInFlight {
+		t.Fatalf("the retry must reuse the persisted request and key, got %+v vs %+v", retry, first)
+	}
+	if _, err := scope.RecordBotChannelReply(context.Background(), model.BotChannelReply{
+		ResourceID: "bot", InboundEventID: event.ID, ConversationID: retry.ConversationID, MessageID: "om_retry",
+	}); err != nil {
+		t.Fatalf("the retried send records its answer: %v", err)
+	}
+}
+
+// TestBotChannelTakeoverRequiresAnUnreachableHolder proves the claim is fenced
+// on reachability, not on a status flag alone: a holder with a parked long poll
+// keeps its claim even after the attempt lease, while a holder that is still
+// registered but can no longer be reached does not stall recovery.
+func TestBotChannelTakeoverRequiresAnUnreachableHolder(t *testing.T) {
+	svc := openResourceCore(t, t.TempDir(), botChannelCatalog(), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	holder := registerResourceSession(t, svc, "holder-session", "hornet", "/home/hornet")
+	replacement := registerResourceSession(t, svc, "replacement-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	stopHolder := liveWaiterHandle(t, svc, holder.ID)
+	liveWaiter(t, svc, replacement.ID)
+	// Both sessions hold their own in-session rule, so the same inbound message
+	// really wakes both of them and each gets its own receipt.
+	for _, session := range []model.Subscriber{holder, replacement} {
+		notify := true
+		scope := botChannelReplier(t, svc, session.ID)
+		if _, err := scope.Subscribe(model.WithAccessContext(context.Background(), model.AccessContext{SessionID: session.ID}), model.SubscriptionRequest{
+			App: "resource-source", ResourceID: "bot", Mode: model.SubscriptionModeInSession,
+			Filters:      []model.Condition{{Path: "type", Op: "eq", Value: json.RawMessage(`"message.received"`)}},
+			EnableNotify: &notify,
+		}); err != nil {
+			t.Fatalf("subscribe %s: %v", session.ID, err)
+		}
+	}
+	event := deliverChannelEvent(t, svc, holder.ID, "reachable-holder")
+	awaitWakeReceipt(t, svc, replacement.ID, event.ID)
+
+	claimed := prepareReply(t, botChannelReplier(t, svc, holder.ID), event.ID)
+	clock := svc.now
+	svc.now = func() time.Time { return clock().Add(botChannelAttemptLease + time.Second) }
+
+	// The holder still has a parked long poll, so it is reachable and keeps the
+	// claim even though its attempt lease expired.
+	other := botChannelReplier(t, svc, replacement.ID)
+	if _, err := other.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: claimed.Content,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a reachable holder must keep its claim, got %v", err)
+	}
+
+	// The holder disappears without ending: it is registered but unreachable, so
+	// recovery must not stall. The same request is reused.
+	stopHolder()
+	taken, err := other.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: claimed.Content,
+	})
+	if err != nil {
+		t.Fatalf("an unreachable holder must not block recovery: %v", err)
+	}
+	if taken.IdempotencyKey != claimed.IdempotencyKey || taken.State != "resend_safe" || taken.Content != claimed.Content {
+		t.Fatalf("recovery must reuse the persisted request and key, got %+v vs %+v", taken, claimed)
+	}
+}
+
+// TestBotChannelLostReceiptAcrossRestart proves the claim survives a process
+// restart and that an accepted send whose receipt was lost is reconciled, not
+// duplicated: inside the provider's window the retry is a documented safe
+// resend of the persisted request; outside it, it is refused.
+func TestBotChannelLostReceiptAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	catalog := botChannelCatalog()
+	first := openResourceCore(t, dir, catalog, newRuntimeStub())
+	registerTestAgent(t, first, "hornet")
+	owner := registerResourceSession(t, first, "owner-session", "hornet", "/home/hornet")
+	if _, err := first.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, first, owner.ID)
+	event := deliverChannelEvent(t, first, owner.ID, "lost-receipt")
+	claimed := prepareReply(t, botChannelReplier(t, first, owner.ID), event.ID)
+
+	// The send was accepted by the platform, but the process died before the
+	// receipt was recorded. The next process sees an in-flight claim that will
+	// turn ambiguous.
+	if err := first.Close(); err != nil {
+		t.Fatalf("close the first service: %v", err)
+	}
+	second := openResourceCore(t, dir, catalog, newRuntimeStub())
+	clock := func() time.Time { return time.Now().UTC().Add(botChannelAttemptLease + 5*time.Second) }
+	second.now = clock
+	scope := botChannelReplier(t, second, owner.ID)
+
+	// Inside the provider's deduplication window a resend is safe, and it must be
+	// the same request and key - proof that the claim, not new text, drives it.
+	resend, err := scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "a different wording",
+	})
+	if err == nil {
+		t.Fatalf("a retry with different text must be refused, got %+v", resend)
+	}
+	resend, err = scope.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: claimed.Content,
+	})
+	if err != nil {
+		t.Fatalf("a retry inside the dedup window must be authorized: %v", err)
+	}
+	if resend.IdempotencyKey != claimed.IdempotencyKey || resend.Content != claimed.Content || resend.State != "resend_safe" {
+		t.Fatalf("the resend must reuse the persisted request and key, got %+v", resend)
+	}
+	// The platform deduplicates by key and answers with the original message id.
+	if _, err := scope.RecordBotChannelReply(context.Background(), model.BotChannelReply{
+		ResourceID: "bot", InboundEventID: event.ID, ConversationID: resend.ConversationID, MessageID: "om_original",
+	}); err != nil {
+		t.Fatalf("the reconciled receipt must be recorded: %v", err)
+	}
+	replay := prepareReply(t, scope, event.ID)
+	if !replay.Replay || replay.MessageID != "om_original" {
+		t.Fatalf("the reconciled event must replay its accepted message, got %+v", replay)
 	}
 }
