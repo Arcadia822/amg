@@ -255,7 +255,20 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 
 值**从不**作为参数、环境变量或 URL 传递：参数会出现在进程列表与 shell 历史里。等价的 HTTP 管理面是 `GET /api/v1/apps/{app}/vault`（元数据）、`PUT /api/v1/apps/{app}/vault/{name}`（body `{value, rev}`）、`DELETE …/{name}`（body `{rev}`）、`GET …/{name}/reveal`（单值）。
 
-未实现且不得宣称：OS keychain 后端、KMS/HSM、多写/HA、跨机同步、主密钥轮换工具、凭据历史版本、平台凭据有效性预检、`amg backup` 自动打包主密钥。当前范围是单机单 Core（data 目录级单写者）。非秘密配置应走 `settings` 默认值或普通 App state，不要当凭据保存。
+### 飞书应用一键创建（`amg lark setup`，FAC-452）
+
+`amg lark setup` 在写入前完成平台注册与凭据预检，是 vault 的一条受控写入路径，而不是新的凭据来源：
+
+- 平台注册走 `POST https://accounts.feishu.cn/oauth/v1/app/registration`（`action=begin` → `action=poll`，RFC 8628 device flow）；`--template` 原样作为 `archetype`，平台错误码原样返回。
+- 预检顺序固定：`POST /open-apis/auth/v3/tenant_access_token/internal` → `GET /open-apis/bot/v3/info`。预检失败不写任何值。
+- 提交顺序为 `app_secret` → `app_id` → `bot_open_id` →（可选）`owner_open_id`，全部经既有 `PUT /api/v1/apps/lark/vault/{name}` 与 compare-and-set `rev`。`app_secret` 与 `app_id` 视为一对；部分失败会列出已写入项，新建的 secret 在 `app_id` 失败时回滚。
+- 已有 `lark/app_id` 时默认拒绝，`--replace` 才覆盖；旧应用不会被删除。
+- App Secret 只经写入请求体进入网关；stdout、stderr、`--json` 与错误文本都不包含它。`--no-wait` 输出的是短期 `device_code`，不是凭据。
+
+命令、`--json` 字段与错误语义见[飞书渠道 README](../../examples/plugins/channels/lark/README.md#一键创建与-setupfac-452)。
+
+
+未实现且不得宣称：OS keychain 后端、KMS/HSM、多写/HA、跨机同步、主密钥轮换工具、凭据历史版本、通用平台凭据有效性预检（飞书一键创建是显式例外：写入前做一次 tenant token + `bot/v3/info` 校验）、`amg backup` 自动打包主密钥。当前范围是单机单 Core（data 目录级单写者）。非秘密配置应走 `settings` 默认值或普通 App state，不要当凭据保存。
 
 ---
 

@@ -13,7 +13,65 @@
 
 `examples/plugins/channels` 是**独立 Go module**，官方 `oapi-sdk-go/v3` 只进这里。网关 `go.mod` 不出现 IM SDK：网关只会用 stdio 协议跟这个插件说话。代价是根目录的 `go test ./...` 覆盖不到本 module，因此根 `Makefile` 的 `check` 显式进入本目录（`make check-channels`）。
 
+## 一键创建与 setup（FAC-452）
+
+`amg lark setup` 把「在开放平台手工建应用」换成一次扫码：CLI 走飞书 OAuth 2.0 Device Authorization Grant，确认后拿回 `client_id` / `client_secret`，校验凭据、写入保险箱并启用插件。下文的[手工路径](#安装与凭据)仍然有效，适合无法扫码或已有应用的环境。
+
+```bash
+# 交互式：打印确认链接并轮询，确认后一次性完成
+amg lark setup --owner-open-id ou_xxxxxxxx --url http://127.0.0.1:17890
+
+# 机器可读结果（永远不含 App Secret）
+amg lark setup --json
+
+# 非交互：先拿链接，稍后在任意机器上继续轮询
+amg lark setup --no-wait
+amg lark setup --device-code '<device_code>'
+
+# 明确覆盖已有 lark/app_id（默认拒绝，避免悄悄建出第二个应用）
+amg lark setup --replace
+```
+
+| 参数 | 作用 |
+| :--- | :--- |
+| `--template NAME` | 直接作为 registration `archetype` 传给平台，默认 `PersonalAgent`；未知模板的错误原样返回，不回退 |
+| `--no-wait` | 只发起注册并打印链接 / `user_code` / `device_code` / 过期时间，不轮询 |
+| `--device-code CODE` | 继续轮询已发起的注册；与 `--no-wait` 互斥 |
+| `--json` | 输出结构化结果；字段见下 |
+| `--replace` | 允许覆盖已有 `lark/app_id`；旧应用不会被自动删除 |
+| `--owner-open-id ou_...` | 同时写入 `lark/owner_open_id`，供 `lark_thread_open` 开线程 |
+| `--url URL` | 网关地址；远端 Hub 用同一个参数执行相同的 vault / plugin 调用 |
+| `--plugin-path PATH` | 插件未安装时使用的清单路径，默认 `examples/plugins/channels/lark` |
+| `--accounts-url` / `--openapi-url` | 覆盖飞书账号域 / 开放平台域，仅私有部署或假平台验收需要 |
+
+流程：
+
+1. **前置检查**：先读插件注册表。已安装时读取 `GET /api/v1/apps/lark/vault`；未安装时只有非 `--no-wait` 的调用才安装（缺少 `app_secret` 导致进程启动失败时，以注册表里的「已安装」为准）。`--no-wait` 因此没有网关副作用，只发起平台注册。已有 `lark/app_id` 且没有 `--replace` 时直接拒绝，不发起平台注册。
+2. **发起注册**：`POST https://accounts.feishu.cn/oauth/v1/app/registration`，表单固定为 `action=begin`、`archetype=<--template>`、`auth_method=client_secret`、`request_user_info=open_id`。打印 `verification_uri_complete`、`user_code`、有效期与轮询间隔。轮询返回 `user_info.tenant_brand=lark` 时切换到 `accounts.larksuite.com` 一次。
+3. **轮询**：`action=poll` + `device_code`。`authorization_pending` 继续；`slow_down` 按 RFC 8628 把间隔加 5 秒；`access_denied` / `expired_token` 明确失败。任何一次轮询都不晚于 `expires_in` 截止时间。
+4. **凭据预检**：先用 `app_id` / `app_secret` 换 tenant token，再调 `GET /open-apis/bot/v3/info` 取本应用机器人 `open_id`。预检失败时**不写任何 vault 值**；错误只带 `app_id`（不含 secret），并提示到开放平台删除该应用后重试。
+5. **统一提交**：按 `app_secret` → `app_id` → `bot_open_id` →（可选）`owner_open_id` 写入。`app_secret` 与 `app_id` 视为一对：`app_id` 写入失败且 secret 是本次新建时回滚 secret；`--replace` 场景不回滚（旧 secret 已被覆盖），错误会说明当前存储状态。
+6. **启用插件**：`PUT /api/v1/plugins/lark/enabled`。失败时凭据已经保存，错误给出可复制的重试命令。
+
+`--json` 顶层字段：
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `status` | `pending`（只发起注册）或 `configured` |
+| `template` | 本次使用的 archetype |
+| `device_code` / `user_code` / `verification_uri` / `verification_uri_complete` / `expires_in` / `interval` | 仅 `pending` 阶段返回 |
+| `app_id` / `bot_open_id` / `owner_open_id` | 应用与身份设置；open_id 不是凭据 |
+| `vault` | 已写入的名称与 `rev` 列表 |
+| `plugin` | `installed` / `enabled` / `note` |
+| `next_steps` | 可直接复制的后续命令（启用、owner 检查、订阅示例） |
+
+错误与恢复：平台错误码原样带出（例如未知模板的 `error` / `error_description`），本地不回退模板；配置或网络错误附带可执行建议。任一写入失败都会列出**已写入的名称**，不会假装整体成功；`app_secret` 与 `app_id` 不会只写一半。`--device-code` 只续轮询，不会重复 `begin`。
+
+安全：App Secret 只存在于 CLI 内存与 vault，只经写入请求体进入网关；stdout、stderr、`--json` 与错误文本都不出现 secret。`--no-wait` 打印的 `device_code` 是短期轮询句柄，不是凭据。
+
 ## 安装与凭据
+
+无法扫码或已有应用时，按以下手工步骤写入同一组 vault 名称并安装插件：
 
 ```bash
 # 1. 把应用凭据放进保险箱（值只从 stdin / --value-file 读入，不进命令历史）
