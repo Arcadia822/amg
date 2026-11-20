@@ -224,7 +224,7 @@ function adoptCredentialFromResult(result: unknown): void {
     return;
   }
   if (adoptedCredential !== token) {
-    console.error(
+    writeDebugLog(
       "[AMG] a second Inbox credential was returned; this session keeps the credential it already adopted. Set AMG_TOKEN_FILE to select the bearer explicitly.",
     );
   }
@@ -444,9 +444,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       }
       attentionState.snapshot = null;
       attentionState.badgeGeneration++;
-      console.error(
-        `[AMG] badge check failed, cleared snapshot: ${String(err)}`,
-      );
+      writeDebugLog(`[AMG] badge check failed, cleared snapshot: ${String(err)}`);
     }
   };
 
@@ -506,9 +504,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
               "invalid subscription list",
             )
           ) {
-            console.error(
-              "[AMG] subscription check failed: amg_subscriptions returned an invalid list",
-            );
+            writeDebugLog("[AMG] subscription check failed: amg_subscriptions returned an invalid list");
           }
           return;
         }
@@ -530,7 +526,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
             String(err),
           )
         ) {
-          console.error(`[AMG] subscription check failed: ${String(err)}`);
+          writeDebugLog(`[AMG] subscription check failed: ${String(err)}`);
         }
       }
     });
@@ -647,9 +643,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       // exposes no receipt, so the outcome stays unknown.
       writeDebugLog(`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
     } catch (err) {
-      console.error(
-        `[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`,
-      );
+      writeDebugLog(`[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
     }
   };
 
@@ -695,17 +689,13 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         // superseded generation). Nothing this stream receives can reach the
         // gateway again, so it is replaced by a fresh attach instead of being
         // left open and permanently unreachable for Task messages.
-        console.error(
-          `[AMG] endpoint heartbeat rejected (${res.status}), reattaching`,
-        );
+        writeDebugLog(`[AMG] endpoint heartbeat rejected (${res.status}), reattaching`);
         if (!endpointStopped && gen === sessionGeneration) {
           startEndpoint(sessionId, gen, true);
         }
       })
       .catch((err) => {
-        console.error(
-          `[AMG] endpoint heartbeat acknowledgement failed: ${String(err)}`,
-        );
+        writeDebugLog(`[AMG] endpoint heartbeat acknowledgement failed: ${String(err)}`);
       });
   };
 
@@ -761,9 +751,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         injectionDelivery(),
       );
     } catch (err) {
-      console.error(
-        `[AMG] task message injection failed for event ${frame.event_id}: ${String(err)} (never resent)`,
-      );
+      writeDebugLog(`[AMG] task message injection failed for event ${frame.event_id}: ${String(err)} (never resent)`);
     }
   };
 
@@ -793,7 +781,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         injectionDelivery(),
       );
     } catch (err) {
-      console.error(`[AMG] task control injection failed: ${String(err)}`);
+      writeDebugLog(`[AMG] task control injection failed: ${String(err)}`);
     }
   };
 
@@ -865,9 +853,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
           !endpointStopped &&
           gen === sessionGeneration
         ) {
-          console.error(
-            `[AMG] notification endpoint rejected (${result.status ?? "unknown"}), stopping`,
-          );
+          writeDebugLog(`[AMG] notification endpoint rejected (${result.status ?? "unknown"}), stopping`);
         }
       } catch (err) {
         if (
@@ -877,7 +863,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         ) {
           return;
         }
-        console.error(`[AMG] notification endpoint failed: ${String(err)}`);
+        writeDebugLog(`[AMG] notification endpoint failed: ${String(err)}`);
       } finally {
         // Only the newest attempt may clear the running flag; a draining
         // predecessor must leave its replacement's state alone.
@@ -940,9 +926,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
         ) {
           return;
         }
-        console.error(
-          `[AMG] Failed to register session: ${res.status} ${body}`,
-        );
+        writeDebugLog(`[AMG] Failed to register session: ${res.status} ${body}`);
         return;
       }
       const payload: unknown = await res.json().catch(() => null);
@@ -965,7 +949,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       ) {
         return;
       }
-      console.error(`[AMG] Error during session registration: ${String(err)}`);
+      writeDebugLog(`[AMG] Error during session registration: ${String(err)}`);
       return;
     }
 
@@ -1308,7 +1292,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       cachePath: toolSchemaCachePath(gatewayUrl),
       allowStale: true,
       onStale: (err) => {
-        console.error(`[AMG] tool schema discovery used the cached catalog: ${String(err)}`);
+        writeDebugLog(`[AMG] tool schema discovery used the cached catalog: ${String(err)}`);
       },
     }))
       .filter((spec) => spec.name !== "amg_wait")

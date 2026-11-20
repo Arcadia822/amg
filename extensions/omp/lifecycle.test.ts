@@ -1,5 +1,8 @@
 import { test, mock } from "bun:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 mock.module("@sinclair/typebox", () => ({ Type: { Unsafe: (schema: unknown) => schema } }));
 // Load after mocking the optional native dependency so the real hook boundary can run standalone.
@@ -29,14 +32,17 @@ type Attach = {
   controller?: ReadableStreamDefaultController<Uint8Array>;
 };
 
-async function lifecycleHarness() {
+async function lifecycleHarness(debug = true) {
   const oldFetch = globalThis.fetch;
   const oldURL = process.env.AMG_URL;
   const oldToken = process.env.AMG_TOKEN_FILE;
   const oldError = console.error;
+  const oldDebugLog = process.env.AMG_DEBUG_LOG_FILE;
+  const logDir = mkdtempSync(join(tmpdir(), "amg-omp-lifecycle-"));
+  const logFile = join(logDir, "receiver.jsonl");
   const requests: string[] = [];
   const attaches: Attach[] = [];
-  const diagnostics: string[] = [];
+  const stderr: string[] = [];
   const generations = new Map<string, string>();
   const claims = new Map<string, Map<string, string>>();
   const liveAttaches = new Map<string, Attach>();
@@ -50,7 +56,9 @@ async function lifecycleHarness() {
   let loseInitialFor = "";
   process.env.AMG_URL = "http://gateway.test";
   delete process.env.AMG_TOKEN_FILE;
-  console.error = (...args) => diagnostics.push(args.join(" "));
+  if (debug) process.env.AMG_DEBUG_LOG_FILE = logFile;
+  else delete process.env.AMG_DEBUG_LOG_FILE;
+  console.error = (...args) => stderr.push(args.join(" "));
   globalThis.fetch = (async (input, init) => {
     const path = new URL(String(input)).pathname;
     requests.push(path);
@@ -153,7 +161,11 @@ async function lifecycleHarness() {
     event_id: eventID, task_id: "task-1", content: eventID, from: "caller", reply_to: "agent://@amg/task-1",
   });
   return {
-    requests, attaches, diagnostics, generations, claims, ended, heartbeats, launch, frame, task,
+    requests, attaches, generations, claims, ended, heartbeats, launch, frame, task,
+    get diagnostics(): string[] {
+      if (!existsSync(logFile)) return [];
+      return readFileSync(logFile, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line).message);
+    },
     nextAttach: () => {
       const { promise, resolve } = Promise.withResolvers<Attach>();
       attachWaiters.push(resolve);
@@ -183,7 +195,10 @@ async function lifecycleHarness() {
         console.error = oldError;
         if (oldURL === undefined) delete process.env.AMG_URL; else process.env.AMG_URL = oldURL;
         if (oldToken === undefined) delete process.env.AMG_TOKEN_FILE; else process.env.AMG_TOKEN_FILE = oldToken;
+        if (oldDebugLog === undefined) delete process.env.AMG_DEBUG_LOG_FILE; else process.env.AMG_DEBUG_LOG_FILE = oldDebugLog;
+        rmSync(logDir, { recursive: true, force: true });
       }
+      assert.deepEqual(stderr, []);
     },
   };
 }
@@ -235,6 +250,20 @@ test("OMP delayed heartbeat rejection cannot reclaim a replacement; shutdown, sw
     await c.emit("session_start");
     assert.equal(gateway.attaches.length, before);
     assert.match(gateway.diagnostics.join("\n"), /Failed to register session: 400 session already ended/);
+  } finally {
+    await gateway.cleanup();
+  }
+});
+
+test("OMP registration refusal is quiet with receiver logging disabled", async () => {
+  const gateway = await lifecycleHarness(false);
+  try {
+    gateway.ended.add("ended-real-omp");
+    const session = await gateway.launch("ended-real-omp");
+    await session.emit("session_start");
+    assert.ok(gateway.requests.includes("/api/v1/sessions"));
+    assert.equal(gateway.attaches.length, 0);
+    assert.deepEqual(gateway.diagnostics, []);
   } finally {
     await gateway.cleanup();
   }
