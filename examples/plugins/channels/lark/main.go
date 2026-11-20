@@ -139,6 +139,10 @@ func run(logger *channel.Logger) error {
 		return err
 	}
 
+	if err := requireDeclaredModes(app); err != nil {
+		return err
+	}
+
 	b := &bridge{logger: logger, cfg: cfg, app: app}
 	b.resource, err = concreteResource(cfg)
 	if err != nil {
@@ -185,6 +189,7 @@ func run(logger *channel.Logger) error {
 				Protected:               b.app.Protected,
 				RetainedHistory:         b.app.RetainedHistory,
 				Delivery:                b.app.Delivery,
+				Capabilities:            b.app.Capabilities,
 				Schema:                  b.app.Schema,
 				Templates:               b.app.Templates,
 				TitleTemplate:           b.app.TitleTemplate,
@@ -194,18 +199,11 @@ func run(logger *channel.Logger) error {
 				Settings:                b.app.Settings,
 				ValidateResourceBinding: b.validateResourceBinding,
 				PreserveLegacyThreads:   b.preserveLegacyThreads,
-				Tools: []plugin.Tool{
-					b.replyTool(),
-					b.threadTool(),
-					b.groupBatchFetchTool(),
-					b.groupBatchDecideTool(),
-					b.groupReplyTool(),
-					b.groupEscalateTool(),
-				},
-				OnActivate:  b.activate,
-				OnEventRead: b.eventRead,
-				OnSchedule:  b.handleScheduleFire,
-				OnManage:    b.handleManage,
+				Tools:                   b.tools(),
+				OnActivate:              b.activate,
+				OnEventRead:             b.eventRead,
+				OnSchedule:              b.handleScheduleFire,
+				OnManage:                b.handleManage,
 			},
 		},
 	})

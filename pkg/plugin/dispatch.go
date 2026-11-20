@@ -53,6 +53,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"read_receipts":    app.OnEventRead != nil,
 				"schedule_handler": app.OnSchedule != nil,
 				"delivery":         app.Delivery,
+				"capabilities":     app.Capabilities,
 				"schema":           app.Schema,
 				"templates":        app.Templates,
 				"title_template":   app.TitleTemplate,
@@ -329,7 +330,6 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 			cancel()
 		}
 		c.respond(id, map[string]any{}, nil)
-
 
 	case "app.schedule.fire":
 		var params struct {

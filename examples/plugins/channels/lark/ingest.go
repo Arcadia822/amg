@@ -41,10 +41,10 @@ type larkData struct {
 	WindowKey      string        `json:"window_key,omitempty"`
 	PendingCount   int           `json:"pending_count,omitempty"`
 	MessageType    string        `json:"message_type,omitempty"`
-	Text        string        `json:"text,omitempty"`
-	Mentions    []larkMention `json:"mentions,omitempty"`
-	Operator    string        `json:"operator,omitempty"`
-	Action      string        `json:"action,omitempty"`
+	Text           string        `json:"text,omitempty"`
+	Mentions       []larkMention `json:"mentions,omitempty"`
+	Operator       string        `json:"operator,omitempty"`
+	Action         string        `json:"action,omitempty"`
 }
 
 // larkMention is one mentioned user or bot. It is kept so a reader can tell who a
@@ -82,6 +82,13 @@ func (b *bridge) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) e
 	chatType := normChatType(value(msg.ChatType))
 	messageID := value(msg.MessageId)
 	senderID, senderType := senderOf(ev.Event.Sender)
+	// A deployment that declares no group shape serves no group conversation at
+	// all: the customer-group path below and the plain observation path both stay
+	// closed, so a stored binding from an earlier manifest cannot keep publishing.
+	if chatType == channel.ChatTypeGroup && !b.groupMode() {
+		b.logger.Warnf("drop group message %q in %q: the manifest declares no group mode", messageID, chatID)
+		return nil
+	}
 
 	policyActive, bindDoc, err := b.isCustomerGroupPolicyActive(ctx, app.Store())
 	if err != nil {

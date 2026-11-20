@@ -393,6 +393,7 @@ type RuntimeDirectory interface {
 
 - 统一错误哨兵：`model.ErrUnauthorized`、`model.ErrForbidden`、`model.ErrHistoryGap`。
 - 资源与交付：`model.AppResource` 与 `model.ResourceDelivery` 用于表达公开资源及投递说明；SDK `App.Resources` 随 `apps` 响应保留，发现不含私有凭据。`binding_mode=explicit-owner` 选择 Core 的稳定 owner 绑定政策；省略时保持 App 原有资源政策。插件声明不能为该模式指定或改写 Core 已绑定的 owner。
+- 能力声明：`App.Capabilities` 随 `apps` 响应原样进入网关 catalog。进程插件完成 initialize 后，网关以该响应整体替换 manifest 里的 App 声明并重新编译校验，所以能力（例如 `bot_channel` 的 `modes`）必须出现在响应里；只写在 manifest、没进 `apps` 响应的能力对 Core 不存在。
 - 授权范围：`App.Protected` 要求有效授权；`App.RetainedHistory` 表达保留历史能力，不能代替读权限。请求与范围字段以 [pkg/model 的 AppAccessRequest / AppAccessScope](https://github.com/Arcadia822/amg/blob/main/pkg/model/model.go) 为准；受限范围没有 channel 时不授予读取权限。
 - 状态取值：`RuntimeStatusCreated = "created"`、`RuntimeStatusRejected = "rejected"`、`RuntimeStatusUnknown = "unknown"`。
 - 交付错误：`model.RuntimeDeliveryError{Dispatched: bool, Err: error}` 明确区分发送前离线（`Dispatched=false`）与发送后不确定（`Dispatched=true`）。

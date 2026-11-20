@@ -119,7 +119,7 @@ func CompileApp(app model.App) (*CompiledApp, error) {
 			}
 		}
 	}
-	if err := validateAppCapabilities(app, validators, eventTypes); err != nil {
+	if err := validateAppCapabilities(&app, validators, eventTypes); err != nil {
 		return nil, fmt.Errorf("app %q: %w", app.ID, err)
 	}
 	return &CompiledApp{
@@ -175,13 +175,17 @@ func validateAppDelivery(app model.App) error {
 
 // validateAppCapabilities checks every declared capability against the App's
 // own compiled schema and delivery. An unknown name is an error instead of a
-// silently ignored promise, bot_channel must name the concrete inbound event
-// types and conversation field Core needs to judge a reply receipt, and its
+// silently ignored promise. A bot_channel must name the conversation shapes it
+// implements and the inbound event types that carry a human's message; a
+// declaration containing core must also name the conversation and
+// direct-conversation fields Core needs to judge a reply receipt, and its
 // deduplication window is bounded so a manifest cannot authorize resends past
-// any real provider guarantee.
-func validateAppCapabilities(app model.App, validators map[string]*FieldValidator, eventTypes []string) error {
+// any real provider guarantee. Modes without core are provider facts: Core
+// reports them but has no reply contract to apply.
+func validateAppCapabilities(app *model.App, validators map[string]*FieldValidator, eventTypes []string) error {
 	seen := make(map[string]bool, len(app.Capabilities))
-	for _, capability := range app.Capabilities {
+	for i := range app.Capabilities {
+		capability := &app.Capabilities[i]
 		name := strings.TrimSpace(capability.Name)
 		if name == "" {
 			return fmt.Errorf("capability declaration requires a name")
@@ -193,15 +197,15 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 		if name != model.BotChannelCapability {
 			return fmt.Errorf("unsupported capability %q: only %q is defined", name, model.BotChannelCapability)
 		}
+		modes, err := validateBotChannelModes(name, capability.Modes)
+		if err != nil {
+			return err
+		}
+		capability.Modes = modes
+		core := slices.Contains(modes, model.BotChannelModeCore)
+
 		if len(capability.InboundEventTypes) == 0 {
 			return fmt.Errorf("capability %q requires inbound_event_types: the event types that carry a human's message", name)
-		}
-		// A bot channel can only be advertised for event types that can reach a
-		// running session. An App that overrides every advertised type to
-		// new-session-only cannot answer in the conversation the human already
-		// wrote in, so it must not compile as bot_channel.
-		if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, "") {
-			return fmt.Errorf("capability %q requires in-session delivery: an active session must be reachable", name)
 		}
 		inbound := make(map[string]bool, len(capability.InboundEventTypes))
 		for _, eventType := range capability.InboundEventTypes {
@@ -216,34 +220,26 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 			if len(eventTypes) > 0 && !slices.Contains(eventTypes, eventType) {
 				return fmt.Errorf("capability %q inbound event type %q is not declared by the App schema", name, eventType)
 			}
-			if !app.Delivery.SupportsMode(model.SubscriptionModeInSession, eventType) {
+			// Core answers a core mode from an already running session, so a
+			// type override to new-session-only cannot carry that contract.
+			if core && !app.Delivery.SupportsMode(model.SubscriptionModeInSession, eventType) {
 				return fmt.Errorf("capability %q inbound event type %q cannot be delivered in-session, so an active session cannot be woken by it", name, eventType)
 			}
 		}
-		if err := validateDataStringPath(capability.ConversationField, validators); err != nil {
-			return fmt.Errorf("capability %q conversation_field: %w", name, err)
-		}
-		// Core refuses every reply of a channel that cannot prove a one-to-one
-		// conversation, so the declaration it judges must be complete: a
-		// manifest that names neither a direct field nor its values would be
-		// discoverable and bindable while no event could ever qualify.
-		directField := strings.TrimSpace(capability.DirectField)
-		if directField == "" || len(capability.DirectValues) == 0 {
-			return fmt.Errorf("capability %q requires direct_field and direct_values: without both, no inbound event can prove a direct conversation and every reply is refused", name)
-		}
-		if err := validateDataStringPath(capability.DirectField, validators); err != nil {
-			return fmt.Errorf("capability %q direct_field: %w", name, err)
-		}
-		directValues := make(map[string]bool, len(capability.DirectValues))
-		for _, value := range capability.DirectValues {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				return fmt.Errorf("capability %q direct_values contains an empty value", name)
+		// Thread, group and group-thread routing is the App's own composition,
+		// so Core does not demand fields it would never read. A value the
+		// provider states anyway must still be real, and each half of a stated
+		// reply contract is judged on its own: a provider that names only the
+		// conversation is not claiming a direct-conversation proof.
+		if conversation := strings.TrimSpace(capability.ConversationField); core || conversation != "" {
+			if err := validateDataStringPath(capability.ConversationField, validators); err != nil {
+				return fmt.Errorf("capability %q conversation_field: %w", name, err)
 			}
-			if directValues[value] {
-				return fmt.Errorf("capability %q declares direct value %q twice", name, value)
+		}
+		if core || strings.TrimSpace(capability.DirectField) != "" || len(capability.DirectValues) > 0 {
+			if err := validateDirectDeclaration(name, capability, validators); err != nil {
+				return err
 			}
-			directValues[value] = true
 		}
 		// The deduplication window is what lets Core resend an attempt whose
 		// outcome is unknown, so it is an authorization rather than a hint: a
@@ -258,6 +254,62 @@ func validateAppCapabilities(app model.App, validators map[string]*FieldValidato
 		}
 	}
 	return nil
+}
+
+// validateBotChannelModes normalizes the declared conversation shapes. The list
+// is required and every entry must be a shape Core knows: advertising a shape
+// Core cannot report would be a promise nothing reads.
+func validateBotChannelModes(name string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("capability %q requires modes: %s", name, botChannelModeChoice())
+	}
+	seen := make(map[string]bool, len(raw))
+	modes := make([]string, 0, len(raw))
+	for _, declared := range raw {
+		mode := strings.TrimSpace(declared)
+		if !model.IsBotChannelMode(mode) {
+			return nil, fmt.Errorf("capability %q has unsupported mode %q: %s", name, declared, botChannelModeChoice())
+		}
+		if seen[mode] {
+			return nil, fmt.Errorf("capability %q declares mode %q twice", name, mode)
+		}
+		seen[mode] = true
+		modes = append(modes, mode)
+	}
+	return modes, nil
+}
+
+// validateDirectDeclaration checks the pair that proves a one-to-one
+// conversation: both halves must exist, name a string path below data, and hold
+// non-empty distinct values.
+func validateDirectDeclaration(name string, capability *model.AppCapability, validators map[string]*FieldValidator) error {
+	directField := strings.TrimSpace(capability.DirectField)
+	if directField == "" || len(capability.DirectValues) == 0 {
+		return fmt.Errorf("capability %q requires direct_field and direct_values: without both, no inbound event can prove a direct conversation and every reply is refused", name)
+	}
+	if err := validateDataStringPath(capability.DirectField, validators); err != nil {
+		return fmt.Errorf("capability %q direct_field: %w", name, err)
+	}
+	directValues := make(map[string]bool, len(capability.DirectValues))
+	for _, value := range capability.DirectValues {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return fmt.Errorf("capability %q direct_values contains an empty value", name)
+		}
+		if directValues[value] {
+			return fmt.Errorf("capability %q declares direct value %q twice", name, value)
+		}
+		directValues[value] = true
+	}
+	return nil
+}
+
+func botChannelModeChoice() string {
+	quoted := make([]string, 0, len(model.BotChannelModes()))
+	for _, mode := range model.BotChannelModes() {
+		quoted = append(quoted, fmt.Sprintf("%q", mode))
+	}
+	return "must be one of " + strings.Join(quoted, ", ")
 }
 
 // validateDataStringPath accepts one capability field path. It must be a dotted

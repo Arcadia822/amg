@@ -31,7 +31,7 @@ Harness 是运行 Agent、管理会话与工具调用的宿主环境。新会话
 
 具体渠道实例可通过 `AppResource.binding_mode=explicit-owner` 声明稳定身份归属（FAC-428）。Core 持久保存 `(app_id, resource_id)` 的唯一 owner，App 保留平台连接与业务状态；逻辑插件名不等于某个用户的实际机器人。绑定经受信任的资源管理入口显式执行，不由第一条订阅或读取建立。Inbox 继续使用自身的 token/profile 授权。
 
-通道提供方可在 manifest 的 `capabilities` 中声明 `bot_channel`（FAC-439）：具体 IM 通道由持久身份掌控，活动 Session 被普通来信唤醒并可用同一 bot 在原对话回复。Core 分开记录三层事实——提供方声明、`explicit-owner` 绑定、以及由真实「已投递入站 + 同会话发送回执」构成的双向验证；单向通知、临时线程与手动补读不构成验证证据。完整契约见[接口语义](interfaces.md)。
+通道提供方可在 manifest 的 `capabilities` 中声明 `bot_channel`（FAC-439），并用必填的 `modes` 说明实现的对话形态：`core`（一对一单聊）、`thread`（平台线程或 issue/PR 一类工作项会话）、`group`（群聊）、`group_thread`（群内话题线程）。Core 只为 `core` 建立回复契约——会话解析、单聊证明、独占认领与双向验证；`thread` / `group` / `group_thread` 是提供方事实，路由、幂等与证据由 App 在 channel、resource 与订阅之上自行组合，因此 `verified` 仅在声明包含 `core` 时可能为真。Core 分开记录三层事实——提供方声明（含 `modes`）、`explicit-owner` 绑定、以及由真实「已投递入站 + 同会话发送回执」构成的双向验证；单向通知、临时线程与手动补读不构成验证证据。完整契约见[接口语义](interfaces.md)。
 
 统一准入按顺序确定新事件受众：已建立的工作线程固定到原 Session，其余已绑定实例固定到稳定 owner，未绑定或无实例证据的旧路径保持原策略。随后仍由同一 JetStream、索引、订阅修订和 Runtime 触发链交付。owner 级订阅通过已冻结的 Runtime 创建新 Session，不新增「当前 Hornet 会话」注册表；替代会话的历史接续通过显式 retained 查询完成。
 

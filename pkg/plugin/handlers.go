@@ -32,19 +32,24 @@ type Handlers struct {
 // plugin.json; Schema is the mandatory JSON Schema draft 2020-12 event schema
 // the gateway compiles into the catalog.
 type App struct {
-	ID                      string
-	Name                    string
-	Icon                    string
-	Protected               bool
-	RetainedHistory         bool
-	Delivery                model.AppDelivery
-	Schema                  json.RawMessage
-	Templates               []model.RuleTemplate
-	TitleTemplate           string
-	BodyTemplate            string
-	Resources               []model.AppResource
-	Credentials             []model.CredentialSpec
-	Settings                []model.SettingSpec
+	ID              string
+	Name            string
+	Icon            string
+	Protected       bool
+	RetainedHistory bool
+	Delivery        model.AppDelivery
+	Schema          json.RawMessage
+	Templates       []model.RuleTemplate
+	TitleTemplate   string
+	BodyTemplate    string
+	Resources       []model.AppResource
+	Credentials     []model.CredentialSpec
+	Settings        []model.SettingSpec
+	// Capabilities are the end-to-end behaviors this App's provider implements.
+	// They travel with the App declaration into the gateway catalog: a capability
+	// the process omits here, or fails to declare in its manifest, does not exist
+	// for Core.
+	Capabilities            []model.AppCapability
 	ValidateResourceBinding func(context.Context, string) error
 	PreserveLegacyThreads   func(context.Context, string) (any, error)
 	// Tools are model-dispatchable tools owned by this App. A tool call

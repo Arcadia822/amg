@@ -230,12 +230,14 @@ func groupResources(cfg config, parent model.AppResource) []model.AppResource {
 func (b *bridge) allResources() []model.AppResource {
 	resources := make([]model.AppResource, 0, 1+len(b.groupResources))
 	resources = append(resources, b.resource)
-	resources = append(resources, b.groupResources...)
+	if b.groupMode() {
+		resources = append(resources, b.groupResources...)
+	}
 	return resources
 }
 
 func (b *bridge) isDeclaredGroupResource(resourceID string) bool {
-	if resourceID == "" || resourceID == b.resource.ID {
+	if !b.groupMode() || resourceID == "" || resourceID == b.resource.ID {
 		return false
 	}
 	for _, r := range b.groupResources {
@@ -980,6 +982,9 @@ func (b *bridge) isCustomerGroupOwner(ctx context.Context, store model.DocumentS
 }
 
 func (b *bridge) onChatBotAdded(ctx context.Context, ev *larkim.P2ChatMemberBotAddedV1) error {
+	if !b.groupMode() {
+		return nil
+	}
 	if ev == nil || ev.Event == nil {
 		return nil
 	}
@@ -1005,6 +1010,9 @@ func (b *bridge) onChatBotAdded(ctx context.Context, ev *larkim.P2ChatMemberBotA
 }
 
 func (b *bridge) onChatBotDeleted(ctx context.Context, ev *larkim.P2ChatMemberBotDeletedV1) error {
+	if !b.groupMode() {
+		return nil
+	}
 	if ev == nil || ev.Event == nil {
 		return nil
 	}
@@ -1020,6 +1028,9 @@ func (b *bridge) onChatBotDeleted(ctx context.Context, ev *larkim.P2ChatMemberBo
 }
 
 func (b *bridge) onChatDisbanded(ctx context.Context, ev *larkim.P2ChatDisbandedV1) error {
+	if !b.groupMode() {
+		return nil
+	}
 	if ev == nil || ev.Event == nil {
 		return nil
 	}
@@ -1063,6 +1074,9 @@ func (b *bridge) markGroupMembershipLost(ctx context.Context, store model.Docume
 }
 
 func (b *bridge) onMessageRecalled(ctx context.Context, ev *larkim.P2MessageRecalledV1) error {
+	if !b.groupMode() {
+		return nil
+	}
 	if ev == nil || ev.Event == nil {
 		return nil
 	}
@@ -1086,7 +1100,20 @@ func (b *bridge) onMessageRecalled(ctx context.Context, ev *larkim.P2MessageReca
 	return b.markGroupMessageRecalled(ctx, app.Store(), binding.ResourceID, messageID)
 }
 
+// Every management action below belongs to the group surface. A deployment that
+// declares no group shape cannot arm or announce into one, so the refusal comes
+// before any document or platform effect.
+func (b *bridge) requireGroupMode() error {
+	if b.groupMode() {
+		return nil
+	}
+	return fmt.Errorf("%w: the manifest declares no group mode, so group management is unavailable", model.ErrForbidden)
+}
+
 func (b *bridge) handleManage(ctx context.Context, app model.AppContext, action string, input json.RawMessage) (any, error) {
+	if err := b.requireGroupMode(); err != nil {
+		return nil, err
+	}
 	switch strings.TrimSpace(action) {
 	case "group.declare":
 		var req declareGroupRequest
@@ -1206,6 +1233,9 @@ func (b *bridge) handleManage(ctx context.Context, app model.AppContext, action 
 }
 
 func (b *bridge) handleScheduleFire(ctx context.Context, app model.AppContext, fire model.ScheduleFire) error {
+	if !b.groupMode() {
+		return nil
+	}
 	var payload struct {
 		Kind   string `json:"kind"`
 		PlanID string `json:"plan_id,omitempty"`
