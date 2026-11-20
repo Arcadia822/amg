@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -142,5 +145,88 @@ describe("fetchToolSpecs", () => {
 			/no tool definitions/,
 		);
 		assert.equal(emptyCalls, 1);
+	});
+
+	it("revalidates a cached catalog by ETag instead of re-downloading it", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "amg-schemas-"));
+		const cachePath = join(dir, "tool-schemas.json");
+		const seen: Array<Record<string, string> | undefined> = [];
+
+		let call = 0;
+		const fetchImpl: ToolSchemaFetch = async (_url, init) => {
+			call += 1;
+			seen.push(init.headers as Record<string, string> | undefined);
+			if (call === 1) {
+				return new Response(JSON.stringify([SPEC]), {
+					status: 200,
+					headers: { "Content-Type": "application/json", ETag: '"v1"' },
+				});
+			}
+			return new Response(null, { status: 304 });
+		};
+
+		const first = await fetchToolSpecs(URL, {
+			fetchImpl,
+			sleep: noSleep,
+			timeoutSignal: liveSignal,
+			cachePath,
+		});
+		assert.deepEqual(first, [SPEC]);
+		assert.equal(seen[0]?.["If-None-Match"], undefined);
+
+		const second = await fetchToolSpecs(URL, {
+			fetchImpl,
+			sleep: noSleep,
+			timeoutSignal: liveSignal,
+			cachePath,
+		});
+		assert.deepEqual(second, [SPEC]);
+		assert.equal(seen[1]?.["If-None-Match"], '"v1"');
+		assert.equal(call, 2);
+
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("serves the cached catalog when the link is down, and only on request", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "amg-schemas-"));
+		const cachePath = join(dir, "tool-schemas.json");
+		const offline: ToolSchemaFetch = async () => {
+			throw new Error("fetch failed");
+		};
+
+		await fetchToolSpecs(URL, {
+			fetchImpl: async () =>
+				new Response(JSON.stringify([SPEC]), {
+					status: 200,
+					headers: { "Content-Type": "application/json", ETag: '"v1"' },
+				}),
+			sleep: noSleep,
+			timeoutSignal: liveSignal,
+			cachePath,
+		});
+
+		await assert.rejects(
+			fetchToolSpecs(URL, {
+				fetchImpl: offline,
+				sleep: noSleep,
+				timeoutSignal: liveSignal,
+				cachePath,
+			}),
+			/fetch failed/,
+		);
+
+		const staleReasons: Error[] = [];
+		const cached = await fetchToolSpecs(URL, {
+			fetchImpl: offline,
+			sleep: noSleep,
+			timeoutSignal: liveSignal,
+			cachePath,
+			allowStale: true,
+			onStale: (err) => staleReasons.push(err),
+		});
+		assert.deepEqual(cached, [SPEC]);
+		assert.equal(staleReasons.length, 1);
+
+		rmSync(dir, { recursive: true, force: true });
 	});
 });

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +40,12 @@ type Server struct {
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
+	// schemas caches the tool catalog's JSON: the payload is the largest answer the
+	// gateway serves, it only changes when the catalog does, and every session
+	// revalidates it by ETag instead of downloading it again.
+	schemasMu   sync.Mutex
+	schemasBody []byte
+	schemasETag string
 }
 
 type ServerOption func(*Server)
@@ -159,6 +167,7 @@ func (s *Server) publishMCP() error {
 	if s.publisher == nil {
 		return nil
 	}
+	s.invalidateSchemas()
 	if err := s.publisher.Publish(Definitions(s.Plugins)); err != nil {
 		return fmt.Errorf("catalog changed but the MCP tool list could not be republished: %w", err)
 	}
@@ -200,10 +209,18 @@ func reply(w http.ResponseWriter, r *http.Request, value any, err error) {
 	if encodeErr := json.NewEncoder(&raw).Encode(payload); encodeErr != nil {
 		return
 	}
-	if raw.Len() >= gzipMinBytes && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+	writeJSONBytes(w, r, status, raw.Bytes())
+}
+
+// writeJSONBytes writes an encoded JSON body, compressing it when the caller
+// accepts gzip and the body is large enough for the envelope to pay off.
+func writeJSONBytes(w http.ResponseWriter, r *http.Request, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(raw) >= gzipMinBytes && acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		var compressed bytes.Buffer
 		writer := gzip.NewWriter(&compressed)
-		_, writeErr := writer.Write(raw.Bytes())
+		_, writeErr := writer.Write(raw)
 		closeErr := writer.Close()
 		if writeErr == nil && closeErr == nil {
 			w.Header().Set("Content-Encoding", "gzip")
@@ -213,7 +230,66 @@ func reply(w http.ResponseWriter, r *http.Request, value any, err error) {
 		}
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(raw.Bytes())
+	_, _ = w.Write(raw)
+}
+
+// toolSchemas serves the cached catalog with an ETag. A session that already
+// holds this catalog revalidates it with one round trip (304) instead of
+// pulling the whole payload again, which matters on a tailnet or a thin uplink.
+func (s *Server) toolSchemas(w http.ResponseWriter, r *http.Request) {
+	body, etag, err := s.schemaPayload()
+	if err != nil {
+		reply(w, r, nil, err)
+		return
+	}
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-cache")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	writeJSONBytes(w, r, http.StatusOK, body)
+}
+
+// schemaPayload renders the catalog once and keeps the bytes until the catalog
+// changes, so repeated discovery does not re-render every tool schema.
+func (s *Server) schemaPayload() ([]byte, string, error) {
+	s.schemasMu.Lock()
+	defer s.schemasMu.Unlock()
+	if s.schemasBody == nil {
+		raw, err := json.Marshal(Definitions(s.Plugins))
+		if err != nil {
+			return nil, "", fmt.Errorf("encode tool schemas: %w", err)
+		}
+		sum := sha256.Sum256(raw)
+		s.schemasBody = raw
+		s.schemasETag = `"` + hex.EncodeToString(sum[:16]) + `"`
+	}
+	return s.schemasBody, s.schemasETag, nil
+}
+
+// invalidateSchemas drops the cached catalog after a catalog change.
+func (s *Server) invalidateSchemas() {
+	s.schemasMu.Lock()
+	s.schemasBody = nil
+	s.schemasETag = ""
+	s.schemasMu.Unlock()
+}
+
+// etagMatches reports whether an If-None-Match header names etag, honoring the
+// list form and weak validators (W/"..." carries the same payload identity).
+func etagMatches(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // acceptsGzip honors an explicit "gzip;q=0" while accepting the gzip token or
@@ -310,7 +386,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { reply(w, r, map[string]any{"ok": true}, nil) })
 	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Hello(), nil) })
-	s.mux.HandleFunc("GET /api/v1/tool-schemas", func(w http.ResponseWriter, r *http.Request) { reply(w, r, Definitions(s.Plugins), nil) })
+	s.mux.HandleFunc("GET /api/v1/tool-schemas", s.toolSchemas)
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Core.Runtimes(), nil) })
 	if s.Hosts != nil {
 		// The reverse-runtime transport: one whole-batch registration, one

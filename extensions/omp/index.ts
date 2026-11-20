@@ -101,7 +101,7 @@ import {
   SubscriptionRefresher,
 } from "../shared/hints.js";
 import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointOwnership } from "../shared/endpoint.js";
-import { fetchToolSpecs } from "../shared/tool_specs.js";
+import { fetchToolSpecs, toolSchemaCachePath } from "../shared/tool_specs.js";
 
 interface ToolSchemaItem {
   name: string;
@@ -1304,7 +1304,13 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   const schemaUrl = `${gatewayUrl}/api/v1/tool-schemas`;
   let toolSpecs: ToolSchemaItem[];
   try {
-    toolSpecs = (await fetchToolSpecs(schemaUrl))
+    toolSpecs = (await fetchToolSpecs(schemaUrl, {
+      cachePath: toolSchemaCachePath(gatewayUrl),
+      allowStale: true,
+      onStale: (err) => {
+        console.error(`[AMG] tool schema discovery used the cached catalog: ${String(err)}`);
+      },
+    }))
       .filter((spec) => spec.name !== "amg_wait")
       .map((spec) =>
         spec.name === "amg_subscribe"

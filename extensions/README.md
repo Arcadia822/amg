@@ -94,9 +94,12 @@ delivery is one-way and stamps no `reply_to`.
 ## Tools
 
 Tool schemas are fetched from `GET /api/v1/tool-schemas` at load time and registered with
-`Type.Unsafe`, so the gateway is the only source of truth and the extension keeps no local copy. An
-unreachable, non-OK, malformed or empty response fails extension initialization rather than
-registering a substitute spec set. The surface stays dynamic: a tool the gateway adds — the Inbox
+`Type.Unsafe`, so the gateway is the only source of truth. The answer is revalidated by `ETag`
+(`If-None-Match`, gzip on the wire): a warm session costs one round trip, and when every attempt
+fails the last catalog the gateway served (`~/.amg/cache/tool-schemas-*.json`) starts the session
+instead of leaving it without tools. An unreachable, non-OK, malformed or empty response with no
+cached catalog fails extension initialization rather than registering a substitute spec set.
+The surface stays dynamic: a tool the gateway adds — the Inbox
 creation tool, the Runtime directory (`amg_runtimes`), a `new-session-setup.runtime` field — is
 registered here with no local change.
 

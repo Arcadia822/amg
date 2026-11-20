@@ -12,6 +12,9 @@
  * 429 or 5xx) is retried. A 4xx decision and an empty or malformed answer stay
  * terminal, exactly as before.
  */
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export const TOOL_SCHEMA_TIMEOUT_MS = 15_000;
 export const TOOL_SCHEMA_ATTEMPTS = 2;
@@ -40,6 +43,12 @@ export interface ToolSchemaFetchOptions {
 	timeoutSignal?: (timeoutMs: number) => AbortSignal;
 	/** Injected by tests. */
 	sleep?: (ms: number) => Promise<void>;
+	/** Cache file that holds the last catalog served, for ETag revalidation. */
+	cachePath?: string;
+	/** Serve the cached catalog when every attempt fails; defaults to false. */
+	allowStale?: boolean;
+	/** Reported once when a stale catalog was served instead of a live answer. */
+	onStale?: (err: Error) => void;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -61,6 +70,10 @@ function isRetryableStatus(status: number): boolean {
  * Fetch and validate the gateway's tool definitions. Throws with the last
  * transport/HTTP failure, or with a terminal validation error, so the caller
  * can wrap it with its own diagnostic prefix.
+ *
+ * With a cachePath the answer is revalidated by ETag instead of re-downloaded:
+ * a warm session costs one round trip, and `allowStale` lets a session start
+ * from the catalog the gateway last served when the link itself is down.
  */
 export async function fetchToolSpecs(
 	url: string,
@@ -72,6 +85,11 @@ export async function fetchToolSpecs(
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const timeoutSignal = options.timeoutSignal ?? AbortSignal.timeout;
 	const sleep = options.sleep ?? defaultSleep;
+	const cache = options.cachePath ? readCache(options.cachePath) : undefined;
+	const headers: Record<string, string> = {};
+	if (cache) {
+		headers["If-None-Match"] = cache.etag;
+	}
 
 	let lastError: Error | undefined;
 	for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -79,6 +97,7 @@ export async function fetchToolSpecs(
 		try {
 			res = await fetchImpl(url, {
 				signal: timeoutSignal(timeoutMs),
+				headers,
 			});
 		} catch (err) {
 			lastError = asError(err);
@@ -89,10 +108,20 @@ export async function fetchToolSpecs(
 			continue;
 		}
 
+		if (res.status === 304) {
+			if (cache) {
+				return cache.specs;
+			}
+			throw new Error("HTTP 304 without a cached tool schema");
+		}
+
 		if (!res.ok) {
 			lastError = new Error(`HTTP ${res.status}`);
-			if (!isRetryableStatus(res.status) || attempt === attempts) {
+			if (!isRetryableStatus(res.status)) {
 				throw lastError;
+			}
+			if (attempt === attempts) {
+				break;
 			}
 			await sleep(retryDelayMs);
 			continue;
@@ -104,11 +133,76 @@ export async function fetchToolSpecs(
 		} catch (err) {
 			throw new Error(`invalid tool schema JSON: ${asError(err).message}`);
 		}
-		if (!Array.isArray(fetched) || fetched.length === 0) {
+		if (!isToolSchemaSpecs(fetched)) {
 			throw new Error("the endpoint returned no tool definitions");
 		}
-		return fetched as ToolSchemaSpec[];
+		if (options.cachePath) {
+			writeCache(options.cachePath, {
+				etag: res.headers.get("etag") ?? "",
+				specs: fetched,
+			});
+		}
+		return fetched;
 	}
 
-	throw lastError ?? new Error("tool schema discovery exhausted");
+	const failure = lastError ?? new Error("tool schema discovery exhausted");
+	if (options.allowStale && cache) {
+		options.onStale?.(failure);
+		return cache.specs;
+	}
+	throw failure;
+}
+
+/** Where a session keeps the catalog the gateway last served it. */
+export function toolSchemaCachePath(gatewayUrl: string): string {
+	const home = process.env.HOME || process.env.USERPROFILE || "";
+	const base = join(home, ".amg", "cache");
+	const digest = createHash("sha256").update(gatewayUrl).digest("hex").slice(0, 16);
+	return join(base, `tool-schemas-${digest}.json`);
+}
+
+interface ToolSchemaCacheEntry {
+	etag: string;
+	specs: ToolSchemaSpec[];
+}
+
+function isToolSchemaSpecs(value: unknown): value is ToolSchemaSpec[] {
+	return (
+		Array.isArray(value) &&
+		value.length > 0 &&
+		value.every((item) => {
+			const spec = item as Partial<ToolSchemaSpec> | null;
+			return (
+				!!spec &&
+				typeof spec.name === "string" &&
+				spec.name !== "" &&
+				typeof spec.description === "string" &&
+				typeof spec.inputSchema === "object" &&
+				spec.inputSchema !== null
+			);
+		})
+	);
+}
+
+function readCache(cachePath: string): ToolSchemaCacheEntry | undefined {
+	try {
+		const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as Partial<ToolSchemaCacheEntry> | null;
+		if (typeof parsed?.etag === "string" && isToolSchemaSpecs(parsed.specs)) {
+			return { etag: parsed.etag, specs: parsed.specs };
+		}
+	} catch {
+		// A missing, unreadable or stale-format cache is the same as no cache.
+	}
+	return undefined;
+}
+
+function writeCache(cachePath: string, entry: ToolSchemaCacheEntry): void {
+	try {
+		mkdirSync(dirname(cachePath), { recursive: true });
+		const scratch = `${cachePath}.${process.pid}.tmp`;
+		writeFileSync(scratch, JSON.stringify(entry), { mode: 0o600 });
+		renameSync(scratch, cachePath);
+	} catch {
+		// Caching is an optimization: an unwritable home must not fail discovery.
+	}
 }
