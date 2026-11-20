@@ -198,6 +198,8 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 
 本应用的 manifest 声明 `bot_channel`：入站类型是 `message.mention` 与 `message.received`，会话路径是 `data.chat_id`。声明本身只说明提供方支持；资源要经 `explicit-owner` 绑定才算 `bound`，要等真实的一次「入站消息已投递 + 同一会话的发送回执」被 Core 记录后才是 `verified`。
 
+manifest 的 `modes` 是这份实现的权威开关：`["core","thread","group","group_thread"]` 分别对应 `lark_reply`、`lark_thread_open`、群绑定与群工具、群内话题线程（与群共用同一套绑定和工具）。插件按声明注册工具：去掉 `core` 就不注册 `lark_reply`，去掉 `thread` 就不注册 `lark_thread_open`，没有 `group` / `group_thread` 时群资源不声明、群消息不落事件、群管理与群 reconcile 直接拒绝且不排程。声明缺 `modes` 或出现未知值时进程启动即失败，不注册空表面。
+
 ### 单聊仅 owner
 
 `bot_channel` 的 channel mode 只代表 **owner 的私聊**：唤醒的 Session 带着 owner 的权限上下文，`lark_reply` 也以 owner 的身份作答。因此入站就该把范围收窄到 owner 本人：

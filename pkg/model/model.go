@@ -1167,11 +1167,18 @@ type App struct {
 
 // AppCapability names one end-to-end behavior an App's provider implements.
 // BotChannelCapability is the only name Core validates today: an App that
-// declares it can let one persistent identity own one concrete messaging
-// channel, be woken by an ordinary incoming message, and answer the same
-// conversation with the same bot account.
+// declares it can let one persistent identity take part in one or more of the
+// conversation shapes below, be woken by an ordinary incoming message, and
+// answer in the same conversation with the same bot account.
 type AppCapability struct {
 	Name string `json:"name"`
+	// Modes are the conversation shapes the provider implements for this
+	// capability. The declaration is a provider fact: it never means a concrete
+	// resource is bound or that an exchange was verified. Only
+	// BotChannelModeCore carries a reply contract Core can prove, so only a
+	// declaration containing core requires ConversationField, DirectField and
+	// DirectValues.
+	Modes []string `json:"modes"`
 	// InboundEventTypes are the event types that carry a human's incoming
 	// message for this capability. A verification receipt must answer one of
 	// them, so a notification-only or thread-only event cannot pass as a
@@ -1199,6 +1206,48 @@ type AppCapability struct {
 
 // BotChannelCapability is the capability name for a two-way bot channel.
 const BotChannelCapability = "bot_channel"
+
+// The conversation shapes a bot_channel provider can declare. Every declared
+// shape is reported by Core, but only BotChannelModeCore carries the reply
+// contract Core proves end to end - conversation resolution, direct-conversation
+// proof, an exclusive claim and a recorded exchange. The other shapes are
+// provider facts for discovery: thread, group and group-thread routing is the
+// App's own composition over channels, resources and subscriptions.
+const (
+	// BotChannelModeCore is a one-to-one conversation between the bound owner
+	// and the bot.
+	BotChannelModeCore = "core"
+	// BotChannelModeThread is a conversation carried by a platform thread or a
+	// work item such as an issue or pull request.
+	BotChannelModeThread = "thread"
+	// BotChannelModeGroup is a group conversation.
+	BotChannelModeGroup = "group"
+	// BotChannelModeGroupThread is a topic thread inside a group conversation
+	// (the Slack, Discord and Lark "group + thread" shape).
+	BotChannelModeGroupThread = "group_thread"
+)
+
+// BotChannelModes lists every conversation shape Core validates, in a stable
+// order. Callers that gate behavior on a declaration read this list instead of
+// repeating the vocabulary.
+func BotChannelModes() []string {
+	return []string{
+		BotChannelModeCore,
+		BotChannelModeThread,
+		BotChannelModeGroup,
+		BotChannelModeGroupThread,
+	}
+}
+
+// IsBotChannelMode reports whether mode is one of the shapes Core validates.
+func IsBotChannelMode(mode string) bool {
+	switch mode {
+	case BotChannelModeCore, BotChannelModeThread, BotChannelModeGroup, BotChannelModeGroupThread:
+		return true
+	default:
+		return false
+	}
+}
 
 // BotChannelReply is one provider-side receipt of a message that answered a
 // delivered inbound event in the conversation that event came from. The App
@@ -1239,12 +1288,15 @@ type BotChannelResource struct {
 }
 
 // BotChannel is one App's bot-channel capability with its resources. Supported
-// is the provider declaration; a resource's Bound and Verified facts never
-// upgrade it on their own.
+// is the provider declaration, Modes names the conversation shapes it declares,
+// and a resource's Bound and Verified facts never upgrade either on their own.
+// Verified only applies when core is declared: the other modes carry no reply
+// contract Core can prove.
 type BotChannel struct {
 	AppID             string               `json:"app_id"`
 	AppName           string               `json:"app_name"`
 	Supported         bool                 `json:"supported"`
+	Modes             []string             `json:"modes"`
 	InboundEventTypes []string             `json:"inbound_event_types,omitempty"`
 	ConversationField string               `json:"conversation_field,omitempty"`
 	DirectField       string               `json:"direct_field,omitempty"`

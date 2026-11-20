@@ -208,6 +208,7 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 {
   "capabilities": [{
     "name": "bot_channel",
+    "modes": ["core", "thread", "group", "group_thread"],
     "inbound_event_types": ["message.mention", "message.received"],
     "conversation_field": "data.chat_id",
     "direct_field": "data.chat_type",
@@ -217,16 +218,19 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 }
 ```
 
+- `modes` 声明提供方实现的对话形态，必填且逐项校验：`core` 是与绑定 owner 的一对一单聊；`thread` 是平台线程或 issue/PR 一类工作项内的会话；`group` 是群聊；`group_thread` 是群内话题线程（Slack、Discord、飞书的「群 + 线程」形态）。未知值、空值与重复项在 `CompileApp` 被拒。模式是提供方能力事实，不是「资源已绑定」或「已通过验证」；`GET /api/v1/channels`（`amg_channels`）原样呈现 `modes`。
 - `inbound_event_types` 是承载**真人入站消息**的事件类型；只有这些类型能作为一次双向交换的入站事实。线程回复、卡片回调、通知类事件不在此列，不能当作通过证据。
-- `conversation_field` 是事件 `data` 中命名平台会话的点分路径。Core 用它比对回执里的会话 ID，不自行解析 provider 载荷。
-- `direct_field` / `direct_values` 声明「这条事件来自一对一对话」的判定：Core 从事件载荷取出该路径，值必须是声明集合之一。群聊事件因此永远不能被授权成一次 bot channel 回复。Core 不写死 provider 词汇，值由 App 自己给出。这对声明**必须同时存在**：缺少任一字段时 `CompileApp` 直接拒绝，因为这样的提供方可以被发现、被绑定，却永远无法证明单聊，任何回复都会被拒。
-- 声明要求该 App 的每个 `inbound_event_types` 都支持 `in-session` 交付：只被 `by_event_type` 改成 `new-session` 的类型不能承载 bot_channel。`conversation_field` 与 `direct_field` 必须是 `data` 下、schema 声明为字符串的点分路径，且不含空白或空段——校验与消费读同一个值。缺少字段、名字不在已知集合、类型或路径不合格，`CompileApp` 直接拒绝，不静默忽略。`idempotency_window_seconds` 是提供方对「按键去重」的承诺时长，`ambiguous` 只在窗口内允许重发；它可以是 0（未声明，等于不承诺去重），但负数或超过 86400 秒在 `CompileApp` 被拒——声明越界等于把重发授权放大到提供方保证之外。
+- **只有 `core` 有 Core 能端到端证明的回复契约**：会话解析、单聊证明、独占认领与验证记录。因此只有声明包含 `core` 时才要求下列字段：
+  - `conversation_field` 是事件 `data` 中命名平台会话的点分路径。Core 用它比对回执里的会话 ID，不自行解析 provider 载荷。
+  - `direct_field` / `direct_values` 声明「这条事件来自一对一对话」的判定：Core 从事件载荷取出该路径，值必须是声明集合之一。群聊事件因此永远不能被授权成一次 bot channel 回复。Core 不写死 provider 词汇，值由 App 自己给出。这对声明**必须同时存在**：缺少任一字段时 `CompileApp` 直接拒绝，因为这样的提供方可以被发现、被绑定，却永远无法证明单聊，任何回复都会被拒。
+  - 每个 `inbound_event_types` 都必须支持 `in-session` 交付：只被 `by_event_type` 改成 `new-session` 的类型无法唤醒一个已经在运行的会话。
+- 非 `core` 的声明不要求上述字段，Core 也不读取它们：`thread` / `group` / `group_thread` 的路由、认领、幂等与证据都由 App 在 channel、resource 与订阅之上自行组合。这类提供方可以由 `new-session` 唤起（例如群 @ 启动新会话），不需要 `in-session`。字段一旦声明仍然必须真实：`conversation_field` 与 `direct_field` 必须是 `data` 下、schema 声明为字符串的点分路径，且不含空白或空段——校验与消费读同一个值。`idempotency_window_seconds` 是提供方对「按键去重」的承诺时长，`ambiguous` 只在窗口内允许重发；它可以是 0（未声明，等于不承诺去重），但负数或超过 86400 秒在 `CompileApp` 被拒——声明越界等于把重发授权放大到提供方保证之外。
 
 **三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`，输出含上述判定字段）：
 
-1. `supported`：提供方声明了能力（manifest 事实）。
+1. `supported`：提供方声明了能力（manifest 事实），`modes` 列出它实现的对话形态。
 2. `bound`：该具体资源以 `binding_mode="explicit-owner"` 绑定到 owner；绑定仍只经受信任的资源管理入口执行，不因订阅、读取或第一条消息产生。
-3. `verified`：存在**已记录的双向收发**证据。只有同时满足以下条件，Core 才写入 `bot_channel_replies`：
+3. `verified`：存在**已记录的双向收发**证据，且仅在声明包含 `core` 时可能为真——`thread` / `group` / `group_thread` 没有 Core 可证明的回复契约，历史证据行也不会让它们显示为已验证。只有同时满足以下条件，Core 才写入 `bot_channel_replies`：
    - 调用工具调用的 App 与具体资源，就是 Core 在派发该工具时绑定的一对；回执不能点名另一个 App 或另一个资源；
    - 回执的调用方是当前绑定的 owner 的未结束 Session；
    - 入站事件属于该 App 与该具体资源，类型在 `inbound_event_types` 中，且是直接对话（`direct_field` 命中 `direct_values`）；

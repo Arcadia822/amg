@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,10 +47,12 @@ func (s *Service) botChannelEntriesLocked() []struct {
 }
 
 // BotChannels reports each App's bot-channel provider declaration with every
-// concrete resource's binding and verification facts. The three levels are
-// deliberately separate: Supported comes from the manifest, Bound from the
-// explicit-owner record, Verified only from a recorded two-way exchange. Reading
-// this answer binds nothing, creates no subscription and selects no runtime.
+// concrete resource's binding and verification facts. The levels are
+// deliberately separate: Supported and Modes come from the manifest, Bound from
+// the explicit-owner record, Verified only from a recorded two-way exchange and
+// only when the declaration contains core, the one shape with a reply contract
+// Core can prove. Reading this answer binds nothing, creates no subscription
+// and selects no runtime.
 func (s *Service) BotChannels(ctx context.Context) ([]model.BotChannel, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,12 +70,14 @@ func (s *Service) BotChannels(ctx context.Context) ([]model.BotChannel, error) {
 			AppID:             entry.App.ID,
 			AppName:           entry.App.Name,
 			Supported:         true,
+			Modes:             append([]string(nil), entry.Capability.Modes...),
 			InboundEventTypes: append([]string(nil), entry.Capability.InboundEventTypes...),
 			ConversationField: entry.Capability.ConversationField,
 			DirectField:       entry.Capability.DirectField,
 			DirectValues:      append([]string(nil), entry.Capability.DirectValues...),
 			Resources:         []model.BotChannelResource{},
 		}
+		verifiable := botChannelHasMode(entry.Capability, model.BotChannelModeCore)
 		var resources []model.AppResource
 		for _, app := range apps {
 			if app.ID == entry.App.ID {
@@ -96,7 +101,9 @@ func (s *Service) BotChannels(ctx context.Context) ([]model.BotChannel, error) {
 			}
 			// Evidence of another owner's exchange is not this resource's current
 			// fact: a rebound resource must be exercised again before it counts.
-			if verification != nil && row.Bound && verification.OwnerID == resource.OwnerID {
+			// A declaration without core has no reply contract, so an old row
+			// cannot keep a resource looking verified after the modes changed.
+			if verifiable && verification != nil && row.Bound && verification.OwnerID == resource.OwnerID {
 				row.Verified = true
 				row.Verification = verification
 			}
@@ -150,6 +157,13 @@ func botChannelCapabilityOf(app model.App) (model.AppCapability, bool) {
 	return model.AppCapability{}, false
 }
 
+// botChannelHasMode reports whether one declaration implements a conversation
+// shape. CompileApp normalizes the list, so a compiled App never carries an
+// empty one; an uncompiled declaration simply has no mode to match.
+func botChannelHasMode(capability model.AppCapability, mode string) bool {
+	return slices.Contains(capability.Modes, mode)
+}
+
 // botChannelReplyKey is the platform idempotency key of one answer. It is
 // derived from the App, the concrete resource and the inbound event only: two
 // sessions answering the same event - or a replacement session that words the
@@ -174,6 +188,13 @@ func (s *Service) resolveBotChannelTargetLocked(ctx context.Context, appID, reso
 	capability, ok := botChannelCapabilityOf(app)
 	if !ok {
 		return target, fmt.Errorf("%w: app %q does not declare %q", ErrForbidden, appID, model.BotChannelCapability)
+	}
+	// Only core has a reply contract Core can prove: the event must be a direct
+	// conversation, the caller must be its bound owner, and the answer is
+	// claimed and verified here. Thread, group and group-thread answers are the
+	// App's own composition and never pass through this path.
+	if !botChannelHasMode(capability, model.BotChannelModeCore) {
+		return target, fmt.Errorf("%w: app %q declares %q without the %q mode, so it has no reply contract Core can authorize", ErrForbidden, appID, model.BotChannelCapability, model.BotChannelModeCore)
 	}
 	session, err := s.subscriberLocked(ctx, sessionID)
 	if err != nil {

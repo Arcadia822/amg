@@ -573,7 +573,13 @@ var schema = json.RawMessage(` + "`" + `{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ThirdPartyEvent",
   "type": "object",
-  "properties": {"type": {"type": "string", "enum": ["thirdparty.log"]}}
+  "properties": {
+    "type": {"type": "string", "enum": ["thirdparty.log"]},
+    "data": {"type": "object", "properties": {
+      "chat_id": {"type": "string"},
+      "chat_type": {"type": "string"}
+    }}
+  }
 }` + "`" + `)
 
 func main() {
@@ -584,6 +590,14 @@ func main() {
 				Modes:       []string{model.SubscriptionModeInSession},
 				DefaultMode: model.SubscriptionModeInSession,
 			},
+			Capabilities: []model.AppCapability{{
+				Name:              model.BotChannelCapability,
+				Modes:             []string{model.BotChannelModeCore},
+				InboundEventTypes: []string{"thirdparty.log"},
+				ConversationField: "data.chat_id",
+				DirectField:       "data.chat_type",
+				DirectValues:      []string{"p2p"},
+			}},
 			Tools: []plugin.Tool{{
 				Name: "thirdparty_log",
 				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
@@ -627,6 +641,24 @@ func main() {
 	thirdSchema := `{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"ThirdPartyEvent","type":"object","properties":{"type":{"type":"string","enum":["thirdparty.log"]}}}`
 	if err := registry.Install(context.Background(), writeManifest(t, "thirdparty", bin, thirdSchema, nil)); err != nil {
 		t.Fatalf("install external plugin: %v", err)
+	}
+	// The process declares its App, so the published catalog must be rebuilt from
+	// that declaration: a capability dropped between the handshake and the catalog
+	// would make the App's bot-channel surface unreachable in Core.
+	apps := registry.Apps()
+	var declared *model.App
+	for i := range apps {
+		if apps[i].ID == "thirdparty" {
+			declared = &apps[i]
+			break
+		}
+	}
+	if declared == nil {
+		t.Fatal("the external App must be published")
+	}
+	if len(declared.Capabilities) != 1 || declared.Capabilities[0].Name != model.BotChannelCapability ||
+		len(declared.Capabilities[0].Modes) != 1 || declared.Capabilities[0].Modes[0] != model.BotChannelModeCore {
+		t.Fatalf("the declared capability must survive the process handshake, got %+v", declared.Capabilities)
 	}
 	svc, err := core.New(context.Background(), core.Options{
 		DataDir:         dir,

@@ -24,6 +24,7 @@ func botChannelCatalog() *stubCatalog {
 func botsChannelCapability() model.AppCapability {
 	return model.AppCapability{
 		Name:              model.BotChannelCapability,
+		Modes:             []string{model.BotChannelModeCore},
 		InboundEventTypes: []string{"message.received", "message.mention"},
 		ConversationField: "data.chat_id",
 		DirectField:       "data.chat_type",
@@ -191,6 +192,9 @@ func TestBotChannelSeparatesSupportBindingAndVerification(t *testing.T) {
 	}
 	if len(channels) != 1 || channels[0].AppID != "resource-source" || !channels[0].Supported {
 		t.Fatalf("the provider declaration must be discoverable on its own, got %+v", channels)
+	}
+	if got := channels[0].Modes; len(got) != 1 || got[0] != model.BotChannelModeCore {
+		t.Fatalf("the declared conversation shapes must be reported, got %v", got)
 	}
 	if channels[0].ConversationField != "data.chat_id" || channels[0].DirectField != "data.chat_type" || len(channels[0].InboundEventTypes) != 2 {
 		t.Fatalf("the declaration must expose how a receipt is judged, got %+v", channels[0])
@@ -833,5 +837,45 @@ func TestBotChannelLostReceiptAcrossRestart(t *testing.T) {
 	replay := prepareReply(t, scope, event.ID)
 	if !replay.Replay || replay.MessageID != "om_original" {
 		t.Fatalf("the reconciled event must replay its accepted message, got %+v", replay)
+	}
+}
+
+// TestBotChannelWithoutCoreHasNoReplyContract proves Core authorizes a reply
+// only for a declaration that includes core: a thread/group-only provider keeps
+// its discovery row, but neither a pre-flight nor an evidence row that outlived
+// a manifest change can turn it into a proven one-to-one channel.
+func TestBotChannelWithoutCoreHasNoReplyContract(t *testing.T) {
+	catalog := botChannelCatalog()
+	capability := botsChannelCapability()
+	capability.Modes = []string{model.BotChannelModeThread, model.BotChannelModeGroupThread}
+	capability.ConversationField = ""
+	capability.DirectField = ""
+	capability.DirectValues = nil
+	catalog.apps[0].Capabilities = []model.AppCapability{capability}
+	svc := openResourceCore(t, t.TempDir(), catalog, newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "owner-session", "hornet", "/home/hornet")
+	if _, err := svc.BindAppResource(resourceManagementContext(), "resource-source", "bot", "hornet"); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+	liveWaiter(t, svc, owner.ID)
+	event := deliverChannelEvent(t, svc, owner.ID, "thread-only")
+	scope := botChannelReplier(t, svc, owner.ID)
+	responder := scope.(model.BotChannelResponder)
+	if _, err := responder.PrepareBotChannelReply(context.Background(), model.BotChannelReplyRequest{
+		InboundEventID: event.ID, Content: "acknowledged",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a declaration without core must not authorize a reply, got %v", err)
+	}
+
+	if _, err := svc.db.Exec(`
+		INSERT INTO bot_channel_replies(app_id, resource_id, owner_id, session_id, inbound_event_id, conversation_id, message_id, verified_at)
+		VALUES ('resource-source', 'bot', 'hornet', ?, ?, 'oc_dm', 'om_old', ?)
+	`, owner.ID, event.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("seed evidence row: %v", err)
+	}
+	resource := channelStatus(t, svc, "resource-source", "bot")
+	if resource.Verified || resource.Verification != nil {
+		t.Fatalf("an evidence row cannot keep a non-core declaration verified, got %+v", resource)
 	}
 }

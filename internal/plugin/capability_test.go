@@ -39,6 +39,7 @@ func botChannelApp(t *testing.T, capabilities []model.AppCapability) (*CompiledA
 func validBotChannel() model.AppCapability {
 	return model.AppCapability{
 		Name:              model.BotChannelCapability,
+		Modes:             []string{model.BotChannelModeCore},
 		InboundEventTypes: []string{"message.received", "message.mention"},
 		ConversationField: "data.chat_id",
 		DirectField:       "data.chat_type",
@@ -63,29 +64,35 @@ func TestBotChannelCapabilityRefusesIncompleteDeclarations(t *testing.T) {
 	cases := map[string]model.AppCapability{
 		"unknown name": {
 			Name:              "telepathy",
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received"},
 			ConversationField: "data.chat_id",
 		},
 		"missing inbound types": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			ConversationField: "data.chat_id",
 		},
 		"undeclared inbound type": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received", "card.action"},
 			ConversationField: "data.chat_id",
 		},
 		"duplicate inbound type": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received", "message.received"},
 			ConversationField: "data.chat_id",
 		},
 		"missing conversation field": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received"},
 		},
 		"undeclared conversation field": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received"},
 			ConversationField: "data.thread_id",
 		},
@@ -93,6 +100,7 @@ func TestBotChannelCapabilityRefusesIncompleteDeclarations(t *testing.T) {
 		// conversation, so discovery would advertise an unusable provider.
 		"missing direct declaration": {
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received"},
 			ConversationField: "data.chat_id",
 		},
@@ -119,6 +127,7 @@ func TestBotChannelCapabilityRequiresInSessionDelivery(t *testing.T) {
 		Delivery: model.AppDelivery{Modes: []string{model.SubscriptionModeNewSession}, DefaultMode: model.SubscriptionModeNewSession},
 		Capabilities: []model.AppCapability{{
 			Name:              model.BotChannelCapability,
+			Modes:             []string{model.BotChannelModeCore},
 			InboundEventTypes: []string{"message.received"},
 			ConversationField: "data.chat_id",
 		}},
@@ -270,5 +279,87 @@ func TestBotChannelDeduplicationWindowIsBounded(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "idempotency_window_seconds") {
 			t.Errorf("%s: an unbounded deduplication window must be refused, got %v", name, err)
 		}
+	}
+}
+
+// TestBotChannelModesAreRequiredAndKnown proves the conversation-shape list is a
+// declaration rather than a hint: every provider names at least one shape Core
+// knows, and a repeated shape is a mistake rather than a second promise.
+func TestBotChannelModesAreRequiredAndKnown(t *testing.T) {
+	missing := validBotChannel()
+	missing.Modes = nil
+	unknown := validBotChannel()
+	unknown.Modes = []string{model.BotChannelModeCore, "dm"}
+	duplicate := validBotChannel()
+	duplicate.Modes = []string{model.BotChannelModeCore, model.BotChannelModeCore}
+	blank := validBotChannel()
+	blank.Modes = []string{" "}
+	for name, capability := range map[string]model.AppCapability{
+		"missing modes":  missing,
+		"unknown mode":   unknown,
+		"duplicate mode": duplicate,
+		"blank mode":     blank,
+	} {
+		if _, err := botChannelApp(t, []model.AppCapability{capability}); err == nil {
+			t.Errorf("%s: a capability without a known, declared shape must be refused", name)
+		}
+	}
+}
+
+// TestBotChannelWithoutCoreNeedsNoReplyContract proves that thread, group and
+// group_thread are provider facts: Core has no reply contract for them, so it
+// does not demand the conversation and direct-conversation fields only core
+// reads. A value the provider states anyway must still be real.
+func TestBotChannelWithoutCoreNeedsNoReplyContract(t *testing.T) {
+	threadOnly := model.AppCapability{
+		Name:              model.BotChannelCapability,
+		Modes:             []string{model.BotChannelModeThread, model.BotChannelModeGroupThread},
+		InboundEventTypes: []string{"message.received"},
+	}
+	compiled, err := botChannelApp(t, []model.AppCapability{threadOnly})
+	if err != nil {
+		t.Fatalf("a declaration without core must compile: %v", err)
+	}
+	if got := compiled.App.Capabilities[0].Modes; len(got) != 2 || got[0] != model.BotChannelModeThread {
+		t.Fatalf("the compiled capability must keep its declared shapes, got %v", got)
+	}
+
+	// Naming the conversation without a direct-conversation proof is a legal
+	// thread/group declaration: Core never judges a reply for those shapes.
+	conversationOnly := threadOnly
+	conversationOnly.ConversationField = "data.chat_id"
+	if _, err := botChannelApp(t, []model.AppCapability{conversationOnly}); err != nil {
+		t.Fatalf("a non-core declaration may name only the conversation: %v", err)
+	}
+
+	brokenPath := threadOnly
+	brokenPath.ConversationField = "data.nope"
+	halfDirect := threadOnly
+	halfDirect.DirectField = "data.chat_type"
+	for name, capability := range map[string]model.AppCapability{
+		"unknown conversation path":   brokenPath,
+		"direct field without values": halfDirect,
+	} {
+		if _, err := botChannelApp(t, []model.AppCapability{capability}); err == nil {
+			t.Errorf("%s: a stated reply contract field must be real even without core", name)
+		}
+	}
+}
+
+// TestBotChannelGroupOnlyMayBeWokenByANewSession proves the in-session
+// requirement is core's: a group provider that reaches a session only through a
+// fresh launch is a legal declaration, because Core never answers for it.
+func TestBotChannelGroupOnlyMayBeWokenByANewSession(t *testing.T) {
+	delivery := model.AppDelivery{
+		Modes:       []string{model.SubscriptionModeNewSession},
+		DefaultMode: model.SubscriptionModeNewSession,
+	}
+	capability := model.AppCapability{
+		Name:              model.BotChannelCapability,
+		Modes:             []string{model.BotChannelModeGroup},
+		InboundEventTypes: []string{"message.mention"},
+	}
+	if err := channelSchemaApp(t, delivery, capability); err != nil {
+		t.Fatalf("a group-only declaration must compile over new-session delivery: %v", err)
 	}
 }

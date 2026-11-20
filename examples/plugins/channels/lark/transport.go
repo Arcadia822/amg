@@ -39,21 +39,26 @@ func (b *bridge) activate(ctx context.Context, app model.AppContext) {
 	// a deactivated App leaves no goroutine behind.
 	go b.watchLanes(ctx, app)
 	go b.watchReceipts(ctx, app)
-	if err := b.reconcileGroupSeeds(ctx, app); err != nil {
-		b.logger.Warnf("reconcile customer group seeds: %v", err)
+	// The group surface is reconciled only when the manifest declares a group
+	// shape: without it there are no bindings to reconcile, no batches to slice
+	// and no announcements to deliver, and no schedule may be armed for them.
+	if b.groupMode() {
+		if err := b.reconcileGroupSeeds(ctx, app); err != nil {
+			b.logger.Warnf("reconcile customer group seeds: %v", err)
+		}
+		b.ensureGroupReconcileSchedule(ctx, app)
+		go func() {
+			if err := b.reconcileGroupGenerations(ctx, app); err != nil {
+				b.logger.Warnf("reconcile group generations on activation: %v", err)
+			}
+			if _, err := b.reconcileGroupBatches(ctx, app, time.Now().UTC()); err != nil {
+				b.logger.Warnf("reconcile group batches on activation: %v", err)
+			}
+			if err := b.reconcileAnnouncements(ctx, app, time.Now().UTC()); err != nil {
+				b.logger.Warnf("reconcile announcements on activation: %v", err)
+			}
+		}()
 	}
-	b.ensureGroupReconcileSchedule(ctx, app)
-	go func() {
-		if err := b.reconcileGroupGenerations(ctx, app); err != nil {
-			b.logger.Warnf("reconcile group generations on activation: %v", err)
-		}
-		if _, err := b.reconcileGroupBatches(ctx, app, time.Now().UTC()); err != nil {
-			b.logger.Warnf("reconcile group batches on activation: %v", err)
-		}
-		if err := b.reconcileAnnouncements(ctx, app, time.Now().UTC()); err != nil {
-			b.logger.Warnf("reconcile announcements on activation: %v", err)
-		}
-	}()
 	// Resolve this App's own bot identity before messages arrive. A group mention
 	// names a bot by kind, not by which bot it is, so the only evidence that a
 	// message addresses this App is the mentioned open id matching this App's own.
