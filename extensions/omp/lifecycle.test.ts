@@ -462,3 +462,43 @@ test("an idle session is woken on the unsuppressed path; a busy one keeps the st
     await gateway.cleanup();
   }
 });
+
+test("OMP holds turn-end notifications across provider tool gaps and drops held frames on session switch", async () => {
+  const prevHold = process.env.AMG_TURN_HOLD_MS;
+  process.env.AMG_TURN_HOLD_MS = "25";
+  const gateway = await lifecycleHarness();
+  try {
+    const process = await gateway.launch("hold-sess");
+    await process.emit("session_start");
+    const attach = gateway.attaches.at(-1)!;
+
+    await process.emit("turn_start", { provider: "anthropic" });
+    await process.emit("tool_execution_start", { toolCallId: "t-1" });
+    await process.emit("tool_execution_end", { toolCallId: "t-1" });
+    await process.emit("turn_end", { provider: "anthropic" });
+
+    gateway.frame(attach, "notification", { event_id: "evt-held-1", app_id: "lark", summary: { title: "延后", body: "防截断" } });
+    await nextTurn();
+    assert.equal(process.messages.length, 0, "notification arriving immediately after tool_execution_end must enter hold window");
+
+    await new Promise((r) => setTimeout(r, 45));
+    await waitFor(() => process.messages.length === 1);
+    assert.equal((process.messages[0] as { details: { event_id: string } }).details.event_id, "evt-held-1");
+
+    // Held frame must be dropped cleanly when session switches before settle completes.
+    await process.emit("turn_start", { provider: "anthropic" });
+    await process.emit("turn_end", { provider: "anthropic" });
+    gateway.frame(attach, "notification", { event_id: "evt-switch-drop", app_id: "lark", summary: { title: "切换", body: "丢弃" } });
+    await nextTurn();
+    assert.equal(process.messages.length, 1);
+    await process.emit("session_before_switch");
+    process.setID("hold-sess-2");
+    await process.emit("session_switch");
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(process.messages.length, 1);
+  } finally {
+    if (prevHold === undefined) delete process.env.AMG_TURN_HOLD_MS;
+    else process.env.AMG_TURN_HOLD_MS = prevHold;
+    await gateway.cleanup();
+  }
+});

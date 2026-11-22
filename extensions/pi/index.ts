@@ -76,6 +76,7 @@ import { createInitialAttentionState,
 	SubscriptionRefresher } from "../shared/hints.js";
 import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs, toolSchemaCachePath } from "../shared/tool_specs.js";
+import { TurnEndHoldGate, bindTurnHoldLifecycle } from "../shared/turn_hold.js";
 interface PiExtensionContext {
 	sessionManager: {
 		getSessionId(): string;
@@ -350,6 +351,12 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	// the agent already consumed. It records attempts, not host acceptance: the
 	// SDK's sendMessage returns void, so acceptance is not observable here.
 	const attemptedEventIDs = new Set<string>();
+	const turnHold = new TurnEndHoldGate({
+		provider: process.env.AMG_MODEL_PROVIDER,
+		envOverride: process.env.AMG_TURN_HOLD_MS,
+		log: writeDebugLog,
+	});
+	bindTurnHoldLifecycle(pi, turnHold);
 
 	// Attention and unread hints state
 	const attentionState = createInitialAttentionState();
@@ -533,43 +540,32 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 	notifyEndpointRestart = restartEndpoint;
 
 	const injectNotification = (notif: AmgNotification, sessionId: string, gen: number): void => {
-		// Identity guard: pi.sendMessage targets the session current at send time, so
-		// a send is only attempted while the notification's generation is still
-		// current and its session is still the registered identity. Any mismatch —
-		// including the window between the host's internal session swap and the
-		// session_before_switch event — drops the event instead of injecting one
-		// session's signal into another session's conversation. A dropped event is
-		// never replayed.
 		if (gen !== sessionGeneration || sessionId !== activeSessionId) {
 			return;
 		}
 		if (attemptedEventIDs.has(notif.event_id)) {
 			return;
 		}
-		// Best effort: the event is recorded as attempted up front. pi.sendMessage
-		// returns void, so there is no receipt — the host accepts, queues or drops the
-		// message asynchronously and none of that is observable here. A failed or
-		// unknown attempt is never resent automatically.
-		attemptedEventIDs.add(notif.event_id);
-		try {
-			pi.sendMessage(
-				{
-					customType: "amg-notification",
-					content: notificationText(notif),
-					display: true,
-					details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
-				},
-				// followUp is the strongest option this SDK exposes: 0.84.1 has no
-				// aside, so nothing here can end a tool that is still running. The
-				// message waits for the turn's next yield and is not replayed.
-				{ deliverAs: "followUp", triggerTurn: true },
-			);
-			// The send returned without throwing, which is not acceptance: the SDK
-			// exposes no receipt, so the outcome stays unknown.
-			writeDebugLog(`[AMG-Pi] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
-		} catch (err) {
-			console.error(`[AMG-Pi] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
-		}
+		turnHold.schedule({
+			isStillValid: () => gen === sessionGeneration && sessionId === activeSessionId && !attemptedEventIDs.has(notif.event_id),
+			deliver: () => {
+				attemptedEventIDs.add(notif.event_id);
+				try {
+					pi.sendMessage(
+						{
+							customType: "amg-notification",
+							content: notificationText(notif),
+							display: true,
+							details: { event_id: notif.event_id, app_id: notif.app_id, ...(notif.summary ? { summary: notif.summary } : {}) },
+						},
+						{ deliverAs: "followUp", triggerTurn: true },
+					);
+					writeDebugLog(`[AMG-Pi] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
+				} catch (err) {
+					console.error(`[AMG-Pi] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
+				}
+			},
+		});
 	};
 
 	// Task-scoped frames. The Task App addresses this session because Core recorded
@@ -598,22 +594,27 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 			if (attemptedEventIDs.has(eventID)) {
 				return;
 			}
-			attemptedEventIDs.add(eventID);
 			const from = typeof frame.from === "string" ? frame.from : "unknown participant";
 			const reply = typeof frame.reply_to === "string" ? frame.reply_to : "agent://@amg/unknown";
-			try {
-				pi.sendMessage(
-					{
-						customType: "amg-task-message",
-						content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${content}`,
-						display: true,
-						details: { event_id: eventID, task_id: frame.task_id, from: frame.from, reply_to: frame.reply_to },
-					},
-					{ deliverAs: "followUp", triggerTurn: true },
-				);
-			} catch (err) {
-				console.error(`[AMG-Pi] task message injection failed for event ${eventID}: ${String(err)} (never resent)`);
-			}
+			turnHold.schedule({
+				isStillValid: () => gen === sessionGeneration && sessionId === activeSessionId && !attemptedEventIDs.has(eventID),
+				deliver: () => {
+					attemptedEventIDs.add(eventID);
+					try {
+						pi.sendMessage(
+							{
+								customType: "amg-task-message",
+								content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${content}`,
+								display: true,
+								details: { event_id: eventID, task_id: frame.task_id, from: frame.from, reply_to: frame.reply_to },
+							},
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					} catch (err) {
+						console.error(`[AMG-Pi] task message injection failed for event ${eventID}: ${String(err)} (never resent)`);
+					}
+				},
+			});
 			return;
 		}
 		if (frame.kind !== "task_cancelled") {
@@ -798,6 +799,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 
 	pi.on("session_before_switch", async (_event, ctx?: PiExtensionContext) => {
 		sessionGeneration++;
+		turnHold.cancel("session_before_switch");
 		resetAttentionOnSessionChange(attentionState);
 		resetSubscriptionContextOnSessionChange(subscriptionState);
 		const sessionId = ctx?.sessionManager?.getSessionId() || activeSessionId;
@@ -820,6 +822,7 @@ export default async function amgPiExtension(pi: PiExtensionAPI): Promise<void> 
 		endpointStopped = true;
 		badgeCheckerStopped = true;
 		sessionGeneration++;
+		turnHold.cancel("shutdown");
 		resetAttentionOnSessionChange(attentionState);
 		resetSubscriptionContextOnSessionChange(subscriptionState);
 		shutdownAbort.abort();
