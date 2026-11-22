@@ -467,5 +467,8 @@ func (t *toolCallScope) Cleanup(ctx context.Context, ref model.CleanupRef) error
 	if err := t.valid(ctx); err != nil {
 		return err
 	}
+	if t.readOnly {
+		return fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
+	}
 	return t.appContext.Cleanup(ctx, ref)
 }

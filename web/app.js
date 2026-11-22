@@ -3,6 +3,7 @@ let brandMotionPaused = false;
 
 const ICON = {
   sess: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M10 18h4"/></svg>',
+  overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 13h3l2-4 3 6 2-2h2"/></svg>',
   apps: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>',
   plug: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
@@ -163,6 +164,8 @@ const S = {
   newInboxName: null,
   newInboxToken: null,
   inboxCreating: false,
+  // Outcome Threads & Needs You 只读总览状态
+  overview: { data: null, loading: false, error: null, repo: '' },
 };
 
 async function api(path, options = {}) {
@@ -827,6 +830,7 @@ const byId = (arr) => (Array.isArray(arr)
 
 function dataSnapshot() {
   const rules = S.rulesData || {};
+  const ovSnap = S.overview.data ? { ...S.overview.data, generated_at: undefined } : null;
   return JSON.stringify([
     byId(S.subscribers), byId(S.apps), byId(S.plugins), S.sess,
     byId(S.deskApps),
@@ -838,6 +842,7 @@ function dataSnapshot() {
     Object.keys(S.mgmtRevealed).sort(),
     Object.keys(S.receiverCreds).sort(), S.mgmtError,
     S.vault.app, byId(S.vault.items), S.vault.error, Object.keys(S.vault.revealed || {}).sort(),
+    ovSnap, S.overview.error, S.overview.repo, S.overview.loading,
     statusBannerText(),
   ]);
 }
@@ -920,10 +925,27 @@ function updateStatusBadge() {
   }
 }
 
+async function fetchOverview(repoOverride) {
+  if (repoOverride !== undefined) {
+    S.overview.repo = String(repoOverride || '').trim();
+  }
+  S.overview.loading = true;
+  S.overview.error = null;
+  try {
+    const q = S.overview.repo ? `?repo=${encodeURIComponent(S.overview.repo)}` : '';
+    S.overview.data = await api(`/overview${q}`);
+  } catch (err) {
+    S.overview.error = err.message;
+  } finally {
+    S.overview.loading = false;
+  }
+}
+
 async function refreshAllData() {
   await Promise.all([
     fetchSubscribers(),
     fetchAppsAndPlugins(),
+    fetchOverview().catch(() => {}),
   ]);
   if (S.sess) {
     await fetchPadData(S.sess);
@@ -1024,6 +1046,7 @@ function formatJsonValue(val) {
 
 function renderRail() {
   const totalBadges = S.subscribers.reduce((sum, s) => sum + (s.unread_count || 0), 0);
+  const needsYouCount = Number(S.overview.data?.totals?.needs_you || 0);
   const statusTitle = S.lastError ? `错误: ${S.lastError}` : S.streamStatus === 'connected' ? '网关已连接' : S.streamStatus === 'connecting' ? '正在连接...' : '网关离线';
 
   return `
@@ -1031,6 +1054,10 @@ function renderRail() {
       <div class="lights"><i></i><i></i><i></i></div>
       <button class="brand-control" data-brand-motion aria-label="${brandMotionPaused ? '播放 AMG 图标动画' : '暂停 AMG 图标动画'}" aria-pressed="${brandMotionPaused}" title="${brandMotionPaused ? '播放' : '暂停'} AMG 图标动画">
         <img class="brand-mark" src="brand/${brandMotionPaused ? 'amg-mark.svg' : 'amg-mark-animated.svg'}" width="44" height="44" alt="AMG">
+      </button>
+      <button class="navbtn ${S.view === 'overview' ? 'on' : ''}" data-view="overview" aria-label="总览" title="总览 · Outcome Threads">
+        ${ICON.overview}
+        ${needsYouCount > 0 ? `<span class="badge">${needsYouCount}</span>` : ''}
       </button>
       <button class="navbtn ${S.view === 'sess' ? 'on' : ''}" data-view="sess" aria-label="订阅" title="订阅">
         ${ICON.sess}
@@ -1934,6 +1961,225 @@ amg tool amg_send --session 4f2a --json '{"format":"amg.message.v1","target":"in
   `;
 }
 
+function needsKindLabel(kind) {
+  switch (kind) {
+    case 'human_gate': return '人工关卡';
+    case 'blocked_run': return '运行阻塞';
+    case 'proposal_authorization': return '提案待批';
+    case 'watch_circuit_tripped': return 'Watch 熔断';
+    default: return kind || '待处理';
+  }
+}
+
+function renderOverviewPage() {
+  const data = S.overview.data;
+  const totals = data?.totals || {};
+  const needsYou = Array.isArray(data?.needs_you) ? data.needs_you : [];
+  const waiting = Array.isArray(data?.waiting_coordinator) ? data.waiting_coordinator : [];
+  const projects = Array.isArray(data?.projects) ? data.projects : [];
+  const journal = Array.isArray(data?.recent_journal) ? data.recent_journal : [];
+  const opsGroups = Array.isArray(data?.ops_groups) ? data.ops_groups : [];
+  const hasNeeds = Number(totals.needs_you || needsYou.length || 0) > 0;
+
+  return `
+    <section class="page ov-page">
+      <div class="ov-top">
+        <div>
+          <div class="ov-title-row">
+            <h2>总览 · Outcome Threads</h2>
+            <span class="ov-pill readonly">只读投影</span>
+          </div>
+          <p class="lead">聚合展示需要人工决策的 <strong>Needs You</strong>、后台协调中的主线、最近交付日记与项目级持久运维群（不提供派发或审批写操作）。</p>
+        </div>
+        <form class="ov-form" data-overview-repo-form>
+          <input id="ov-repo-inp" class="finp" type="text" placeholder="按项目绝对路径筛选（可选，留空显示全部心跳项目）" value="${escapeHtml(S.overview.repo)}">
+          <button class="btn pri" type="submit">查看</button>
+          ${S.overview.repo ? '<button class="btn" type="button" data-clear-overview-repo">清除</button>' : ''}
+          <button class="btn" type="button" data-refresh-overview>${S.overview.loading ? '刷新中…' : '刷新'}</button>
+        </form>
+      </div>
+
+      ${S.overview.error ? `<div class="ov-banner err">读取总览失败：${escapeHtml(S.overview.error)}</div>` : ''}
+
+      <div class="ov-banner ${hasNeeds ? 'needs' : 'ok'}">
+        <div class="ov-banner-main">${escapeHtml(data?.headline || (S.overview.loading ? '正在加载只读总览…' : '等待数据加载'))}</div>
+        <div class="ov-banner-meta num">
+          ${data?.query_repo ? `<span>筛选仓库：<code>${escapeHtml(data.query_repo)}</code></span>` : ''}
+          ${data?.generated_at ? `<span>更新于 ${escapeHtml(formatTime(data.generated_at))}</span>` : ''}
+        </div>
+      </div>
+
+      <div class="ov-stats num">
+        <div class="ov-stat ${hasNeeds ? 'alert' : ''}">
+          <div class="ov-stat-k">Needs You</div>
+          <div class="ov-stat-v">${Number(totals.needs_you || 0)}</div>
+        </div>
+        <div class="ov-stat">
+          <div class="ov-stat-k">后台协调中</div>
+          <div class="ov-stat-v">${Number(totals.waiting_coordinator || 0)}</div>
+        </div>
+        <div class="ov-stat">
+          <div class="ov-stat-k">运行总数 / 活跃</div>
+          <div class="ov-stat-v">${Number(totals.total_runs || 0)} / ${Number(totals.active_runs || 0)}</div>
+        </div>
+        <div class="ov-stat">
+          <div class="ov-stat-k">待批提案</div>
+          <div class="ov-stat-v">${Number(totals.pending_proposals || 0)}</div>
+        </div>
+        <div class="ov-stat">
+          <div class="ov-stat-k">持久运维群</div>
+          <div class="ov-stat-v">${opsGroups.length}</div>
+        </div>
+      </div>
+
+      ${!data ? '' : (!data.available ? `
+        <div class="ov-section ov-degraded">
+          <div class="ov-sec-h">
+            <h3>Factory 插件未就绪</h3>
+            <span class="ov-pill">${escapeHtml(data.reason || 'factory_plugin_not_installed')}</span>
+          </div>
+          <p class="cap">尚未检测到提供 <code>factory_overview</code> 的外部 Factory 插件。安装并在任意会话调用 <code>factory_heartbeat_repos</code> 注册项目后，即可在此查看 Outcome Threads 与 Needs You。</p>
+          ${data.install_hint ? `
+            <div class="cred">
+              <code>${escapeHtml(data.install_hint)}</code>
+              <button class="btn" type="button" data-copy-hint="${escapeHtml(data.install_hint)}">复制安装命令</button>
+            </div>
+          ` : ''}
+        </div>
+      ` : `
+        <div class="ov-section ov-needs">
+          <div class="ov-sec-h">
+            <h3>Needs You · 需人工决策或授权</h3>
+            <span class="ov-pill ${needsYou.length > 0 ? 'alert' : 'ok'} num">${needsYou.length}</span>
+          </div>
+          ${needsYou.length === 0 ? '<div class="ov-empty ok">当前没有需要人工决策或授权的阻塞项。</div>' : `
+            <div class="ov-list">
+              ${needsYou.map((item) => `
+                <div class="ov-card needs">
+                  <div class="ov-card-head">
+                    <span class="ov-pill alert">${escapeHtml(needsKindLabel(item.kind))}</span>
+                    <strong>${escapeHtml(item.thread_id || item.id || item.kind)}</strong>
+                    ${item.workflow_id ? `<span class="ov-meta">${escapeHtml(item.workflow_id)}</span>` : ''}
+                    ${item.node_id ? `<span class="ov-meta">node=${escapeHtml(item.node_id)}</span>` : ''}
+                    ${item.stall_class ? `<span class="ov-meta">${escapeHtml(item.stall_class)}</span>` : ''}
+                    <span class="ov-spacer"></span>
+                    ${item.updated_at ? `<span class="ov-meta num">${escapeHtml(formatTime(item.updated_at))}</span>` : ''}
+                  </div>
+                  <div class="ov-card-body">${escapeHtml(item.summary || '')}</div>
+                  ${item.repo ? `<div class="ov-card-foot mono">${escapeHtml(item.repo)}</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="ov-section ov-waiting">
+          <div class="ov-sec-h">
+            <h3>后台协调中 · Waiting Coordinator</h3>
+            <span class="ov-pill num">${waiting.length}</span>
+          </div>
+          ${waiting.length === 0 ? '<div class="ov-empty">当前没有处于后台协调推进中的主线。</div>' : `
+            <div class="rows">
+              ${waiting.map((th) => `
+                <div class="row ov-row">
+                  <div class="grow">
+                    <div class="t">
+                      <span>${escapeHtml(th.thread_id)}</span>
+                      ${th.recommended_target ? `<span class="ov-pill">${escapeHtml(th.recommended_target)}</span>` : ''}
+                      ${th.status ? `<span class="ov-meta">${escapeHtml(th.status)}</span>` : ''}
+                      ${th.node_id ? `<span class="ov-meta">node=${escapeHtml(th.node_id)}</span>` : ''}
+                    </div>
+                    <div class="d">${escapeHtml(th.summary || '')}</div>
+                    ${th.repo ? `<div class="ov-card-foot mono">${escapeHtml(th.repo)}</div>` : ''}
+                  </div>
+                  <div class="ov-meta num">活跃 ${Number(th.active_count || 0)} · 运行 ${Number(th.runs_count || 0)}</div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        ${projects.length === 0 ? '' : `
+          <div class="ov-section ov-projects">
+            <div class="ov-sec-h">
+              <h3>已纳入项目状态</h3>
+              <span class="ov-pill num">${projects.length}</span>
+            </div>
+            <div class="rows">
+              ${projects.map((p) => `
+                <div class="row ov-row">
+                  <div class="grow">
+                    <div class="t mono">${escapeHtml(p.repo)}</div>
+                    ${p.error
+                      ? `<div class="d ov-err-text">读取异常：${escapeHtml(p.error)}</div>`
+                      : `<div class="d">${escapeHtml(p.headline || '')}</div>`}
+                  </div>
+                  <div class="ov-tags">
+                    ${p.watch_circuit?.tripped ? '<span class="ov-pill alert">Watch 已熔断</span>' : ''}
+                    ${p.monitor?.dormant ? '<span class="ov-pill">Monitor 休眠</span>' : ''}
+                    ${!p.error ? `<span class="ov-meta num">总运行 ${Number(p.counts?.total_runs || 0)}</span>` : ''}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `}
+
+        <div class="ov-section ov-journal">
+          <div class="ov-sec-h">
+            <h3>最近交付日记 · Journal</h3>
+            <span class="ov-pill num">${journal.length}</span>
+          </div>
+          ${journal.length === 0 ? '<div class="ov-empty">尚无终态运行日记记录。</div>' : `
+            <div class="rows">
+              ${journal.map((j) => `
+                <div class="row ov-row">
+                  <div class="grow">
+                    <div class="t">
+                      <span class="ov-pill">${escapeHtml(j.status || '-')}</span>
+                      <span>${escapeHtml(j.workflow_id || '-')}</span>
+                      ${j.run_id ? `<code class="ov-meta">${escapeHtml(j.run_id)}</code>` : ''}
+                    </div>
+                    <div class="d">${escapeHtml(j.summary || '')}</div>
+                    ${j.repo ? `<div class="ov-card-foot mono">${escapeHtml(j.repo)}</div>` : ''}
+                  </div>
+                  <div class="ov-meta num">${escapeHtml(j.timestamp || j.month || '')}</div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+      `)}
+
+      <div class="ov-section ov-ops">
+        <div class="ov-sec-h">
+          <h3>项目持久运维群 · Ops Groups</h3>
+          <span class="ov-pill num">${opsGroups.length}</span>
+        </div>
+        ${opsGroups.length === 0 ? '<div class="ov-empty">尚未注册项目级持久运维群。</div>' : `
+          <div class="rows">
+            ${opsGroups.map((g) => `
+              <div class="row ov-row">
+                <div class="grow">
+                  <div class="t">
+                    <span>${escapeHtml(g.project_key)}</span>
+                    ${g.title ? `<span class="ov-meta">${escapeHtml(g.title)}</span>` : ''}
+                    ${g.stopped ? `<span class="ov-pill alert">已人工急停${g.stopped_by ? ` · ${escapeHtml(g.stopped_by)}` : ''}</span>` : '<span class="ov-pill ok">运行中</span>'}
+                  </div>
+                  <div class="ov-tags" style="margin-top:6px;">
+                    ${(Array.isArray(g.members) ? g.members : []).map((m) => `<span class="ov-pill">${escapeHtml(m.role)} → ${escapeHtml(m.owner_id)}</span>`).join('')}
+                  </div>
+                </div>
+                <div class="ov-meta mono">${escapeHtml(g.id)}</div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    </section>
+  `;
+}
+
 function render() {
   const container = document.getElementById('app');
   if (!container) return;
@@ -1945,7 +2191,15 @@ function render() {
     </div>
   ` : '';
 
-  if (S.view === 'sess') {
+  if (S.view === 'overview') {
+    container.innerHTML = `
+      ${staleBanner}
+      <div class="window wide">
+        ${renderRail()}
+        ${renderOverviewPage()}
+      </div>
+    `;
+  } else if (S.view === 'sess') {
     container.innerHTML = `
       ${staleBanner}
       <div class="window">
@@ -1998,6 +2252,32 @@ document.addEventListener('click', async (e) => {
     S.sheet = false;
     S.nc = false;
     render();
+    if (d.view === 'overview') {
+      await fetchOverview();
+      render();
+    }
+    return;
+  }
+
+  if ('refreshOverview' in d) {
+    render();
+    await fetchOverview();
+    render();
+    return;
+  }
+
+  if ('clearOverviewRepo' in d) {
+    await fetchOverview('');
+    render();
+    return;
+  }
+
+  if (d.copyHint) {
+    try {
+      await copyTextToClipboard(d.copyHint);
+    } catch (err) {
+      alert(`复制失败: ${err.message}`);
+    }
     return;
   }
 
@@ -2399,6 +2679,16 @@ document.addEventListener('click', async (e) => {
     }
     return;
   }
+});
+
+document.addEventListener('submit', async (e) => {
+  const form = e.target.closest('form[data-overview-repo-form]');
+  if (!form) return;
+  e.preventDefault();
+  const inp = form.querySelector('#ov-repo-inp');
+  const repo = inp ? inp.value.trim() : '';
+  await fetchOverview(repo);
+  render();
 });
 
 document.addEventListener('click', (e) => {

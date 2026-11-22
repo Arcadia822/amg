@@ -97,9 +97,40 @@ type toolCallScope struct {
 	resourceID string
 	ctx        context.Context
 	cancel     context.CancelFunc
+	readOnly   bool
 
 	mu       sync.Mutex
 	released bool
+}
+
+// ManagementReadScope binds a short-lived read-only App tool scope for trusted
+// management views such as AMG Pad's read-only overview projection. It exposes
+// read operations (e.g., Store().Read) without requiring a calling session, while
+// refusing every state mutation, publication, subscription, or schedule write.
+func (s *Service) ManagementReadScope(ctx context.Context, appID string) (model.ToolCallScope, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return nil, fmt.Errorf("%w: app is required", ErrInvalid)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, ErrClosed
+	}
+	s.mu.Unlock()
+
+	background, err := s.AppContext(appID)
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	return &toolCallScope{
+		appContext: *background.(*appContext),
+		caller:     model.CallerRef{OperationID: "management.readonly"},
+		ctx:        callCtx,
+		cancel:     cancel,
+		readOnly:   true,
+	}, nil
 }
 
 // ToolCall binds the short-lived scope of one App tool call. The caller is the
@@ -184,6 +215,9 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 	if err := t.valid(ctx); err != nil {
 		return event, err
 	}
+	if t.readOnly {
+		return event, fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
+	}
 	access := model.AccessContextFrom(t.ctx)
 	access.SessionID = t.caller.SessionID
 	access.OperationID = t.caller.OperationID
@@ -199,6 +233,9 @@ func (t *toolCallScope) Publish(ctx context.Context, event model.Event) (model.E
 func (t *toolCallScope) PrepareBotChannelReply(ctx context.Context, req model.BotChannelReplyRequest) (model.BotChannelReplyPlan, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.BotChannelReplyPlan{}, err
+	}
+	if t.readOnly {
+		return model.BotChannelReplyPlan{}, fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
 	}
 	access := model.AccessContextFrom(t.ctx)
 	access.SessionID = t.caller.SessionID
@@ -217,6 +254,9 @@ func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model
 	if err := t.valid(ctx); err != nil {
 		return model.BotChannelVerification{}, err
 	}
+	if t.readOnly {
+		return model.BotChannelVerification{}, fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
+	}
 	access := model.AccessContextFrom(t.ctx)
 	access.SessionID = t.caller.SessionID
 	access.OperationID = t.caller.OperationID
@@ -230,6 +270,9 @@ func (t *toolCallScope) RecordBotChannelReply(ctx context.Context, receipt model
 func (t *toolCallScope) AbandonBotChannelReply(ctx context.Context, abandonment model.BotChannelAbandonment) error {
 	if err := t.valid(ctx); err != nil {
 		return err
+	}
+	if t.readOnly {
+		return fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
 	}
 	access := model.AccessContextFrom(t.ctx)
 	access.SessionID = t.caller.SessionID
@@ -254,6 +297,9 @@ func (t *toolCallScope) AbandonBotChannelReply(ctx context.Context, abandonment 
 func (t *toolCallScope) Subscribe(ctx context.Context, req model.SubscriptionRequest) (model.Subscription, error) {
 	if err := t.valid(ctx); err != nil {
 		return model.Subscription{}, err
+	}
+	if t.readOnly {
+		return model.Subscription{}, fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
 	}
 	if strings.TrimSpace(req.OwnerID) != "" {
 		return model.Subscription{}, fmt.Errorf("%w: a tool call cannot name an owner; the caller is bound", ErrForbidden)
@@ -317,6 +363,9 @@ func (s scopedStore) Commit(ctx context.Context, name model.DocName, expected mo
 	if err := s.scope.valid(ctx); err != nil {
 		return model.RevisionAbsent, err
 	}
+	if s.scope.readOnly {
+		return model.RevisionAbsent, fmt.Errorf("%w: management read-only scope cannot commit state", ErrForbidden)
+	}
 	return s.inner.Commit(ctx, name, expected, payload)
 }
 
@@ -370,11 +419,24 @@ func (t *toolCallScope) Schedule(ctx context.Context, req model.ScheduleRequest)
 	if err := t.valid(ctx); err != nil {
 		return model.ScheduleReceipt{}, err
 	}
+	if t.readOnly {
+		return model.ScheduleReceipt{}, fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
+	}
 	if req.Kind == model.ScheduleKindInterval || req.Kind == model.ScheduleKindCron {
 		return model.ScheduleReceipt{}, fmt.Errorf(
 			"%w: %s schedules require the App background scope", ErrForbidden, req.Kind)
 	}
 	return t.appContext.schedule(ctx, req)
+}
+
+func (t *toolCallScope) CancelSchedule(ctx context.Context, id string) error {
+	if err := t.valid(ctx); err != nil {
+		return err
+	}
+	if t.readOnly {
+		return fmt.Errorf("%w: management read-only scope refuses writes", ErrForbidden)
+	}
+	return t.appContext.CancelSchedule(ctx, id)
 }
 
 // ModelScheduleHandler carries one due claim into the App-facing handler type, so
