@@ -124,13 +124,13 @@ func extensionSourceDir(dir, source string) (fs.FS, string, error) {
 	}
 	root := os.DirFS(abs)
 	if !hasExtensionSources(root) {
-		return nil, "", fmt.Errorf("%s points at %s, which does not contain omp/index.ts, pi/index.ts and shared/{hints,endpoint,sse,tool_specs}.ts; fix or unset it", source, abs)
+		return nil, "", fmt.Errorf("%s points at %s, which does not contain omp/index.ts, pi/index.ts and shared/{hints,endpoint,sse,tool_specs,turn_hold}.ts; fix or unset it", source, abs)
 	}
 	return root, abs, nil
 }
 
 func hasExtensionSources(root fs.FS) bool {
-	for _, rel := range []string{ompSourceEntry, piSourceEntry, "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts"} {
+	for _, rel := range []string{ompSourceEntry, piSourceEntry, "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts", "shared/turn_hold.ts"} {
 		info, err := fs.Stat(root, rel)
 		if err != nil || info.IsDir() {
 			return false

@@ -35,6 +35,8 @@ const fixtureDeployedHints = `export const HINT = "hint";
 `
 const fixtureDeployedToolSpecs = `export const TOOL_SPECS = 1;
 `
+const fixtureDeployedTurnHold = `export const TURN_HOLD = 1;
+`
 
 // lookBun returns the installed Bun or skips the test. Only a real import of the
 // deployed tree can prove the bundle is complete; counting files cannot.
@@ -69,6 +71,7 @@ func TestDeployedExtensionBundleImportsAllSharedDependencies(t *testing.T) {
 		EndpointContent:  []byte(fixtureDeployedEndpoint),
 		SseContent:       []byte(fixtureDeployedSse),
 		ToolSpecsContent: []byte(fixtureDeployedToolSpecs),
+		TurnHoldContent:  []byte(fixtureDeployedTurnHold),
 	}
 
 	entrypoint, err := client.DeployExtension(context.Background(), target, sessionName, bundle)
