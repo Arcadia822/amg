@@ -133,7 +133,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 		{"amg_ops_group_post", "在项目级持久运维群（仅限 luna/hornet/operator/watcher）发送类型化消息（status/question/handoff），按 Markdown 遮罩提取 @Name 门铃，强制 hop <= 4 且受人类 Stop 截断；正式实施委托仍走 amg_task_create。", map[string]any{
 			"group_id":    str("运维群 ID 或 project_key"),
-			"sender_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher", "human"}, "description": "发送方角色"},
+			"sender_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "发送方角色（须与当前会话所属 owner 绑定一致）"},
 			"to_role":     map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "可选明确指定接收角色"},
 			"purpose":     map[string]any{"type": "string", "enum": []string{"status", "question", "handoff"}, "description": "消息目的类型"},
 			"body":        str("Markdown 正文（代码块/引用/URL/邮箱内 @ 不触发门铃）"),
@@ -145,10 +145,10 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"after_seq":   integer("可选起始 seq 游标"),
 			"limit":       integer("最多返回条数，默认 50，上限 200"),
 		}, []string{"group_id"}, nil, nil},
-		{"amg_ops_group_stop", "立即对项目级持久运维群置位或解除人类 Stop 截断，暂停后续自动 @Name 交接链。", map[string]any{
+		{"amg_ops_group_stop", "立即触发项目级持久运维群紧急 Stop 截断（Agent 工具仅允许 stopped=true 熔断；恢复需通过可信人工管理面 API）。", map[string]any{
 			"group_id": str("运维群 ID 或 project_key"),
-			"stopped":  map[string]any{"type": "boolean", "description": "true 为立即截断，false 为恢复"},
-			"by":       str("操作人标识，默认 human"),
+			"stopped":  map[string]any{"type": "boolean", "description": "须为 true 以触发紧急截断"},
+			"by":       str("可选附加原因标记（实际归因绑定调用会话身份）"),
 		}, []string{"group_id"}, nil, nil},
 	}
 	if len(defs) > 0 {
@@ -951,6 +951,29 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
+		senderRole := strings.ToLower(strings.TrimSpace(p.SenderRole))
+		if senderRole == "human" {
+			return nil, fmt.Errorf("%w: agent tool cannot impersonate human sender_role", core.ErrForbidden)
+		}
+		grp, err := t.Core.GetOpsGroup(ctx, p.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		callerOwner := strings.TrimSpace(subscriber.OwnerID)
+		if callerOwner == "" {
+			return nil, fmt.Errorf("%w: calling session has no owner bound for ops_group role %q", core.ErrForbidden, senderRole)
+		}
+		authorized := false
+		for _, m := range grp.Members {
+			if m.Role == senderRole && m.OwnerID == callerOwner {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return nil, fmt.Errorf("%w: calling session owner %q cannot post as ops_group role %q", core.ErrForbidden, callerOwner, senderRole)
+		}
+		p.SenderRole = senderRole
 		return t.Core.PostOpsGroupMessage(ctx, p)
 	case "amg_ops_group_messages":
 		var p struct {
@@ -976,7 +999,18 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if p.Stopped != nil {
 			stopped = *p.Stopped
 		}
-		return t.Core.SetOpsGroupStopped(ctx, p.GroupID, stopped, p.By)
+		if !stopped {
+			return nil, fmt.Errorf("%w: only trusted human management API can clear an ops_group stop", core.ErrForbidden)
+		}
+		by := strings.TrimSpace(p.By)
+		if by == "" || strings.EqualFold(by, "human") {
+			if owner := strings.TrimSpace(subscriber.OwnerID); owner != "" {
+				by = owner
+			} else {
+				by = sessionID
+			}
+		}
+		return t.Core.SetOpsGroupStopped(ctx, p.GroupID, true, by)
 	}
 	return nil, errors.New("unhandled tool")
 }

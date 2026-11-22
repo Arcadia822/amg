@@ -624,8 +624,6 @@ func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification, 
 
 	wake := notificationWake{Notification: notif, EventIDs: eventIDs}
 	s.waitersMu.Lock()
-	defer s.waitersMu.Unlock()
-
 	for _, ch := range s.waiters[subscriberID] {
 		select {
 		case ch <- wake:
@@ -633,6 +631,7 @@ func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification, 
 		default:
 		}
 	}
+	s.waitersMu.Unlock()
 	if !queued {
 		s.holdUndeliveredNotification(subscriberID, notif, eventIDs)
 	}

@@ -141,6 +141,12 @@ func (s *Service) holdUndeliveredNotificationForOwner(ownerID string, notif *mod
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	_ = s.holdOwnerMailLocked(ctx, ownerID, "", model.EndpointFrame{
 		Kind:             model.EndpointFrameNotification,
 		Notification:     notif,
@@ -156,6 +162,12 @@ func (s *Service) holdUndeliveredNotification(subscriberID string, notif *model.
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 
 	var kind string
 	var ownerID sql.NullString
