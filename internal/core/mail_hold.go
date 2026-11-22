@@ -110,7 +110,7 @@ func (s *Service) holdOwnerMailLocked(ctx context.Context, ownerID, sourceSessio
 			WHERE id IN (
 				SELECT id FROM owner_mail_holds
 				WHERE owner_id = ? AND status = ?
-				ORDER BY held_at ASC, id ASC
+				ORDER BY held_at ASC, rowid ASC
 				LIMIT ?
 			)
 		`, model.MailHoldStatusEvicted, ownerID, model.MailHoldStatusHeld, excess); err != nil {
@@ -284,7 +284,7 @@ func (s *Service) drainOwnerMailHoldsLocked(ctx context.Context, sessionID strin
 		SELECT id, source_session_id, event_id, frame_json, delivery_event_ids_json
 		FROM owner_mail_holds
 		WHERE owner_id = ? AND status = ?
-		ORDER BY held_at ASC, id ASC
+		ORDER BY held_at ASC, rowid ASC
 	`, ownerID, model.MailHoldStatusHeld)
 	if err != nil {
 		return 0, fmt.Errorf("failed to query owner held mail: %w", err)
@@ -386,7 +386,7 @@ func (s *Service) ListOwnerMailHolds(ctx context.Context, ownerID string, includ
 		query += ` AND status = ?`
 		args = append(args, model.MailHoldStatusHeld)
 	}
-	query += ` ORDER BY held_at ASC, id ASC`
+	query += ` ORDER BY held_at ASC, rowid ASC`
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
