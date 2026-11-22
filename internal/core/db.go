@@ -316,6 +316,22 @@ const schemaTables = `
 		verified_at TIMESTAMP NOT NULL,
 		PRIMARY KEY (app_id, resource_id)
 	);
+	CREATE TABLE IF NOT EXISTS owner_mail_holds (
+		id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		source_session_id TEXT NOT NULL DEFAULT '',
+		event_id TEXT NOT NULL,
+		app_id TEXT NOT NULL DEFAULT '',
+		frame_kind TEXT NOT NULL,
+		frame_json TEXT NOT NULL,
+		delivery_event_ids_json TEXT NOT NULL DEFAULT '[]',
+		reason TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'held',
+		held_at TIMESTAMP NOT NULL,
+		expires_at TIMESTAMP NOT NULL,
+		delivered_session_id TEXT NOT NULL DEFAULT '',
+		delivered_at TIMESTAMP
+	);
 `
 
 const schemaIndexes = `
@@ -342,6 +358,8 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_event_audience_session ON event_audience(session_id, event_id);
 	CREATE INDEX IF NOT EXISTS idx_task_grants_child ON task_participant_grants(child_session_id, state);
 	CREATE INDEX IF NOT EXISTS idx_events_correlation ON events(app_id, correlation_id) WHERE correlation_id != '';
+	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_owner_status ON owner_mail_holds(owner_id, status, held_at);
+	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_dedup ON owner_mail_holds(owner_id, event_id, frame_kind, status);
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the

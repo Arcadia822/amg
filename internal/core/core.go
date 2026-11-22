@@ -633,6 +633,9 @@ func (s *Service) notifyWaiters(subscriberID string, notif *model.Notification, 
 		default:
 		}
 	}
+	if !queued {
+		s.holdUndeliveredNotification(subscriberID, notif, eventIDs)
+	}
 	return queued
 }
 

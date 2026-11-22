@@ -487,6 +487,15 @@ func (s *Server) routes() error {
 	// session id, and a new attach replaces the previous one.
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/endpoint", s.sessionEndpoint)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/endpoint/heartbeat", s.sessionEndpointHeartbeat)
+	s.mux.HandleFunc("GET /api/v1/owners/{owner_id}/mail-holds", func(w http.ResponseWriter, r *http.Request) {
+		includeResolved := r.URL.Query().Get("all") == "1" || r.URL.Query().Get("all") == "true"
+		holds, err := s.Core.ListOwnerMailHolds(r.Context(), r.PathValue("owner_id"), includeResolved)
+		reply(w, r, map[string]any{"holds": holds}, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/mail-holds/drain", func(w http.ResponseWriter, r *http.Request) {
+		drained, err := s.Core.DrainOwnerMailHolds(r.Context(), r.PathValue("id"), false)
+		reply(w, r, map[string]any{"drained": drained}, err)
+	})
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Title    string              `json:"title"`
