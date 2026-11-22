@@ -40,6 +40,7 @@ type runtimeTask struct {
 
 type notifyTask struct {
 	sessionID      string
+	ownerID        string
 	subscriptionID string
 	notification   model.Notification
 	// eventIDs are the events this wake actually carries. An immediate wake
@@ -623,6 +624,7 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 	}
 	// A new-session rule that launches for the Event has claimed it as well.
 	ownerClaimed := len(runtimeTasks) > 0
+	ownerNotified := false
 
 	for _, sess := range sessions {
 		if event.AudienceMode == model.AudienceModeOwner && sess.owner != event.AudienceKey {
@@ -747,6 +749,9 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 		} else if matched && inboxTarget != "" && sess.owner == event.AudienceKey && sess.id != inboxTarget {
 			ownerClaimed = true
 		}
+		if matched && event.AudienceMode == model.AudienceModeOwner && sess.owner == event.AudienceKey {
+			ownerNotified = true
+		}
 
 		// One notification per session is written here, and only for a matching
 		// notify subscription that does not aggregate: a windowed subscription
@@ -865,6 +870,23 @@ func (s *Service) dispatchAndIndexTx(ctx context.Context, tx *sql.Tx, jsSeq uint
 				}
 			}
 		}
+	}
+
+	if event.ResourceID != "" && event.AudienceMode == model.AudienceModeOwner && event.AudienceKey != "" &&
+		!ownerClaimed && !ownerNotified && inboxTarget == "" {
+		renderedSummary := event.Summary
+		_ = json.Unmarshal(summaryBytes, &renderedSummary)
+		notifyTasks = append(notifyTasks, notifyTask{
+			ownerID: event.AudienceKey,
+			notification: model.Notification{
+				ID:         generateID("notif"),
+				EventID:    event.ID,
+				AppID:      event.AppID,
+				Summary:    renderedSummary,
+				ReceivedAt: event.ReceivedAt,
+			},
+			eventIDs: []string{event.ID},
+		})
 	}
 
 	if admission != nil && (admission.DispatchKind == model.TargetedKindInboxProfile || admission.DispatchKind == resourceAdmissionKind) {
@@ -1406,6 +1428,10 @@ func (s *Service) dispatchBatches(ctx context.Context, batches []dispatchBatch) 
 	for _, batch := range batches {
 		for _, task := range batch.notify {
 			if task.suppress {
+				continue
+			}
+			if task.sessionID == "" && task.ownerID != "" {
+				s.holdUndeliveredNotificationForOwner(task.ownerID, &task.notification, task.eventIDs, "no_active_owner_session")
 				continue
 			}
 			s.notifyWaiters(task.sessionID, &task.notification, task.eventIDs)
@@ -2252,6 +2278,9 @@ func (s *Service) EndSessionOwnership(ctx context.Context, id, generation, claim
 	// is durable: the handler it releases sees done, stops writing, and its later
 	// detach is a no-op - the end already owns the fact. An offline fact is never
 	// published for an ended session, and no endpoint is ever replayed into one.
+	if ownerID.Valid && strings.TrimSpace(ownerID.String) != "" {
+		s.drainEndpointToHoldLocked(ctx, id, strings.TrimSpace(ownerID.String), "session_ended")
+	}
 	s.releaseEndpoint(id)
 
 	// The end is durable before any App hears about it, and a hook can neither
@@ -2374,6 +2403,9 @@ func (s *Service) AttachEndpointOwnership(ctx context.Context, sessionID, previo
 		return nil, ErrClosed
 	}
 	s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventEndpointOnline, Fact: fact})
+	if strings.TrimSpace(fact.OwnerID) != "" {
+		_, _ = s.drainOwnerMailHoldsLocked(ctx, sessionID, true)
+	}
 	return &EndpointStream{
 		SessionID:  sessionID,
 		Generation: ep.generation,
@@ -2404,13 +2436,17 @@ func (s *Service) DetachEndpoint(ctx context.Context, stream *EndpointStream) er
 		return nil
 	}
 	var status string
-	err := s.db.QueryRowContext(ctx, `SELECT status FROM subscribers WHERE id = ?`, stream.SessionID).Scan(&status)
+	var ownerID sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT status, owner_id FROM subscribers WHERE id = ?`, stream.SessionID).Scan(&status, &ownerID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		s.removeEndpoint(stream.SessionID, stream.endpoint)
 		return nil
 	case err != nil:
 		return fmt.Errorf("failed to read session %s: %w", stream.SessionID, err)
+	}
+	if ownerID.Valid && strings.TrimSpace(ownerID.String) != "" {
+		s.drainStreamToHoldLocked(ctx, stream, strings.TrimSpace(ownerID.String), "endpoint_detached")
 	}
 	if status == "ended" {
 		s.removeEndpoint(stream.SessionID, stream.endpoint)
