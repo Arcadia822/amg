@@ -102,6 +102,7 @@ import {
 } from "../shared/hints.js";
 import { createEndpointOwnership, runSessionEndpoint, writeDebugLog, type EndpointOwnership } from "../shared/endpoint.js";
 import { fetchToolSpecs, toolSchemaCachePath } from "../shared/tool_specs.js";
+import { TurnEndHoldGate, bindTurnHoldLifecycle } from "../shared/turn_hold.js";
 
 interface ToolSchemaItem {
   name: string;
@@ -365,6 +366,12 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   // the agent already consumed. It records attempts, not host acceptance: the
   // SDK's sendMessage returns void, so acceptance is not observable here.
   const attemptedEventIDs = new Set<string>();
+  const turnHold = new TurnEndHoldGate({
+    provider: process.env.AMG_MODEL_PROVIDER,
+    envOverride: process.env.AMG_TURN_HOLD_MS,
+    log: writeDebugLog,
+  });
+  bindTurnHoldLifecycle(pi, turnHold);
 
   // Attention and unread hints state
   const attentionState = createInitialAttentionState();
@@ -597,54 +604,55 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
       ? { triggerTurn: true }
       : { deliverAs: "aside", triggerTurn: true };
 
+  const isGenerationLive = (sessionId: string, gen: number): boolean =>
+    gen === sessionGeneration &&
+    sessionId === activeSessionId &&
+    !!liveCtx &&
+    liveCtx.sessionManager.getSessionId() === sessionId;
+
   const injectNotification = (
     notif: AmgNotification,
     sessionId: string,
     gen: number,
   ): void => {
-    // Identity guard: pi.sendMessage targets the session current at send time, so
-    // a send is only attempted while the notification's generation is still
-    // current, its session is still the registered identity, and the live session
-    // manager still reports that session. Any mismatch — including the window
-    // between the host's internal session swap and the session_switch event —
-    // drops the event instead of injecting one session's signal into another
-    // session's conversation. A dropped event is never replayed.
-    if (gen !== sessionGeneration || sessionId !== activeSessionId) {
+    if (!isGenerationLive(sessionId, gen)) {
       return;
     }
-    if (!liveCtx || liveCtx.sessionManager.getSessionId() !== sessionId) {
-      return;
-    }
-    // Best effort: the event is recorded as attempted up front. pi.sendMessage
-    // returns void, so there is no receipt — the host accepts, queues or drops the
-    // message asynchronously and none of that is observable here. A failed or
-    // unknown attempt is never resent automatically.
-    attemptedEventIDs.add(notif.event_id);
-    try {
-      pi.sendMessage(
-        {
-          customType: "amg-notification",
-          content: notificationText(notif),
-          display: true,
-          details: {
-            event_id: notif.event_id,
-            app_id: notif.app_id,
-            ...(notif.summary ? { summary: notif.summary } : {}),
-          },
-        },
-        // The delivery class is read from the live session: an idle one is woken
-        // with a bare triggerTurn, a busy one keeps aside. followUp cannot serve
-        // either case: a follow-up only drains where the turn yields, so a
-        // notification arriving while this session blocks a job in `wait` would
-        // sit unseen for the wait's whole 30-minute cap.
-        injectionDelivery(),
-      );
-      // The send returned without throwing, which is not acceptance: the SDK
-      // exposes no receipt, so the outcome stays unknown.
-      writeDebugLog(`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
-    } catch (err) {
-      writeDebugLog(`[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
-    }
+    turnHold.schedule({
+      isStillValid: () => isGenerationLive(sessionId, gen) && !attemptedEventIDs.has(notif.event_id),
+      deliver: () => {
+        // Best effort: the event is recorded as attempted up front. pi.sendMessage
+        // returns void, so there is no receipt — the host accepts, queues or drops the
+        // message asynchronously and none of that is observable here. A failed or
+        // unknown attempt is never resent automatically.
+        attemptedEventIDs.add(notif.event_id);
+        try {
+          pi.sendMessage(
+            {
+              customType: "amg-notification",
+              content: notificationText(notif),
+              display: true,
+              details: {
+                event_id: notif.event_id,
+                app_id: notif.app_id,
+                ...(notif.summary ? { summary: notif.summary } : {}),
+              },
+            },
+            // The delivery class is read from the live session: an idle one is woken
+            // with a bare triggerTurn, a busy one keeps aside. followUp cannot serve
+            // either case: a follow-up only drains where the turn yields, so a
+            // notification arriving while this session blocks a job in `wait` would
+            // sit unseen for the wait's whole 30-minute cap.
+            injectionDelivery(),
+          );
+          // The send returned without throwing, which is not acceptance: the SDK
+          // exposes no receipt, so the outcome stays unknown.
+          writeDebugLog(`[AMG] notification sent for event ${notif.event_id}; no acceptance receipt available, outcome unknown (never resent)`);
+        } catch (err) {
+          writeDebugLog(`[AMG] notification send failed for event ${notif.event_id}: ${String(err)} (not resent automatically)`);
+        }
+      },
+    });
   };
 
   const acknowledgeHeartbeat = (
@@ -726,33 +734,39 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     ) {
       return;
     }
-    attemptedEventIDs.add(frame.event_id);
+    const eventId = frame.event_id;
     const from =
       typeof frame.from === "string" ? frame.from : "unknown participant";
     const reply =
       typeof frame.reply_to === "string"
         ? frame.reply_to
         : "agent://@amg/unknown";
-    // Full content, not a summary: the durable frame is the message. The send
-    // carries no host receipt, so success here never claims the model read it.
-    try {
-      pi.sendMessage(
-        {
-          customType: "amg-task-message",
-          content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${frame.content}`,
-          display: true,
-          details: {
-            event_id: frame.event_id,
-            task_id: frame.task_id,
-            from: frame.from,
-            reply_to: frame.reply_to,
-          },
-        },
-        injectionDelivery(),
-      );
-    } catch (err) {
-      writeDebugLog(`[AMG] task message injection failed for event ${frame.event_id}: ${String(err)} (never resent)`);
-    }
+    turnHold.schedule({
+      isStillValid: () => isGenerationLive(sessionId, gen) && !attemptedEventIDs.has(eventId),
+      deliver: () => {
+        attemptedEventIDs.add(eventId);
+        // Full content, not a summary: the durable frame is the message. The send
+        // carries no host receipt, so success here never claims the model read it.
+        try {
+          pi.sendMessage(
+            {
+              customType: "amg-task-message",
+              content: `[AMG task message] task ${String(frame.task_id)} from ${from} (reply ${reply})\n\n${frame.content}`,
+              display: true,
+              details: {
+                event_id: eventId,
+                task_id: frame.task_id,
+                from: frame.from,
+                reply_to: frame.reply_to,
+              },
+            },
+            injectionDelivery(),
+          );
+        } catch (err) {
+          writeDebugLog(`[AMG] task message injection failed for event ${eventId}: ${String(err)} (never resent)`);
+        }
+      },
+    });
   };
 
   const injectControl = (
@@ -977,6 +991,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   // identity guard and the session_switch handler supersede it.
   pi.on("session_before_switch", async (_event, ctx: ExtensionContext) => {
     sessionGeneration++;
+    turnHold.cancel("session_before_switch");
     resetAttentionOnSessionChange(attentionState);
     resetSubscriptionContextOnSessionChange(subscriptionState);
     const sessionId = ctx.sessionManager.getSessionId();
@@ -1003,6 +1018,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
   // is never resent.
   pi.on("session_switch", async (_event, ctx: ExtensionContext) => {
     sessionGeneration++;
+    turnHold.cancel("session_switch");
     resetAttentionOnSessionChange(attentionState);
     resetSubscriptionContextOnSessionChange(subscriptionState);
     if (currentBadgeAbort) {
@@ -1027,6 +1043,7 @@ export default async function amgExtension(pi: ExtensionAPI): Promise<void> {
     endpointStopped = true;
     badgeCheckerStopped = true;
     sessionGeneration++;
+    turnHold.cancel("shutdown");
     resetAttentionOnSessionChange(attentionState);
     resetSubscriptionContextOnSessionChange(subscriptionState);
     shutdownAbort.abort();
