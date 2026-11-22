@@ -561,6 +561,7 @@ func (s *Server) routes() error {
 		group, err := s.Core.SetOpsGroupStopped(r.Context(), r.PathValue("id"), stopped, p.By)
 		reply(w, r, group, err)
 	})
+	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Title    string              `json:"title"`
