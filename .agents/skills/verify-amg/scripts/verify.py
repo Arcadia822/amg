@@ -322,7 +322,7 @@ def seed(run, state):
     # receiver's own session so Core resolves the exact (owner, harness,
     # canonical workspace) tuple, and keep the returned token only in a private
     # 0600 file. Nothing about the seed sends the token as an argument.
-    created = inbox_create(run, state, fixture['receiver'], 'Verify Inbox')
+    created = inbox_create(run, state, fixture['receiver'], 'Verify Inbox', token_name='inbox.token')
     inbox = created['inbox'] or {}
     fixture['inbox_id'] = inbox['id']
     fixture['channel'] = inbox['channel']
@@ -407,17 +407,23 @@ def durable_subscription(run, state, args):
     return result
 
 
-def inbox_create(run, state, session, name):
+def inbox_create(run, state, session, name, token_name=None):
     """Create a named inbox via amg_inbox_create and store token privately."""
     res = tool(run, state, session, 'amg_inbox_create', {'name': name})
+    inbox = res['inbox']
+    inbox_id = inbox['id']
+    if not re.fullmatch(r'inb_[a-z0-9]+', inbox_id):
+        raise RuntimeError(f'Unexpected Inbox resource ID: {inbox_id!r}')
     token = res.get('token', '')
     token_p = None
     if token:
-        token_p = token_file(run, 'inbox.token', token)
+        token_p = token_file(run, token_name or f'{inbox_id}.token', token)
     result = {
-        'inbox': res.get('inbox'),
+        'inbox': inbox,
         'token_file': token_p,
         'token_fingerprint': redact(token),
+        'credential_saved': res.get('credential_saved'),
+        'save': _scrub(res.get('save'), {'token'}),
     }
     save(run / 'inbox-create.json', result)
     return result
@@ -698,7 +704,7 @@ def inspect(run, state, expected_seen):
     notifications = tool(run, state, fixture['receiver'], 'amg_notifications', {}, token_path=token_path or None)
     sender_badges = tool(run, state, fixture['sender'], 'amg_apps', {})
     unread = next((entry['unread_count'] for entry in badges if entry['app']['id'] == 'inbox'), 0)
-    sender_unread = sum(entry['unread_count'] for entry in sender_badges)
+    sender_unread = sum(entry['unread_count'] for entry in sender_badges if entry['app']['id'] == 'inbox')
     if detail['state']['seen'] is not expected_seen or unread != (0 if expected_seen else 1):
         raise RuntimeError(f'Unexpected receiver state: seen={detail["state"]["seen"]}, unread={unread}')
     channel = detail.get('event', {}).get('channel')
@@ -803,7 +809,7 @@ def main():
                     parser.error('unsubscribe requires --session and --id')
                 result = unsubscribe(run, state, args.session, args.id)
             elif args.action == 'inbox-create':
-                result = inbox_create(run, state, args.session or 'verify-sender', args.name)
+                result = inbox_create(run, state, args.session or 'verify-receiver', args.name)
             elif args.action == 'inbox-credential':
                 if not args.inbox_id:
                     parser.error('inbox-credential requires --inbox-id')
