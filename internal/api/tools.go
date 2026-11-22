@@ -131,6 +131,25 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
+		{"amg_ops_group_post", "在项目级持久运维群（仅限 luna/hornet/operator/watcher）发送类型化消息（status/question/handoff），按 Markdown 遮罩提取 @Name 门铃，强制 hop <= 4 且受人类 Stop 截断；正式实施委托仍走 amg_task_create。", map[string]any{
+			"group_id":    str("运维群 ID 或 project_key"),
+			"sender_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher", "human"}, "description": "发送方角色"},
+			"to_role":     map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "可选明确指定接收角色"},
+			"purpose":     map[string]any{"type": "string", "enum": []string{"status", "question", "handoff"}, "description": "消息目的类型"},
+			"body":        str("Markdown 正文（代码块/引用/URL/邮箱内 @ 不触发门铃）"),
+			"hop":         integer("当前交接跳数，超过 4 自动截断"),
+		}, []string{"group_id", "sender_role", "purpose", "body"}, nil, nil},
+		{"amg_ops_group_messages", "按顺序读取项目运维群消息，并可按 target_role 拆分为 addressed（直接提及）与 context（其余上下文）。", map[string]any{
+			"group_id":    str("运维群 ID 或 project_key"),
+			"target_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "可选按角色收窄 addressed/context"},
+			"after_seq":   integer("可选起始 seq 游标"),
+			"limit":       integer("最多返回条数，默认 50，上限 200"),
+		}, []string{"group_id"}, nil, nil},
+		{"amg_ops_group_stop", "立即对项目级持久运维群置位或解除人类 Stop 截断，暂停后续自动 @Name 交接链。", map[string]any{
+			"group_id": str("运维群 ID 或 project_key"),
+			"stopped":  map[string]any{"type": "boolean", "description": "true 为立即截断，false 为恢复"},
+			"by":       str("操作人标识，默认 human"),
+		}, []string{"group_id"}, nil, nil},
 	}
 	if len(defs) > 0 {
 		for i := range specs {
@@ -927,6 +946,37 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			return nil, err
 		}
 		return map[string]any{"valid": true, "conditions": p.Conditions}, nil
+	case "amg_ops_group_post":
+		var p model.OpsGroupPostRequest
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		return t.Core.PostOpsGroupMessage(ctx, p)
+	case "amg_ops_group_messages":
+		var p struct {
+			GroupID    string `json:"group_id"`
+			TargetRole string `json:"target_role"`
+			AfterSeq   int64  `json:"after_seq"`
+			Limit      int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		return t.Core.ListOpsGroupMessages(ctx, p.GroupID, p.TargetRole, p.AfterSeq, p.Limit)
+	case "amg_ops_group_stop":
+		var p struct {
+			GroupID string `json:"group_id"`
+			Stopped *bool  `json:"stopped"`
+			By      string `json:"by"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		stopped := true
+		if p.Stopped != nil {
+			stopped = *p.Stopped
+		}
+		return t.Core.SetOpsGroupStopped(ctx, p.GroupID, stopped, p.By)
 	}
 	return nil, errors.New("unhandled tool")
 }

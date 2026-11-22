@@ -496,6 +496,71 @@ func (s *Server) routes() error {
 		drained, err := s.Core.DrainOwnerMailHolds(r.Context(), r.PathValue("id"), false)
 		reply(w, r, map[string]any{"drained": drained}, err)
 	})
+	s.mux.HandleFunc("GET /api/v1/ops-groups", func(w http.ResponseWriter, r *http.Request) {
+		groups, err := s.Core.ListOpsGroups(r.Context())
+		reply(w, r, map[string]any{"groups": groups}, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/ops-groups", func(w http.ResponseWriter, r *http.Request) {
+		var req model.OpsGroupUpsertRequest
+		if err := decode(w, r, &req); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		group, err := s.Core.UpsertOpsGroup(r.Context(), req)
+		reply(w, r, group, err)
+	})
+	s.mux.HandleFunc("GET /api/v1/ops-groups/{id}", func(w http.ResponseWriter, r *http.Request) {
+		group, err := s.Core.GetOpsGroup(r.Context(), r.PathValue("id"))
+		reply(w, r, group, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/ops-groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req model.OpsGroupPostRequest
+		if err := decode(w, r, &req); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		req.GroupID = r.PathValue("id")
+		res, err := s.Core.PostOpsGroupMessage(r.Context(), req)
+		reply(w, r, res, err)
+	})
+	s.mux.HandleFunc("GET /api/v1/ops-groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		afterSeq := int64(0)
+		if raw := r.URL.Query().Get("after_seq"); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 0 {
+				reply(w, r, nil, errors.New("invalid after_seq"))
+				return
+			}
+			afterSeq = n
+		}
+		limit := 50
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 200 {
+				reply(w, r, nil, errors.New("invalid limit"))
+				return
+			}
+			limit = n
+		}
+		res, err := s.Core.ListOpsGroupMessages(r.Context(), r.PathValue("id"), r.URL.Query().Get("target"), afterSeq, limit)
+		reply(w, r, res, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/ops-groups/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Stopped *bool  `json:"stopped"`
+			By      string `json:"by"`
+		}
+		if err := decode(w, r, &p); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		stopped := true
+		if p.Stopped != nil {
+			stopped = *p.Stopped
+		}
+		group, err := s.Core.SetOpsGroupStopped(r.Context(), r.PathValue("id"), stopped, p.By)
+		reply(w, r, group, err)
+	})
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Title    string              `json:"title"`
