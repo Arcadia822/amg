@@ -332,6 +332,38 @@ const schemaTables = `
 		delivered_session_id TEXT NOT NULL DEFAULT '',
 		delivered_at TIMESTAMP
 	);
+	CREATE TABLE IF NOT EXISTS ops_groups (
+		id TEXT PRIMARY KEY,
+		project_key TEXT NOT NULL UNIQUE,
+		title TEXT NOT NULL DEFAULT '',
+		stopped INTEGER NOT NULL DEFAULT 0,
+		stopped_by TEXT NOT NULL DEFAULT '',
+		stopped_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS ops_group_members (
+		group_id TEXT NOT NULL REFERENCES ops_groups(id) ON DELETE CASCADE,
+		role TEXT NOT NULL,
+		owner_id TEXT NOT NULL,
+		PRIMARY KEY (group_id, role)
+	);
+	CREATE TABLE IF NOT EXISTS ops_group_messages (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		id TEXT UNIQUE NOT NULL,
+		group_id TEXT NOT NULL REFERENCES ops_groups(id) ON DELETE CASCADE,
+		sender_role TEXT NOT NULL,
+		to_role TEXT NOT NULL DEFAULT '',
+		purpose TEXT NOT NULL,
+		body TEXT NOT NULL,
+		mentions_json TEXT NOT NULL DEFAULT '[]',
+		dispatched_roles_json TEXT NOT NULL DEFAULT '[]',
+		hop INTEGER NOT NULL DEFAULT 0,
+		next_hop INTEGER NOT NULL DEFAULT 0,
+		halted INTEGER NOT NULL DEFAULT 0,
+		halt_reason TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL
+	);
 `
 
 const schemaIndexes = `
@@ -360,6 +392,7 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_events_correlation ON events(app_id, correlation_id) WHERE correlation_id != '';
 	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_owner_status ON owner_mail_holds(owner_id, status, held_at);
 	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_dedup ON owner_mail_holds(owner_id, event_id, frame_kind, status);
+	CREATE INDEX IF NOT EXISTS idx_ops_group_messages_group_seq ON ops_group_messages(group_id, seq);
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
