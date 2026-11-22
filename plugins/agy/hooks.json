@@ -1,0 +1,25 @@
+{
+  "amg": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/amg_agy.py hook session-start",
+        "timeout": 20
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/amg_agy.py hook pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/amg_agy.py hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

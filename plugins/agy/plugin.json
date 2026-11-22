@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "amg",
+  "displayName": "AMG",
+  "version": "0.3.3",
+  "description": "Connect Antigravity sessions to the AMG Agent Message Gateway with live event context, active subscription summaries, unread reminders, and gateway MCP tools.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check unread AMG apps and notifications",
+    "Open the latest AMG notification",
+    "List active AMG subscriptions for this session"
+  ],
+  "author": {
+    "name": "AMG",
+    "url": "https://github.com/Arcadia822/amg"
+  },
+  "homepage": "https://github.com/Arcadia822/amg",
+  "repository": "https://github.com/Arcadia822/amg",
+  "license": "MIT",
+  "keywords": [
+    "amg",
+    "messaging",
+    "inbox",
+    "gateway",
+    "notifications"
+  ]
+}

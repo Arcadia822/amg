@@ -32,3 +32,4 @@ jobs:
           bun-version: 1.3.2
       - run: bun test extensions
       - run: python3 -B -m unittest discover -s plugins/codex/tests -v
+      - run: python3 -B -m unittest discover -s plugins/agy/tests -v

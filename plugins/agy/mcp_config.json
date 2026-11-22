@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/amg_agy.py",
+        "mcp"
+      ],
+      "timeoutSeconds": 330,
+      "tools": {
+        "amg_apps": {
+          "eager": true
+        },
+        "amg_app": {
+          "eager": true
+        },
+        "amg_open": {
+          "eager": true
+        },
+        "amg_send": {
+          "eager": true
+        },
+        "amg_notifications": {
+          "eager": true
+        },
+        "amg_clear": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

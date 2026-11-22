@@ -27,6 +27,7 @@ M0 已完成，已授权的 M1～M4 实现与验收完成；2026-10-14 用户授
 - `amg connect` 核对登记、探测查询并生成独立 MCP 配置。配置准备完成与宿主实际加载、授权、消息往返分别报告。接入步骤见 [Agent 接入](docs/development/agent-connect.md)。
 - OMP 与 pi 扩展在正常模型请求中附带有节流的未读提示，后台检查不单独唤醒模型。打开或清红点保持已读语义，不增加业务 ACK。及时提醒仍需开启订阅通知。
 - Claude Code 原生插件（`plugins/claude/`）由本仓库根目录的 `.claude-plugin/marketplace.json` 直接分发，不再依赖独立 marketplace 仓库：安装为 `claude plugin marketplace add Arcadia822/amg` 后 `claude plugin install amg@amg`（私有仓库需可读 `Arcadia822/amg` 的 git 凭据），也可用本地检出 `claude plugin marketplace add ./`。`SessionStart` 先校验网关 hello 协议，再用权威 `session_id` 登记会话并打印一行未读状态，`UserPromptSubmit` 附带节流未读提示，`SessionEnd` 回传结束事实；`Stop` 每轮触发，不作为结束事件。MCP 面仍是 `amg mcp` 的同一份网关工具列表。见 [Claude Code 插件](plugins/claude/README.md)。
+- Antigravity（`agy`）原生插件（`plugins/agy/`）可通过 `agy plugin validate --strict ./plugins/agy` 与 `agy plugin install ./plugins/agy` 安装（或放置于工作区 `.agents/plugins/`）。`SessionStart` 与 `PreInvocation` 校验网关 hello 协议并登记/接续 `harness=agy` 会话，附着会话级 SSE 监听并在 `PreInvocation` / `Stop` 注入 `<amg-live-events>`、`<amg-active-subscriptions>` 与节流未读提示；`mcp_config.json` 以 `amg_gateway` 暴露网关目录与 `amg_delegate`/`amg_reply`，按每次调用的 `antigravity.google/conversation_id` 元数据绑定会话。见 [Antigravity 插件](plugins/agy/README.md)。
 
 ### 2026-10-26 诊断与状态
 
