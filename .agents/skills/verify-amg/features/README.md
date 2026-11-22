@@ -4,17 +4,17 @@ Read the relevant feature files before driving. This is the maintained verificat
 
 ## Baseline preconditions
 
-- Run `make build`, then `scripts/verify.py launch --run skill-proof` from this skill directory's documented repository-root invocation.
+- Run `make build`, then `.agents/skills/verify-amg/scripts/verify.py launch --run skill-proof` from the repository root.
 - Use the URL and PID in `.amg/logs/verify-amg/skill-proof/instance.json`.
-- Run the helper's `doctor` and `seed`. `doctor` requires `amg_app`, `amg_apps`, `amg_send`, `amg_subscribe`, `amg_subscriptions`, `amg_unsubscribe`, `amg_open`, `amg_clear`, `amg_notifications` and `amg_catalog` in `/api/v1/tool-schemas`. The disposable instance then contains Verify sender, Verify receiver and one unread direct message, and no subscription.
-- Require Python 3 for the helper. Use available browser/CDP tooling for the shared web UI.
+- Run the helper's `doctor` and `seed`. `doctor` checks `/health` and the live `/api/v1/tool-schemas` core catalog. `seed` registers `verify-sender` and `verify-receiver` (`launch_settings.harness="verification-cli"`), creates a profile-bound named Inbox (`<run>/inbox.token`), subscribes `verify-receiver` with notifications disabled, and delivers one unread Inbox message without starting any model session.
+- Require Python 3 for the helper. Use available browser/CDP tooling (`ego-browser` or Playwright) for the shared web UI; use `.rail [data-view="..."]` when switching top-level views.
 - Never drive `.amg/data` or reuse another run's URL, state or evidence directory.
 
 ## Driving conventions
 
-Use `H=.agents/skills/verify-amg/scripts/verify.py` in a shell at the repository root. All commands below assume a unique run named `skill-proof`. Replace the run name consistently for another execution. The helper is executable and can also be invoked with `python3`.
+Use `H=.agents/skills/verify-amg/scripts/verify.py` in a shell at the repository root. All commands below assume a unique run named `skill-proof`. Replace the run name consistently for another execution. The helper is executable (`python3` optional). Notice `verify.py` stays silent on stdout on success so credentials never spill; read redacted JSON artifacts from `.amg/logs/verify-amg/<run>/` or run `./bin/amg` / `curl` directly when capturing non-secret IDs in shell scripts.
 
-Prefer current DOM observations and `data-*` handles. Inspect asynchronous resulting state rather than sleeping for a fixed interval. Use the helper's CLI/HTTP forwarding for logged app actions and its existing subscription actions for baseline diagnostics. Read SKILL.md's required coordinator and Runtime journey before treating any run as complete. Current new-session launches go through the registered Runtime directory; `examples/plugins/tern_runtime` (declaring `tern-local`, `tern-host-c1`, `tern-box-c1`) is the end-to-end provider and `examples/plugins/herdr_runtime` (declaring `local`, `host-c1`, `box-c1`) remains an optional one, so Core owns no Harness process and no provider is privileged. Only dated historical evidence runs are legacy.
+Prefer current DOM observations and `data-*` handles. Inspect asynchronous resulting state rather than sleeping for a fixed interval. Use the helper's CLI/HTTP forwarding for logged app actions and its existing subscription actions for baseline diagnostics. Read SKILL.md's required coordinator and Runtime journey before treating any run as complete. Current new-session launches go through the registered Runtime directory; `examples/plugins/tern_runtime` (declaring `tern-local`, `tern-host-c1`, `tern-box-c1`) is the end-to-end provider and `examples/plugins/herdr_runtime` (declares `local`, `host-c1`, `box-c1`) remains an optional one, so Core owns no Harness process and no provider is privileged. Only dated historical evidence runs are legacy.
 
 ## Proof and skip reporting
 
@@ -22,22 +22,24 @@ Prefer current DOM observations and `data-*` handles. Inspect asynchronous resul
 - Save screenshots and ARIA snapshots for browser paths.
 - Record each entry point separately. Do not claim UI, MCP, extension or Mac-shell verification from CLI success.
 - Unavailable prerequisites are unverified with their actual error. The full smoke reports them as failures.
-- Clean up each owned run after success or failure. Evidence survives cleanup.
+- Clean up each owned run after success or failure, and stop any background SSE clients, local fixture servers, or spawned plugin watchers. Evidence survives cleanup.
 
 ## Features
 
 | Feature | Entry points | Map |
 |---|---|---|
-| Progressive event reading and source receipts | Pad app/event rows, notification cards, CLI/HTTP/MCP tools; Lark receive/read Reactions | [Event reading](event-reading.md) |
-| Unified subscriptions, notifications and ownership | Session tools, durable CLI/config rows, read-only Pad rules/notifications, per-turn `<amg-active-subscriptions>` extension projection | [Subscriptions](subscriptions.md) |
-| Named Inbox and Task-scoped messages | `amg_send` to a named `inbox.<id>` (one-way, no `reply_to`); `session.<id>`/`agent.<owner>` default addresses are retired; Task participants use `amg_task_message` while accepted | [Messages](messages.md), [Task](task.md) |
-| Sources, unclaimed inbound staging, schema, plugin lifecycle and downstream behavior results | 来源 page, CLI/API plugin management, catalog/validate tools, `/webhook` staging under Unrecognized, read-only `historical` archive, event details and subscriber behavior-results API | [Sources](sources.md) |
-| Named Inbox and coordinator continuation | Program sender, named discovery, idle/busy OMP, manual cursor history pagination, missed notifications not auto-injected, duplicates via dedup_key, and receiver takeover | [Messages](messages.md), [Subscriptions](subscriptions.md) |
-| Runtime-created interactive sessions, external harness onboarding and integration | Runtime registration, heartbeat, frozen runtime target, creation result, `amg connect` binding, `amg setup`/`amg unsetup` host entry installation, and actual Runtime interaction | [Harness and transports](harness-transports.md) |
-| App credentials and settings vault | 来源 app page vault section, `amg vault` CLI, `/api/v1/apps/{app}/vault` routes | [Credentials and settings](vault.md) |
-| Task lifecycle dispatch and updates | `amg_task_create` / `amg_task_update`, retained `task.*` events, Task App page | [Task](task.md) |
-| Timer scheduling and fired occurrences | `amg_timer_set` / `amg_timer_cancel`, `timer.fired` events, durable scheduler | [Timer](timer.md) |
-| App document storage | `<data-dir>/appstate`, ctx `Store()` read/commit, Task and Timer documents | [App storage](app-storage.md) |
-| Gateway diagnosis and caller status | `amg doctor --json`, `amg status --json`, `/health`; not the helper's `doctor` action | [Diagnosis and status](doctor-status.md) |
+| Progressive event reading and source receipts | Pad app/event rows, notification cards, CLI/HTTP/MCP tools (`amg_apps`, `amg_app`, `amg_open`, `amg_clear`); Lark receive/read Reactions | [Event reading](event-reading.md) |
+| Unified subscriptions, notifications and ownership | Session tools (`amg_subscribe`, `amg_subscriptions`, `amg_unsubscribe`, `amg_notifications`, `amg_clear`, `amg_wait`), durable CLI/config rows, read-only Pad rules/notifications, host `<amg-active-subscriptions>` & `TurnEndHoldGate`, owner-inbox auto-delivery | [Subscriptions](subscriptions.md) |
+| Owner Mail Hold and replacement replay | `owner_mail_holds` 15m/100-cap buffer, auto-drain onto replacement sessions (`replacementOnly=true`), `GET /api/v1/owners/{owner_id}/mail-holds`, `POST /api/v1/sessions/{id}/mail-holds/drain` | [Mail Hold](mail-hold.md) |
+| Named Inbox and coordinator continuation | `amg_inbox_create`, `amg_send` (`inbox.<id>` / resource ID), program sender, idle/busy OMP & AGY hints, manual `scope=retained` paging, `dedup_key`, same-profile takeover, 来源 → Inbox UI | [Messages](messages.md) |
+| Project Ops Groups | `amg_ops_group_post`, `amg_ops_group_messages`, `amg_ops_group_stop`, `/api/v1/ops-groups*`, Markdown-masked `@Name` doorbells, `hop >= 4` cap, asymmetric Emergency Stop | [Ops Group](ops-group.md) |
+| Overview and Needs You projection | `GET /api/v1/overview`, AMG Pad `.rail [data-view="overview"]`, `ManagementReadScope`, Factory plugin degradation & `ops_groups` projection | [Overview](overview.md) |
+| Sources and plugins | 来源 page, `amg_catalog`/`amg_validate`/`amg_channels`, `/api/v1/tool-schemas` ETag/gzip, `/webhook` staging & `historical` archive, plugin lifecycle, behavior results, `amg lark setup` | [Sources](sources.md) |
+| Runtime-created interactive sessions, harnesses and transports | Runtime directory & `amg host`, `amg connect`/`setup`/`unsetup`/`integrations`/`config mcp show`, OMP/Pi extensions (`TurnEndHoldGate`, silent debug log, schema cache), `claude`/`codex`/`agy` native plugins, Mac host | [Harness and transports](harness-transports.md) |
+| App credentials and settings vault | 来源 app vault section, `amg vault`, `/api/v1/apps/{app}/vault*`, spawn injection & fail-closed key handling | [Credentials and settings](vault.md) |
+| Task lifecycle and participant messages | `amg_task_create`, `amg_task_update`, `amg_task_message`, `task.*` private-audience events, SSE `task_message` & `task_cancelled` control, Task App page | [Task](task.md) |
+| Timer scheduling and fired occurrences | `amg_timer_set`, `amg_timer_cancel`, `timer.fired` events, durable scheduler (`app_schedules`), restart `late=true` | [Timer](timer.md) |
+| App document storage | `<data-dir>/appstate`, CAS `DocumentStore`, `ManagementReadScope`, Task/Timer/Lark/Core docs & SQLite core tables | [App storage](app-storage.md) |
+| Gateway diagnosis and caller status | `amg doctor --json`, `amg status --json`, `/health`, `/api/v1/hello`; not the helper's `doctor` action | [Diagnosis and status](doctor-status.md) |
 
 Each required journey needs production actions and independently observed effects. A requested journey is complete only when all relevant local and remote cases pass. A focused baseline proof certifies only its executed feature, not the Inbox journey or Runtime integration.
