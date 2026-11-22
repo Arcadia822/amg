@@ -756,6 +756,9 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "tool_specs.ts"), []byte("export const TEST_TOOL_SPECS = 1;\n"), 0o644); err != nil {
 		t.Fatalf("write the shared tool specs fixture: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(sharedFixtureDir, "turn_hold.ts"), []byte("export const TEST_TURN_HOLD = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write the shared turn hold fixture: %v", err)
+	}
 
 	const sessionName = "amg-create-isolation"
 	client := startProvider(t, buildProvider(t),
@@ -881,7 +884,7 @@ func TestCreateIsolationAndStartupContract(t *testing.T) {
 
 	// The complete bundle is beside the overlay: the entrypoint and every shared
 	// module it imports, at the specifiers it imports them by.
-	for _, rel := range []string{"omp/index.ts", "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts"} {
+	for _, rel := range []string{"omp/index.ts", "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts", "shared/turn_hold.ts"} {
 		if _, err := os.Stat(filepath.Join(ownedDir, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("the deployed bundle is missing %s beside the overlay: %v", rel, err)
 		}

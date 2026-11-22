@@ -374,7 +374,7 @@ func TestCodexBridgeNamesCredentialProblem(t *testing.T) {
 func TestExtensionSourceIgnoresWorkingDirectory(t *testing.T) {
 	t.Setenv("AMG_EXTENSION_SOURCE", "")
 	hostile := t.TempDir()
-	for _, rel := range []string{"omp/index.ts", "pi/index.ts", "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts"} {
+	for _, rel := range []string{"omp/index.ts", "pi/index.ts", "shared/hints.ts", "shared/endpoint.ts", "shared/sse.ts", "shared/tool_specs.ts", "shared/turn_hold.ts"} {
 		path := filepath.Join(hostile, "extensions", filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)

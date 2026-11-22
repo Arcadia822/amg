@@ -273,6 +273,9 @@ func fakeExtension(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sharedDir, "tool_specs.ts"), []byte("export const TEST_TOOL_SPECS = 1;\n"), 0o644); err != nil {
 		t.Fatalf("failed to write shared tool specs fixture: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "turn_hold.ts"), []byte("export const TEST_TURN_HOLD = 1;\n"), 0o644); err != nil {
+		t.Fatalf("failed to write shared turn hold fixture: %v", err)
+	}
 	t.Setenv("AMG_OMP_EXTENSION_PATH", path)
 }
 
