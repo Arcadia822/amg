@@ -37,7 +37,7 @@ Steps:
      --evidence-dir .amg/logs/verify-amg/sources-smoke \
      --scenario session.register,subscription.setup,webhook.ingest,catalog.schema,filter.strictness,plugin.external,historical.archive
    ```
-   Require `webhook.*`, `catalog.*`, `schema.subscribe_input_contract`, `filter.*`, `plugin.*`, and `historical.archive` to pass. **Known smoke-side defect (verified live 2026-11-23):** `schema.catalog_refresh_on_install` (`scripts/smoke.go:7219` `subscribeAppBranch`) fails reporting empty `installed_values` because `amg_subscribe` schemas factor field constraints via `$defs`, while `installed_app`, `installed_paths`, `removed_app`, and `reinstalled_app` all reflect live install/uninstall updates.
+   Require `webhook.*`, `catalog.*`, `schema.*`, `filter.*`, `plugin.*`, and `historical.archive` to pass.
 
 ## Lark setup and bot channels
 

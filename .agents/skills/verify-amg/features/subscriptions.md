@@ -46,7 +46,7 @@ Steps:
 5. **New-session & Delivery Policy:** Register an Agent owner (`amg agent set`), then exercise `amg_subscribe` with `mode="new-session"` and registered `runtime`/`harness`, `$H subscribe-new-session`, and `delivery-policy` (`window-seconds` + `dnd`) refusals/visibility.
 6. **Mail Hold vs same-session reconnect:** See [Mail Hold](mail-hold.md) to verify offline hold capture, same-session SSE no-replay, replacement-session FIFO auto-drain, and explicit `/drain`.
 7. **Browser & Extension context checks:** On `verify-receiver`, open `[data-sheet-toggle="rules"]` (`aside.sheet .srules .srule`) and verify `0` editable inputs, then open `[data-pull]` for public notification cards (see Inbox gap in [Event reading](event-reading.md)). Run `bun test extensions/shared/hints.ts` / `bun test extensions/shared/turn_hold.test.ts extensions/omp/lifecycle.test.ts` to verify `<amg-active-subscriptions>`, `TurnEndHoldGate`, and idle/busy wake behavior.
-8. **Smoke groups:** Run `go run ./scripts/smoke.go` (for unified wiring/lifecycle checks) and `go run ./scripts/deliverysmoke --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/delivery-smoke` (for windowed/DND/budget delivery checks; note `subscription.cancel_does_not_stop_started_session` has a known assertion mismatch expecting cancelled rows to vanish rather than carry `status=cancelled`).
+8. **Smoke groups:** Run `go run ./scripts/smoke.go` (for unified wiring/lifecycle checks) and `go run ./scripts/deliverysmoke --gateway-bin ./bin/amg --repo . --evidence-dir .amg/logs/delivery-smoke` (for windowed/DND/budget delivery checks).
 
 ## Gotchas
 
