@@ -690,29 +690,36 @@ def wake_if_needed(session_id: str, still_owner, log_fn, wake_command: str = "",
         return
     if not still_owner() or (not wake_command and not conversation_is_idle(session_id)) or not still_owner():
         return
-    state = load_json(path)
-    if state.get("batch") != batch or not state.get("pending") or state.get("wake_sent"):
-        return
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_json(path)
+        if not still_owner() or state.get("batch") != batch or not state.get("pending") or state.get("wake_sent"):
+            return
+        # A replacement watcher must see the claim even if this process exits
+        # after handing the wake to the host but before receiving a result.
+        state["wake_sent"] = True
+        save_json(path, state)
     if wake_command:
         try:
             result = subprocess.run([wake_command, session_id, str(host_pid), WAKE_MARKER],
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-            if result.returncode == 75:
+            if result.returncode == 0:
                 return
-            if result.returncode != 0:
+            if result.returncode != 75:
                 log_fn(f"host wake command returned {result.returncode}; will not submit this batch again")
+                return
         except subprocess.TimeoutExpired:
             log_fn("host wake command timed out; submission outcome unknown")
+            return
         except OSError as error:
             log_fn(f"host wake command could not start: {type(error).__name__}")
-            return
-    elif not send_wake_marker(session_id, log_fn):
+    elif send_wake_marker(session_id, log_fn):
         return
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load_json(path)
         if state.get("batch") == batch and state.get("pending"):
-            state["wake_sent"] = True
+            state.pop("wake_sent", None)
             save_json(path, state)
 
 

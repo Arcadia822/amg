@@ -22,7 +22,6 @@ agy plugin install ./plugins/agy
 
 For workspace-only loading, copy or place the directory at `.agents/plugins/amg/` in the target workspace.
 
-
 ## Runtime Environment Variables
 
 | Variable | Required | Meaning |

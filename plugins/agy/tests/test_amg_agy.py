@@ -290,6 +290,8 @@ class AmgAgyPluginTest(unittest.TestCase):
             "ANTIGRAVITY_CSRF_TOKEN": "",
             "ANTIGRAVITY_CONVERSATION_ID": "",
             "ANTIGRAVITY_AGENTAPI_EXE": "",
+            "AMG_AGY_STOP_WAIT_SECONDS": "0",
+            "AMG_AGY_WAKE_COMMAND": "",
             "PLUGIN_DATA": "",
         }
         (self.root / "home").mkdir(parents=True, exist_ok=True)
@@ -549,6 +551,19 @@ class AmgAgyPluginTest(unittest.TestCase):
                 g["wake_if_needed"]("conv_host", lambda: True, self.fail, str(command), 321)
             self.assertEqual(log.read_text().splitlines(), ["conv_host", "321", g["WAKE_MARKER"]] * 2)
             self.assertIn("private message", g["take_live_context"]("conv_host"))
+
+    def test_wake_claim_survives_an_interrupted_callback(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["wake_if_needed"].__globals__
+        with patch.dict(os.environ, self.env):
+            g["buffer_context"]("conv_handoff", "evt", "notification", "queued message")
+            # Process loss differs from a known local exec failure. Simulate loss
+            # without visiting any handler that could release the claim.
+            with patch.object(subprocess, "run", side_effect=SystemExit) as invoke:
+                with self.assertRaises(SystemExit):
+                    g["wake_if_needed"]("conv_handoff", lambda: True, self.fail, "/host-wake", 321)
+                g["wake_if_needed"]("conv_handoff", lambda: True, self.fail, "/host-wake", 321)
+                invoke.assert_called_once()
+            self.assertIn("queued message", g["take_live_context"]("conv_handoff"))
 
 
     def test_sse_watcher_frames_dedup_generation_reset_and_clean_detach(self) -> None:
