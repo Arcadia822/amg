@@ -852,4 +852,5 @@ func (s *Service) purgeExpiredEvents() {
 	}
 
 	_ = tx.Commit()
+	_ = s.reconcileActiveTemporaryGroupsLocked(context.Background(), s.currentUTC())
 }

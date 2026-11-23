@@ -332,32 +332,47 @@ const schemaTables = `
 		delivered_session_id TEXT NOT NULL DEFAULT '',
 		delivered_at TIMESTAMP
 	);
-	CREATE TABLE IF NOT EXISTS ops_groups (
+	CREATE TABLE IF NOT EXISTS groups (
 		id TEXT PRIMARY KEY,
-		project_key TEXT NOT NULL UNIQUE,
+		group_key TEXT NOT NULL DEFAULT '',
+		kind TEXT NOT NULL DEFAULT 'persistent',
 		title TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'active',
+		close_policy TEXT NOT NULL DEFAULT '',
+		close_reason TEXT NOT NULL DEFAULT '',
+		closed_by TEXT NOT NULL DEFAULT '',
+		closed_at TIMESTAMP,
+		expires_at TIMESTAMP,
+		max_hops INTEGER NOT NULL DEFAULT 4,
+		created_by_owner TEXT NOT NULL DEFAULT '',
+		created_by_session TEXT NOT NULL DEFAULT '',
 		stopped INTEGER NOT NULL DEFAULT 0,
 		stopped_by TEXT NOT NULL DEFAULT '',
 		stopped_at TIMESTAMP,
+		metadata_json TEXT NOT NULL DEFAULT '{}',
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
-	CREATE TABLE IF NOT EXISTS ops_group_members (
-		group_id TEXT NOT NULL REFERENCES ops_groups(id) ON DELETE CASCADE,
-		role TEXT NOT NULL,
-		owner_id TEXT NOT NULL,
-		PRIMARY KEY (group_id, role)
+	CREATE TABLE IF NOT EXISTS group_members (
+		group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+		handle TEXT NOT NULL,
+		owner_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		joined_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (group_id, handle)
 	);
-	CREATE TABLE IF NOT EXISTS ops_group_messages (
+	CREATE TABLE IF NOT EXISTS group_messages (
 		seq INTEGER PRIMARY KEY AUTOINCREMENT,
 		id TEXT UNIQUE NOT NULL,
-		group_id TEXT NOT NULL REFERENCES ops_groups(id) ON DELETE CASCADE,
-		sender_role TEXT NOT NULL,
-		to_role TEXT NOT NULL DEFAULT '',
-		purpose TEXT NOT NULL,
+		group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+		sender_handle TEXT NOT NULL,
+		sender_owner_id TEXT NOT NULL DEFAULT '',
+		sender_session_id TEXT NOT NULL DEFAULT '',
+		to_json TEXT NOT NULL DEFAULT '[]',
 		body TEXT NOT NULL,
+		metadata_json TEXT NOT NULL DEFAULT '{}',
 		mentions_json TEXT NOT NULL DEFAULT '[]',
-		dispatched_roles_json TEXT NOT NULL DEFAULT '[]',
+		dispatched_json TEXT NOT NULL DEFAULT '[]',
 		hop INTEGER NOT NULL DEFAULT 0,
 		next_hop INTEGER NOT NULL DEFAULT 0,
 		halted INTEGER NOT NULL DEFAULT 0,
@@ -392,7 +407,13 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_events_correlation ON events(app_id, correlation_id) WHERE correlation_id != '';
 	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_owner_status ON owner_mail_holds(owner_id, status, held_at);
 	CREATE INDEX IF NOT EXISTS idx_owner_mail_holds_dedup ON owner_mail_holds(owner_id, event_id, frame_kind, status);
-	CREATE INDEX IF NOT EXISTS idx_ops_group_messages_group_seq ON ops_group_messages(group_id, seq);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_active_key ON groups(group_key) WHERE group_key != '' AND status = 'active';
+	CREATE INDEX IF NOT EXISTS idx_groups_status_kind ON groups(status, kind, updated_at);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_group_members_unique_owner ON group_members(group_id, owner_id) WHERE owner_id != '';
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_group_members_unique_session ON group_members(group_id, session_id) WHERE session_id != '';
+	CREATE INDEX IF NOT EXISTS idx_group_members_owner ON group_members(owner_id) WHERE owner_id != '';
+	CREATE INDEX IF NOT EXISTS idx_group_members_session ON group_members(session_id) WHERE session_id != '';
+	CREATE INDEX IF NOT EXISTS idx_group_messages_group_seq ON group_messages(group_id, seq);
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
@@ -404,6 +425,9 @@ const schemaIndexes = `
 func initSchema(db *sql.DB) error {
 	if _, err := db.Exec(schemaTables); err != nil {
 		return fmt.Errorf("execute schema tables error: %w", err)
+	}
+	if _, err := db.Exec(`DROP TABLE IF EXISTS ops_group_messages; DROP TABLE IF EXISTS ops_group_members; DROP TABLE IF EXISTS ops_groups;`); err != nil {
+		return fmt.Errorf("drop legacy ops_group tables error: %w", err)
 	}
 	if err := migrateLegacySubscriptionStorage(context.Background(), db); err != nil {
 		return err

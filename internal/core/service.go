@@ -2207,7 +2207,7 @@ func (s *Service) EndSessionOwnership(ctx context.Context, id, generation, claim
 	// The end owns the endpoint fact: the stream is marked offline in the same
 	// transaction that ends the session, so a crash cannot leave a session ended
 	// with a live-looking endpoint. The last time the stream was seen is kept.
-	endedAt := time.Now().UTC()
+	endedAt := s.currentUTC()
 	_, err = tx.ExecContext(ctx, `UPDATE subscribers SET status = 'ended', connected = 0, ended_at = ?, endpoint_online = 0 WHERE id = ?`, endedAt, id)
 	if err != nil {
 		return fmt.Errorf("failed to end session: %w", err)
@@ -2282,6 +2282,7 @@ func (s *Service) EndSessionOwnership(ctx context.Context, id, generation, claim
 		s.drainEndpointToHoldLocked(ctx, id, strings.TrimSpace(ownerID.String), "session_ended")
 	}
 	s.releaseEndpoint(id)
+	_ = s.reconcileTemporaryGroupsForSessionLocked(ctx, id, endedAt)
 
 	// The end is durable before any App hears about it, and a hook can neither
 	// undo nor delay it.
@@ -2461,6 +2462,7 @@ func (s *Service) DetachEndpoint(ctx context.Context, stream *EndpointStream) er
 		return fmt.Errorf("failed to record the endpoint detach of %s: %w", stream.SessionID, err)
 	}
 	s.removeEndpoint(stream.SessionID, stream.endpoint)
+	_ = s.reconcileTemporaryGroupsForSessionLocked(ctx, stream.SessionID, seenAt)
 	fact, err := s.sessionFactLocked(ctx, stream.SessionID)
 	if err != nil {
 		return err
@@ -4373,7 +4375,7 @@ func (s *Service) notificationAuthorized(ctx context.Context, notif *model.Notif
 		return false
 	}
 	grants := s.resolveReadGrants(ctx)
-	if grants.all {
+	if grants.all || notif.AppID == "group" {
 		return true
 	}
 	var channel string

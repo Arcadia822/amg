@@ -64,6 +64,16 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		"additionalProperties": false,
 	}
 
+	groupMemberSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"handle":     str("群内唯一 @提及句柄（小写字母/数字/连字符/下划线，all 为保留字；省略时由 owner_id 或 session_id 派生）"),
+			"owner_id":   str("长期身份 owner_id（与 session_id 二选一）"),
+			"session_id": str("具体会话 session_id（与 owner_id 二选一，允许多会话独立入群）"),
+		},
+		"additionalProperties": false,
+	}
+
 	specs := []ToolSpec{
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
@@ -131,24 +141,48 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
-		{"amg_ops_group_post", "在项目级持久运维群（仅限 luna/hornet/operator/watcher）发送类型化消息（status/question/handoff），按 Markdown 遮罩提取 @Name 门铃，强制 hop <= 4 且受人类 Stop 截断；正式实施委托仍走 amg_task_create。", map[string]any{
-			"group_id":    str("运维群 ID 或 project_key"),
-			"sender_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "发送方角色（须与当前会话所属 owner 绑定一致）"},
-			"to_role":     map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "可选明确指定接收角色"},
-			"purpose":     map[string]any{"type": "string", "enum": []string{"status", "question", "handoff"}, "description": "消息目的类型"},
-			"body":        str("Markdown 正文（代码块/引用/URL/邮箱内 @ 不触发门铃）"),
-			"hop":         integer("当前交接跳数，超过 4 自动截断"),
-		}, []string{"group_id", "sender_role", "purpose", "body"}, nil, nil},
-		{"amg_ops_group_messages", "按顺序读取项目运维群消息，并可按 target_role 拆分为 addressed（直接提及）与 context（其余上下文）。", map[string]any{
-			"group_id":    str("运维群 ID 或 project_key"),
-			"target_role": map[string]any{"type": "string", "enum": []string{"luna", "hornet", "operator", "watcher"}, "description": "可选按角色收窄 addressed/context"},
-			"after_seq":   integer("可选起始 seq 游标"),
-			"limit":       integer("最多返回条数，默认 50，上限 200"),
+		{"amg_group_create", "创建通用持久讨论群（persistent）或临时讨论群（temporary），自由指定群成员与群内 @handle（不限制角色名称或 Agent 类型），可选 ttl_seconds / expires_at / close_policy 与 max_hops。", map[string]any{
+			"key":          str("可选群自定义 key（同一时刻活跃群中唯一）"),
+			"kind":         map[string]any{"type": "string", "enum": []string{model.GroupKindPersistent, model.GroupKindTemporary}, "description": "群类型：persistent（持久群，默认）或 temporary（临时群）"},
+			"title":        str("可选群标题"),
+			"members":      map[string]any{"type": "array", "items": groupMemberSchema, "description": "群成员列表；每个成员指定 owner_id 或 session_id（二选一），可选 handle"},
+			"max_hops":     map[string]any{"type": "integer", "minimum": 0, "maximum": 100, "description": "最大自动交接跳数（默认 4；0 表示不限制）"},
+			"ttl_seconds":  map[string]any{"type": "integer", "minimum": 1, "description": "临时群可选存活秒数（到期自动关闭）"},
+			"expires_at":   map[string]any{"type": "string", "format": "date-time", "description": "临时群可选 RFC3339 到期时间（与 ttl_seconds 二选一）"},
+			"close_policy": map[string]any{"type": "string", "enum": []string{model.GroupClosePolicyAllMembersEnded, model.GroupClosePolicyAnyMemberOffline, model.GroupClosePolicyManual}, "description": "临时群自动关闭策略：all_members_ended（默认）、any_member_offline 或 manual"},
+			"metadata":     map[string]any{"type": "object", "additionalProperties": true, "description": "可选自定义元数据"},
+		}, []string{"members"}, nil, nil},
+		{"amg_group_list", "列出当前会话可见的讨论群（作为群成员或创建者）。", map[string]any{
+			"kind":   map[string]any{"type": "string", "enum": []string{model.GroupKindPersistent, model.GroupKindTemporary}, "description": "可选按群类型筛选"},
+			"status": map[string]any{"type": "string", "enum": []string{model.GroupStatusActive, model.GroupStatusClosed}, "description": "可选按状态筛选（active/closed）"},
+		}, nil, nil, nil},
+		{"amg_group_members", "在活跃讨论群中添加或移除成员（仅成员或创建者可调用）。", map[string]any{
+			"group_id": str("群 ID 或群 key"),
+			"add":      map[string]any{"type": "array", "items": groupMemberSchema, "description": "要加入的新成员列表"},
+			"remove":   stringsArray("要移除的成员 handle 列表"),
 		}, []string{"group_id"}, nil, nil},
-		{"amg_ops_group_stop", "立即触发项目级持久运维群紧急 Stop 截断（Agent 工具仅允许 stopped=true 熔断；恢复需通过可信人工管理面 API）。", map[string]any{
-			"group_id": str("运维群 ID 或 project_key"),
+		{"amg_group_post", "在活跃讨论群中发送消息，支持 Markdown 遮罩 @handle 与 @all 门铃提醒（不触发代码块/引用/URL/邮箱内 @），支持自定义 metadata 与 max_hops 截断。", map[string]any{
+			"group_id":      str("群 ID 或群 key"),
+			"sender_handle": str("可选发送者群内 handle（省略时自动匹配调用方在群内的成员身份；若指定则须与调用方匹配）"),
+			"to":            stringsArray("可选明确指定的接收 handle 列表（支持 all）"),
+			"body":          map[string]any{"type": "string", "minLength": 1, "description": "Markdown 消息正文"},
+			"hop":           map[string]any{"type": "integer", "minimum": 0, "description": "当前交接跳数（默认 0）"},
+			"metadata":      map[string]any{"type": "object", "additionalProperties": true, "description": "可选自定义消息元数据"},
+		}, []string{"group_id", "body"}, nil, nil},
+		{"amg_group_messages", "按顺序读取讨论群消息（群关闭后仍只读可读），并可按 target_handle 拆分为 addressed（提及/发给目标）与 context（其余上下文）。", map[string]any{
+			"group_id":      str("群 ID 或群 key"),
+			"target_handle": str("可选目标 handle（省略时若调用方为群成员则默认按自身 handle 拆分）"),
+			"after_seq":     map[string]any{"type": "integer", "minimum": 0, "description": "可选起始 seq 游标"},
+			"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "最多返回条数，默认 50，上限 200"},
+		}, []string{"group_id"}, nil, nil},
+		{"amg_group_stop", "立即触发讨论群紧急 Stop 截断（Agent 工具仅允许 stopped=true 熔断；恢复需通过管理面 HTTP API）。", map[string]any{
+			"group_id": str("群 ID 或群 key"),
 			"stopped":  map[string]any{"type": "boolean", "description": "须为 true 以触发紧急截断"},
 			"by":       str("可选附加原因标记（实际归因绑定调用会话身份）"),
+		}, []string{"group_id"}, nil, nil},
+		{"amg_group_close", "手动关闭活跃讨论群（保留全部消息历史只读可读，不结束成员会话）。", map[string]any{
+			"group_id": str("群 ID 或群 key"),
+			"reason":   str("可选关闭原因"),
 		}, []string{"group_id"}, nil, nil},
 	}
 	if len(defs) > 0 {
@@ -946,47 +980,97 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			return nil, err
 		}
 		return map[string]any{"valid": true, "conditions": p.Conditions}, nil
-	case "amg_ops_group_post":
-		var p model.OpsGroupPostRequest
+	case "amg_group_create":
+		var p model.GroupCreateRequest
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		senderRole := strings.ToLower(strings.TrimSpace(p.SenderRole))
-		if senderRole == "human" {
-			return nil, fmt.Errorf("%w: agent tool cannot impersonate human sender_role", core.ErrForbidden)
+		p.ID = ""
+		p.CreatedBySession = sessionID
+		p.CreatedByOwner = strings.TrimSpace(subscriber.OwnerID)
+		return t.Core.CreateGroup(ctx, p)
+	case "amg_group_list":
+		var p struct {
+			Kind   string `json:"kind"`
+			Status string `json:"status"`
 		}
-		grp, err := t.Core.GetOpsGroup(ctx, p.GroupID)
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		groups, err := t.Core.ListGroups(ctx, model.GroupListFilter{
+			Kind:            p.Kind,
+			Status:          p.Status,
+			MemberSessionID: sessionID,
+			MemberOwnerID:   strings.TrimSpace(subscriber.OwnerID),
+		})
 		if err != nil {
 			return nil, err
 		}
-		callerOwner := strings.TrimSpace(subscriber.OwnerID)
-		if callerOwner == "" {
-			return nil, fmt.Errorf("%w: calling session has no owner bound for ops_group role %q", core.ErrForbidden, senderRole)
+		return map[string]any{"groups": groups}, nil
+	case "amg_group_members":
+		var p model.GroupMembersUpdateRequest
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
 		}
-		authorized := false
-		for _, m := range grp.Members {
-			if m.Role == senderRole && m.OwnerID == callerOwner {
-				authorized = true
-				break
-			}
+		grp, primaryMember, _, isCreator, err := t.authorizeGroupAccess(ctx, p.GroupID, sessionID, subscriber)
+		if err != nil {
+			return nil, err
 		}
-		if !authorized {
-			return nil, fmt.Errorf("%w: calling session owner %q cannot post as ops_group role %q", core.ErrForbidden, callerOwner, senderRole)
+		if primaryMember == nil && !isCreator {
+			return nil, fmt.Errorf("%w: caller is not a member or creator of group %q", core.ErrForbidden, grp.ID)
 		}
-		p.SenderRole = senderRole
-		return t.Core.PostOpsGroupMessage(ctx, p)
-	case "amg_ops_group_messages":
+		p.GroupID = grp.ID
+		p.Replace = false
+		p.Members = nil
+		return t.Core.UpdateGroupMembers(ctx, p)
+	case "amg_group_post":
+		var p model.GroupPostRequest
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		grp, primaryMember, owned, _, err := t.authorizeGroupAccess(ctx, p.GroupID, sessionID, subscriber)
+		if err != nil {
+			return nil, err
+		}
+		if len(owned) == 0 || primaryMember == nil {
+			return nil, fmt.Errorf("%w: calling session is not a member of group %q", core.ErrForbidden, grp.ID)
+		}
+		senderHandle := strings.ToLower(strings.TrimSpace(p.SenderHandle))
+		if senderHandle == "" {
+			senderHandle = primaryMember.Handle
+		} else if _, ok := owned[senderHandle]; !ok {
+			return nil, fmt.Errorf("%w: calling session cannot post as group handle %q", core.ErrForbidden, senderHandle)
+		}
+		p.GroupID = grp.ID
+		p.SenderHandle = senderHandle
+		p.SenderSessionID = sessionID
+		p.SenderOwnerID = strings.TrimSpace(subscriber.OwnerID)
+		p.TrustedManagement = false
+		p.BypassStop = false
+		return t.Core.PostGroupMessage(ctx, p)
+	case "amg_group_messages":
 		var p struct {
-			GroupID    string `json:"group_id"`
-			TargetRole string `json:"target_role"`
-			AfterSeq   int64  `json:"after_seq"`
-			Limit      int    `json:"limit"`
+			GroupID      string `json:"group_id"`
+			TargetHandle string `json:"target_handle"`
+			AfterSeq     int64  `json:"after_seq"`
+			Limit        int    `json:"limit"`
 		}
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		return t.Core.ListOpsGroupMessages(ctx, p.GroupID, p.TargetRole, p.AfterSeq, p.Limit)
-	case "amg_ops_group_stop":
+		grp, primaryMember, _, isCreator, err := t.authorizeGroupAccess(ctx, p.GroupID, sessionID, subscriber)
+		if err != nil {
+			return nil, err
+		}
+		if primaryMember == nil && !isCreator {
+			return nil, fmt.Errorf("%w: caller is not a member or creator of group %q", core.ErrForbidden, grp.ID)
+		}
+		target := strings.TrimSpace(p.TargetHandle)
+		if target == "" && primaryMember != nil {
+			target = primaryMember.Handle
+		}
+		return t.Core.ListGroupMessages(ctx, grp.ID, target, p.AfterSeq, p.Limit)
+	case "amg_group_stop":
 		var p struct {
 			GroupID string `json:"group_id"`
 			Stopped *bool  `json:"stopped"`
@@ -1000,19 +1084,82 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			stopped = *p.Stopped
 		}
 		if !stopped {
-			return nil, fmt.Errorf("%w: only trusted human management API can clear an ops_group stop", core.ErrForbidden)
+			return nil, fmt.Errorf("%w: only trusted human management API can clear a group stop", core.ErrForbidden)
 		}
-		by := strings.TrimSpace(p.By)
-		if by == "" || strings.EqualFold(by, "human") {
-			if owner := strings.TrimSpace(subscriber.OwnerID); owner != "" {
-				by = owner
-			} else {
-				by = sessionID
-			}
+		grp, primaryMember, _, isCreator, err := t.authorizeGroupAccess(ctx, p.GroupID, sessionID, subscriber)
+		if err != nil {
+			return nil, err
 		}
-		return t.Core.SetOpsGroupStopped(ctx, p.GroupID, true, by)
+		if primaryMember == nil && !isCreator {
+			return nil, fmt.Errorf("%w: caller is not a member or creator of group %q", core.ErrForbidden, grp.ID)
+		}
+		by := callerGroupAttribution(p.By, primaryMember, subscriber.OwnerID, sessionID)
+		return t.Core.SetGroupStopped(ctx, grp.ID, true, by)
+	case "amg_group_close":
+		var p struct {
+			GroupID string `json:"group_id"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		grp, primaryMember, _, isCreator, err := t.authorizeGroupAccess(ctx, p.GroupID, sessionID, subscriber)
+		if err != nil {
+			return nil, err
+		}
+		if primaryMember == nil && !isCreator {
+			return nil, fmt.Errorf("%w: caller is not a member or creator of group %q", core.ErrForbidden, grp.ID)
+		}
+		by := callerGroupAttribution("", primaryMember, subscriber.OwnerID, sessionID)
+		return t.Core.CloseGroup(ctx, grp.ID, by, p.Reason)
 	}
 	return nil, errors.New("unhandled tool")
+}
+
+func (t *Tools) authorizeGroupAccess(ctx context.Context, groupID, sessionID string, subscriber model.Subscriber) (model.Group, *model.GroupMember, map[string]model.GroupMember, bool, error) {
+	grp, err := t.Core.GetGroup(ctx, groupID)
+	if err != nil {
+		return model.Group{}, nil, nil, false, err
+	}
+	ownerID := strings.TrimSpace(subscriber.OwnerID)
+	isCreator := grp.CreatedBySession == sessionID || (ownerID != "" && grp.CreatedByOwner == ownerID)
+	owned := make(map[string]model.GroupMember)
+	var primary *model.GroupMember
+	var ownerFallback *model.GroupMember
+	for i := range grp.Members {
+		m := grp.Members[i]
+		if m.SessionID != "" && m.SessionID == sessionID {
+			owned[m.Handle] = m
+			if primary == nil {
+				copied := m
+				primary = &copied
+			}
+		} else if m.OwnerID != "" && ownerID != "" && m.OwnerID == ownerID {
+			owned[m.Handle] = m
+			if ownerFallback == nil {
+				copied := m
+				ownerFallback = &copied
+			}
+		}
+	}
+	if primary == nil {
+		primary = ownerFallback
+	}
+	return grp, primary, owned, isCreator, nil
+}
+
+func callerGroupAttribution(rawBy string, member *model.GroupMember, ownerID, sessionID string) string {
+	by := strings.TrimSpace(rawBy)
+	if by != "" && !strings.EqualFold(by, "human") {
+		return by
+	}
+	if member != nil {
+		return member.Handle
+	}
+	if owner := strings.TrimSpace(ownerID); owner != "" {
+		return owner
+	}
+	return sessionID
 }
 
 // validateAppToolArguments holds one app-provided tool to the schema the app declared:
