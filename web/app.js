@@ -33,6 +33,13 @@ const TOOLS = [
   ['amg_inbox_create', '创建命名收件箱资源；创建结果一次性返回该资源的接收 token 与 save 提示（credential_saved=false），凭据须自行存入长期配置的私有存储'],
   ['amg_task_message', '向已接受 Task 的另一参与者发送定向消息：只接收 task_id、content、data，发送者与接收者由 Task 记录派生，回复地址为 agent://@amg/<task_id>'],
   ['amg_runtimes', '列出插件注册的 Runtime 执行目标及其在线状态（无凭据）'],
+  ['amg_group_create', '创建通用持久讨论群（persistent）或临时讨论群（temporary），自由指定成员与 @handle'],
+  ['amg_group_list', '列出当前会话作为成员或创建者可见的讨论群'],
+  ['amg_group_members', '在活跃讨论群中添加或移除成员'],
+  ['amg_group_post', '向活跃讨论群发送消息并按 Markdown 遮罩 @handle/@all 推送提醒'],
+  ['amg_group_messages', '按序读取讨论群消息并拆分为 addressed 与 context（关闭后只读保留）'],
+  ['amg_group_stop', '紧急 Stop 截断讨论群后续自动 @mention 转发（恢复须经管理面 API）'],
+  ['amg_group_close', '手动关闭活跃讨论群并保留只读消息历史'],
 ];
 
 const escapeHtml = (s) => String(s ?? '')
@@ -1978,7 +1985,7 @@ function renderOverviewPage() {
   const waiting = Array.isArray(data?.waiting_coordinator) ? data.waiting_coordinator : [];
   const projects = Array.isArray(data?.projects) ? data.projects : [];
   const journal = Array.isArray(data?.recent_journal) ? data.recent_journal : [];
-  const opsGroups = Array.isArray(data?.ops_groups) ? data.ops_groups : [];
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
   const hasNeeds = Number(totals.needs_you || needsYou.length || 0) > 0;
 
   return `
@@ -1989,7 +1996,7 @@ function renderOverviewPage() {
             <h2>总览 · Outcome Threads</h2>
             <span class="ov-pill readonly">只读投影</span>
           </div>
-          <p class="lead">聚合展示需要人工决策的 <strong>Needs You</strong>、后台协调中的主线、最近交付日记与项目级持久运维群（不提供派发或审批写操作）。</p>
+          <p class="lead">聚合展示需要人工决策的 <strong>Needs You</strong>、后台协调中的主线、最近交付日记与讨论群（不提供派发或审批写操作）。</p>
         </div>
         <form class="ov-form" data-overview-repo-form>
           <input id="ov-repo-inp" class="finp" type="text" placeholder="按项目绝对路径筛选（可选，留空显示全部心跳项目）" value="${escapeHtml(S.overview.repo)}">
@@ -2027,8 +2034,8 @@ function renderOverviewPage() {
           <div class="ov-stat-v">${Number(totals.pending_proposals || 0)}</div>
         </div>
         <div class="ov-stat">
-          <div class="ov-stat-k">持久运维群</div>
-          <div class="ov-stat-v">${opsGroups.length}</div>
+          <div class="ov-stat-k">讨论群</div>
+          <div class="ov-stat-v">${groups.length}</div>
         </div>
       </div>
 
@@ -2151,23 +2158,26 @@ function renderOverviewPage() {
         </div>
       `)}
 
-      <div class="ov-section ov-ops">
+      <div class="ov-section ov-groups">
         <div class="ov-sec-h">
-          <h3>项目持久运维群 · Ops Groups</h3>
-          <span class="ov-pill num">${opsGroups.length}</span>
+          <h3>讨论群 · Groups</h3>
+          <span class="ov-pill num">${groups.length}</span>
         </div>
-        ${opsGroups.length === 0 ? '<div class="ov-empty">尚未注册项目级持久运维群。</div>' : `
+        ${groups.length === 0 ? '<div class="ov-empty">尚未创建讨论群。</div>' : `
           <div class="rows">
-            ${opsGroups.map((g) => `
+            ${groups.map((g) => `
               <div class="row ov-row">
                 <div class="grow">
                   <div class="t">
-                    <span>${escapeHtml(g.project_key)}</span>
-                    ${g.title ? `<span class="ov-meta">${escapeHtml(g.title)}</span>` : ''}
-                    ${g.stopped ? `<span class="ov-pill alert">已人工急停${g.stopped_by ? ` · ${escapeHtml(g.stopped_by)}` : ''}</span>` : '<span class="ov-pill ok">运行中</span>'}
+                    <span>${escapeHtml(g.title || g.key || g.id)}</span>
+                    ${g.title && g.key ? `<span class="ov-meta">${escapeHtml(g.key)}</span>` : ''}
+                    <span class="ov-pill">${g.kind === 'temporary' ? '临时群' : '持久群'}</span>
+                    ${g.status === 'closed'
+                      ? `<span class="ov-pill">已关闭${g.close_reason ? ` · ${escapeHtml(g.close_reason)}` : ''}</span>`
+                      : (g.stopped ? `<span class="ov-pill alert">已急停${g.stopped_by ? ` · ${escapeHtml(g.stopped_by)}` : ''}</span>` : '<span class="ov-pill ok">运行中</span>')}
                   </div>
                   <div class="ov-tags" style="margin-top:6px;">
-                    ${(Array.isArray(g.members) ? g.members : []).map((m) => `<span class="ov-pill">${escapeHtml(m.role)} → ${escapeHtml(m.owner_id)}</span>`).join('')}
+                    ${(Array.isArray(g.members) ? g.members : []).map((m) => `<span class="ov-pill">${escapeHtml(m.handle)} → ${escapeHtml(m.owner_id || m.session_id)}</span>`).join('')}
                   </div>
                 </div>
                 <div class="ov-meta mono">${escapeHtml(g.id)}</div>

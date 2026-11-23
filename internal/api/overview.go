@@ -15,7 +15,7 @@ const overviewJournalCap = 20
 
 // OverviewResponse is the strictly read-only projection served to AMG Pad via
 // GET /api/v1/overview, combining Factory Outcome Threads / Needs You facts
-// (when the external factory plugin is installed) with AMG persistent ops groups.
+// (when the external factory plugin is installed) with AMG discussion groups.
 type OverviewResponse struct {
 	Available     bool                  `json:"available"`
 	ReadOnly      bool                  `json:"read_only"`
@@ -28,7 +28,7 @@ type OverviewResponse struct {
 	NeedsYou      []OverviewNeedsItem   `json:"needs_you"`
 	Waiting       []OverviewThread      `json:"waiting_coordinator"`
 	RecentJournal []OverviewJournalItem `json:"recent_journal"`
-	OpsGroups     []model.OpsGroup      `json:"ops_groups"`
+	Groups        []model.Group         `json:"groups"`
 	GeneratedAt   time.Time             `json:"generated_at"`
 }
 
@@ -187,13 +187,13 @@ func (s *Server) callReadOnlyAppTool(ctx context.Context, catalog model.AppToolC
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	opsGroups, err := s.Core.ListOpsGroups(ctx)
+	groups, err := s.Core.ListGroups(ctx, model.GroupListFilter{})
 	if err != nil {
 		reply(w, r, nil, err)
 		return
 	}
-	if opsGroups == nil {
-		opsGroups = []model.OpsGroup{}
+	if groups == nil {
+		groups = []model.Group{}
 	}
 
 	resp := OverviewResponse{
@@ -203,7 +203,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		NeedsYou:      []OverviewNeedsItem{},
 		Waiting:       []OverviewThread{},
 		RecentJournal: []OverviewJournalItem{},
-		OpsGroups:     opsGroups,
+		Groups:        groups,
 		GeneratedAt:   time.Now().UTC(),
 	}
 
@@ -235,7 +235,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if overviewTool == nil {
 		resp.Reason = "factory_plugin_not_installed"
 		resp.InstallHint = "amg plugin install <factory-skill-dir>/assets/amg-plugin"
-		resp.Headline = "Factory 插件未安装（仅展示 AMG 持久运维群）"
+		resp.Headline = "Factory 插件未安装（仅展示 AMG 讨论群）"
 		reply(w, r, resp, nil)
 		return
 	}

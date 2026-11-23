@@ -496,34 +496,52 @@ func (s *Server) routes() error {
 		drained, err := s.Core.DrainOwnerMailHolds(r.Context(), r.PathValue("id"), false)
 		reply(w, r, map[string]any{"drained": drained}, err)
 	})
-	s.mux.HandleFunc("GET /api/v1/ops-groups", func(w http.ResponseWriter, r *http.Request) {
-		groups, err := s.Core.ListOpsGroups(r.Context())
+	s.mux.HandleFunc("GET /api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
+		groups, err := s.Core.ListGroups(r.Context(), model.GroupListFilter{
+			Kind:   r.URL.Query().Get("kind"),
+			Status: r.URL.Query().Get("status"),
+		})
 		reply(w, r, map[string]any{"groups": groups}, err)
 	})
-	s.mux.HandleFunc("POST /api/v1/ops-groups", func(w http.ResponseWriter, r *http.Request) {
-		var req model.OpsGroupUpsertRequest
+	s.mux.HandleFunc("POST /api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
+		var req model.GroupCreateRequest
 		if err := decode(w, r, &req); err != nil {
 			reply(w, r, nil, err)
 			return
 		}
-		group, err := s.Core.UpsertOpsGroup(r.Context(), req)
+		group, err := s.Core.CreateGroup(r.Context(), req)
 		reply(w, r, group, err)
 	})
-	s.mux.HandleFunc("GET /api/v1/ops-groups/{id}", func(w http.ResponseWriter, r *http.Request) {
-		group, err := s.Core.GetOpsGroup(r.Context(), r.PathValue("id"))
+	s.mux.HandleFunc("GET /api/v1/groups/{id}", func(w http.ResponseWriter, r *http.Request) {
+		group, err := s.Core.GetGroup(r.Context(), r.PathValue("id"))
 		reply(w, r, group, err)
 	})
-	s.mux.HandleFunc("POST /api/v1/ops-groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
-		var req model.OpsGroupPostRequest
+	s.mux.HandleFunc("DELETE /api/v1/groups/{id}", func(w http.ResponseWriter, r *http.Request) {
+		err := s.Core.DeleteGroup(r.Context(), r.PathValue("id"))
+		reply(w, r, map[string]any{"deleted": true}, err)
+	})
+	s.mux.HandleFunc("PUT /api/v1/groups/{id}/members", func(w http.ResponseWriter, r *http.Request) {
+		var req model.GroupMembersUpdateRequest
 		if err := decode(w, r, &req); err != nil {
 			reply(w, r, nil, err)
 			return
 		}
 		req.GroupID = r.PathValue("id")
-		res, err := s.Core.PostOpsGroupMessage(r.Context(), req)
+		group, err := s.Core.UpdateGroupMembers(r.Context(), req)
+		reply(w, r, group, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req model.GroupPostRequest
+		if err := decode(w, r, &req); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		req.GroupID = r.PathValue("id")
+		req.TrustedManagement = true
+		res, err := s.Core.PostGroupMessage(r.Context(), req)
 		reply(w, r, res, err)
 	})
-	s.mux.HandleFunc("GET /api/v1/ops-groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("GET /api/v1/groups/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		afterSeq := int64(0)
 		if raw := r.URL.Query().Get("after_seq"); raw != "" {
 			n, err := strconv.ParseInt(raw, 10, 64)
@@ -542,10 +560,10 @@ func (s *Server) routes() error {
 			}
 			limit = n
 		}
-		res, err := s.Core.ListOpsGroupMessages(r.Context(), r.PathValue("id"), r.URL.Query().Get("target"), afterSeq, limit)
+		res, err := s.Core.ListGroupMessages(r.Context(), r.PathValue("id"), r.URL.Query().Get("target"), afterSeq, limit)
 		reply(w, r, res, err)
 	})
-	s.mux.HandleFunc("POST /api/v1/ops-groups/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("POST /api/v1/groups/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Stopped *bool  `json:"stopped"`
 			By      string `json:"by"`
@@ -558,7 +576,22 @@ func (s *Server) routes() error {
 		if p.Stopped != nil {
 			stopped = *p.Stopped
 		}
-		group, err := s.Core.SetOpsGroupStopped(r.Context(), r.PathValue("id"), stopped, p.By)
+		group, err := s.Core.SetGroupStopped(r.Context(), r.PathValue("id"), stopped, p.By)
+		reply(w, r, group, err)
+	})
+	s.mux.HandleFunc("POST /api/v1/groups/{id}/close", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			By     string `json:"by"`
+			Reason string `json:"reason"`
+		}
+		if err := decode(w, r, &p); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		if strings.TrimSpace(p.By) == "" {
+			p.By = "human"
+		}
+		group, err := s.Core.CloseGroup(r.Context(), r.PathValue("id"), p.By, p.Reason)
 		reply(w, r, group, err)
 	})
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)

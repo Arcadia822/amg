@@ -1,6 +1,6 @@
 # Agent messages
 
-Agents send one-way messages to a named Inbox (`inbox.<id>` or bare `inb_<id>` resource ID) using `amg_send`. The retired `session.<id>` and `agent.<owner>` default addresses are refused for send, target resolution, and subscription. Pre-cutover `session.<id>` / `agent.<owner>` retained history remains readable **without** an Inbox token via `legacy_inbox_read_grants` and same-owner sibling session relations; named Inbox reads and subscriptions require the Inbox token **and** its bound `(owner_id, harness, canonical workspace)` profile tuple. Task-scoped parent/child messages use `amg_task_message` while accepted ([Task](task.md)), and project-level persistent role coordination uses [Ops Group](ops-group.md).
+Agents send one-way messages to a named Inbox (`inbox.<id>` or bare `inb_<id>` resource ID) using `amg_send`. The retired `session.<id>` and `agent.<owner>` default addresses are refused for send, target resolution, and subscription. Pre-cutover `session.<id>` / `agent.<owner>` retained history remains readable **without** an Inbox token via `legacy_inbox_read_grants` and same-owner sibling session relations; named Inbox reads and subscriptions require the Inbox token **and** its bound `(owner_id, harness, canonical workspace)` profile tuple. Task-scoped parent/child messages use `amg_task_message` while accepted ([Task](task.md)), and multi-party persistent or temporary discussions use [Discussion Groups](groups.md).
 
 ## Sub-features
 

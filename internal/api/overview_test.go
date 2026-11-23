@@ -133,12 +133,13 @@ func TestOverviewDegradedWithoutFactoryPlugin(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = svc.Close() })
 
-	if _, err := svc.UpsertOpsGroup(ctx, model.OpsGroupUpsertRequest{
-		ProjectKey: "factory-io-mono",
-		Title:      "Factory Ops",
-		Members: []model.OpsGroupMember{
-			{Role: "luna", OwnerID: "luna"},
-			{Role: "hornet", OwnerID: "hornet"},
+	if _, err := svc.CreateGroup(ctx, model.GroupCreateRequest{
+		Key:   "team-alpha",
+		Kind:  model.GroupKindPersistent,
+		Title: "Team Alpha",
+		Members: []model.GroupMember{
+			{Handle: "alice", OwnerID: "alice"},
+			{Handle: "bob", OwnerID: "bob"},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -164,8 +165,8 @@ func TestOverviewDegradedWithoutFactoryPlugin(t *testing.T) {
 	if resp.InstallHint == "" {
 		t.Fatal("expected non-empty install_hint when factory plugin is absent")
 	}
-	if len(resp.OpsGroups) != 1 || resp.OpsGroups[0].ProjectKey != "factory-io-mono" {
-		t.Fatalf("expected ops_groups even when factory plugin absent, got %#v", resp.OpsGroups)
+	if len(resp.Groups) != 1 || resp.Groups[0].Key != "team-alpha" {
+		t.Fatalf("expected groups even when factory plugin absent, got %#v", resp.Groups)
 	}
 }
 
@@ -177,10 +178,20 @@ func TestOverviewProjectsFactoryDataAndReadOnlyScope(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = svc.Close() })
 
-	if _, err := svc.UpsertOpsGroup(ctx, model.OpsGroupUpsertRequest{
-		ProjectKey: "factory-io-mono",
-		Title:      "Factory Ops",
-		Members:    []model.OpsGroupMember{{Role: "luna", OwnerID: "luna"}},
+	if _, err := svc.CreateGroup(ctx, model.GroupCreateRequest{
+		Key:     "team-alpha",
+		Kind:    model.GroupKindPersistent,
+		Title:   "Team Alpha",
+		Members: []model.GroupMember{{Handle: "alice", OwnerID: "alice"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateGroup(ctx, model.GroupCreateRequest{
+		Key:         "scratch-sync",
+		Kind:        model.GroupKindTemporary,
+		Title:       "Scratch Sync",
+		ClosePolicy: model.GroupClosePolicyManual,
+		Members:     []model.GroupMember{{Handle: "worker-1", OwnerID: "worker-1"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +243,8 @@ func TestOverviewProjectsFactoryDataAndReadOnlyScope(t *testing.T) {
 	if len(resp.RecentJournal) != 1 || resp.RecentJournal[0].Key != "run-alpha-0@r2:completed" {
 		t.Fatalf("unexpected recent_journal: %#v", resp.RecentJournal)
 	}
-	if len(resp.OpsGroups) != 1 {
-		t.Fatalf("expected ops_groups preserved, got %#v", resp.OpsGroups)
+	if len(resp.Groups) != 2 {
+		t.Fatalf("expected 2 groups preserved, got %#v", resp.Groups)
 	}
 
 	// 2) Explicit ?repo= query bypasses factory_heartbeat_repos
