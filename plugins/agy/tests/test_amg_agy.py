@@ -517,6 +517,40 @@ class AmgAgyPluginTest(unittest.TestCase):
             self.assertIn("stop event", out["reason"])
             self.assertEqual(self.state.ended_calls, [])
 
+    def test_standalone_stop_receives_an_event_arriving_during_wait(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["buffer_context"].__globals__
+        payload = {"conversationId": "conv_standalone", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "executionNum": 0}
+        with patch.dict(os.environ, self.env):
+            def arrive():
+                g["buffer_context"]("conv_standalone", "notification:evt_standalone", "notification", "new Feishu message", event_id="evt_standalone", app_id="lark")
+
+            timer = threading.Timer(0.45, arrive)
+            timer.start()
+            try:
+                out = self._run_hook("stop", payload, {"AMG_AGY_STOP_WAIT_SECONDS": "2"})
+                self.assertEqual(out["decision"], "continue")
+                self.assertIn("evt_standalone", out["reason"])
+                self.assertIn("new Feishu message", out["reason"])
+            finally:
+                timer.join()
+
+
+    def test_configured_host_wake_defers_then_submits_one_fixed_message(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["wake_if_needed"].__globals__
+        command = self.root / "wake"
+        log = self.root / "wake-argv"
+        command.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$WAKE_TEST_LOG"\nexit "$WAKE_TEST_STATUS"\n')
+        command.chmod(0o700)
+        with patch.dict(os.environ, {**self.env, "WAKE_TEST_LOG": str(log), "WAKE_TEST_STATUS": "75"}):
+            g["buffer_context"]("conv_host", "evt", "notification", "private message")
+            g["wake_if_needed"]("conv_host", lambda: True, self.fail, str(command), 321)
+            os.environ["WAKE_TEST_STATUS"] = "0"
+            for _ in range(2):
+                g["wake_if_needed"]("conv_host", lambda: True, self.fail, str(command), 321)
+            self.assertEqual(log.read_text().splitlines(), ["conv_host", "321", g["WAKE_MARKER"]] * 2)
+            self.assertIn("private message", g["take_live_context"]("conv_host"))
+
+
     def test_sse_watcher_frames_dedup_generation_reset_and_clean_detach(self) -> None:
         self.state.reject_stale_generation = True
         ep_file = self.root / "state" / "conv_watch" / "endpoint.json"
@@ -540,6 +574,8 @@ class AmgAgyPluginTest(unittest.TestCase):
             entries = [json.loads(line) for line in msg.splitlines() if line.startswith("{")]
             self.assertEqual(len(entries), 4)
             self.assertIn("完整正文", entries[0]["text"])
+            self.assertEqual(entries[0]["event_id"], "evt_complete")
+            self.assertEqual(entries[0]["app_id"], "lark")
             self.assertNotIn("amg_open", entries[0]["text"])
             self.assertIn('amg_open({"event_id": "evt_trunc"})', entries[1]["text"])
             self.assertIn("task tsk_1 message from agent_a (reply_to=agent://@amg/tsk_1): hi from worker", entries[2]["text"])
@@ -652,6 +688,8 @@ class AmgAgyPluginTest(unittest.TestCase):
         finally:
             ls_srv.shutdown()
             ls_srv.server_close()
+
+
 
     def test_mcp_bridge_contract_caching_credentials_and_effects(self) -> None:
         self.state.schema_gzip = True

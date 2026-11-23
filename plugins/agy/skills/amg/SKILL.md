@@ -15,7 +15,7 @@ This plugin connects the current Antigravity (`agy`) session to your AMG gateway
 ## Delivery boundary
 
 - During an active turn (`PreInvocation` after tools and `Stop`), buffered live events wake continuation cleanly.
-- Spontaneous wake while completely idle requires Antigravity Language Server credentials (`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`) to queue a fixed payload-free `[AMG wake]` marker via `agentapi`. When those environment variables are absent (such as standalone `agy` CLI sessions), events stay buffered until your next turn; use `amg_wait` when you explicitly want to wait while idle.
+- Antigravity can wake an idle conversation when the host exposes its Language Server endpoint. Standalone CLI can continue a turn on notifications received during its optional `Stop` wait (`AMG_AGY_STOP_WAIT_SECONDS`, up to 25 seconds). After the turn stops, pending notifications become visible on the next turn or through `amg_wait`.
 
 ## Read before you claim
 
