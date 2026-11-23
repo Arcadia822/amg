@@ -160,21 +160,26 @@ func TestStatusProbeCancellationKillsTheWholeInvocationGroup(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pids")
 	script := writeScript(t, t.TempDir(), "tern", stalledBody(pidFile))
 	provider, _, _ := newTestProvider(t, withLocalTern(script, nil))
+	target, err := provider.config.ResolveTarget(RuntimeIDLocal)
+	if err != nil {
+		t.Fatalf("failed to resolve local target: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan time.Duration, 1)
+	defer cancel()
+	done := make(chan struct{}, 1)
 	go func() {
-		start := time.Now()
-		_, _ = provider.HandleStatus(ctx, RuntimeStatusParams{RuntimeID: RuntimeIDLocal})
-		done <- time.Since(start)
+		_, _, _ = provider.client.CheckStatus(ctx, target)
+		done <- struct{}{}
 	}()
 
 	pids := awaitPIDFile(t, pidFile)
+	start := time.Now()
 	cancel()
 
 	select {
-	case elapsed := <-done:
-		if elapsed > statusAnswerBudget {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > statusAnswerBudget {
 			t.Errorf("a cancelled probe took %v, above the budget %v", elapsed, statusAnswerBudget)
 		}
 	case <-time.After(probeHangGuard):
