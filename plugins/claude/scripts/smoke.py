@@ -329,7 +329,9 @@ send_rpc = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"n
 send_text = ((send_rpc.get("result") or {}).get("content") or [{}])[0].get("text", "")
 created_via_mcp = json.loads(send_text) if send_text.strip().startswith("{") else {}
 owner = (created_via_mcp.get("inbox") or {}).get("owner_id")
-check("MCP-created inbox belongs to the live session", owner == LIVE_SID, f"owner={owner} {send_text[:80]}")
+inbox_id = (created_via_mcp.get("inbox") or {}).get("id", "")
+live_owner = (subscriber(LIVE_SID) or {}).get("owner_id")
+check("MCP-created inbox belongs to the live session", bool(owner) and owner == live_owner and inbox_id.startswith("inb_"), f"owner={owner} live_owner={live_owner} {send_text[:80]}")
 
 proc.stdin.close()
 try:

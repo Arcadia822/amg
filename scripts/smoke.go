@@ -61,7 +61,9 @@ const (
 var canonicalTools = []string{
 	"amg_app",
 	"amg_apps",
+	"amg_channels",
 	"amg_send",
+	"amg_session_facts",
 	"amg_subscribe",
 	"amg_subscriptions",
 	"amg_unsubscribe",
@@ -69,6 +71,9 @@ var canonicalTools = []string{
 	"amg_wait",
 	"amg_catalog",
 	"amg_inbox_create",
+	"amg_ops_group_messages",
+	"amg_ops_group_post",
+	"amg_ops_group_stop",
 	"amg_task_create",
 	"amg_task_message",
 	"amg_task_update",
@@ -186,7 +191,6 @@ func (r *runner) group(name string) bool {
 }
 
 var knownScenarioGroups = []string{
-	"env.inventory",
 	"runtime.registered_target",
 	"cli.transport",
 	"session.register",
@@ -260,6 +264,9 @@ func scenarioDependenciesFor(s string) []string {
 	}
 	if s == "catalog.refresh" || s == "refresh" {
 		return []string{"session.register", "plugin.external"}
+	}
+	if s == "detail.readonly" || s == "clear.targets" || s == "session.isolation" || s == "filter.strictness" || s == "notification.replacement" {
+		return []string{"session.register", "subscription.setup"}
 	}
 	if strings.Contains(s, "transport") {
 		return []string{"session.register", "catalog.schema", "runtime.registered_target"}
@@ -3933,7 +3940,6 @@ func (r *runner) run(cfg config) (report, error) {
 		sessionSource: sessionSource,
 		manifestEnv:   manifestEnv,
 	}
-	r.checkEnvironment(e)
 	r.checkRuntimeTarget(e)
 
 	f := &fixture{}
@@ -3967,53 +3973,6 @@ func (r *runner) run(cfg config) (report, error) {
 	rep := r.buildReport(cfg, e)
 	r.writeEvidence(e, rep)
 	return rep, nil
-}
-
-// checkEnvironment records the exact prerequisites that the later checks depend
-// on. It never hides a missing prerequisite: the dependent check fails and
-// names it.
-func (r *runner) checkEnvironment(e *env) {
-	if !r.group("env.inventory") {
-		return
-	}
-	evidence := map[string]any{}
-	ompPath, ompErr := exec.LookPath("omp")
-	goPath, goErr := exec.LookPath("go")
-	evidence["omp"] = ompPath
-	evidence["go"] = goPath
-	// The omp CLI is a prerequisite of the Runtime provider that hosts the
-	// harness, not of the gateway: the gateway never starts a harness process.
-	evidence["runtime_plugin"] = e.runtime.pluginDir
-	evidence["runtime_candidates"] = runtimeDeclaringPluginDirs(e.repo)
-	missing := []string{}
-	if ompErr != nil {
-		evidence["omp_missing"] = "no omp CLI on PATH; a Runtime provider that hosts OMP needs it"
-		evidence["omp_error"] = ompErr.Error()
-	}
-	if goErr != nil {
-		missing = append(missing, "go toolchain (example plugins run via `go run`)")
-		evidence["go_error"] = goErr.Error()
-	}
-	for label, path := range map[string]string{
-		"extension":     e.extPath,
-		"web_dir":       e.webDir,
-		"sentry_plugin": e.sentryDir,
-		"slack_plugin":  e.slackDir,
-	} {
-		if _, err := os.Stat(path); err != nil {
-			missing = append(missing, fmt.Sprintf("%s at %s", label, path))
-			evidence[label+"_error"] = err.Error()
-		}
-	}
-	sort.Strings(missing)
-	evidence["gateway_version"] = ""
-	if out, err := exec.Command(e.bin, "help").CombinedOutput(); err == nil {
-		evidence["gateway_help"] = strings.TrimSpace(string(out))
-	}
-	if len(missing) > 0 {
-		evidence["missing"] = missing
-	}
-	r.pass("env.inventory", "recorded the harness, toolchain and repository asset prerequisites", evidence)
 }
 
 // ---------------------------------------------------------------------------
@@ -7213,6 +7172,40 @@ func mcpSubscribeSchema(e *env, session string) (map[string]any, error) {
 	return nil, errors.New("the remote MCP tool list does not offer amg_subscribe")
 }
 
+func resolveSchemaRef(defs map[string]any, node map[string]any) map[string]any {
+	if node == nil {
+		return nil
+	}
+	ref, _ := node["$ref"].(string)
+	if strings.HasPrefix(ref, "#/$defs/") && defs != nil {
+		key := strings.TrimPrefix(ref, "#/$defs/")
+		if target, ok := defs[key].(map[string]any); ok {
+			return target
+		}
+	}
+	return node
+}
+
+func collectSchemaEnumValues(defs map[string]any, raw map[string]any, values map[string]bool) {
+	value := resolveSchemaRef(defs, raw)
+	if value == nil {
+		return
+	}
+	for _, declared := range schemaEnumValues(value) {
+		values[declared] = true
+	}
+	if inItems, ok := value["items"].(map[string]any); ok {
+		for _, declared := range schemaEnumValues(resolveSchemaRef(defs, inItems)) {
+			values[declared] = true
+		}
+	}
+	for _, scalar := range objectItems(value["anyOf"]) {
+		for _, declared := range schemaEnumValues(resolveSchemaRef(defs, scalar)) {
+			values[declared] = true
+		}
+	}
+}
+
 // subscribeAppBranch finds the discriminator branch the subscribe schema publishes for
 // one app id and returns the filter paths and filter values that branch declares, so a
 // check can assert the real published enum instead of the tool name alone.
@@ -7220,6 +7213,7 @@ func subscribeAppBranch(schema map[string]any, appID string) (bool, map[string]b
 	paths := map[string]bool{}
 	values := map[string]bool{}
 	found := false
+	defs, _ := schema["$defs"].(map[string]any)
 	for _, branch := range objectItems(schema["oneOf"]) {
 		properties, _ := branch["properties"].(map[string]any)
 		if !schemaEnumHas(properties["app"], appID) {
@@ -7233,18 +7227,16 @@ func subscribeAppBranch(schema map[string]any, appID string) (bool, map[string]b
 			for _, path := range schemaEnumValues(fields["path"]) {
 				paths[path] = true
 			}
-			value, _ := fields["value"].(map[string]any)
-			for _, declared := range schemaEnumValues(value) {
-				values[declared] = true
+			if value, ok := fields["value"].(map[string]any); ok {
+				collectSchemaEnumValues(defs, value, values)
 			}
-			if inItems, ok := value["items"].(map[string]any); ok {
-				for _, declared := range schemaEnumValues(inItems) {
-					values[declared] = true
-				}
-			}
-			for _, scalar := range objectItems(value["anyOf"]) {
-				for _, declared := range schemaEnumValues(scalar) {
-					values[declared] = true
+			for _, constraint := range objectItems(alternative["allOf"]) {
+				resolved := resolveSchemaRef(defs, constraint)
+				for _, opCase := range objectItems(resolved["oneOf"]) {
+					caseProps, _ := opCase["properties"].(map[string]any)
+					if value, ok := caseProps["value"].(map[string]any); ok {
+						collectSchemaEnumValues(defs, value, values)
+					}
 				}
 			}
 		}
@@ -9178,31 +9170,33 @@ func (r *runner) checkToolNewSessionLifecycle(e *env, f *fixture) {
 	// future launches and must not terminate the running session.
 	cancelErr := e.unsubscribe(trigger.SessionID, sub.ID)
 	statusAfterCancel := e.sessionStatus(trigger.SessionID)
-	_, goneFound, goneErr := e.subscriptionByID(sub.ID)
+	cancelledSub, cancelledFound, cancelledErr := e.subscriptionByID(sub.ID)
 	again, _, _, againErr := e.postWebhook(githubIssuePayload("opened", 63, "arcadia/amg", "Smoke: tool-created new-session after cancel"),
 		githubHeaders("issues", "smoke-gh-tool-omp-cancel"))
 	time.Sleep(1500 * time.Millisecond)
 	triggers, triggersErr := e.uiTriggers(owner)
 	_, relaunched := triggerFor(triggers, again.ID, sub.ID)
 	cancelEvidence := map[string]any{
-		"cancel_error":             errText(cancelErr),
-		"session_status":           statusAfterCancel,
-		"session_still_active":     statusAfterCancel == "active",
-		"subscription_still_there": goneFound,
-		"read_error":               errText(goneErr),
-		"after_cancel_event":       again.ID,
-		"after_cancel_error":       errText(againErr),
-		"relaunched":               relaunched,
-		"trigger_read_error":       errText(triggersErr),
+		"cancel_error":         errText(cancelErr),
+		"session_status":       statusAfterCancel,
+		"session_still_active": statusAfterCancel == "active",
+		"subscription_found":   cancelledFound,
+		"subscription_after":   cancelledSub,
+		"read_error":           errText(cancelledErr),
+		"after_cancel_event":   again.ID,
+		"after_cancel_error":   errText(againErr),
+		"relaunched":           relaunched,
+		"trigger_read_error":   errText(triggersErr),
 	}
 	evidence["cancellation"] = cancelEvidence
 	switch {
 	case cancelErr != nil:
 		r.fail(cancelCheck, "the launched session of the same stable identity could not cancel the subscription: "+cancelErr.Error(), cancelEvidence)
-	case goneErr != nil:
-		r.fail(cancelCheck, "re-read the cancelled subscription: "+goneErr.Error(), cancelEvidence)
-	case goneFound:
-		r.fail(cancelCheck, "the cancelled subscription is still listed by the management route", cancelEvidence)
+	case cancelledErr != nil:
+		r.fail(cancelCheck, "re-read the cancelled subscription: "+cancelledErr.Error(), cancelEvidence)
+	case !cancelledFound || cancelledSub.Status != "cancelled" || cancelledSub.Enabled || cancelledSub.TerminatedAt == "":
+		r.fail(cancelCheck, fmt.Sprintf("the cancelled subscription did not retain terminal cancelled state (found=%v status=%q enabled=%v terminated_at=%q)",
+			cancelledFound, cancelledSub.Status, cancelledSub.Enabled, cancelledSub.TerminatedAt), cancelEvidence)
 	case statusAfterCancel != "active":
 		r.fail(cancelCheck, fmt.Sprintf("cancelling the subscription changed the running session status to %q", statusAfterCancel), cancelEvidence)
 	case triggersErr != nil:
