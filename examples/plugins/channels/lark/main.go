@@ -204,6 +204,7 @@ func run(logger *channel.Logger) error {
 				OnEventRead:             b.eventRead,
 				OnSchedule:              b.handleScheduleFire,
 				OnManage:                b.handleManage,
+				OnSend:                  b.handleSend,
 			},
 		},
 	})

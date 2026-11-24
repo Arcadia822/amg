@@ -1561,6 +1561,109 @@ func TestAppSendAdmitsTheComposedEvent(t *testing.T) {
 	}
 }
 
+type outboundComposerStub struct {
+	composerStub
+	app        string
+	resourceID string
+	receipt    any
+	sendErr    error
+	sent       []model.AppSendRequest
+}
+
+func (o *outboundComposerStub) ResolveTarget(target string) (string, string) {
+	if target == o.resourceID {
+		return o.app, o.resourceID
+	}
+	return "", ""
+}
+
+func (o *outboundComposerStub) ResolveTargetApp(target string) string {
+	app, _ := o.ResolveTarget(target)
+	return app
+}
+
+func (o *outboundComposerStub) SupportsOutboundSend(app string) bool {
+	return app == o.app
+}
+
+func (o *outboundComposerStub) SendAppMessage(_ context.Context, scope model.ToolCallScope, req model.AppSendRequest) (any, error) {
+	if scope == nil || scope.AppID() != o.app {
+		return nil, fmt.Errorf("missing scope")
+	}
+	o.sent = append(o.sent, req)
+	if o.sendErr != nil {
+		return nil, o.sendErr
+	}
+	return o.receipt, nil
+}
+
+func TestSendWithOutcomeEnforcesOwnerBoundResourceAuthorization(t *testing.T) {
+	ctx := context.Background()
+	management := model.WithAccessContext(ctx, model.AccessContext{Management: true})
+	outbound := &outboundComposerStub{
+		app:        "lark",
+		resourceID: "feishu_test_1",
+		receipt:    map[string]any{"message_id": "om_test_1"},
+	}
+	svc := newTestService(t, Options{
+		Catalog: &stubCatalog{apps: []model.App{{
+			ID:      "lark",
+			Name:    "Feishu",
+			Enabled: true,
+			Resources: []model.AppResource{{
+				ID:          "feishu_test_1",
+				Name:        "Feishu Test",
+				Channel:     "instance.feishu_test_1",
+				BindingMode: explicitOwnerBinding,
+				Status:      "active",
+			}},
+		}}},
+		MessageComposer: outbound,
+	})
+	if err := svc.PutAgent(ctx, model.Subscriber{ID: "agent_owner", Title: "Owner"}, model.AgentSettings{Harness: "omp", Workspace: "/tmp/w"}); err != nil {
+		t.Fatal(err)
+	}
+	ownerSess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_owner", OwnerID: "agent_owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSess, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_foreign", OwnerID: "agent_other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unbound resource must be rejected.
+	if _, err := svc.SendWithOutcome(ctx, ownerSess.ID, model.SendRequest{Target: "feishu_test_1", Content: "hi"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unbound resource must be forbidden, got %v", err)
+	}
+	if len(outbound.sent) != 0 {
+		t.Fatalf("unbound resource must not invoke outbound sender")
+	}
+
+	if _, err := svc.BindAppResource(management, "lark", "feishu_test_1", "agent_owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-owner must be rejected.
+	if _, err := svc.SendWithOutcome(ctx, foreignSess.ID, model.SendRequest{Target: "feishu_test_1", Content: "hi"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("cross-owner must be forbidden, got %v", err)
+	}
+	if len(outbound.sent) != 0 {
+		t.Fatalf("cross-owner must not invoke outbound sender")
+	}
+
+	// Matching owner succeeds.
+	outcome, err := svc.SendWithOutcome(ctx, ownerSess.ID, model.SendRequest{
+		Target: "feishu_test_1", Title: "T", Content: "hi", Mode: "send", RenderMode: "card",
+	})
+	if err != nil {
+		t.Fatalf("owner send must succeed: %v", err)
+	}
+	if outcome.Receipt == nil || len(outbound.sent) != 1 || outbound.sent[0].ResourceID != "feishu_test_1" || outbound.sent[0].SenderOwnerID != "agent_owner" {
+		t.Fatalf("unexpected outbound outcome/request: %+v %+v", outcome, outbound.sent)
+	}
+}
+
 // TestClearWithoutAppScopeAuthorizesOnlyReadableApps verifies the fan-out clear path
 // resolves its authorization before opening the write transaction, and touches
 // exactly the Apps the request may read: a credential-less request still reads a

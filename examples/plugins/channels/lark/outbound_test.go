@@ -1,0 +1,311 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/arcadia/amg/examples/plugins/channels/internal/fakelark"
+	"github.com/arcadia/amg/pkg/model"
+)
+
+func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	scope.caller.OperationID = "op-proactive-1"
+
+	// 1. Default Markdown-as-card rendering with title.
+	raw, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:           "lark",
+		ResourceID:      b.resource.ID,
+		SenderSessionID: "sess_worker",
+		SenderOwnerID:   "agent_owner",
+		Request: model.SendRequest{
+			Format:  "amg.message.v1",
+			Target:  b.resource.ID,
+			Title:   "每日进展汇总",
+			Content: "## 完成项\n- 构建通过\n- 覆盖测试",
+		},
+	})
+	if err != nil {
+		t.Fatalf("proactive card send failed: %v", err)
+	}
+	receipt, ok := raw.(outboundReceipt)
+	if !ok {
+		t.Fatalf("expected outboundReceipt, got %T", raw)
+	}
+	if !receipt.Delivered || receipt.Mode != sendModeProactive || receipt.RenderMode != renderModeCard || receipt.MessageID == "" || receipt.ConversationID != fakeDirectChatID || receipt.Verified {
+		t.Fatalf("unexpected proactive receipt: %+v", receipt)
+	}
+
+	sends := platform.Sends()
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 platform send, got %d", len(sends))
+	}
+	s := sends[0]
+	if s.Kind != "create" || s.ReceiveType != receiveIDTypeOpen || s.ReceiveID != "ou_owner" || s.MsgType != msgTypeInteractive {
+		t.Fatalf("unexpected platform send: %+v", s)
+	}
+	if !strings.HasPrefix(s.UUID, "send-") || len(s.UUID) > 50 {
+		t.Fatalf("unexpected proactive UUID: %q", s.UUID)
+	}
+	var card map[string]any
+	if err := json.Unmarshal([]byte(s.Content), &card); err != nil {
+		t.Fatalf("card payload is not valid JSON: %v", err)
+	}
+	if card["schema"] != "2.0" {
+		t.Fatalf("expected Feishu Schema 2.0 card, got %+v", card)
+	}
+	header, _ := card["header"].(map[string]any)
+	titleObj, _ := header["title"].(map[string]any)
+	if titleObj["content"] != "每日进展汇总" {
+		t.Fatalf("expected card title, got %+v", card["header"])
+	}
+	body, _ := card["body"].(map[string]any)
+	elements, _ := body["elements"].([]any)
+	if len(elements) != 1 {
+		t.Fatalf("expected 1 markdown element, got %+v", body)
+	}
+	elem, _ := elements[0].(map[string]any)
+	if elem["tag"] != "markdown" || elem["content"] != "## 完成项\n- 构建通过\n- 覆盖测试" {
+		t.Fatalf("unexpected markdown element: %+v", elem)
+	}
+
+	// 2. Proactive send without title omits header.
+	scope.caller.OperationID = ""
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:  "amg.message.v1",
+			Target:  b.resource.ID,
+			Content: "plain markdown body",
+		},
+	}); err != nil {
+		t.Fatalf("titleless card send failed: %v", err)
+	}
+	var titleless map[string]any
+	_ = json.Unmarshal([]byte(platform.Sends()[1].Content), &titleless)
+	if _, hasHeader := titleless["header"]; hasHeader {
+		t.Fatalf("titleless card should omit header, got %+v", titleless["header"])
+	}
+
+	// 3. Explicit plain-text option.
+	rawText, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:     "amg.message.v1",
+			Target:     b.resource.ID,
+			Title:      "纯文本标题",
+			Content:    "正文第一行",
+			RenderMode: renderModeText,
+		},
+	})
+	if err != nil {
+		t.Fatalf("proactive plain-text send failed: %v", err)
+	}
+	textReceipt := rawText.(outboundReceipt)
+	if textReceipt.RenderMode != renderModeText || textReceipt.MessageID == "" {
+		t.Fatalf("unexpected plain-text receipt: %+v", textReceipt)
+	}
+	last := platform.Sends()[2]
+	if last.MsgType != msgTypeText || !strings.Contains(last.Content, "纯文本标题") || !strings.Contains(last.Content, "正文第一行") {
+		t.Fatalf("expected plain-text message, got %+v", last)
+	}
+
+	// 4. Custom Schema 2.0 card passthrough.
+	customCard := `{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"Custom"}},"body":{"elements":[{"tag":"markdown","content":"**ok**"}]}}`
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:  "amg.message.v1",
+			Target:  b.resource.ID,
+			Content: "",
+			Card:    json.RawMessage(customCard),
+		},
+	}); err != nil {
+		t.Fatalf("custom card send failed: %v", err)
+	}
+	if got := platform.Sends()[3]; got.MsgType != msgTypeInteractive || got.Content != customCard {
+		t.Fatalf("custom card must pass through verbatim, got %+v", got)
+	}
+}
+
+func TestHandleSendReplyModeCardThreadAndReplay(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+	recorder := &replyRecorder{}
+	scope.recorder = recorder
+
+	// 1. Reply mode renders Markdown card by default and records verified receipt.
+	raw, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:         "amg.message.v1",
+			Target:         b.resource.ID,
+			Title:          "任务回复",
+			Content:        "已完成：\n1. 第一步\n2. 第二步",
+			Mode:           sendModeReply,
+			ReplyToEventID: "evt_inbound_card_1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("reply card send failed: %v", err)
+	}
+	receipt := raw.(outboundReceipt)
+	if !receipt.Delivered || receipt.Mode != sendModeReply || receipt.RenderMode != renderModeCard || !receipt.Verified || receipt.ConversationID != fakeDirectChatID || receipt.ReplyToEventID != "evt_inbound_card_1" {
+		t.Fatalf("unexpected reply card receipt: %+v", receipt)
+	}
+	if len(recorder.replies) != 1 || recorder.replies[0].InboundEventID != "evt_inbound_card_1" || recorder.replies[0].MessageID != receipt.MessageID {
+		t.Fatalf("expected verified reply recording, got %+v", recorder.replies)
+	}
+	s := platform.Sends()[0]
+	if s.Kind != "create" || s.ReceiveType != receiveIDTypeChat || s.ReceiveID != fakeDirectChatID || s.MsgType != msgTypeInteractive {
+		t.Fatalf("unexpected reply send on platform: %+v", s)
+	}
+
+	// 2. Reply in thread uses Im.Message.Reply with ReplyInThread(true) and returns thread_id.
+	platform.SetMessageChat("om_inbound_msg_2", fakeDirectChatID)
+	scope.preparePlan = &model.BotChannelReplyPlan{
+		AppID:            "lark",
+		ResourceID:       b.resource.ID,
+		InboundEventID:   "evt_inbound_thread_2",
+		InboundMessageID: "om_inbound_msg_2",
+		ConversationID:   fakeDirectChatID,
+		IdempotencyKey:   "channel-reply-thread-2",
+	}
+	rawThread, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:         "amg.message.v1",
+			Target:         b.resource.ID,
+			Content:        "线程卡片回复",
+			ReplyToEventID: "evt_inbound_thread_2",
+			ReplyInThread:  true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("reply in thread failed: %v", err)
+	}
+	threadReceipt := rawThread.(outboundReceipt)
+	if !threadReceipt.Verified || threadReceipt.ThreadID == "" || threadReceipt.MessageID == "" {
+		t.Fatalf("expected thread reply verification and thread_id, got %+v", threadReceipt)
+	}
+	sThread := platform.Sends()[1]
+	if sThread.Kind != "reply" || sThread.MessageID != "om_inbound_msg_2" || !sThread.InThread || sThread.MsgType != msgTypeInteractive {
+		t.Fatalf("expected threaded interactive reply, got %+v", sThread)
+	}
+
+	// 3. Replay returns existing message without sending again.
+	scope.preparePlan = &model.BotChannelReplyPlan{
+		AppID:          "lark",
+		ResourceID:     b.resource.ID,
+		InboundEventID: "evt_inbound_replayed",
+		ConversationID: fakeDirectChatID,
+		IdempotencyKey: "channel-reply-replayed",
+		Replay:         true,
+		MessageID:      "om_replayed_1",
+	}
+	rawReplay, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:         "amg.message.v1",
+			Target:         b.resource.ID,
+			Content:        "retry wording",
+			ReplyToEventID: "evt_inbound_replayed",
+		},
+	})
+	if err != nil {
+		t.Fatalf("replay failed: %v", err)
+	}
+	replayReceipt := rawReplay.(outboundReceipt)
+	if !replayReceipt.Replay || !replayReceipt.Verified || replayReceipt.MessageID != "om_replayed_1" {
+		t.Fatalf("unexpected replay receipt: %+v", replayReceipt)
+	}
+	if len(platform.Sends()) != 2 {
+		t.Fatalf("replay must not touch platform, got %d sends", len(platform.Sends()))
+	}
+}
+
+func TestHandleSendRefusalsAndAbandonmentBoundaries(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+
+	// Reject customer-group resource or unknown resource.
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: "feishu_grp_unauthorized",
+		Request: model.SendRequest{
+			Format:  "amg.message.v1",
+			Target:  "feishu_grp_unauthorized",
+			Content: "forbidden",
+		},
+	}); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-owner-DM resource, got %v", err)
+	}
+
+	// Reject Schema 1.0 custom card.
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:  "amg.message.v1",
+			Target:  b.resource.ID,
+			Content: "",
+			Card:    json.RawMessage(`{"elements":[]}`),
+		},
+	}); err == nil || !strings.Contains(err.Error(), "Schema 2.0") {
+		t.Fatalf("expected Schema 2.0 rejection, got %v", err)
+	}
+
+	// Business refusal in reply mode abandons the claim; 500 does NOT abandon.
+	platform.SetSendMode(fakelark.SendBusinessRefusal)
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:         "amg.message.v1",
+			Target:         b.resource.ID,
+			Content:        "will be refused",
+			ReplyToEventID: "evt_refused_1",
+		},
+	}); err == nil {
+		t.Fatal("expected refusal error")
+	}
+	if ab := scope.abandonments(); len(ab) != 1 || ab[0].InboundEventID != "evt_refused_1" {
+		t.Fatalf("business refusal must abandon reply claim, got %+v", ab)
+	}
+
+	platform.SetSendMode(fakelark.SendServerError)
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:         "amg.message.v1",
+			Target:         b.resource.ID,
+			Content:        "unknown outcome",
+			ReplyToEventID: "evt_500_1",
+		},
+	}); err == nil {
+		t.Fatal("expected 500 error")
+	}
+	if ab := scope.abandonments(); len(ab) != 1 {
+		t.Fatalf("500 must NOT abandon reply claim, got %+v", ab)
+	}
+	if len(platform.Sends()) != 2 {
+		t.Fatalf("expected exactly 2 platform attempts (refusal + 500), got %+v", platform.Sends())
+	}
+}

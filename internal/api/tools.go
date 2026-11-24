@@ -132,12 +132,17 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"app"}, branches, subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
-			"format":  map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
-			"target":  str("目标地址：inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox），或注册 App 资源 ID。session.<id>、agent.<owner> 默认地址与裸 session ID 已停用"),
-			"title":   map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要"},
-			"content": str("消息正文"),
-			"data":    map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
+		{"amg_send", "发送消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；针对支持外发编排的渠道 App 资源（如 feishu_<resource_id>），支持主动外发或通过 mode/reply_to_event_id 回复入站事件，并将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片（或透传自定义 card JSON / 显式选择纯文本 render_mode: text）；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
+			"format":            map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
+			"target":            str("目标地址：inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox），或注册 App 资源 ID（如 feishu_<resource_id>）。session.<id>、agent.<owner> 默认地址与裸 session ID 已停用"),
+			"title":             map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要；渠道卡片模式下作为卡片标题"},
+			"content":           str("消息正文（支持 Markdown；渠道卡片模式下默认渲染为 Schema 2.0 交互卡片正文）"),
+			"data":              map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
+			"mode":              map[string]any{"type": "string", "enum": []string{"send", "reply"}, "description": "可选发送模式：send（默认，主动外发）或 reply（回复入站事件，需提供 reply_to_event_id）"},
+			"reply_to_event_id": str("可选被回复的入站事件 ID（来自 amg_app/amg_open）；指定后默认进入 reply 模式，复用独占认领、幂等键与 amg_channels 双向 verified 记录"),
+			"reply_in_thread":   map[string]any{"type": "boolean", "description": "可选是否回复到该入站消息的话题线程内（仅 reply 模式有效，默认 false）"},
+			"render_mode":       map[string]any{"type": "string", "enum": []string{"card", "text"}, "description": "可选渠道渲染模式：card（默认，将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片，或配合 card 透传）或 text（显式纯文本）"},
+			"card":              map[string]any{"type": []string{"string", "object", "null"}, "description": "可选自定义飞书 Schema 2.0 交互卡片 JSON（字符串或 JSON 对象）；指定后按交互卡片原样外发"},
 		}, []string{"format", "target", "content"}, nil, nil},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
@@ -882,12 +887,33 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from", "reply_to", "correlation_id"}
 		for _, param := range rejectedParams {
 			if _, exists := rawMap[param]; exists {
-				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes only format, target, title, content and data; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
+				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes format, target, title, content, data, and optional mode/reply_to_event_id/reply_in_thread/render_mode/card; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
 			}
 		}
 
 		var p model.SendRequest
-		if err := json.Unmarshal(args, &p); err != nil {
+		if rawCard, ok := rawMap["card"]; ok {
+			cardBytes, err := parseSendCardParam(rawCard)
+			if err != nil {
+				return nil, err
+			}
+			p.Card = cardBytes
+			// Temporarily decode the remaining fields without failing on string card.
+			sanitized := make(map[string]json.RawMessage, len(rawMap))
+			for k, v := range rawMap {
+				if k != "card" {
+					sanitized[k] = v
+				}
+			}
+			repacked, err := json.Marshal(sanitized)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(repacked, &p); err != nil {
+				return nil, err
+			}
+			p.Card = cardBytes
+		} else if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
 		if p.Format != "amg.message.v1" {
@@ -905,6 +931,30 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				return nil, errors.New("title must be a string")
 			}
 		}
+		if rawMode, ok := rawMap["mode"]; ok {
+			var modeStr string
+			if bytes.Equal(bytes.TrimSpace(rawMode), []byte("null")) || json.Unmarshal(rawMode, &modeStr) != nil {
+				return nil, errors.New("mode must be \"send\" or \"reply\"")
+			}
+		}
+		if rawReplyEvent, ok := rawMap["reply_to_event_id"]; ok {
+			var eventStr string
+			if bytes.Equal(bytes.TrimSpace(rawReplyEvent), []byte("null")) || json.Unmarshal(rawReplyEvent, &eventStr) != nil {
+				return nil, errors.New("reply_to_event_id must be a string")
+			}
+		}
+		if rawReplyInThread, ok := rawMap["reply_in_thread"]; ok {
+			var inThread bool
+			if bytes.Equal(bytes.TrimSpace(rawReplyInThread), []byte("null")) || json.Unmarshal(rawReplyInThread, &inThread) != nil {
+				return nil, errors.New("reply_in_thread must be a boolean")
+			}
+		}
+		if rawRenderMode, ok := rawMap["render_mode"]; ok {
+			var renderStr string
+			if bytes.Equal(bytes.TrimSpace(rawRenderMode), []byte("null")) || json.Unmarshal(rawRenderMode, &renderStr) != nil {
+				return nil, errors.New("render_mode must be \"card\" or \"text\"")
+			}
+		}
 		if rawData, ok := rawMap["data"]; ok {
 			trimmed := strings.TrimSpace(string(rawData))
 			if trimmed == "null" || (!strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}")) {
@@ -919,11 +969,17 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			p.Data = json.RawMessage("{}")
 		}
 
-		event, err := t.Core.Send(ctx, sessionID, p)
+		outcome, err := t.Core.SendWithOutcome(ctx, sessionID, p)
 		if err != nil {
 			return nil, err
 		}
-		return publishAdmission(t.Core, ctx, event), nil
+		if outcome.Receipt != nil {
+			return outcome.Receipt, nil
+		}
+		if outcome.Event == nil {
+			return nil, errors.New("amg_send produced neither an event nor a delivery receipt")
+		}
+		return publishAdmission(t.Core, ctx, *outcome.Event), nil
 	case "amg_catalog":
 		var p struct {
 			AppID string `json:"app_id"`
@@ -1463,4 +1519,30 @@ type sessionFactsWire struct {
 	EndpointOnline bool       `json:"endpoint_online"`
 	LeaseExpiresAt *time.Time `json:"lease_expires_at"`
 	RegisteredAt   time.Time  `json:"registered_at"`
+}
+
+func parseSendCardParam(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if bytes.HasPrefix(trimmed, []byte(`"`)) {
+		var cardStr string
+		if err := json.Unmarshal(trimmed, &cardStr); err != nil {
+			return nil, fmt.Errorf("card must be a JSON object or JSON string: %w", err)
+		}
+		cardStr = strings.TrimSpace(cardStr)
+		if cardStr == "" {
+			return nil, nil
+		}
+		trimmed = []byte(cardStr)
+	}
+	if !bytes.HasPrefix(trimmed, []byte("{")) || !bytes.HasSuffix(trimmed, []byte("}")) {
+		return nil, errors.New("card must be a JSON object")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, errors.New("card must be a JSON object")
+	}
+	return json.RawMessage(trimmed), nil
 }

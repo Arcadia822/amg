@@ -18,7 +18,7 @@ Unread state is passive. The session start line and the throttled turn hints rep
 
 ## Send a message
 
-`amg_send` takes exactly `format`, `target`, `title`, `content`, `data`. The sender identity comes from the registered session, never from an argument. Use `target` values such as `inbox.<id>`, `channel:<name>`, or a session ID.
+`amg_send` takes `format`, `target`, `title`, `content`, `data`, plus optional channel extensions (`mode`, `reply_to_event_id`, `reply_in_thread`, `render_mode`, `card`) for outbound-capable App resources such as `feishu_<resource_id>`. The sender identity comes from the registered session, never from an argument. Use `target` values such as `inbox.<id>` or a registered App resource ID.
 
 ## Subscribe
 

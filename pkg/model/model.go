@@ -145,6 +145,39 @@ type AppTargetResolver interface {
 	ResolveTargetApp(target string) string
 }
 
+// AppTargetResourceResolver resolves a SendRequest target address to both its
+// destination App ID and its concrete Resource ID (when the target names one).
+type AppTargetResourceResolver interface {
+	ResolveTarget(target string) (appID, resourceID string)
+}
+
+// AppSendRequest is the gateway-resolved outbound send request delivered to an
+// App's outbound message handler. AppID, ResourceID, SenderSessionID and
+// SenderOwnerID come from Core's authoritative resolution, never from tool args.
+type AppSendRequest struct {
+	AppID           string      `json:"app_id"`
+	ResourceID      string      `json:"resource_id,omitempty"`
+	SenderSessionID string      `json:"sender_session_id"`
+	SenderOwnerID   string      `json:"sender_owner_id,omitempty"`
+	Request         SendRequest `json:"request"`
+}
+
+// SendOutcome is the unified result of an amg_send invocation: either an
+// admitted internal Event (such as an Inbox message) or an App-delivered
+// outbound receipt (such as a Feishu message receipt).
+type SendOutcome struct {
+	Event   *Event `json:"event,omitempty"`
+	Receipt any    `json:"receipt,omitempty"`
+}
+
+// AppOutboundSender delivers a SendRequest through an App's own outbound
+// message handler (for example a channel plugin) with a live ToolCallScope
+// bound to the calling session and resolved concrete resource.
+type AppOutboundSender interface {
+	SupportsOutboundSend(app string) bool
+	SendAppMessage(ctx context.Context, scope ToolCallScope, req AppSendRequest) (any, error)
+}
+
 type RuntimeDeliveryError struct {
 	Dispatched bool
 	Err        error
@@ -1032,11 +1065,16 @@ type ClearRequest struct {
 }
 
 type SendRequest struct {
-	Format  string          `json:"format"`
-	Target  string          `json:"target"`
-	Title   string          `json:"title,omitempty"`
-	Content string          `json:"content"`
-	Data    json.RawMessage `json:"data,omitempty"`
+	Format         string          `json:"format"`
+	Target         string          `json:"target"`
+	Title          string          `json:"title,omitempty"`
+	Content        string          `json:"content"`
+	Data           json.RawMessage `json:"data,omitempty"`
+	Mode           string          `json:"mode,omitempty"`
+	ReplyToEventID string          `json:"reply_to_event_id,omitempty"`
+	ReplyInThread  bool            `json:"reply_in_thread,omitempty"`
+	RenderMode     string          `json:"render_mode,omitempty"`
+	Card           json.RawMessage `json:"card,omitempty"`
 }
 
 type Field struct {
@@ -1141,6 +1179,7 @@ type App struct {
 	RetainedHistory bool            `json:"retained_history,omitempty"`
 	ReadReceipts    bool            `json:"read_receipts,omitempty"`
 	ScheduleHandler bool            `json:"schedule_handler,omitempty"`
+	MessageSender   bool            `json:"message_sender,omitempty"`
 	Delivery        AppDelivery     `json:"delivery"`
 	Schema          json.RawMessage `json:"schema"`
 	EventTypes      []string        `json:"event_types"`
@@ -1326,11 +1365,12 @@ type BotChannelReplyRequest struct {
 // "resend_safe" (a previous attempt's outcome is unknown but the provider still
 // guarantees deduplication), or "completed".
 type BotChannelReplyPlan struct {
-	AppID          string `json:"app_id"`
-	ResourceID     string `json:"resource_id"`
-	InboundEventID string `json:"inbound_event_id"`
-	ConversationID string `json:"conversation_id"`
-	IdempotencyKey string `json:"idempotency_key"`
+	AppID            string `json:"app_id"`
+	ResourceID       string `json:"resource_id"`
+	InboundEventID   string `json:"inbound_event_id"`
+	InboundMessageID string `json:"inbound_message_id,omitempty"`
+	ConversationID   string `json:"conversation_id"`
+	IdempotencyKey   string `json:"idempotency_key"`
 	// Content is the outbound text persisted with the claim. When it is
 	// non-empty the provider must send it verbatim, even when it supplied
 	// different text for this attempt.
