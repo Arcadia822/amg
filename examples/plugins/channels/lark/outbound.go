@@ -16,6 +16,7 @@ import (
 const (
 	sendModeProactive = "send"
 	sendModeReply     = "reply"
+	sendModeUpdate    = "update"
 
 	renderModeCard = "card"
 	renderModeText = "text"
@@ -78,39 +79,63 @@ func (b *bridge) handleSend(ctx context.Context, scope model.ToolCallScope, req 
 		return nil, fmt.Errorf("%w: amg_send is unavailable to customer-group actors", model.ErrForbidden)
 	}
 
-	owner := strings.TrimSpace(b.cfg.ownerOpenID)
-	if !userIDPattern.MatchString(owner) {
-		return nil, fmt.Errorf("amg_send: lark/owner_open_id (%s) is not configured, so there is no owner direct conversation to send to", ownerOpenIDEnv)
-	}
-
 	mode := strings.TrimSpace(req.Request.Mode)
+	messageID := strings.TrimSpace(req.Request.MessageID)
 	replyEventID := strings.TrimSpace(req.Request.ReplyToEventID)
 	switch mode {
 	case "":
-		if replyEventID != "" {
+		switch {
+		case replyEventID != "" && messageID != "":
+			return nil, fmt.Errorf("amg_send: reply_to_event_id and message_id cannot be combined")
+		case replyEventID != "":
 			mode = sendModeReply
-		} else {
+		case messageID != "":
+			mode = sendModeUpdate
+		default:
 			mode = sendModeProactive
 		}
 	case sendModeProactive:
 		if replyEventID != "" {
 			return nil, fmt.Errorf("amg_send: reply_to_event_id cannot be set when mode is %q", sendModeProactive)
 		}
+		if messageID != "" {
+			return nil, fmt.Errorf("amg_send: message_id cannot be set when mode is %q", sendModeProactive)
+		}
 	case sendModeReply:
 		if replyEventID == "" {
 			return nil, fmt.Errorf("amg_send: reply_to_event_id is required when mode is %q", sendModeReply)
 		}
+		if messageID != "" {
+			return nil, fmt.Errorf("amg_send: message_id cannot be set when mode is %q", sendModeReply)
+		}
+	case sendModeUpdate:
+		if messageID == "" {
+			return nil, fmt.Errorf("amg_send: message_id is required when mode is %q", sendModeUpdate)
+		}
+		if replyEventID != "" {
+			return nil, fmt.Errorf("amg_send: reply_to_event_id cannot be set when mode is %q", sendModeUpdate)
+		}
 	default:
-		return nil, fmt.Errorf("amg_send: unsupported mode %q, must be %q or %q", mode, sendModeProactive, sendModeReply)
+		return nil, fmt.Errorf("amg_send: unsupported mode %q, must be %q, %q, or %q", mode, sendModeProactive, sendModeReply, sendModeUpdate)
 	}
 
+	if mode == sendModeUpdate && !messageIDPattern.MatchString(messageID) {
+		return nil, fmt.Errorf("amg_send: invalid message_id %q", messageID)
+	}
 	if req.Request.ReplyInThread && mode != sendModeReply {
 		return nil, fmt.Errorf("amg_send: reply_in_thread is only supported when mode is %q", sendModeReply)
+	}
+	if mode == sendModeUpdate && strings.TrimSpace(req.Request.RenderMode) == renderModeText {
+		return nil, fmt.Errorf("amg_send: render_mode %q is not supported when mode is %q", renderModeText, sendModeUpdate)
 	}
 
 	spec, plainText, err := buildOutboundPayload(req.Request)
 	if err != nil {
 		return nil, fmt.Errorf("amg_send: %w", err)
+	}
+
+	if mode == sendModeUpdate {
+		return b.updateMessageCard(ctx, messageID, spec.Content)
 	}
 
 	if mode == sendModeReply {
@@ -142,6 +167,11 @@ func (b *bridge) handleSend(ctx context.Context, scope model.ToolCallScope, req 
 			Verified:            outcome.Verified,
 			VerificationProblem: outcome.VerificationProblem,
 		}, nil
+	}
+
+	owner := strings.TrimSpace(b.cfg.ownerOpenID)
+	if !userIDPattern.MatchString(owner) {
+		return nil, fmt.Errorf("amg_send: lark/owner_open_id (%s) is not configured, so there is no owner direct conversation to send to", ownerOpenIDEnv)
 	}
 
 	return b.sendProactiveDirectMessage(ctx, scope, owner, spec)
@@ -256,6 +286,25 @@ func (b *bridge) sendProactiveDirectMessage(ctx context.Context, scope model.Too
 		MessageID:      result.messageID,
 		ConversationID: result.chatID,
 		Verified:       false,
+	}, nil
+}
+
+func (b *bridge) updateMessageCard(ctx context.Context, messageID, cardContent string) (outboundReceipt, error) {
+	token, err := b.tokens.get(ctx)
+	if err != nil {
+		return outboundReceipt{}, fmt.Errorf("amg_send: credential unavailable, nothing was updated: %w", err)
+	}
+	if err := b.patchMessageCard(ctx, token, messageID, cardContent); err != nil {
+		return outboundReceipt{}, fmt.Errorf("amg_send: update card %q: %w", messageID, err)
+	}
+	return outboundReceipt{
+		Delivered:  true,
+		AppID:      b.app.ID,
+		ResourceID: b.resource.ID,
+		Mode:       sendModeUpdate,
+		RenderMode: renderModeCard,
+		MessageID:  messageID,
+		Verified:   false,
 	}, nil
 }
 

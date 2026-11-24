@@ -16,6 +16,10 @@ import (
 // cannot name a person, so the thread tool refuses it before any platform write.
 var userIDPattern = regexp.MustCompile(`^ou_[A-Za-z0-9_-]+$`)
 
+// messageIDPattern ensures caller-supplied platform message IDs cannot carry
+// path separators, query markers, or whitespace into Im.Message.Patch URLs.
+var messageIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 const (
 	receiveIDTypeOpen  = "open_id"
 	receiveIDTypeChat  = "chat_id"

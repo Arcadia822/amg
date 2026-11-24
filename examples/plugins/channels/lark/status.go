@@ -108,17 +108,26 @@ func (b *bridge) patchLaneCard(ctx context.Context, token string, lane channel.L
 	if err != nil {
 		return err
 	}
+	return b.patchMessageCard(ctx, token, lane.ThreadMessageID, card)
+}
+
+// patchMessageCard calls the platform PATCH endpoint to replace an existing
+// interactive card message in place.
+func (b *bridge) patchMessageCard(ctx context.Context, token, messageID, card string) error {
 	patchCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
 	resp, err := b.api.Im.Message.Patch(patchCtx,
 		larkim.NewPatchMessageReqBuilder().
-			MessageId(lane.ThreadMessageID).
+			MessageId(messageID).
 			Body(larkim.NewPatchMessageReqBodyBuilder().Content(card).Build()).
 			Build(),
 		tenantTokenOption(token),
 	)
 	if err != nil {
 		return err
+	}
+	if resp == nil || resp.ApiResp == nil {
+		return fmt.Errorf("the platform patch request produced no readable answer")
 	}
 	if tokenRejectedCodes[resp.CodeError.Code] {
 		b.tokens.invalidate()

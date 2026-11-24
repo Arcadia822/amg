@@ -291,7 +291,7 @@ amg vault revoke APP NAME --rev N                # 吊销：留墓碑 rev + 停�
 | host→plugin | `resource.binding.validate` | `{app_id, resource_id}` | `{}` 或明确错误 | 显式绑定之前的可选 App 只读前置检查；不是事件授权或绑定写入接口 |
 | host→plugin | `resource.legacy-isolation` | 见 [SDK 分派定义](../../pkg/plugin/dispatch.go) | 来源 App 的保留结果 | 显式管理操作；经 `App.PreserveLegacyThreads` 执行，未实现时拒绝 |
 | host→plugin | `app.tool.call` | `{app_id, scope_id, name, input, caller{session_id, owner_id, operation_id}}` | 工具结果 | 工具调用；`scope_id` 由宿主绑定，插件不能自报 |
-| host→plugin | `app.message.send` | `{app_id, scope_id, request: AppSendRequest, caller{session_id, owner_id, operation_id}}` | 平台回执 JSON | 声明 `message_sender` 的 App 承接 `amg_send` 主动外发或回复；具体资源与 `owner_id` 边界由 Core 在派发前校验 |
+| host→plugin | `app.message.send` | `{app_id, scope_id, request: AppSendRequest, caller{session_id, owner_id, operation_id}}` | 平台回执 JSON | 声明 `message_sender` 的 App 承接 `amg_send` 主动外发、回复或卡片更新；具体资源与 `owner_id` 边界由 Core 在派发前校验 |
 | host→plugin | `ctx.activate` | `{app_id, scope_id}` | `{}` | Core 绑定 provider 并登记 App 后激活 background scope |
 | host→plugin | `ctx.deactivate` | `{app_id, scope_id}` | `{}` | 停用/卸载前撤销 background scope，worker 停止 |
 | host→plugin | `ctx.cancel` | `{id}`（通知，自身无 id） | 无 | 宿主放弃等待该请求时通知插件停止工作 |

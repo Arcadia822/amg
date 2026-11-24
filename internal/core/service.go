@@ -4544,26 +4544,45 @@ func normalizeAndValidateSendRequest(req *model.SendRequest) (string, error) {
 	}
 
 	req.Mode = strings.TrimSpace(req.Mode)
+	req.MessageID = strings.TrimSpace(req.MessageID)
 	req.ReplyToEventID = strings.TrimSpace(req.ReplyToEventID)
 	req.RenderMode = strings.TrimSpace(req.RenderMode)
 
 	switch req.Mode {
 	case "":
-		if req.ReplyToEventID != "" {
+		switch {
+		case req.ReplyToEventID != "" && req.MessageID != "":
+			return "", fmt.Errorf("%w: reply_to_event_id and message_id cannot be combined", ErrInvalid)
+		case req.ReplyToEventID != "":
 			req.Mode = "reply"
-		} else {
+		case req.MessageID != "":
+			req.Mode = "update"
+		default:
 			req.Mode = "send"
 		}
 	case "send":
 		if req.ReplyToEventID != "" {
 			return "", fmt.Errorf("%w: reply_to_event_id cannot be set when mode is send", ErrInvalid)
 		}
+		if req.MessageID != "" {
+			return "", fmt.Errorf("%w: message_id cannot be set when mode is send", ErrInvalid)
+		}
 	case "reply":
 		if req.ReplyToEventID == "" {
 			return "", fmt.Errorf("%w: reply_to_event_id is required when mode is reply", ErrInvalid)
 		}
+		if req.MessageID != "" {
+			return "", fmt.Errorf("%w: message_id cannot be set when mode is reply", ErrInvalid)
+		}
+	case "update":
+		if req.MessageID == "" {
+			return "", fmt.Errorf("%w: message_id is required when mode is update", ErrInvalid)
+		}
+		if req.ReplyToEventID != "" {
+			return "", fmt.Errorf("%w: reply_to_event_id cannot be set when mode is update", ErrInvalid)
+		}
 	default:
-		return "", fmt.Errorf("%w: unsupported mode %q, must be send or reply", ErrInvalid, req.Mode)
+		return "", fmt.Errorf("%w: unsupported mode %q, must be send, reply, or update", ErrInvalid, req.Mode)
 	}
 
 	if req.ReplyInThread && req.Mode != "reply" {
@@ -4591,11 +4610,20 @@ func normalizeAndValidateSendRequest(req *model.SendRequest) (string, error) {
 		req.Card = nil
 	}
 
+	if req.Mode == "update" {
+		if req.RenderMode == "text" {
+			return "", fmt.Errorf("%w: render_mode \"text\" is not supported when mode is update", ErrInvalid)
+		}
+		if len(req.Card) == 0 && strings.TrimSpace(req.Content) == "" {
+			return "", fmt.Errorf("%w: card or content is required when mode is update", ErrInvalid)
+		}
+	}
+
 	return target, nil
 }
 
 func hasSendExtensions(req model.SendRequest) bool {
-	return req.Mode == "reply" || req.ReplyToEventID != "" || req.ReplyInThread || req.RenderMode != "" || len(req.Card) > 0
+	return req.Mode == "reply" || req.Mode == "update" || req.MessageID != "" || req.ReplyToEventID != "" || req.ReplyInThread || req.RenderMode != "" || len(req.Card) > 0
 }
 
 func (s *Service) resolveSendTarget(target string) (string, string) {

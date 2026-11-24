@@ -1662,6 +1662,62 @@ func TestSendWithOutcomeEnforcesOwnerBoundResourceAuthorization(t *testing.T) {
 	if outcome.Receipt == nil || len(outbound.sent) != 1 || outbound.sent[0].ResourceID != "feishu_test_1" || outbound.sent[0].SenderOwnerID != "agent_owner" {
 		t.Fatalf("unexpected outbound outcome/request: %+v %+v", outcome, outbound.sent)
 	}
+
+	// Update mode validation: missing message_id, missing card+content, render_mode=text,
+	// reply_to_event_id combination, and message_id in send/reply must fail before reaching outbound sender.
+	for _, tc := range []struct {
+		name string
+		req  model.SendRequest
+	}{
+		{"update missing message_id", model.SendRequest{Target: "feishu_test_1", Mode: "update", Card: json.RawMessage(`{"schema":"2.0"}`)}},
+		{"update missing card and content", model.SendRequest{Target: "feishu_test_1", Mode: "update", MessageID: "om_1"}},
+		{"update render_mode text", model.SendRequest{Target: "feishu_test_1", Mode: "update", MessageID: "om_1", RenderMode: "text", Content: "hi"}},
+		{"update with reply_to_event_id", model.SendRequest{Target: "feishu_test_1", Mode: "update", MessageID: "om_1", ReplyToEventID: "evt_1", Card: json.RawMessage(`{"schema":"2.0"}`)}},
+		{"update with reply_in_thread", model.SendRequest{Target: "feishu_test_1", Mode: "update", MessageID: "om_1", ReplyInThread: true, Card: json.RawMessage(`{"schema":"2.0"}`)}},
+		{"send with message_id", model.SendRequest{Target: "feishu_test_1", Mode: "send", MessageID: "om_1", Content: "hi"}},
+		{"reply with message_id", model.SendRequest{Target: "feishu_test_1", Mode: "reply", ReplyToEventID: "evt_1", MessageID: "om_1", Content: "hi"}},
+		{"omitted mode combining reply_to_event_id and message_id", model.SendRequest{Target: "feishu_test_1", ReplyToEventID: "evt_1", MessageID: "om_1", Content: "hi"}},
+	} {
+		if _, err := svc.SendWithOutcome(ctx, ownerSess.ID, tc.req); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%s: expected ErrInvalid, got %v", tc.name, err)
+		}
+	}
+	if len(outbound.sent) != 1 {
+		t.Fatalf("invalid update requests must not invoke outbound sender, got %+v", outbound.sent)
+	}
+
+	// Cross-owner update must be forbidden before reaching outbound sender.
+	if _, err := svc.SendWithOutcome(ctx, foreignSess.ID, model.SendRequest{
+		Target: "feishu_test_1", Mode: "update", MessageID: "om_1", Card: json.RawMessage(`{"schema":"2.0"}`),
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("cross-owner update must be forbidden, got %v", err)
+	}
+	if len(outbound.sent) != 1 {
+		t.Fatalf("cross-owner update must not invoke outbound sender")
+	}
+
+	// Matching owner update with custom card (and without content) succeeds.
+	updateCard := json.RawMessage(`{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"resolved"}]}}`)
+	updateOutcome, err := svc.SendWithOutcome(ctx, ownerSess.ID, model.SendRequest{
+		Target: "feishu_test_1", Mode: "update", MessageID: "om_target_1", Card: updateCard,
+	})
+	if err != nil {
+		t.Fatalf("owner update with card must succeed: %v", err)
+	}
+	if updateOutcome.Receipt == nil || len(outbound.sent) != 2 || outbound.sent[1].Request.Mode != "update" || outbound.sent[1].Request.MessageID != "om_target_1" {
+		t.Fatalf("unexpected update outcome/request: %+v %+v", updateOutcome, outbound.sent)
+	}
+
+	// Omitted mode with message_id auto-resolves to mode=update.
+	inferredOutcome, err := svc.SendWithOutcome(ctx, ownerSess.ID, model.SendRequest{
+		Target: "feishu_test_1", MessageID: "om_target_2", Title: "Resolved", Content: "Done",
+	})
+	if err != nil {
+		t.Fatalf("inferred update must succeed: %v", err)
+	}
+	if inferredOutcome.Receipt == nil || len(outbound.sent) != 3 || outbound.sent[2].Request.Mode != "update" || outbound.sent[2].Request.MessageID != "om_target_2" {
+		t.Fatalf("unexpected inferred update outcome/request: %+v %+v", inferredOutcome, outbound.sent)
+	}
 }
 
 // TestClearWithoutAppScopeAuthorizesOnlyReadableApps verifies the fan-out clear path
