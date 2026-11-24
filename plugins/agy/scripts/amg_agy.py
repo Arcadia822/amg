@@ -6,6 +6,7 @@ Subcommands:
   amg_agy.py hook pre-invocation
   amg_agy.py hook stop
   amg_agy.py watch --session <id> --host-pid <pid>
+  amg_agy.py sync-ls [--session <id>]
   amg_agy.py mcp
 """
 
@@ -49,9 +50,25 @@ TOOL_SCHEMA_RETRY_DELAY_SECONDS = 0.25
 MCP_TOOL_TIMEOUT = 320.0
 WATCH_READ_TIMEOUT = 65.0
 PID_POLL_SECONDS = 2.0
+IDLE_WAKE_POLL_SECONDS = 5.0
+IDLE_DIAG_REPEAT_SECONDS = 60.0
 
 WAKE_MARKER = "[AMG wake] Check the AMG event context attached to this turn."
 _SUB_FRACTION_RE = re.compile(r"(\.\d{6})\d+")
+_CONVERSATION_RPC_PATHS = (
+    "/product.v1.ConversationService/GetConversation",
+    "/jetski.product.v1.ConversationService/GetConversation",
+)
+_SENSITIVE_DIAG_KEYS = frozenset({
+    "csrf",
+    "csrf_token",
+    "token",
+    "secret",
+    "authorization",
+    "password",
+})
+_IDLE_PROBE_LOCK = threading.Lock()
+_LAST_IDLE_PROBE: dict[str, tuple[str, dict[str, object]]] = {}
 
 
 class GatewayError(Exception):
@@ -599,6 +616,8 @@ def take_live_context(session_id: str) -> str:
             return ""
         state["pending"] = pending[len(blocks):]
         if state["pending"]:
+            state["batch"] = str(uuid.uuid4())
+            state.pop("wake_sent", None)
             save_json(path, state)
         else:
             path.unlink(missing_ok=True)
@@ -612,8 +631,165 @@ def take_live_context(session_id: str) -> str:
 
 # ---------- optional LS idle wake ----------
 
-def _agentapi_command(session_id: str, marker: str) -> list[str] | None:
-    exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+def _is_sensitive_diag_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered.startswith("has_"):
+        return False
+    return (
+        lowered in _SENSITIVE_DIAG_KEYS
+        or "csrf" in lowered
+        or "token" in lowered
+        or "secret" in lowered
+    )
+
+
+def _format_diag(event: str, **fields: object) -> str:
+    parts = [event]
+    for key in sorted(fields):
+        value = fields[key]
+        if value is None or value == "":
+            continue
+        if _is_sensitive_diag_key(key):
+            parts.append(f"{key}=<redacted>")
+        else:
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+class _IdleDiagTracker:
+    """Rate-limits repeated idle-wake diagnostics while logging state transitions immediately."""
+
+    def __init__(self, log_fn, repeat_seconds: float = IDLE_DIAG_REPEAT_SECONDS) -> None:
+        self._log_fn = log_fn
+        self._repeat_seconds = repeat_seconds
+        self._last_key: tuple[str, str] | None = None
+        self._last_at: float = 0.0
+
+    def emit(self, event: str, **fields: object) -> None:
+        msg = _format_diag(event, **fields)
+        dedup_key = (event, msg)
+        now = time.monotonic()
+        if self._last_key == dedup_key and now - self._last_at < self._repeat_seconds:
+            return
+        self._last_key = dedup_key
+        self._last_at = now
+        self._log_fn(msg)
+        debug_log(msg)
+
+    def reset(self) -> None:
+        self._last_key = None
+        self._last_at = 0.0
+
+
+def _ls_cred_path(session_id: str) -> Path:
+    return session_dir(session_id) / "ls-credential.json"
+
+
+def _valid_wake_command(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned and os.path.isabs(cleaned):
+        return cleaned
+    return ""
+
+
+def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, object]:
+    """Persist available Antigravity LS credentials from the current environment to session state."""
+    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    ls_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+    wake_cmd = _valid_wake_command(os.environ.get("AMG_AGY_WAKE_COMMAND") or "")
+
+    has_ls_pair = bool(ls_addr and ls_csrf)
+    if not has_ls_pair and not agentapi_exe and not wake_cmd:
+        return {"synced": False, "has_ls": False, "has_wake_command": False}
+
+    path = _ls_cred_path(session_id)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = load_json(path)
+        updated = dict(existing)
+        changed = False
+        if has_ls_pair:
+            if updated.get("ls_address") != ls_addr or updated.get("csrf_token") != ls_csrf:
+                updated["ls_address"] = ls_addr
+                updated["csrf_token"] = ls_csrf
+                changed = True
+        if agentapi_exe and updated.get("agentapi_exe") != agentapi_exe:
+            updated["agentapi_exe"] = agentapi_exe
+            changed = True
+        if wake_cmd and updated.get("wake_command") != wake_cmd:
+            updated["wake_command"] = wake_cmd
+            changed = True
+        if source and (changed or not updated.get("source")):
+            updated["source"] = source
+        if changed or not existing:
+            updated["updated_at"] = time.time()
+            save_json(path, updated)
+    return {
+        "synced": changed or not existing,
+        "has_ls": bool(updated.get("ls_address") and updated.get("csrf_token")),
+        "ls_address": str(updated.get("ls_address") or ""),
+        "has_wake_command": bool(_valid_wake_command(str(updated.get("wake_command") or ""))),
+        "source": str(updated.get("source") or source or ""),
+    }
+
+
+def resolve_ls_credentials(session_id: str) -> dict[str, str]:
+    """Resolve LS address/CSRF/agentapi/wake command from env first, then synced session state."""
+    stored = load_json(_ls_cred_path(session_id))
+    env_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    env_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if env_addr and env_csrf:
+        ls_addr, ls_csrf, source = env_addr, env_csrf, "env"
+    else:
+        st_addr = str(stored.get("ls_address") or "").strip()
+        st_csrf = str(stored.get("csrf_token") or "").strip()
+        if st_addr and st_csrf:
+            ls_addr, ls_csrf = st_addr, st_csrf
+            source = str(stored.get("source") or "synced").strip() or "synced"
+        else:
+            ls_addr, ls_csrf, source = "", "", ""
+
+    agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+    if not agentapi_exe:
+        agentapi_exe = str(stored.get("agentapi_exe") or "").strip()
+
+    wake_cmd = _valid_wake_command(os.environ.get("AMG_AGY_WAKE_COMMAND") or "")
+    if wake_cmd:
+        if not source:
+            source = "env"
+    else:
+        wake_cmd = _valid_wake_command(str(stored.get("wake_command") or ""))
+        if wake_cmd and not source:
+            source = str(stored.get("source") or "synced").strip() or "synced"
+
+    return {
+        "ls_address": ls_addr,
+        "csrf_token": ls_csrf,
+        "agentapi_exe": agentapi_exe,
+        "wake_command": wake_cmd,
+        "source": source,
+    }
+
+
+def _record_idle_probe(session_id: str, reason: str, meta: dict[str, object]) -> None:
+    with _IDLE_PROBE_LOCK:
+        _LAST_IDLE_PROBE[session_id] = (reason, meta)
+
+
+def _pop_idle_probe(session_id: str) -> tuple[str, dict[str, object]] | None:
+    with _IDLE_PROBE_LOCK:
+        return _LAST_IDLE_PROBE.pop(session_id, None)
+
+
+def _ls_base_url(ls_addr: str) -> str:
+    if ls_addr.startswith(("http://", "https://")):
+        return ls_addr.rstrip("/")
+    return f"http://{ls_addr}"
+
+
+def _agentapi_command(session_id: str, marker: str, agentapi_exe: str = "") -> list[str] | None:
+    exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or agentapi_exe or "").strip()
     if exe:
         return [exe, "agentapi", "send-message", session_id, marker]
     agy_bin = shutil.which("agy")
@@ -625,40 +801,96 @@ def _agentapi_command(session_id: str, marker: str) -> list[str] | None:
     return None
 
 
-def conversation_is_idle(session_id: str) -> bool:
-    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-    csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+def _probe_conversation_idle(session_id: str) -> tuple[bool, str, dict[str, object]]:
+    creds = resolve_ls_credentials(session_id)
+    ls_addr = creds["ls_address"]
+    csrf = creds["csrf_token"]
     if not ls_addr or not csrf:
-        return False
-    url = f"http://{ls_addr}/jetski.product.v1.ConversationService/GetConversation"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"conversationId": session_id}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (OSError, ValueError):
-        return False
+        return False, "missing_credentials", {
+            "has_ls_addr": bool(ls_addr),
+            "has_csrf": bool(csrf),
+        }
+
+    base_url = _ls_base_url(ls_addr)
+    payload = json.dumps({"conversationId": session_id}).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+    }
+
+    data: object = None
+    used_path = ""
+    for idx, rpc_path in enumerate(_CONVERSATION_RPC_PATHS):
+        url = f"{base_url}{rpc_path}"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                used_path = rpc_path
+                break
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 501) and idx + 1 < len(_CONVERSATION_RPC_PATHS):
+                continue
+            return False, "http_error", {
+                "http_status": err.code,
+                "rpc_path": rpc_path,
+                "ls_addr": ls_addr,
+            }
+        except (urllib.error.URLError, OSError, TimeoutError) as err:
+            return False, "network_error", {
+                "error_type": type(err).__name__,
+                "rpc_path": rpc_path,
+                "ls_addr": ls_addr,
+            }
+        except (ValueError, UnicodeDecodeError) as err:
+            return False, "invalid_json", {
+                "error_type": type(err).__name__,
+                "rpc_path": rpc_path,
+                "ls_addr": ls_addr,
+            }
+
     if not isinstance(data, dict):
-        return False
+        return False, "invalid_payload", {"rpc_path": used_path, "ls_addr": ls_addr}
+
     state = data.get("state")
-    return isinstance(state, dict) and state.get("runState") == "RUN_STATE_IDLE"
+    if not isinstance(state, dict) and isinstance(data.get("conversation"), dict):
+        state = data["conversation"].get("state")
+    if not isinstance(state, dict):
+        return False, "missing_state", {
+            "rpc_path": used_path,
+            "ls_addr": ls_addr,
+        }
+
+    run_state = str(state.get("runState") or state.get("run_state") or "").strip()
+    if run_state == "RUN_STATE_IDLE":
+        return True, "idle", {"run_state": run_state, "rpc_path": used_path}
+    return False, "not_idle", {
+        "run_state": run_state or "UNSPECIFIED",
+        "rpc_path": used_path,
+    }
+
+
+def conversation_is_idle(session_id: str) -> bool:
+    is_idle, reason, meta = _probe_conversation_idle(session_id)
+    _record_idle_probe(session_id, reason, meta)
+    return is_idle
 
 
 def send_wake_marker(session_id: str, log_fn) -> bool:
-    cmd = _agentapi_command(session_id, WAKE_MARKER)
+    creds = resolve_ls_credentials(session_id)
+    cmd = _agentapi_command(session_id, WAKE_MARKER, creds["agentapi_exe"])
     if not cmd:
         log_fn("agentapi executable not found; skipping idle wake")
         return False
+    env = os.environ.copy()
+    if creds["ls_address"] and creds["csrf_token"]:
+        env["ANTIGRAVITY_LS_ADDRESS"] = creds["ls_address"]
+        env["ANTIGRAVITY_CSRF_TOKEN"] = creds["csrf_token"]
+    if creds["agentapi_exe"] and not env.get("ANTIGRAVITY_AGENTAPI_EXE"):
+        env["ANTIGRAVITY_AGENTAPI_EXE"] = creds["agentapi_exe"]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
         if res.returncode == 0:
             return True
         log_fn(f"agentapi send-message failed (exit {res.returncode})")
@@ -668,25 +900,103 @@ def send_wake_marker(session_id: str, log_fn) -> bool:
         return False
 
 
-def wake_if_needed(session_id: str, still_owner, log_fn) -> None:
+def wake_if_needed(
+    session_id: str,
+    still_owner,
+    log_fn,
+    *,
+    diag_fn=None,
+    host_pid: int = 0,
+) -> None:
     path = mailbox_path(session_id)
     state = load_json(path)
     batch = state.get("batch")
-    if not state.get("pending") or not batch or state.get("wake_sent"):
+    pending = state.get("pending")
+    if not pending or not batch or state.get("wake_sent"):
         return
-    if not still_owner() or not conversation_is_idle(session_id) or not still_owner():
+
+    creds = resolve_ls_credentials(session_id)
+    wake_command = creds["wake_command"]
+
+    if not wake_command:
+        if not still_owner():
+            return
+        _pop_idle_probe(session_id)
+        is_idle = conversation_is_idle(session_id)
+        probe = _pop_idle_probe(session_id)
+        if not is_idle:
+            if diag_fn and probe is not None:
+                reason, meta = probe
+                diag_fn(
+                    f"idle_wake_deferred_{reason}",
+                    batch=str(batch)[:8],
+                    pending=len(pending),
+                    **meta,
+                )
+            return
+    if not still_owner():
         return
-    state = load_json(path)
-    if state.get("batch") != batch or not state.get("pending") or state.get("wake_sent"):
-        return
-    if not send_wake_marker(session_id, log_fn):
-        return
+
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load_json(path)
-        if state.get("batch") == batch and state.get("pending"):
-            state["wake_sent"] = True
-            save_json(path, state)
+        if not still_owner() or state.get("batch") != batch or not state.get("pending") or state.get("wake_sent"):
+            return
+        # Claim before handing wake to the host so a replacement watcher will not duplicate this batch.
+        state["wake_sent"] = True
+        save_json(path, state)
+
+    sent = False
+    retryable = False
+    if wake_command:
+        env = os.environ.copy()
+        if creds["ls_address"] and creds["csrf_token"]:
+            env["ANTIGRAVITY_LS_ADDRESS"] = creds["ls_address"]
+            env["ANTIGRAVITY_CSRF_TOKEN"] = creds["csrf_token"]
+        try:
+            result = subprocess.run(
+                [wake_command, session_id, str(host_pid), WAKE_MARKER],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                env=env,
+            )
+            if result.returncode == 0:
+                sent = True
+            elif result.returncode == 75:
+                retryable = True
+                if diag_fn:
+                    diag_fn("idle_wake_deferred_retryable", exit_code=result.returncode, batch=str(batch)[:8])
+            else:
+                log_fn(f"host wake command returned {result.returncode}; will not submit this batch again")
+        except subprocess.TimeoutExpired:
+            log_fn("host wake command timed out; submission outcome unknown")
+        except OSError as error:
+            retryable = True
+            log_fn(f"host wake command could not start: {type(error).__name__}")
+    else:
+        if send_wake_marker(session_id, log_fn):
+            sent = True
+        else:
+            retryable = True
+
+    if sent:
+        if diag_fn:
+            diag_fn(
+                "idle_wake_sent",
+                mode="wake_command" if wake_command else "agentapi",
+                batch=str(batch)[:8],
+                pending=len(pending),
+            )
+        return
+
+    if retryable:
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = load_json(path)
+            if state.get("batch") == batch and state.get("pending"):
+                state.pop("wake_sent", None)
+                save_json(path, state)
 
 
 # ---------- SSE watcher ----------
@@ -845,16 +1155,78 @@ def watch_main(session_id: str, host_pid: int) -> int:
 
     threading.Thread(target=parent_monitor, daemon=True).start()
 
-    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-    ls_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    if ls_addr and ls_csrf and os.environ.get("AMG_AGY_IDLE_WAKE") != "0":
+    def _idle_wake_poll_seconds() -> float:
+        raw = (os.environ.get("AMG_AGY_IDLE_POLL_SECONDS") or "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if 0.05 <= val <= 60.0:
+                    return val
+            except ValueError:
+                pass
+        return IDLE_WAKE_POLL_SECONDS
+
+    raw_wake_cmd = (os.environ.get("AMG_AGY_WAKE_COMMAND") or "").strip()
+    if raw_wake_cmd and not _valid_wake_command(raw_wake_cmd):
+        log("ignoring a non-absolute host wake command")
+
+    _try_sync_ls_credentials(session_id, source="watch")
+
+    if os.environ.get("AMG_AGY_IDLE_WAKE") == "0":
+        log("idle wake disabled (AMG_AGY_IDLE_WAKE=0)")
+    else:
+        diag = _IdleDiagTracker(log)
+        init_creds = resolve_ls_credentials(session_id)
+        if init_creds["wake_command"]:
+            log(_format_diag("idle_wake_enabled", mode="wake_command", source=init_creds["source"] or "env"))
+            last_cred_key: tuple[str, bool, str] = ("", False, init_creds["wake_command"])
+        elif init_creds["ls_address"] and init_creds["csrf_token"]:
+            log(_format_diag(
+                "idle_wake_enabled",
+                mode="ls",
+                ls_addr=init_creds["ls_address"],
+                has_csrf=True,
+                agentapi_found=bool(_agentapi_command(session_id, WAKE_MARKER, init_creds["agentapi_exe"])),
+                source=init_creds["source"] or "env",
+            ))
+            last_cred_key = (init_creds["ls_address"], True, "")
+        else:
+            log("idle_wake_enabled mode=awaiting_ls_credentials (missing ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN; waiting for hook or sync-ls)")
+            last_cred_key = ("", False, "")
+
+        poll_seconds = _idle_wake_poll_seconds()
+
         def idle_waker() -> None:
-            while not stop_event.wait(5.0):
+            nonlocal last_cred_key
+            while not stop_event.wait(poll_seconds):
                 try:
+                    creds = resolve_ls_credentials(session_id)
+                    cred_key = (
+                        creds["ls_address"],
+                        bool(creds["ls_address"] and creds["csrf_token"]),
+                        creds["wake_command"],
+                    )
+                    if cred_key != last_cred_key:
+                        if cred_key[2]:
+                            log(_format_diag("idle_wake_credentials_attached", mode="wake_command", source=creds["source"] or "synced"))
+                            diag.reset()
+                        elif cred_key[1]:
+                            log(_format_diag(
+                                "idle_wake_credentials_attached",
+                                mode="ls",
+                                ls_addr=creds["ls_address"],
+                                has_csrf=True,
+                                agentapi_found=bool(_agentapi_command(session_id, WAKE_MARKER, creds["agentapi_exe"])),
+                                source=creds["source"] or "synced",
+                            ))
+                            diag.reset()
+                        last_cred_key = cred_key
                     wake_if_needed(
                         session_id,
                         lambda: not stop_event.is_set() and owns_watcher() and _pid_alive(host_pid),
                         log,
+                        diag_fn=diag.emit,
+                        host_pid=host_pid,
                     )
                 except (OSError, ValueError) as err:
                     log(f"idle wake unavailable: {type(err).__name__}")
@@ -1187,12 +1559,20 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
     return lines
 
 
+def _try_sync_ls_credentials(session_id: str, source: str) -> None:
+    try:
+        sync_ls_credentials(session_id, source=source)
+    except (OSError, ValueError):
+        pass
+
+
 def hook_session_start() -> int:
     payload = hook_payload()
     session_id = str(payload.get("conversationId") or payload.get("sessionId") or payload.get("session_id") or "").strip()
     if not session_id:
         print("{}")
         return 0
+    _try_sync_ls_credentials(session_id, "session-start")
     workspace = _extract_workspace(payload)
     host_pid = _find_agy_host()
     lines = _startup_connect_and_context(session_id, workspace, host_pid, resumed=False)
@@ -1206,6 +1586,7 @@ def hook_pre_invocation() -> int:
     if not session_id:
         print("{}")
         return 0
+    _try_sync_ls_credentials(session_id, "pre-invocation")
 
     inv_raw = payload.get("invocationNum")
     inv_num = inv_raw if isinstance(inv_raw, int) and not isinstance(inv_raw, bool) else 0
@@ -1260,6 +1641,8 @@ def hook_pre_invocation() -> int:
 def hook_stop() -> int:
     payload = hook_payload()
     session_id = str(payload.get("conversationId") or payload.get("sessionId") or payload.get("session_id") or "").strip()
+    if session_id:
+        _try_sync_ls_credentials(session_id, "stop")
     exec_num = payload.get("executionNum")
     if (
         session_id
@@ -1558,6 +1941,7 @@ def mcp_main() -> int:
                     "result": {"isError": True, "content": [{"type": "text", "text": problem}]},
                 })
                 continue
+            _try_sync_ls_credentials(session_id, "mcp")
             try:
                 ensure_hello()
                 tool_name, arguments = translate_tool_call(tool_name, arguments)
@@ -1608,6 +1992,16 @@ def mcp_main() -> int:
     return 0
 
 
+def cmd_sync_ls(session_arg: str) -> int:
+    session_id = (session_arg or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not session_id:
+        sys.stderr.write("amg agy sync-ls: missing --session or ANTIGRAVITY_CONVERSATION_ID\n")
+        return 1
+    summary = sync_ls_credentials(session_id, source="cli")
+    print(json.dumps({"session_id": session_id, **summary}, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1616,6 +2010,8 @@ def main() -> int:
     watch_p = sub.add_parser("watch")
     watch_p.add_argument("--session", required=True)
     watch_p.add_argument("--host-pid", type=int, required=True)
+    sync_p = sub.add_parser("sync-ls")
+    sync_p.add_argument("--session", default="")
     sub.add_parser("mcp")
     args = parser.parse_args()
 
@@ -1627,6 +2023,8 @@ def main() -> int:
         return hook_stop()
     if args.cmd == "watch":
         return watch_main(args.session, args.host_pid)
+    if args.cmd == "sync-ls":
+        return cmd_sync_ls(args.session)
     return mcp_main()
 
 
