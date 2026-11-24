@@ -132,18 +132,63 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"app"}, branches, subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；针对支持外发编排的渠道 App 资源（如 feishu_<resource_id>），支持主动外发或通过 mode/reply_to_event_id 回复入站事件，并将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片（或透传自定义 card JSON / 显式选择纯文本 render_mode: text）；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
+		{"amg_send", "发送或更新消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；针对支持外发编排的渠道 App 资源（如 feishu_<resource_id>），支持主动外发（mode: send）、回复入站事件（mode: reply / reply_to_event_id）及原地更新交互卡片（mode: update / message_id），并将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片（或透传自定义 card JSON / 在 send、reply 下显式选择纯文本 render_mode: text）；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
 			"format":            map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
 			"target":            str("目标地址：inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox），或注册 App 资源 ID（如 feishu_<resource_id>）。session.<id>、agent.<owner> 默认地址与裸 session ID 已停用"),
 			"title":             map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要；渠道卡片模式下作为卡片标题"},
-			"content":           str("消息正文（支持 Markdown；渠道卡片模式下默认渲染为 Schema 2.0 交互卡片正文）"),
+			"content":           str("消息正文（支持 Markdown；渠道卡片模式下默认渲染为 Schema 2.0 交互卡片正文；mode 为 update 且提供 card 时可省略）"),
 			"data":              map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
-			"mode":              map[string]any{"type": "string", "enum": []string{"send", "reply"}, "description": "可选发送模式：send（默认，主动外发）或 reply（回复入站事件，需提供 reply_to_event_id）"},
+			"mode":              map[string]any{"type": "string", "enum": []string{"send", "reply", "update"}, "description": "可选发送模式：send（默认，主动外发）、reply（回复入站事件，需提供 reply_to_event_id）或 update（原地更新已发送交互卡片，需提供 message_id 与 card 或 content）"},
+			"message_id":        map[string]any{"type": "string", "minLength": 1, "description": "可选目标平台消息 ID（如飞书 om_...）；mode 为 update 时必填，指定后默认进入 update 模式并调用平台 PATCH 原地更新交互卡片"},
 			"reply_to_event_id": str("可选被回复的入站事件 ID（来自 amg_app/amg_open）；指定后默认进入 reply 模式，复用独占认领、幂等键与 amg_channels 双向 verified 记录"),
 			"reply_in_thread":   map[string]any{"type": "boolean", "description": "可选是否回复到该入站消息的话题线程内（仅 reply 模式有效，默认 false）"},
-			"render_mode":       map[string]any{"type": "string", "enum": []string{"card", "text"}, "description": "可选渠道渲染模式：card（默认，将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片，或配合 card 透传）或 text（显式纯文本）"},
-			"card":              map[string]any{"type": []string{"string", "object", "null"}, "description": "可选自定义飞书 Schema 2.0 交互卡片 JSON（字符串或 JSON 对象）；指定后按交互卡片原样外发"},
-		}, []string{"format", "target", "content"}, nil, nil},
+			"render_mode":       map[string]any{"type": "string", "enum": []string{"card", "text"}, "description": "可选渠道渲染模式：card（默认，将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片，或配合 card 透传）或 text（显式纯文本，不支持 update 模式）"},
+			"card":              map[string]any{"type": []string{"string", "object", "null"}, "description": "可选自定义飞书 Schema 2.0 交互卡片 JSON（字符串或 JSON 对象）；指定后按交互卡片原样发送或更新"},
+		}, []string{"format", "target"}, nil, []map[string]any{
+			{
+				"if": map[string]any{
+					"required":   []string{"mode"},
+					"properties": map[string]any{"mode": map[string]any{"const": "update"}},
+				},
+				"then": map[string]any{
+					"required": []string{"message_id"},
+					"anyOf": []map[string]any{
+						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
+						{"required": []string{"content"}},
+					},
+				},
+			},
+			{
+				"if": map[string]any{
+					"required": []string{"message_id"},
+					"not":      map[string]any{"required": []string{"mode"}},
+				},
+				"then": map[string]any{
+					"anyOf": []map[string]any{
+						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
+						{"required": []string{"content"}},
+					},
+				},
+			},
+			{
+				"if": map[string]any{
+					"not": map[string]any{"required": []string{"message_id"}},
+				},
+				"then": map[string]any{
+					"required": []string{"content"},
+				},
+			},
+			{
+				"if": map[string]any{
+					"required":   []string{"mode"},
+					"properties": map[string]any{"mode": map[string]any{"enum": []string{"send", "reply"}}},
+				},
+				"then": map[string]any{
+					"required":   []string{"content"},
+					"properties": map[string]any{"message_id": false},
+				},
+			},
+		}},
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 		{"amg_group_create", "创建通用持久讨论群（persistent）或临时讨论群（temporary），自由指定群成员与群内 @handle（不限制角色名称或 Agent 类型），可选 ttl_seconds / expires_at / close_policy 与 max_hops。", map[string]any{
@@ -887,7 +932,7 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from", "reply_to", "correlation_id"}
 		for _, param := range rejectedParams {
 			if _, exists := rawMap[param]; exists {
-				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes format, target, title, content, data, and optional mode/reply_to_event_id/reply_in_thread/render_mode/card; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
+				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes format, target, title, content, data, and optional mode/message_id/reply_to_event_id/reply_in_thread/render_mode/card; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
 			}
 		}
 
@@ -922,9 +967,6 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if strings.TrimSpace(p.Target) == "" {
 			return nil, errors.New("target is required")
 		}
-		if rawContent, ok := rawMap["content"]; !ok || bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
-			return nil, errors.New("content is required")
-		}
 		if rawTitle, ok := rawMap["title"]; ok && !bytes.Equal(bytes.TrimSpace(rawTitle), []byte("null")) {
 			var titleStr string
 			if err := json.Unmarshal(rawTitle, &titleStr); err != nil {
@@ -934,7 +976,16 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if rawMode, ok := rawMap["mode"]; ok {
 			var modeStr string
 			if bytes.Equal(bytes.TrimSpace(rawMode), []byte("null")) || json.Unmarshal(rawMode, &modeStr) != nil {
-				return nil, errors.New("mode must be \"send\" or \"reply\"")
+				return nil, errors.New("mode must be \"send\", \"reply\", or \"update\"")
+			}
+		}
+		if rawMessageID, ok := rawMap["message_id"]; ok {
+			var msgIDStr string
+			if bytes.Equal(bytes.TrimSpace(rawMessageID), []byte("null")) || json.Unmarshal(rawMessageID, &msgIDStr) != nil {
+				return nil, errors.New("message_id must be a string")
+			}
+			if strings.TrimSpace(msgIDStr) == "" {
+				return nil, errors.New("message_id must not be empty")
 			}
 		}
 		if rawReplyEvent, ok := rawMap["reply_to_event_id"]; ok {
@@ -953,6 +1004,25 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 			var renderStr string
 			if bytes.Equal(bytes.TrimSpace(rawRenderMode), []byte("null")) || json.Unmarshal(rawRenderMode, &renderStr) != nil {
 				return nil, errors.New("render_mode must be \"card\" or \"text\"")
+			}
+		}
+		effectiveMode := strings.TrimSpace(p.Mode)
+		if effectiveMode == "" && strings.TrimSpace(p.MessageID) != "" && strings.TrimSpace(p.ReplyToEventID) == "" {
+			effectiveMode = "update"
+		}
+		if rawContent, ok := rawMap["content"]; ok {
+			if bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
+				return nil, errors.New("content is required")
+			}
+		} else if effectiveMode != "update" {
+			return nil, errors.New("content is required")
+		}
+		if effectiveMode == "update" {
+			if strings.TrimSpace(p.MessageID) == "" {
+				return nil, errors.New("message_id is required when mode is \"update\"")
+			}
+			if len(p.Card) == 0 && strings.TrimSpace(p.Content) == "" {
+				return nil, errors.New("card or content is required when mode is \"update\"")
 			}
 		}
 		if rawData, ok := rawMap["data"]; ok {

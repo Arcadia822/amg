@@ -631,6 +631,10 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 				`{"format":"amg.message.v1","target":"feishu_123","content":"ok","mode":"reply","reply_to_event_id":"evt_1","reply_in_thread":true,"render_mode":"text"}`,
 				`{"format":"amg.message.v1","target":"feishu_123","content":"","card":{"schema":"2.0"}}`,
 				`{"format":"amg.message.v1","target":"feishu_123","content":"","card":"{\"schema\":\"2.0\"}"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"om_123","card":{"schema":"2.0"}}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"om_123","card":"{\"schema\":\"2.0\"}"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"om_123","title":"Resolved","content":"Approved"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","message_id":"om_123","card":{"schema":"2.0"}}`,
 			},
 			rejects: []string{
 				`{}`,
@@ -644,6 +648,13 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 				`{"format":"amg.message.v1","target":"sess_target","title":123,"content":"hello"}`,
 				`{"format":"amg.message.v1","target":"feishu_123","content":"hi","mode":"invalid"}`,
 				`{"format":"amg.message.v1","target":"feishu_123","content":"hi","render_mode":"html"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","card":{"schema":"2.0"}}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"om_123"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"","card":{"schema":"2.0"}}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":null,"card":{"schema":"2.0"}}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"update","message_id":"om_123","card":null}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"send","message_id":"om_123","content":"hi"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","mode":"reply","reply_to_event_id":"evt_1","message_id":"om_123","content":"hi"}`,
 			},
 		},
 		{
@@ -1834,6 +1845,17 @@ func TestAmgSendExtensionValidation(t *testing.T) {
 		{"invalid card string", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","card":"not json"}`},
 		{"inbox rejects reply extensions", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","reply_to_event_id":"evt_1"}`},
 		{"inbox rejects card extensions", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","render_mode":"card"}`},
+		{"update mode missing message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","card":{"schema":"2.0"}}`},
+		{"update mode empty message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"  ","card":{"schema":"2.0"}}`},
+		{"update mode null message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":null,"card":{"schema":"2.0"}}`},
+		{"update mode missing card and content", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"om_1"}`},
+		{"update mode null card without content", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"om_1","card":null}`},
+		{"update mode render_mode text", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"om_1","render_mode":"text","content":"hi"}`},
+		{"update mode with reply_to_event_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"om_1","reply_to_event_id":"evt_1","card":{"schema":"2.0"}}`},
+		{"send mode with message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"send","message_id":"om_1","content":"hi"}`},
+		{"reply mode with message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"reply","reply_to_event_id":"evt_1","message_id":"om_1","content":"hi"}`},
+		{"inbox rejects update extensions", `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"om_1","card":{"schema":"2.0"}}`},
+		{"inbox rejects inferred update message_id", `{"format":"amg.message.v1","target":"` + inboxID + `","message_id":"om_1","content":"hi"}`},
 	} {
 		if _, err := tools.Call(ctx, sess.ID, "amg_send", json.RawMessage(tc.body)); err == nil {
 			t.Fatalf("%s: expected rejection, got nil", tc.name)

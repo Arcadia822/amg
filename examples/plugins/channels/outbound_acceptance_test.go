@@ -390,3 +390,189 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("refused group reply must not touch platform")
 	}
 }
+
+func TestLarkAmgSendUpdateCardInPlaceAndAuthBoundaries(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	management := model.WithAccessContext(ctx, model.AccessContext{Management: true})
+
+	if err := e.registry.SetEnabled(ctx, channelAppID, false); err != nil {
+		t.Fatal(err)
+	}
+	e.vault.put(channelAppID, "owner_open_id", model.VaultKindSetting, "ou_human_owner")
+	if err := e.registry.SetEnabled(ctx, channelAppID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.fake.WaitForConnection(waitBudget); err != nil {
+		t.Fatalf("feishu plugin did not reconnect: %v", err)
+	}
+
+	resource := ownerJourneyResource(t, e)
+	const ownerID = "agent_card_update_owner"
+	if err := e.svc.PutAgent(ctx, model.Subscriber{ID: ownerID, Title: "Luna"}, model.AgentSettings{
+		Runtime: runtimeID, Harness: channelHarness, Workspace: channelWorkspace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ownerSess, err := e.svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_card_update_owner", OwnerID: ownerID, Harness: channelHarness, Workspace: channelWorkspace,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSess, err := e.svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_card_update_foreign", OwnerID: "agent_other_owner", Harness: channelHarness, Workspace: "/tmp/foreign",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unownedSess, err := e.svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_card_update_unowned", Harness: channelHarness, Workspace: "/tmp/unowned",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_inbox_create", json.RawMessage(`{"name":"no-patch-inbox"}`))
+	if err != nil {
+		t.Fatalf("create inbox: %v", err)
+	}
+	inboxID := inboxRes.(map[string]any)["inbox"].(model.AppResource).ID
+
+	// 1. Unbound resource must reject mode=update before touching platform.
+	if _, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"mode":"update",
+		"message_id":"om_unbound_1",
+		"card":{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"locked"}]}}
+	}`)); !errors.Is(err, core.ErrForbidden) {
+		t.Fatalf("unbound resource update must be forbidden, got %v", err)
+	}
+	if len(e.fake.Patches()) != 0 {
+		t.Fatalf("unbound refusal must not PATCH platform, got %+v", e.fake.Patches())
+	}
+
+	if _, err := e.svc.BindAppResource(management, channelAppID, resource.ID, ownerID); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+
+	// 2. Send initial interactive decision card with action button.
+	initialCard := `{"schema":"2.0","header":{"template":"blue","title":{"tag":"plain_text","content":"待确认决策"}},"body":{"elements":[{"tag":"markdown","content":"请选择是否批准发布"},{"tag":"button","text":{"tag":"plain_text","content":"批准"},"disabled":false,"value":{"decision":"approve"}}]}}`
+	sendRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"mode":"send",
+		"content":"",
+		"card":`+initialCard+`
+	}`))
+	if err != nil {
+		t.Fatalf("initial card send failed: %v", err)
+	}
+	cardMsgID := sendRes.(map[string]any)["message_id"].(string)
+	if cardMsgID == "" {
+		t.Fatalf("missing initial message_id: %+v", sendRes)
+	}
+
+	// 3. Cross-owner, unowned, inbox, and unauthorized targets must fail with zero PATCHes.
+	for _, tc := range []struct {
+		name    string
+		sessID  string
+		payload string
+		wantErr error
+	}{
+		{
+			name:    "cross-owner",
+			sessID:  foreignSess.ID,
+			payload: `{"format":"amg.message.v1","target":"` + resource.ID + `","mode":"update","message_id":"` + cardMsgID + `","card":{"schema":"2.0","body":{"elements":[]}}}`,
+			wantErr: core.ErrForbidden,
+		},
+		{
+			name:    "unowned session",
+			sessID:  unownedSess.ID,
+			payload: `{"format":"amg.message.v1","target":"` + resource.ID + `","mode":"update","message_id":"` + cardMsgID + `","card":{"schema":"2.0","body":{"elements":[]}}}`,
+			wantErr: core.ErrForbidden,
+		},
+		{
+			name:    "inbox target",
+			sessID:  ownerSess.ID,
+			payload: `{"format":"amg.message.v1","target":"` + inboxID + `","mode":"update","message_id":"` + cardMsgID + `","card":{"schema":"2.0","body":{"elements":[]}}}`,
+			wantErr: core.ErrInvalid,
+		},
+		{
+			name:    "unauthorized target",
+			sessID:  ownerSess.ID,
+			payload: `{"format":"amg.message.v1","target":"oc_unauthorized_group","mode":"update","message_id":"` + cardMsgID + `","card":{"schema":"2.0","body":{"elements":[]}}}`,
+			wantErr: core.ErrInvalid,
+		},
+	} {
+		if _, err := e.tools.Call(ctx, tc.sessID, "amg_send", json.RawMessage(tc.payload)); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: expected %v, got %v", tc.name, tc.wantErr, err)
+		}
+	}
+	if len(e.fake.Patches()) != 0 {
+		t.Fatalf("rejected update requests must not touch platform PATCH, got %+v", e.fake.Patches())
+	}
+
+	// 4. Bound owner updates the card in place to lock the button (resolved + disabled: true) without content.
+	resolvedCard := `{"schema":"2.0","header":{"template":"green","title":{"tag":"plain_text","content":"决策已处理 (resolved)"}},"body":{"elements":[{"tag":"markdown","content":"**状态**：` + "`resolved`" + `"},{"tag":"button","text":{"tag":"plain_text","content":"已批准"},"disabled":true,"value":{"decision":"approve","status":"resolved"}}]}}`
+	updateRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"mode":"update",
+		"message_id":"`+cardMsgID+`",
+		"card":`+resolvedCard+`
+	}`))
+	if err != nil {
+		t.Fatalf("in-place card update failed: %v", err)
+	}
+	updateMap := updateRes.(map[string]any)
+	if updateMap["delivered"] != true || updateMap["mode"] != "update" || updateMap["render_mode"] != "card" || updateMap["message_id"] != cardMsgID || updateMap["verified"] != false {
+		t.Fatalf("unexpected update receipt: %+v", updateMap)
+	}
+	patches := e.fake.Patches()
+	if len(patches) != 1 || patches[0].MessageID != cardMsgID {
+		t.Fatalf("expected 1 platform PATCH for %s, got %+v", cardMsgID, patches)
+	}
+	var patchedObj map[string]any
+	if err := json.Unmarshal([]byte(patches[0].Content), &patchedObj); err != nil {
+		t.Fatalf("unmarshal patched card: %v", err)
+	}
+	bodyObj := patchedObj["body"].(map[string]any)
+	elems := bodyObj["elements"].([]any)
+	btn := elems[1].(map[string]any)
+	if patchedObj["schema"] != "2.0" || btn["disabled"] != true {
+		t.Fatalf("expected Schema 2.0 card with disabled button, got %+v", patchedObj)
+	}
+
+	// 5. Update via title + Markdown content renders Schema 2.0 card and patches in place without sending a new message.
+	sendsCountBeforeMDUpdate := len(e.fake.Sends())
+	mdUpdateRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"mode":"update",
+		"message_id":"`+cardMsgID+`",
+		"title":"后续进展 (resolved)",
+		"content":"- 已同步锁定交互状态"
+	}`))
+	if err != nil {
+		t.Fatalf("markdown card update failed: %v", err)
+	}
+	if mdMap := mdUpdateRes.(map[string]any); mdMap["mode"] != "update" || mdMap["message_id"] != cardMsgID || mdMap["verified"] != false {
+		t.Fatalf("unexpected markdown update receipt: %+v", mdMap)
+	}
+	if len(e.fake.Sends()) != sendsCountBeforeMDUpdate {
+		t.Fatalf("in-place card update must not create new messages")
+	}
+	if len(e.fake.Patches()) != 2 || e.fake.Patches()[1].MessageID != cardMsgID {
+		t.Fatalf("expected 2nd PATCH for %s, got %+v", cardMsgID, e.fake.Patches())
+	}
+
+	// Card update alone must never mark amg_channels verified.
+	channels, err := e.svc.BotChannels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !channels[0].Resources[0].Bound || channels[0].Resources[0].Verified {
+		t.Fatalf("card update must keep bound=true and verified=false: %+v", channels[0].Resources[0])
+	}
+}

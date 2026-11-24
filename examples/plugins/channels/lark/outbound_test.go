@@ -309,3 +309,150 @@ func TestHandleSendRefusalsAndAbandonmentBoundaries(t *testing.T) {
 		t.Fatalf("expected exactly 2 platform attempts (refusal + 500), got %+v", platform.Sends())
 	}
 }
+
+func TestHandleSendUpdateCardViaPatchAndBoundaries(t *testing.T) {
+	platform := fakelark.New(t)
+	app := newFakeApp()
+	b := newThreadBridge(t, platform, app)
+	scope := newFakeToolCall(app, "sess_worker")
+
+	// 1. Custom Schema 2.0 card update (e.g., locking resolved decision buttons) without content.
+	lockedCard := `{"schema":"2.0","header":{"template":"green","title":{"tag":"plain_text","content":"已处理决策"}},"body":{"elements":[{"tag":"markdown","content":"**状态**：resolved"},{"tag":"button","text":{"tag":"plain_text","content":"已确认"},"disabled":true}]}}`
+	raw, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:    "amg.message.v1",
+			Target:    b.resource.ID,
+			Mode:      sendModeUpdate,
+			MessageID: "om_decision_card_1",
+			Card:      json.RawMessage(lockedCard),
+		},
+	})
+	if err != nil {
+		t.Fatalf("update custom card failed: %v", err)
+	}
+	receipt, ok := raw.(outboundReceipt)
+	if !ok {
+		t.Fatalf("expected outboundReceipt, got %T", raw)
+	}
+	if !receipt.Delivered || receipt.Mode != sendModeUpdate || receipt.RenderMode != renderModeCard || receipt.MessageID != "om_decision_card_1" || receipt.Verified {
+		t.Fatalf("unexpected update receipt: %+v", receipt)
+	}
+	if len(platform.Sends()) != 0 {
+		t.Fatalf("update mode must not call Message.Create/Reply, got %+v", platform.Sends())
+	}
+	patches := platform.Patches()
+	if len(patches) != 1 || patches[0].MessageID != "om_decision_card_1" || patches[0].Content != lockedCard {
+		t.Fatalf("unexpected platform patch: %+v", patches)
+	}
+
+	// 2. Omitted mode with message_id + title/Markdown content renders Schema 2.0 Markdown card and patches.
+	rawMD, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:    "amg.message.v1",
+			Target:    b.resource.ID,
+			MessageID: "om_decision_card_2",
+			Title:     "交接状态更新",
+			Content:   "- 状态：`resolved`\n- 按钮已锁定",
+		},
+	})
+	if err != nil {
+		t.Fatalf("update markdown card failed: %v", err)
+	}
+	mdReceipt := rawMD.(outboundReceipt)
+	if mdReceipt.Mode != sendModeUpdate || mdReceipt.MessageID != "om_decision_card_2" || mdReceipt.Verified {
+		t.Fatalf("unexpected markdown update receipt: %+v", mdReceipt)
+	}
+	patches = platform.Patches()
+	if len(patches) != 2 || patches[1].MessageID != "om_decision_card_2" {
+		t.Fatalf("expected 2 patches, got %+v", patches)
+	}
+	var patchedCard map[string]any
+	if err := json.Unmarshal([]byte(patches[1].Content), &patchedCard); err != nil || patchedCard["schema"] != "2.0" {
+		t.Fatalf("expected valid Schema 2.0 patched card, got %q (%v)", patches[1].Content, err)
+	}
+
+	// 3. Invalid update inputs must fail before any platform PATCH.
+	for _, tc := range []struct {
+		name string
+		req  model.AppSendRequest
+	}{
+		{
+			name: "non-owner-dm resource",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: "feishu_grp_unauthorized",
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: "feishu_grp_unauthorized", Mode: sendModeUpdate, MessageID: "om_1", Card: json.RawMessage(lockedCard)},
+			},
+		},
+		{
+			name: "missing message_id",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, Card: json.RawMessage(lockedCard)},
+			},
+		},
+		{
+			name: "invalid message_id with path traversal",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "../chats/oc_1", Card: json.RawMessage(lockedCard)},
+			},
+		},
+		{
+			name: "render_mode text in update mode",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_1", RenderMode: renderModeText, Content: "plain"},
+			},
+		},
+		{
+			name: "Schema 1.0 card rejected",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_1", Card: json.RawMessage(`{"elements":[]}`)},
+			},
+		},
+		{
+			name: "reply_to_event_id combined with update",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_1", ReplyToEventID: "evt_1", Card: json.RawMessage(lockedCard)},
+			},
+		},
+	} {
+		if _, err := b.handleSend(context.Background(), scope, tc.req); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", tc.name)
+		}
+	}
+	if len(platform.Patches()) != 2 {
+		t.Fatalf("rejected updates must not call platform PATCH, got %+v", platform.Patches())
+	}
+
+	// 4. Platform refusal and 500 surface explicit errors.
+	platform.SetSendMode(fakelark.SendBusinessRefusal)
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_refused", Card: json.RawMessage(lockedCard)},
+	}); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("expected patch business refusal error, got %v", err)
+	}
+
+	platform.SetSendMode(fakelark.SendServerError)
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_500", Card: json.RawMessage(lockedCard)},
+	}); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected patch 500 error, got %v", err)
+	}
+}

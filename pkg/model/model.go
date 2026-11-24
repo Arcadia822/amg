@@ -1071,6 +1071,7 @@ type SendRequest struct {
 	Content        string          `json:"content"`
 	Data           json.RawMessage `json:"data,omitempty"`
 	Mode           string          `json:"mode,omitempty"`
+	MessageID      string          `json:"message_id,omitempty"`
 	ReplyToEventID string          `json:"reply_to_event_id,omitempty"`
 	ReplyInThread  bool            `json:"reply_in_thread,omitempty"`
 	RenderMode     string          `json:"render_mode,omitempty"`
