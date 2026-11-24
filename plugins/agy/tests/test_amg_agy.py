@@ -802,6 +802,364 @@ class AmgAgyPluginTest(unittest.TestCase):
             [None, "Bearer mock-token-a", "Bearer mock-token-a", "Bearer mock-token-a", None, "Bearer explicit-token"],
         )
 
+    def test_conversation_is_idle_rpc_paths_fallback_and_diagnostics(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["conversation_is_idle"].__globals__
+        ls_behavior = {
+            "primary_status": 200,
+            "fallback_status": 200,
+            "run_state": "RUN_STATE_RUNNING",
+            "raw_body": None,
+            "calls": [],
+        }
+
+        class LsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                if self.headers.get("x-antigravity-csrf-token") != "csrf_secret_token_999":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                ls_behavior["calls"].append(self.path)
+                status = (
+                    ls_behavior["primary_status"]
+                    if self.path == "/product.v1.ConversationService/GetConversation"
+                    else ls_behavior["fallback_status"]
+                )
+                if status != 200:
+                    self.send_response(status)
+                    self.end_headers()
+                    return
+                if ls_behavior["raw_body"] is not None:
+                    raw = ls_behavior["raw_body"]
+                else:
+                    raw = json.dumps({
+                        "id": "conv_1",
+                        "metadata": {},
+                        "annotations": {},
+                        "state": {"runState": ls_behavior["run_state"]},
+                    }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ls_srv = ThreadedHTTPServer(("127.0.0.1", 0), LsHandler)
+        threading.Thread(target=ls_srv.serve_forever, daemon=True).start()
+        try:
+            ls_addr = f"127.0.0.1:{ls_srv.server_address[1]}"
+            with patch.dict(os.environ, {
+                **self.env,
+                "ANTIGRAVITY_LS_ADDRESS": ls_addr,
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf_secret_token_999",
+            }):
+                # 1. Primary /product.v1 path returns RUN_STATE_RUNNING -> False + not_idle probe
+                self.assertFalse(g["conversation_is_idle"]("conv_1"))
+                self.assertEqual(ls_behavior["calls"][-1], "/product.v1.ConversationService/GetConversation")
+                reason, meta = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "not_idle")
+                self.assertEqual(meta["run_state"], "RUN_STATE_RUNNING")
+
+                # 2. Primary returns RUN_STATE_IDLE -> True
+                ls_behavior["run_state"] = "RUN_STATE_IDLE"
+                self.assertTrue(g["conversation_is_idle"]("conv_1"))
+                reason, meta = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "idle")
+
+                # 3. Primary 404 falls back to legacy /jetski.product.v1 path -> True
+                ls_behavior["calls"].clear()
+                ls_behavior["primary_status"] = 404
+                self.assertTrue(g["conversation_is_idle"]("conv_1"))
+                self.assertEqual(ls_behavior["calls"], [
+                    "/product.v1.ConversationService/GetConversation",
+                    "/jetski.product.v1.ConversationService/GetConversation",
+                ])
+
+                # 4. Both 404 -> False + http_error diagnostic
+                ls_behavior["fallback_status"] = 404
+                self.assertFalse(g["conversation_is_idle"]("conv_1"))
+                reason, meta = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "http_error")
+                self.assertEqual(meta["http_status"], 404)
+
+                # 5. Invalid JSON -> False + invalid_json diagnostic
+                ls_behavior["primary_status"] = 200
+                ls_behavior["raw_body"] = b"{not-json"
+                self.assertFalse(g["conversation_is_idle"]("conv_1"))
+                reason, _ = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "invalid_json")
+
+                # 6. Missing state -> False + missing_state diagnostic
+                ls_behavior["raw_body"] = b'{"id":"conv_1"}'
+                self.assertFalse(g["conversation_is_idle"]("conv_1"))
+                reason, _ = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "missing_state")
+
+            # 7. Network error -> False + network_error diagnostic
+            with patch.dict(os.environ, {
+                **self.env,
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf_secret_token_999",
+            }):
+                self.assertFalse(g["conversation_is_idle"]("conv_1"))
+                reason, _ = g["_pop_idle_probe"]("conv_1")
+                self.assertEqual(reason, "network_error")
+
+            # 8. Diagnostic formatter strictly redacts sensitive fields
+            diag_line = g["_format_diag"](
+                "idle_test",
+                ls_addr=ls_addr,
+                csrf_token="csrf_secret_token_999",
+                x_antigravity_csrf_token="csrf_secret_token_999",
+                has_csrf=True,
+            )
+            self.assertNotIn("csrf_secret_token_999", diag_line)
+            self.assertIn("csrf_token=<redacted>", diag_line)
+            self.assertIn("has_csrf=True", diag_line)
+        finally:
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
+    def test_ls_credential_sync_and_retry_and_overflow_batch_reset(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["wake_if_needed"].__globals__
+        fake_agentapi = self.root / "fake-agentapi.py"
+        agentapi_log = self.root / "agentapi-calls.jsonl"
+        fake_agentapi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(agentapi_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'ls': os.environ.get('ANTIGRAVITY_LS_ADDRESS', ''), 'csrf': os.environ.get('ANTIGRAVITY_CSRF_TOKEN', '')}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agentapi, 0o755)
+
+        # 1. sync-ls CLI persists credentials (0600) without leaking CSRF token to stdout
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "sync-ls"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                **self.env,
+                "ANTIGRAVITY_CONVERSATION_ID": "conv_sync_1",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:59999",
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf_sync_secret_abc",
+                "ANTIGRAVITY_AGENTAPI_EXE": str(fake_agentapi),
+                "AMG_AGY_WAKE_COMMAND": "relative/not-allowed",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("csrf_sync_secret_abc", res.stdout)
+        out_json = json.loads(res.stdout)
+        self.assertTrue(out_json["synced"])
+        self.assertTrue(out_json["has_ls"])
+        self.assertFalse(out_json["has_wake_command"])
+
+        cred_path = self.root / "state" / "conv_sync_1" / "ls-credential.json"
+        self.assertEqual(cred_path.stat().st_mode & 0o777, 0o600)
+
+        # 2. send_wake_marker injects synced LS credentials into subprocess env even when caller env lacks them
+        with patch.dict(os.environ, self.env):
+            logs: list[str] = []
+            self.assertTrue(g["send_wake_marker"]("conv_sync_1", logs.append))
+            self.assertEqual(logs, [])
+
+        calls = [json.loads(line) for line in agentapi_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["agentapi", "send-message", "conv_sync_1", g["WAKE_MARKER"]])
+        self.assertEqual(calls[0]["ls"], "127.0.0.1:59999")
+        self.assertEqual(calls[0]["csrf"], "csrf_sync_secret_abc")
+
+        # 3. Retryable wake failure clears wake_sent so subsequent tick retries and succeeds
+        attempts = 0
+
+        def flaky_send(_session: str, _log) -> bool:
+            nonlocal attempts
+            attempts += 1
+            return attempts >= 2
+
+        with patch.dict(os.environ, self.env), patch.dict(g, {
+            "conversation_is_idle": lambda _session: True,
+            "send_wake_marker": flaky_send,
+        }):
+            g["buffer_context"]("conv_retry", "k1", "notification", "hello")
+            g["wake_if_needed"]("conv_retry", lambda: True, lambda _m: None)
+            ctx1 = json.loads((self.root / "state" / "conv_retry" / "live-context.json").read_text())
+            self.assertFalse(ctx1.get("wake_sent", False))
+            g["wake_if_needed"]("conv_retry", lambda: True, lambda _m: None)
+            ctx2 = json.loads((self.root / "state" / "conv_retry" / "live-context.json").read_text())
+            self.assertTrue(ctx2.get("wake_sent"))
+            self.assertEqual(attempts, 2)
+
+        # 4. Overflow (>8) pending events in take_live_context rotate batch & clear wake_sent
+        with patch.dict(os.environ, self.env):
+            for idx in range(10):
+                g["buffer_context"]("conv_overflow", f"k{idx}", "notification", f"msg {idx}")
+            ctx_path = self.root / "state" / "conv_overflow" / "live-context.json"
+            data = json.loads(ctx_path.read_text())
+            old_batch = data["batch"]
+            data["wake_sent"] = True
+            ctx_path.write_text(json.dumps(data))
+            drained = g["take_live_context"]("conv_overflow")
+            self.assertIn("msg 0", drained)
+            self.assertNotIn("msg 8", drained)
+            rem = json.loads(ctx_path.read_text())
+            self.assertEqual(len(rem["pending"]), 2)
+            self.assertNotEqual(rem["batch"], old_batch)
+            self.assertNotIn("wake_sent", rem)
+
+    def test_watcher_starts_idle_waker_without_initial_ls_env_and_wakes_after_hook_sync(self) -> None:
+        # Reproduce real agy CLI SessionStart: watch starts WITHOUT ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN,
+        # then PreInvocation syncs LS credentials, and watcher wakes the session once RunState transitions to IDLE.
+        ls_state = {"runState": "RUN_STATE_RUNNING"}
+        secret_csrf = "csrf_super_secret_do_not_log_42"
+        agentapi_log = self.root / "wake-agentapi.jsonl"
+        fake_agentapi = self.root / "fake-agy.py"
+        fake_agentapi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(agentapi_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'ls': os.environ.get('ANTIGRAVITY_LS_ADDRESS', ''), 'csrf': os.environ.get('ANTIGRAVITY_CSRF_TOKEN', '')}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agentapi, 0o755)
+
+        class LsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                if self.path != "/product.v1.ConversationService/GetConversation":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.headers.get("x-antigravity-csrf-token") != secret_csrf:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                raw = json.dumps({
+                    "id": "conv_e2e_wake",
+                    "state": dict(ls_state),
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ls_srv = ThreadedHTTPServer(("127.0.0.1", 0), LsHandler)
+        threading.Thread(target=ls_srv.serve_forever, daemon=True).start()
+        ls_addr = f"127.0.0.1:{ls_srv.server_address[1]}"
+        debug_log_file = self.root / "debug.jsonl"
+        self.state.sse_frames = [
+            ("ready", None),
+            (
+                "notification",
+                {
+                    "event_id": "evt_feishu_1",
+                    "app_id": "lark",
+                    "summary": {"title": "[飞书] 私聊", "body": "ping"},
+                },
+            ),
+        ]
+
+        sdir = self.root / "state" / "conv_e2e_wake"
+        sdir.mkdir(parents=True, exist_ok=True)
+        watch_log_path = sdir / "watch.log"
+        import fcntl
+
+        watcher: subprocess.Popen | None = None
+        try:
+            with (sdir / "launch.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with watch_log_path.open("a", encoding="utf-8") as logf:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_e2e_wake", "--host-pid", str(os.getpid())],
+                        env={
+                            **self.env,
+                            "AMG_AGY_IDLE_POLL_SECONDS": "0.1",
+                            "AMG_DEBUG_LOG_FILE": str(debug_log_file),
+                        },
+                        stdout=subprocess.DEVNULL,
+                        stderr=logf,
+                    )
+                (sdir / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
+
+            self.assertTrue(self.state.sse_sent.wait(5.0))
+            # Wait for watcher to log missing-credentials deferral without LS env
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                txt = watch_log_path.read_text(encoding="utf-8") if watch_log_path.exists() else ""
+                if "idle_wake_deferred_missing_credentials" in txt:
+                    break
+                time.sleep(0.05)
+            txt = watch_log_path.read_text(encoding="utf-8")
+            self.assertIn("idle_wake_enabled mode=awaiting_ls_credentials", txt)
+            self.assertIn("idle_wake_deferred_missing_credentials", txt)
+
+            # Now PreInvocation (mid-turn) runs WITH LS credentials & agentapi path (draining evt_feishu_1)
+            pre_out = self._run_hook(
+                "pre-invocation",
+                {"conversationId": "conv_e2e_wake", "invocationNum": 1},
+                extra_env={
+                    "ANTIGRAVITY_LS_ADDRESS": ls_addr,
+                    "ANTIGRAVITY_CSRF_TOKEN": secret_csrf,
+                    "ANTIGRAVITY_AGENTAPI_EXE": str(fake_agentapi),
+                },
+            )
+            self.assertIn("ping", json.dumps(pre_out))
+
+            # Buffer a new event after PreInvocation while conversation is still RUN_STATE_RUNNING
+            g = runpy.run_path(str(SCRIPT))["buffer_context"].__globals__
+            with patch.dict(os.environ, self.env):
+                g["buffer_context"]("conv_e2e_wake", "notification:evt_feishu_2", "notification", "follow-up ping")
+
+            # While RUN_STATE_RUNNING, watcher logs credentials attached + not_idle, and does NOT wake yet
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                txt = watch_log_path.read_text(encoding="utf-8")
+                if "idle_wake_deferred_not_idle" in txt:
+                    break
+                time.sleep(0.05)
+            txt = watch_log_path.read_text(encoding="utf-8")
+            self.assertIn("idle_wake_credentials_attached", txt)
+            self.assertIn("idle_wake_deferred_not_idle", txt)
+            self.assertIn("run_state=RUN_STATE_RUNNING", txt)
+            self.assertFalse(agentapi_log.exists())
+
+            # Transition conversation to RUN_STATE_IDLE -> watcher sends wake marker with synced LS env
+            ls_state["runState"] = "RUN_STATE_IDLE"
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if agentapi_log.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(agentapi_log.exists(), f"wake not sent; watch.log:\n{watch_log_path.read_text()}")
+            recorded = json.loads(agentapi_log.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(recorded["argv"][:3], ["agentapi", "send-message", "conv_e2e_wake"])
+            self.assertEqual(recorded["ls"], ls_addr)
+            self.assertEqual(recorded["csrf"], secret_csrf)
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                txt = watch_log_path.read_text(encoding="utf-8")
+                if "idle_wake_sent" in txt:
+                    break
+                time.sleep(0.05)
+            txt = watch_log_path.read_text(encoding="utf-8")
+            self.assertIn("idle_wake_sent", txt)
+            self.assertNotIn(secret_csrf, txt)
+            if debug_log_file.exists():
+                self.assertNotIn(secret_csrf, debug_log_file.read_text(encoding="utf-8"))
+        finally:
+            if watcher is not None:
+                watcher.terminate()
+                watcher.communicate(timeout=5)
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
