@@ -1160,6 +1160,230 @@ class AmgAgyPluginTest(unittest.TestCase):
             ls_srv.shutdown()
             ls_srv.server_close()
 
+    def test_cross_state_dir_ls_credential_sync_and_resolution(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["resolve_ls_credentials"].__globals__
+        cross_home = self.root / "cross-home"
+        cross_home.mkdir(parents=True, exist_ok=True)
+        legacy_root = cross_home / ".amg" / "agy-plugin-state"
+        pdata_root = cross_home / ".gemini" / "antigravity-cli" / "plugin_data" / "amg"
+        pdata_state_root = pdata_root / "state"
+        custom_pdata = self.root / "custom-pdata"
+
+        fake_agentapi = self.root / "cross-agentapi.py"
+        agentapi_log = self.root / "cross-agentapi.jsonl"
+        fake_agentapi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(agentapi_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'ls': os.environ.get('ANTIGRAVITY_LS_ADDRESS', ''), 'csrf': os.environ.get('ANTIGRAVITY_CSRF_TOKEN', '')}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agentapi, 0o755)
+
+        # 1. Plain CLI sync-ls with PLUGIN_DATA & AMG_STATE_DIR unset writes 0600 files to BOTH
+        #    ~/.amg/agy-plugin-state/<sid> and auto-detected ~/.gemini/antigravity-cli/plugin_data/amg/state/<sid>
+        secret_1 = "csrf_cross_secret_never_leak_1"
+        base_cross_env = {
+            **self.env,
+            "HOME": str(cross_home),
+            "AMG_STATE_DIR": "",
+            "PLUGIN_DATA": "",
+        }
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "sync-ls"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                **base_cross_env,
+                "ANTIGRAVITY_CONVERSATION_ID": "conv_cross_1",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:51111",
+                "ANTIGRAVITY_CSRF_TOKEN": secret_1,
+                "ANTIGRAVITY_AGENTAPI_EXE": str(fake_agentapi),
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(secret_1, res.stdout)
+        self.assertNotIn(secret_1, res.stderr)
+        out_json = json.loads(res.stdout)
+        self.assertTrue(out_json["synced"])
+        self.assertTrue(out_json["has_ls"])
+
+        legacy_cred = legacy_root / "conv_cross_1" / "ls-credential.json"
+        pdata_cred = pdata_state_root / "conv_cross_1" / "ls-credential.json"
+        for cred_file in (legacy_cred, pdata_cred):
+            self.assertTrue(cred_file.exists(), f"missing {cred_file}")
+            self.assertEqual(cred_file.stat().st_mode & 0o777, 0o600)
+            payload = json.loads(cred_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["ls_address"], "127.0.0.1:51111")
+            self.assertEqual(payload["csrf_token"], secret_1)
+            self.assertEqual(payload["agentapi_exe"], str(fake_agentapi))
+
+        # 2. resolve_ls_credentials resolves across PLUGIN_DATA vs ~/.amg/agy-plugin-state and prefers freshest
+        with patch.dict(os.environ, {**base_cross_env, "PLUGIN_DATA": str(pdata_root)}):
+            resolved = g["resolve_ls_credentials"]("conv_cross_1")
+            self.assertEqual(resolved["ls_address"], "127.0.0.1:51111")
+            self.assertEqual(resolved["csrf_token"], secret_1)
+            self.assertEqual(resolved["agentapi_exe"], str(fake_agentapi))
+
+        # Legacy-only credentials visible when PLUGIN_DATA points elsewhere
+        legacy_only = legacy_root / "conv_legacy_only" / "ls-credential.json"
+        legacy_only.parent.mkdir(parents=True, exist_ok=True)
+        legacy_only.write_text(json.dumps({
+            "ls_address": "127.0.0.1:51112",
+            "csrf_token": "csrf_legacy_only",
+            "source": "cli",
+            "updated_at": 150.0,
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {**base_cross_env, "PLUGIN_DATA": str(custom_pdata)}):
+            resolved_legacy = g["resolve_ls_credentials"]("conv_legacy_only")
+            self.assertEqual(resolved_legacy["ls_address"], "127.0.0.1:51112")
+            self.assertEqual(resolved_legacy["csrf_token"], "csrf_legacy_only")
+
+        # Auto-detected plugin_data credentials visible when PLUGIN_DATA is unset
+        pdata_only = pdata_state_root / "conv_pdata_only" / "ls-credential.json"
+        pdata_only.parent.mkdir(parents=True, exist_ok=True)
+        pdata_only.write_text(json.dumps({
+            "ls_address": "127.0.0.1:51113",
+            "csrf_token": "csrf_pdata_only",
+            "source": "session-start",
+            "updated_at": 160.0,
+        }), encoding="utf-8")
+        with patch.dict(os.environ, base_cross_env):
+            resolved_pdata = g["resolve_ls_credentials"]("conv_pdata_only")
+            self.assertEqual(resolved_pdata["ls_address"], "127.0.0.1:51113")
+            self.assertEqual(resolved_pdata["csrf_token"], "csrf_pdata_only")
+
+        # Fresher credential in ~/.amg/agy-plugin-state wins over stale credential in $PLUGIN_DATA/state
+        stale_file = custom_pdata / "state" / "conv_fresh" / "ls-credential.json"
+        stale_file.parent.mkdir(parents=True, exist_ok=True)
+        stale_file.write_text(json.dumps({
+            "ls_address": "127.0.0.1:40001",
+            "csrf_token": "csrf_stale",
+            "updated_at": 100.0,
+        }), encoding="utf-8")
+        fresh_file = legacy_root / "conv_fresh" / "ls-credential.json"
+        fresh_file.parent.mkdir(parents=True, exist_ok=True)
+        fresh_file.write_text(json.dumps({
+            "ls_address": "127.0.0.1:40002",
+            "csrf_token": "csrf_fresh",
+            "updated_at": 200.0,
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {**base_cross_env, "PLUGIN_DATA": str(custom_pdata)}):
+            resolved_fresh = g["resolve_ls_credentials"]("conv_fresh")
+            self.assertEqual(resolved_fresh["ls_address"], "127.0.0.1:40002")
+            self.assertEqual(resolved_fresh["csrf_token"], "csrf_fresh")
+
+        # 3. Explicit AMG_STATE_DIR isolates both resolve_ls_credentials and sync_ls_credentials
+        isolated_dir = self.root / "isolated-state"
+        with patch.dict(os.environ, {**base_cross_env, "AMG_STATE_DIR": str(isolated_dir)}):
+            self.assertEqual(g["resolve_ls_credentials"]("conv_cross_1")["ls_address"], "")
+            with patch.dict(os.environ, {
+                **base_cross_env,
+                "AMG_STATE_DIR": str(isolated_dir),
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:52222",
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf_isolated",
+            }):
+                g["sync_ls_credentials"]("conv_cross_1", source="cli")
+            self.assertTrue((isolated_dir / "conv_cross_1" / "ls-credential.json").exists())
+            self.assertEqual(json.loads(legacy_cred.read_text(encoding="utf-8"))["ls_address"], "127.0.0.1:51111")
+            self.assertEqual(json.loads(pdata_cred.read_text(encoding="utf-8"))["ls_address"], "127.0.0.1:51111")
+
+        # 4. End-to-end: watcher runs with PLUGIN_DATA, plain CLI sync-ls runs WITHOUT PLUGIN_DATA, watcher wakes!
+        secret_e2e = "csrf_cross_e2e_secret_99"
+
+        class LsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                if self.path != "/product.v1.ConversationService/GetConversation":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.headers.get("x-antigravity-csrf-token") != secret_e2e:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                raw = json.dumps({"id": "conv_cross_e2e", "state": {"runState": "RUN_STATE_IDLE"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ls_srv = ThreadedHTTPServer(("127.0.0.1", 0), LsHandler)
+        threading.Thread(target=ls_srv.serve_forever, daemon=True).start()
+        ls_addr = f"127.0.0.1:{ls_srv.server_address[1]}"
+        self.state.sse_frames = [
+            ("ready", None),
+            ("notification", {"event_id": "evt_cross_1", "app_id": "lark", "summary": {"title": "t", "body": "cross wake"}}),
+        ]
+        sdir = pdata_state_root / "conv_cross_e2e"
+        sdir.mkdir(parents=True, exist_ok=True)
+        watch_log_path = sdir / "watch.log"
+        import fcntl
+
+        watcher: subprocess.Popen | None = None
+        try:
+            with (sdir / "launch.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with watch_log_path.open("a", encoding="utf-8") as logf:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_cross_e2e", "--host-pid", str(os.getpid())],
+                        env={
+                            **base_cross_env,
+                            "PLUGIN_DATA": str(pdata_root),
+                            "AMG_AGY_IDLE_POLL_SECONDS": "0.1",
+                        },
+                        stdout=subprocess.DEVNULL,
+                        stderr=logf,
+                    )
+                (sdir / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
+
+            self.assertTrue(self.state.sse_sent.wait(5.0))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                txt = watch_log_path.read_text(encoding="utf-8") if watch_log_path.exists() else ""
+                if "idle_wake_deferred_missing_credentials" in txt:
+                    break
+                time.sleep(0.05)
+            self.assertIn("idle_wake_deferred_missing_credentials", watch_log_path.read_text(encoding="utf-8"))
+
+            sync_res = subprocess.run(
+                [sys.executable, str(SCRIPT), "sync-ls"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **base_cross_env,
+                    "ANTIGRAVITY_CONVERSATION_ID": "conv_cross_e2e",
+                    "ANTIGRAVITY_LS_ADDRESS": ls_addr,
+                    "ANTIGRAVITY_CSRF_TOKEN": secret_e2e,
+                    "ANTIGRAVITY_AGENTAPI_EXE": str(fake_agentapi),
+                },
+            )
+            self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+            self.assertNotIn(secret_e2e, sync_res.stdout)
+            self.assertNotIn(secret_e2e, sync_res.stderr)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if agentapi_log.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(agentapi_log.exists(), f"wake not sent; watch.log:\n{watch_log_path.read_text()}")
+            recorded = json.loads(agentapi_log.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(recorded["ls"], ls_addr)
+            self.assertEqual(recorded["csrf"], secret_e2e)
+            self.assertNotIn(secret_e2e, watch_log_path.read_text(encoding="utf-8"))
+        finally:
+            if watcher is not None:
+                watcher.terminate()
+                watcher.communicate(timeout=5)
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

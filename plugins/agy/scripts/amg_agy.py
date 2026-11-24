@@ -132,6 +132,14 @@ def gateway_url() -> str:
     return DEFAULT_URL
 
 
+def _legacy_state_root() -> Path:
+    return Path.home() / ".amg" / "agy-plugin-state"
+
+
+def _default_plugin_data_state_root() -> Path:
+    return Path.home() / ".gemini" / "antigravity-cli" / "plugin_data" / "amg" / "state"
+
+
 def state_root() -> Path:
     custom = (os.environ.get("AMG_STATE_DIR") or "").strip()
     if custom:
@@ -139,16 +147,21 @@ def state_root() -> Path:
     plugin_data = (os.environ.get("PLUGIN_DATA") or "").strip()
     if plugin_data:
         return Path(plugin_data) / "state"
-    return Path.home() / ".amg" / "agy-plugin-state"
+    return _legacy_state_root()
 
 
-def session_dir(session_id: str) -> Path:
+def _validate_session_id(session_id: str) -> str:
     if (
         not session_id
         or len(session_id) > 128
         or any(not (c.isascii() and (c.isalnum() or c in "-_")) for c in session_id)
     ):
         raise ValueError("invalid AGY conversation ID")
+    return session_id
+
+
+def session_dir(session_id: str) -> Path:
+    _validate_session_id(session_id)
     d = state_root() / session_id
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     return d
@@ -681,8 +694,23 @@ class _IdleDiagTracker:
         self._last_at = 0.0
 
 
-def _ls_cred_path(session_id: str) -> Path:
-    return session_dir(session_id) / "ls-credential.json"
+def _ls_state_roots() -> list[Path]:
+    """Return ordered state roots for LS credential sync/lookup, preserving AMG_STATE_DIR isolation."""
+    custom = (os.environ.get("AMG_STATE_DIR") or "").strip()
+    if custom:
+        return [Path(custom)]
+    primary = state_root()
+    plugin_data = (os.environ.get("PLUGIN_DATA") or "").strip()
+    secondary = _legacy_state_root() if plugin_data else _default_plugin_data_state_root()
+    roots = [primary]
+    if os.path.normpath(os.path.abspath(str(secondary))) != os.path.normpath(os.path.abspath(str(primary))):
+        roots.append(secondary)
+    return roots
+
+
+def _ls_cred_paths(session_id: str) -> list[Path]:
+    sid = _validate_session_id(session_id)
+    return [root / sid / "ls-credential.json" for root in _ls_state_roots()]
 
 
 def _valid_wake_command(raw: str) -> str:
@@ -692,18 +720,18 @@ def _valid_wake_command(raw: str) -> str:
     return ""
 
 
-def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, object]:
-    """Persist available Antigravity LS credentials from the current environment to session state."""
-    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-    ls_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
-    wake_cmd = _valid_wake_command(os.environ.get("AMG_AGY_WAKE_COMMAND") or "")
-
+def _sync_ls_cred_file(
+    path: Path,
+    *,
+    ls_addr: str,
+    ls_csrf: str,
+    agentapi_exe: str,
+    wake_cmd: str,
+    source: str,
+    now: float,
+) -> tuple[bool, dict[str, object]]:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     has_ls_pair = bool(ls_addr and ls_csrf)
-    if not has_ls_pair and not agentapi_exe and not wake_cmd:
-        return {"synced": False, "has_ls": False, "has_wake_command": False}
-
-    path = _ls_cred_path(session_id)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         existing = load_json(path)
@@ -722,46 +750,96 @@ def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, objec
             changed = True
         if source and (changed or not updated.get("source")):
             updated["source"] = source
-        if changed or not existing:
-            updated["updated_at"] = time.time()
+        wrote = changed or not existing
+        if wrote:
+            updated["updated_at"] = now
             save_json(path, updated)
+    return wrote, updated
+
+
+def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, object]:
+    """Persist available Antigravity LS credentials from the current environment to session state."""
+    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    ls_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+    wake_cmd = _valid_wake_command(os.environ.get("AMG_AGY_WAKE_COMMAND") or "")
+
+    has_ls_pair = bool(ls_addr and ls_csrf)
+    if not has_ls_pair and not agentapi_exe and not wake_cmd:
+        return {"synced": False, "has_ls": False, "has_wake_command": False}
+
+    now = time.time()
+    any_wrote = False
+    primary_updated: dict[str, object] = {}
+    for idx, path in enumerate(_ls_cred_paths(session_id)):
+        wrote, updated = _sync_ls_cred_file(
+            path,
+            ls_addr=ls_addr,
+            ls_csrf=ls_csrf,
+            agentapi_exe=agentapi_exe,
+            wake_cmd=wake_cmd,
+            source=source,
+            now=now,
+        )
+        if idx == 0:
+            primary_updated = updated
+        if wrote:
+            any_wrote = True
     return {
-        "synced": changed or not existing,
-        "has_ls": bool(updated.get("ls_address") and updated.get("csrf_token")),
-        "ls_address": str(updated.get("ls_address") or ""),
-        "has_wake_command": bool(_valid_wake_command(str(updated.get("wake_command") or ""))),
-        "source": str(updated.get("source") or source or ""),
+        "synced": any_wrote,
+        "has_ls": bool(primary_updated.get("ls_address") and primary_updated.get("csrf_token")),
+        "ls_address": str(primary_updated.get("ls_address") or ""),
+        "has_wake_command": bool(_valid_wake_command(str(primary_updated.get("wake_command") or ""))),
+        "source": str(primary_updated.get("source") or source or ""),
     }
 
 
 def resolve_ls_credentials(session_id: str) -> dict[str, str]:
     """Resolve LS address/CSRF/agentapi/wake command from env first, then synced session state."""
-    stored = load_json(_ls_cred_path(session_id))
+    candidates: list[tuple[float, int, dict]] = []
+    for idx, path in enumerate(_ls_cred_paths(session_id)):
+        data = load_json(path)
+        if data:
+            raw_ts = data.get("updated_at")
+            ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
+            candidates.append((ts, -idx, data))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    stored_list = [item[2] for item in candidates]
+
     env_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     env_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
     if env_addr and env_csrf:
         ls_addr, ls_csrf, source = env_addr, env_csrf, "env"
     else:
-        st_addr = str(stored.get("ls_address") or "").strip()
-        st_csrf = str(stored.get("csrf_token") or "").strip()
-        if st_addr and st_csrf:
-            ls_addr, ls_csrf = st_addr, st_csrf
-            source = str(stored.get("source") or "synced").strip() or "synced"
-        else:
-            ls_addr, ls_csrf, source = "", "", ""
+        ls_addr, ls_csrf, source = "", "", ""
+        for stored in stored_list:
+            st_addr = str(stored.get("ls_address") or "").strip()
+            st_csrf = str(stored.get("csrf_token") or "").strip()
+            if st_addr and st_csrf:
+                ls_addr, ls_csrf = st_addr, st_csrf
+                source = str(stored.get("source") or "synced").strip() or "synced"
+                break
 
     agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
     if not agentapi_exe:
-        agentapi_exe = str(stored.get("agentapi_exe") or "").strip()
+        for stored in stored_list:
+            candidate_exe = str(stored.get("agentapi_exe") or "").strip()
+            if candidate_exe:
+                agentapi_exe = candidate_exe
+                break
 
     wake_cmd = _valid_wake_command(os.environ.get("AMG_AGY_WAKE_COMMAND") or "")
     if wake_cmd:
         if not source:
             source = "env"
     else:
-        wake_cmd = _valid_wake_command(str(stored.get("wake_command") or ""))
-        if wake_cmd and not source:
-            source = str(stored.get("source") or "synced").strip() or "synced"
+        for stored in stored_list:
+            candidate_wake = _valid_wake_command(str(stored.get("wake_command") or ""))
+            if candidate_wake:
+                wake_cmd = candidate_wake
+                if not source:
+                    source = str(stored.get("source") or "synced").strip() or "synced"
+                break
 
     return {
         "ls_address": ls_addr,
