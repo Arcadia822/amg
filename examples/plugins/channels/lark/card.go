@@ -180,3 +180,57 @@ func truncateRunes(s string, maxRunes int) string {
 	}
 	return string(runes[:maxRunes])
 }
+
+// renderMarkdownCard builds a Feishu Schema 2.0 interactive card carrying the
+// message body as a Markdown element (and an optional plain-text header when
+// title is non-empty).
+func renderMarkdownCard(title, content string) (string, error) {
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"wide_screen_mode": true},
+		"body": map[string]any{
+			"direction": "vertical",
+			"elements": []any{
+				map[string]any{
+					"tag":     "markdown",
+					"content": content,
+				},
+			},
+		},
+	}
+	if trimmedTitle := strings.TrimSpace(title); trimmedTitle != "" {
+		card["header"] = map[string]any{
+			"template": "blue",
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": truncateRunes(trimmedTitle, 80),
+			},
+		}
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return "", fmt.Errorf("render markdown card: %w", err)
+	}
+	if len(raw) > maxCardBytes {
+		return "", fmt.Errorf("rendered card is %d bytes, over the %d byte budget", len(raw), maxCardBytes)
+	}
+	return string(raw), nil
+}
+
+// normalizeSchema2Card validates a caller-supplied custom card JSON object,
+// enforcing the Feishu Schema 2.0 marker and the platform payload size budget.
+func normalizeSchema2Card(raw string) (string, error) {
+	trimmed, err := normalizeCard(raw)
+	if err != nil || trimmed == "" {
+		return trimmed, err
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", fmt.Errorf("card must be a JSON object: %v", err)
+	}
+	schema, _ := obj["schema"].(string)
+	if strings.TrimSpace(schema) != "2.0" {
+		return "", fmt.Errorf("custom card must declare Feishu Schema 2.0 (\"schema\": \"2.0\")")
+	}
+	return trimmed, nil
+}

@@ -11,6 +11,7 @@
       "id": "lark",
       "name": "Feishu",
       "read_receipts": true,
+      "message_sender": true,
 	  "retained_history": true,
       "delivery": {
         "modes": ["in-session", "new-session"],

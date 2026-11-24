@@ -208,23 +208,22 @@ manifest 的 `modes` 是这份实现的权威开关：`["core","thread","group",
 - **未配置 owner 时不做归属过滤**：`lark/owner_open_id` 为空时 p2p 入站保持原样投递（`lark_thread_open` 会因为没有 owner 而报错，但入站本身不会被拒）。这是**当前的安全边界**：部署 channel mode 必须配置 owner，否则任何能给机器人发私聊的租户成员都能唤醒 owner 的 Session。
 - **群聊与客户群不受影响**：群 @、群旁听与客户群白名单走各自的判定，不因这条规则变化。
 
-`lark_reply` 是对人的直接回复工具：
+`amg_send`（统一外发与回复契约）与向后兼容入口 `lark_reply`：
 
-- 输入 `event_id`（要回复的入站事件）与 `content`；平台会话与消息身份不接受调用方指定，也不会用配置里的 owner open_id 顶替。
-- 发送前必须通过 Core 预检（`PrepareBotChannelReply`）：工具调用被派发时绑定的 App 与具体资源、`explicit-owner` 绑定、入站事件已**真的唤醒**本 Session、事件是直接对话；任一不满足就拒绝，且**不发生任何平台调用**。
-- 预检返回事件里的 `chat_id` 与幂等键，`lark_reply` 用 `chat_id` 发**普通文本**（不是线程、不是群发），平台返回的 `chat_id` 与 `message_id` 构成回执。
-- 发送成功即返回 message id；只有在 Core 核对过投递、认领与会话一致后，回执才同时标记 `verified: true`。若发送成功但核对被拒，回执返回 `verification_problem`，不把「已送达」说成「已验证」，也不建议重发。
-- 幂等键由 `(app, resource, event_id)` 派生，不含正文；同一事件只允许一个存活 Session 回复，接管沿用同一键，已回复的事件预检返回 `replay` 与既有 message id，App 不再发送。
+- **主动外发（`mode: "send"`，默认）**：当 `target` 为当前 `owner_id` 所绑定在线会话指向的 `feishu_<resource_id>` 时，通过 `lark/owner_open_id` 直接向 owner 私聊发送消息，并返回平台 `message_id` / `conversation_id` 回执。未绑定、跨 owner、已结束会话、客户群资源（`feishu_grp_*`）及未授权群聊目标一律在写入平台前拒绝；仅出站主动发送不会将 `amg_channels` 伪记为 `verified: true`。传 `Idempotency-Key` / `amg/operation-id` 时按 `(resource, session, operation_id)` 派生稳定飞书 `uuid`。
+- **回复模式（`mode: "reply"` 或传入 `reply_to_event_id`）**：指定被回复的入站 `event_id`（以及可选的 `reply_in_thread: true` 在原消息话题内回复），完全复用 Core 预检（`PrepareBotChannelReply`）、独占认领、幂等键 `(app, resource, event_id)` 与 `amg_channels` 双向 `verified` 记录（`RecordBotChannelReply`），拒绝路径调用 `AbandonBotChannelReply`。
+- **统一 Schema 2.0 卡片与纯文本渲染（`render_mode` / `card`）**：无论是 `amg_send` 主动外发还是回复模式，默认 `render_mode: "card"` 将 `title` + Markdown `content` 渲染为飞书 Schema 2.0 交互卡片（`msg_type: "interactive"`）；传入 `card`（Schema 2.0 JSON 字符串或对象）时按交互卡片透传；传 `render_mode: "text"` 时显式发送普通文本（`msg_type: "text"`）。卡片字节上限 `30000`。
+- **向后兼容 `lark_reply`**：继续保留为纯文本直接回复工具（输入 `event_id` 与 `content`，固定使用 `msg_type: "text"`），内部与 `amg_send` 回复模式共用同一套预检、认领、发送与验证逻辑。
 
 ### 使用顺序：channel mode 优先
 
-编排、多任务进度、持续汇报与 checkpoint 都是对人说的话，默认走 `lark_reply` 的 channel mode：先用只读的 `amg_channels` 看该 App 的 `supported` 与具体资源的 `bound` / `verified`，选定已绑定资源，再对真人来信的 `event_id` 回复。回复落在原私聊会话，不新开线程。
+编排、多任务进度、持续汇报与 checkpoint 都是对人说的话，默认走 `amg_send` 的 channel mode：先用只读的 `amg_channels` 看该 App 的 `supported` 与具体资源的 `bound` / `verified`，选定已绑定资源 `feishu_<resource_id>`，主动触达直接调用 `amg_send`，答复真人来信则携带 `reply_to_event_id`（或兼容使用 `lark_reply`）。回复落在原私聊会话，不新开临时工作线程。
 
 `lark_thread_open` 只用于当前 Session 的临时工作线程（thread mode），不是人机主通道，也不能替代「回答某一条来信」：线程消息不会被当成 channel 证据，编排汇报也不该静默开一条人不会去读的线程。
 
 - 三级事实分开看：`supported` 只是 manifest 的提供方声明；`bound` 是 `explicit-owner` 绑定；`verified` 只有一次真实的「入站已唤醒本 Session + 同会话发送回执」被 Core 记录后才成立。`bound` 不等于 `verified`，只出站、临时线程与手动补读都不算。
-- 卡片和交互按钮只存在于 `lark_thread_open` 的线程卡片里；bot_channel 回复只有普通文本，不得声称 channel mode 能发卡片。
-- 预检被拒（未绑定、事件没有真正唤醒本 Session、不是单聊）时没有任何平台副作用，不得改用线程工具把同一段话发出去；传输失败、5xx 与无法解析的应答属于结果未知，不得盲目重发，认领会按租约转为 `ambiguous`。
+- `amg_send`（主动外发与回复模式）均支持飞书 Schema 2.0 Markdown 卡片渲染与自定义 `card` JSON；`lark_reply` 仍只发普通文本。
+- 预检被拒（未绑定、事件没有真正唤醒本 Session、不是单聊、跨 owner 或未授权群聊）时没有任何平台副作用，不得改用线程工具把同一段话发出去；传输失败、5xx 与无法解析的应答属于结果未知，不得盲目重发，认领会按租约转为 `ambiguous`。
 
 `lark_thread_open` 建立的会话线程是临时工作通道，**不构成** bot_channel 验证证据。真实飞书双向收发仍需在已授权的真实应用上按验收脚本执行；本仓库的假平台测试只证明逻辑与判定，不代表真实通道已通过。
 
@@ -235,7 +234,7 @@ manifest 的 `modes` 是这份实现的权威开关：`["core","thread","group",
 3. **3 秒确认窗口**：Core 慢时平台会重推；去重靠 `dedup_key`。若 Core 长时间不可用，平台重推耗尽后该事件丢失。
 4. **身份解析失败**：见上节；这是有意的 fail-closed，代价是群里的 @ 不唤醒。
 6. **旁听范围取决于租户审批**：全量群消息需要 `im:message.group_msg`（敏感权限，需管理员批准）。没有该权限时插件仍可用，但只能收到 @ 与单聊。
-8. **工具**：本插件不声明 behaviors；`lark_reply` 回答真人私聊来信（普通文本，channel mode），`lark_thread_open` 管理 owner 单聊里的临时工作线程和状态卡片。
+8. **工具**：本插件不声明 behaviors；支持通过 `amg_send`（`OnSend` / `message_sender`）统一执行主动外发、入站事件回复与 Schema 2.0 卡片渲染，并保留 `lark_reply`（纯文本回复兼容入口）与 `lark_thread_open`（owner 单聊里的临时工作线程和状态卡片）。
 9. **卡片回调版本**：只用新版 `card.action.trigger`（旧版「消息卡片回传交互」不支持长连接）。
 10. **`source.verified=false`**：长连接没有可校验的签名；不要把渠道事件当作可信入站。
 

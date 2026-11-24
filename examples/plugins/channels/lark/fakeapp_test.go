@@ -224,6 +224,7 @@ type fakeToolCall struct {
 	prepareErr  error
 	preparePlan *model.BotChannelReplyPlan
 	prepareN    int
+	abandoned   []model.BotChannelAbandonment
 }
 
 func newFakeToolCall(app *fakeApp, sessionID string) *fakeToolCall {
@@ -253,6 +254,19 @@ func (c *fakeToolCall) PrepareBotChannelReply(_ context.Context, req model.BotCh
 	}, nil
 }
 func (c *fakeToolCall) Caller() model.CallerRef { return c.caller }
+
+func (c *fakeToolCall) AbandonBotChannelReply(_ context.Context, abandonment model.BotChannelAbandonment) error {
+	c.toolMu.Lock()
+	c.abandoned = append(c.abandoned, abandonment)
+	c.toolMu.Unlock()
+	return nil
+}
+
+func (c *fakeToolCall) abandonments() []model.BotChannelAbandonment {
+	c.toolMu.Lock()
+	defer c.toolMu.Unlock()
+	return append([]model.BotChannelAbandonment(nil), c.abandoned...)
+}
 
 func (c *fakeToolCall) Subscribe(_ context.Context, req model.SubscriptionRequest) (model.Subscription, error) {
 	c.toolMu.Lock()

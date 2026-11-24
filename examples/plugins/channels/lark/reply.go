@@ -91,78 +91,178 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	if content == "" {
 		return nil, fmt.Errorf("%s: content is required", replyToolName)
 	}
+	outcome, err := b.executeBotChannelReply(ctx, scope, replyToolName, eventID, content, replyPayloadSpec{
+		MsgType:    msgTypeText,
+		Content:    textMessageContent(content),
+		RenderMode: "text",
+	}, content)
+	if err != nil {
+		return nil, err
+	}
+	return replyReceipt{
+		MessageID:           outcome.MessageID,
+		ConversationID:      outcome.ConversationID,
+		Verified:            outcome.Verified,
+		VerificationProblem: outcome.VerificationProblem,
+	}, nil
+}
+
+type botChannelReplyOutcome struct {
+	MessageID           string
+	ConversationID      string
+	ThreadID            string
+	RenderMode          string
+	Replay              bool
+	Verified            bool
+	VerificationProblem string
+}
+
+func (b *bridge) executeBotChannelReply(
+	ctx context.Context,
+	scope model.ToolCallScope,
+	callerName string,
+	eventID string,
+	claimContent string,
+	defaultSpec replyPayloadSpec,
+	rawPlainTextFallback string,
+) (botChannelReplyOutcome, error) {
 	owner := strings.TrimSpace(b.cfg.ownerOpenID)
 	if !userIDPattern.MatchString(owner) {
-		return nil, fmt.Errorf("%s: lark/owner_open_id is not configured, so there is no direct conversation to answer", replyToolName)
+		return botChannelReplyOutcome{}, fmt.Errorf("%s: lark/owner_open_id is not configured, so there is no direct conversation to answer", callerName)
 	}
 	responder, ok := scope.(model.BotChannelResponder)
 	if !ok {
-		return nil, fmt.Errorf("%s: this gateway cannot authorize a bot channel answer before sending: %w", replyToolName, model.ErrForbidden)
+		return botChannelReplyOutcome{}, fmt.Errorf("%s: this gateway cannot authorize a bot channel answer before sending: %w", callerName, model.ErrForbidden)
 	}
-	plan, err := responder.PrepareBotChannelReply(ctx, model.BotChannelReplyRequest{InboundEventID: eventID, Content: content})
+	plan, err := responder.PrepareBotChannelReply(ctx, model.BotChannelReplyRequest{InboundEventID: eventID, Content: claimContent})
 	if err != nil {
-		return nil, fmt.Errorf("%s: nothing was sent: %w", replyToolName, err)
+		return botChannelReplyOutcome{}, fmt.Errorf("%s: nothing was sent: %w", callerName, err)
 	}
 	if plan.Replay {
 		// This event was already answered; report the accepted message instead of
 		// sending a second copy, however this session would have worded it.
-		return replyReceipt{MessageID: plan.MessageID, ConversationID: plan.ConversationID, Verified: plan.MessageID != ""}, nil
+		return botChannelReplyOutcome{
+			MessageID:      plan.MessageID,
+			ConversationID: plan.ConversationID,
+			RenderMode:     defaultSpec.RenderMode,
+			Replay:         true,
+			Verified:       plan.MessageID != "",
+		}, nil
 	}
+
 	// The persisted request wins: a retry or a takeover must resend the answer
 	// Core already claimed, not text supplied for this attempt.
+	spec := defaultSpec
 	if plan.Content != "" {
-		content = plan.Content
+		if decoded, isSpec, decErr := decodeReplyPayloadSpec(plan.Content); decErr != nil {
+			abandonReply(ctx, scope, eventID, "invalid persisted reply specification")
+			return botChannelReplyOutcome{}, fmt.Errorf("%s: %w", callerName, decErr)
+		} else if isSpec {
+			spec = decoded
+		} else {
+			spec = replyPayloadSpec{
+				MsgType:    msgTypeText,
+				Content:    textMessageContent(plan.Content),
+				RenderMode: "text",
+			}
+		}
+	} else if spec.Content == "" && rawPlainTextFallback != "" {
+		spec.Content = textMessageContent(rawPlainTextFallback)
 	}
+
+	if spec.ReplyInThread && strings.TrimSpace(plan.InboundMessageID) == "" {
+		abandonReply(ctx, scope, eventID, "inbound event has no message_id for reply_in_thread")
+		return botChannelReplyOutcome{}, fmt.Errorf("%s: inbound event %s carries no platform message_id for reply_in_thread", callerName, eventID)
+	}
+
 	token, err := b.tokens.get(ctx)
 	if err != nil {
 		// A missing credential is a definite non-send: the claim can be released.
 		abandonReply(ctx, scope, eventID, "credential unavailable")
-		return nil, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", replyToolName, err)
+		return botChannelReplyOutcome{}, fmt.Errorf("%s: credential unavailable, nothing was sent: %w", callerName, err)
 	}
+
 	sendCtx, cancel := context.WithTimeout(ctx, sendBudget)
 	defer cancel()
-	resp, err := b.api.Im.Message.Create(sendCtx,
-		larkim.NewCreateMessageReqBuilder().
-			ReceiveIdType(receiveIDTypeChat).
-			Body(larkim.NewCreateMessageReqBodyBuilder().
-				ReceiveId(plan.ConversationID).
-				MsgType(msgTypeText).
-				Content(textMessageContent(content)).
-				Uuid(plan.IdempotencyKey).
-				Build()).
-			Build(),
-		tenantTokenOption(token),
-	)
-	if err != nil {
-		result := failedSend(err)
-		releaseRefused(ctx, scope, eventID, result)
-		return nil, laneSendError("reply in the direct conversation", result)
+
+	var result sendResult
+	var threadID string
+	if spec.ReplyInThread {
+		resp, sendErr := b.api.Im.Message.Reply(sendCtx,
+			larkim.NewReplyMessageReqBuilder().
+				MessageId(plan.InboundMessageID).
+				Body(larkim.NewReplyMessageReqBodyBuilder().
+					MsgType(spec.MsgType).
+					Content(spec.Content).
+					ReplyInThread(true).
+					Uuid(plan.IdempotencyKey).
+					Build()).
+				Build(),
+			tenantTokenOption(token),
+		)
+		if sendErr != nil {
+			result = failedSend(sendErr)
+			releaseRefused(ctx, scope, eventID, result)
+			return botChannelReplyOutcome{}, laneSendError("reply in the direct conversation thread", result)
+		}
+		if resp == nil || resp.ApiResp == nil {
+			// No readable answer: the message may exist. Never release this claim.
+			return botChannelReplyOutcome{}, laneSendError("reply in the direct conversation thread", unreadableSend("reply"))
+		}
+		result = classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg,
+			replyMessageIDOf(resp.Data), replyChatIDOf(resp.Data))
+		threadID = replyThreadIDOf(resp.Data)
+	} else {
+		resp, sendErr := b.api.Im.Message.Create(sendCtx,
+			larkim.NewCreateMessageReqBuilder().
+				ReceiveIdType(receiveIDTypeChat).
+				Body(larkim.NewCreateMessageReqBodyBuilder().
+					ReceiveId(plan.ConversationID).
+					MsgType(spec.MsgType).
+					Content(spec.Content).
+					Uuid(plan.IdempotencyKey).
+					Build()).
+				Build(),
+			tenantTokenOption(token),
+		)
+		if sendErr != nil {
+			result = failedSend(sendErr)
+			releaseRefused(ctx, scope, eventID, result)
+			return botChannelReplyOutcome{}, laneSendError("reply in the direct conversation", result)
+		}
+		if resp == nil || resp.ApiResp == nil {
+			// No readable answer: the message may exist. Never release this claim.
+			return botChannelReplyOutcome{}, laneSendError("reply in the direct conversation", unreadableSend("create"))
+		}
+		result = classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg,
+			messageIDOf(resp.Data), createdChatIDOf(resp.Data))
 	}
-	if resp == nil || resp.ApiResp == nil {
-		// No readable answer: the message may exist. Never release this claim.
-		return nil, laneSendError("reply in the direct conversation", unreadableSend("create"))
-	}
-	result := classifyAnswer(resp.StatusCode, resp.CodeError.Code, resp.CodeError.Msg,
-		messageIDOf(resp.Data), createdChatIDOf(resp.Data))
+
 	if tokenRejectedCodes[result.facts.BusinessCode] {
 		b.tokens.invalidate()
 	}
 	if err := laneSendError("reply in the direct conversation", result); err != nil {
 		releaseRefused(ctx, scope, eventID, result)
-		return nil, err
+		return botChannelReplyOutcome{}, err
 	}
 	if result.messageID == "" {
-		return nil, missingReceipt("reply in the direct conversation")
+		return botChannelReplyOutcome{}, missingReceipt("reply in the direct conversation")
 	}
-	receipt := replyReceipt{MessageID: result.messageID, ConversationID: plan.ConversationID}
+
+	outcome := botChannelReplyOutcome{
+		MessageID:      result.messageID,
+		ConversationID: plan.ConversationID,
+		ThreadID:       threadID,
+		RenderMode:     spec.RenderMode,
+	}
 	if result.chatID != "" && result.chatID != plan.ConversationID {
-		receipt.VerificationProblem = "the platform accepted the message in a different conversation than the inbound event's, so the exchange cannot be recorded as verified"
-		return receipt, nil
+		outcome.VerificationProblem = "the platform accepted the message in a different conversation than the inbound event's, so the exchange cannot be recorded as verified"
+		return outcome, nil
 	}
 	replier, ok := scope.(model.BotChannelReplier)
 	if !ok {
-		receipt.VerificationProblem = "this gateway does not record bot channel replies"
-		return receipt, nil
+		outcome.VerificationProblem = "this gateway does not record bot channel replies"
+		return outcome, nil
 	}
 	verification, err := replier.RecordBotChannelReply(ctx, model.BotChannelReply{
 		ResourceID:     b.resource.ID,
@@ -172,12 +272,12 @@ func (b *bridge) handleReply(ctx context.Context, scope model.ToolCallScope, inp
 	})
 	if err != nil {
 		// The message exists on the platform; only the evidence was refused.
-		receipt.VerificationProblem = err.Error()
-		return receipt, nil
+		outcome.VerificationProblem = err.Error()
+		return outcome, nil
 	}
-	receipt.Verified = true
-	receipt.ConversationID = verification.ConversationID
-	return receipt, nil
+	outcome.Verified = true
+	outcome.ConversationID = verification.ConversationID
+	return outcome, nil
 }
 
 // releaseRefused releases a claim only when the platform's own answer proves

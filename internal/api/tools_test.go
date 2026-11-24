@@ -627,6 +627,10 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 				`{"format":"amg.message.v1","target":"channel:amg.chat","title":"Greeting","content":"hello","data":{"action":"ping"}}`,
 				`{"format":"amg.message.v1","target":"inbox.inb_1","content":"hello","data":{}}`,
 				`{"format":"amg.message.v1","target":"sess_target","title":null,"content":"hello"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","title":"Status","content":"**ok**","mode":"send","render_mode":"card"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","content":"ok","mode":"reply","reply_to_event_id":"evt_1","reply_in_thread":true,"render_mode":"text"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","content":"","card":{"schema":"2.0"}}`,
+				`{"format":"amg.message.v1","target":"feishu_123","content":"","card":"{\"schema\":\"2.0\"}"}`,
 			},
 			rejects: []string{
 				`{}`,
@@ -638,6 +642,8 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 				`{"format":"amg.message.v1","target":"sess_target","content":"hello","unknown":1}`,
 				`{"format":"amg.message.v1","target":"sess_target","content":null}`,
 				`{"format":"amg.message.v1","target":"sess_target","title":123,"content":"hello"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","content":"hi","mode":"invalid"}`,
+				`{"format":"amg.message.v1","target":"feishu_123","content":"hi","render_mode":"html"}`,
 			},
 		},
 		{
@@ -1782,5 +1788,55 @@ func TestMCPSessionBindingLifecycleRegressions(t *testing.T) {
 	resFollowUpObj, ok := resFollowUp["result"].(map[string]any)
 	if !ok || resFollowUpObj["isError"] == true {
 		t.Fatalf("expected successful follow up tool call, got: %v", resFollowUp)
+	}
+}
+
+func TestAmgSendExtensionValidation(t *testing.T) {
+	ctx := context.Background()
+	reg, err := plugin.New(ctx, plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("create registry: %v", err)
+	}
+	svc, err := core.New(ctx, core.Options{
+		DataDir:         t.TempDir(),
+		Catalog:         reg,
+		AppAuthorizer:   reg,
+		MessageComposer: reg,
+	})
+	if err != nil {
+		t.Fatalf("create core: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	sess, err := svc.RegisterSession(ctx, model.Subscriber{
+		ID: "sess_ext_sender", Title: "Ext Sender", Harness: "omp", Workspace: "/tmp/ws",
+	})
+	if err != nil {
+		t.Fatalf("register session: %v", err)
+	}
+	tools := &Tools{Core: svc, Catalog: reg}
+
+	created, err := tools.Call(ctx, sess.ID, "amg_inbox_create", json.RawMessage(`{"name":"ext-inbox"}`))
+	if err != nil {
+		t.Fatalf("create inbox: %v", err)
+	}
+	inboxID := created.(map[string]any)["inbox"].(model.AppResource).ID
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"reply mode missing reply_to_event_id", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","mode":"reply"}`},
+		{"send mode with reply_to_event_id", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","mode":"send","reply_to_event_id":"evt_1"}`},
+		{"reply_in_thread outside reply mode", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","reply_in_thread":true}`},
+		{"render_mode text with card", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","render_mode":"text","card":{"schema":"2.0"}}`},
+		{"non-object card", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","card":[1,2]}`},
+		{"invalid card string", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","card":"not json"}`},
+		{"inbox rejects reply extensions", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","reply_to_event_id":"evt_1"}`},
+		{"inbox rejects card extensions", `{"format":"amg.message.v1","target":"` + inboxID + `","content":"hi","render_mode":"card"}`},
+	} {
+		if _, err := tools.Call(ctx, sess.ID, "amg_send", json.RawMessage(tc.body)); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", tc.name)
+		}
 	}
 }

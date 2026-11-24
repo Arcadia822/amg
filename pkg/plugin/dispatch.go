@@ -52,6 +52,7 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 				"retained_history": app.RetainedHistory,
 				"read_receipts":    app.OnEventRead != nil,
 				"schedule_handler": app.OnSchedule != nil,
+				"message_sender":   app.OnSend != nil,
 				"delivery":         app.Delivery,
 				"capabilities":     app.Capabilities,
 				"schema":           app.Schema,
@@ -281,6 +282,9 @@ func (c *conn) serveInbound(ctx context.Context, frame wireFrame) {
 	case "app.tool.call":
 		c.serveToolCall(ctx, frame)
 
+	case "app.message.send":
+		c.serveAppSend(ctx, frame)
+
 	case "ctx.activate":
 		var params struct {
 			AppID   string `json:"app_id"`
@@ -439,9 +443,40 @@ func (c *conn) serveToolCall(ctx context.Context, frame wireFrame) {
 		c.respond(id, nil, &WireError{Code: CodeInvalidParams, Message: fmt.Sprintf("app %q has no tool %q", params.AppID, params.Name)})
 		return
 	}
+	c.runInToolScope(ctx, id, params.AppID, params.ScopeID, params.Caller, func(scope model.ToolCallScope) (any, error) {
+		return tool.Handler(ctx, scope, params.Input)
+	})
+}
 
-	// Tool calls are bounded; callbacks are not. A saturated tool lane
-	// rejects the call before any handler code runs.
+func (c *conn) serveAppSend(ctx context.Context, frame wireFrame) {
+	id := *frame.ID
+	var params struct {
+		AppID   string               `json:"app_id"`
+		ScopeID string               `json:"scope_id"`
+		Request model.AppSendRequest `json:"request"`
+		Caller  callerWire           `json:"caller"`
+	}
+	if err := json.Unmarshal(frame.Params, &params); err != nil {
+		c.respond(id, nil, invalidParams(err))
+		return
+	}
+	app := c.appByID(params.AppID)
+	if app == nil {
+		c.respond(id, nil, &WireError{Code: CodeInvalidParams, Message: fmt.Sprintf("app %q is not declared", params.AppID)})
+		return
+	}
+	if app.OnSend == nil {
+		c.respond(id, nil, &WireError{Code: CodeMethodNotFound, Message: fmt.Sprintf("app %q does not implement outbound send", params.AppID)})
+		return
+	}
+	c.runInToolScope(ctx, id, params.AppID, params.ScopeID, params.Caller, func(scope model.ToolCallScope) (any, error) {
+		return app.OnSend(ctx, scope, params.Request)
+	})
+}
+
+func (c *conn) runInToolScope(ctx context.Context, id int64, appID, scopeID string, caller callerWire, fn func(model.ToolCallScope) (any, error)) {
+	// Tool calls and outbound sends share the bounded lane; callbacks stay
+	// unbounded. A saturated lane rejects before any handler code runs.
 	select {
 	case c.toolLane <- struct{}{}:
 	default:
@@ -451,11 +486,11 @@ func (c *conn) serveToolCall(ctx context.Context, frame wireFrame) {
 
 	callCtx, releaseCall := context.WithCancel(ctx)
 	scope := &remoteToolCall{
-		remoteApp: remoteApp{conn: c, scopeID: params.ScopeID, appID: params.AppID, ctx: callCtx},
+		remoteApp: remoteApp{conn: c, scopeID: scopeID, appID: appID, ctx: callCtx},
 		caller: model.CallerRef{
-			SessionID:   params.Caller.SessionID,
-			OwnerID:     params.Caller.OwnerID,
-			OperationID: params.Caller.OperationID,
+			SessionID:   caller.SessionID,
+			OwnerID:     caller.OwnerID,
+			OperationID: caller.OperationID,
 		},
 		cancel: releaseCall,
 	}
@@ -466,7 +501,7 @@ func (c *conn) serveToolCall(ctx context.Context, frame wireFrame) {
 			c.respond(id, nil, &WireError{Code: CodeInternalError, Message: fmt.Sprintf("panic: %v", r)})
 		}
 	}()
-	result, err := tool.Handler(ctx, scope, params.Input)
+	result, err := fn(scope)
 	if err != nil {
 		c.respond(id, nil, WireErrorFrom(err))
 		return

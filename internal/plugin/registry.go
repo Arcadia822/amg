@@ -1148,40 +1148,81 @@ func (r *Registry) ManageResource(ctx context.Context, app, resourceID, action s
 	}
 }
 
-// ResolveTargetApp resolves a target address to its destination App. Only live
-// addresses resolve: a named Inbox channel or resource id, or another App's
-// declared resource. The retired default Inbox addresses (session.<id> /
-// agent.<owner>), a bare session id and channel:<name> resolve to nothing.
-func (r *Registry) ResolveTargetApp(target string) string {
+// ResolveTarget resolves a target address to its destination App ID and
+// concrete Resource ID (when the target names one). Only live addresses resolve:
+// a named Inbox channel or resource id, or another App's declared resource. The
+// retired default Inbox addresses (session.<id> / agent.<owner>), a bare session
+// id and channel:<name> resolve to nothing.
+func (r *Registry) ResolveTarget(target string) (string, string) {
 	t := strings.TrimSpace(target)
 	// Retired default addresses are not destinations: only a named Inbox instance
 	// resolves to the Inbox App.
 	if model.IsDefaultAddress(t) {
-		return ""
+		return "", ""
 	}
 	if strings.HasPrefix(t, InboxChannelPrefix) {
-		return InboxAppID
+		return InboxAppID, strings.TrimPrefix(t, InboxChannelPrefix)
 	}
 	if r.inbox != nil {
-		if _, ok := r.inbox.ResourceByID(t); ok {
-			return InboxAppID
+		if res, ok := r.inbox.ResourceByID(t); ok {
+			return InboxAppID, res.ID
 		}
-		if _, ok := r.inbox.ResourceByChannel(t); ok {
-			return InboxAppID
+		if res, ok := r.inbox.ResourceByChannel(t); ok {
+			return InboxAppID, res.ID
 		}
 	}
 	r.mu.RLock()
 	for _, c := range r.compiled {
 		for _, res := range c.App.Resources {
 			if res.ID == t || res.Channel == t {
-				appID := c.App.ID
+				appID, resID := c.App.ID, res.ID
 				r.mu.RUnlock()
-				return appID
+				return appID, resID
 			}
 		}
 	}
 	r.mu.RUnlock()
-	return ""
+	return "", ""
+}
+
+// ResolveTargetApp resolves a target address to its destination App.
+func (r *Registry) ResolveTargetApp(target string) string {
+	app, _ := r.ResolveTarget(target)
+	return app
+}
+
+// SupportsOutboundSend reports whether app implements direct outbound delivery
+// via OnSend rather than internal Inbox event composition.
+func (r *Registry) SupportsOutboundSend(app string) bool {
+	r.mu.RLock()
+	c, ok := r.compiled[app]
+	r.mu.RUnlock()
+	return ok && c.App.MessageSender
+}
+
+// SendAppMessage delivers an amg_send request through the target App's live
+// external plugin process using the Core-bound ToolCallScope.
+func (r *Registry) SendAppMessage(ctx context.Context, scope model.ToolCallScope, req model.AppSendRequest) (any, error) {
+	if scope == nil || scope.AppID() != req.AppID {
+		return nil, fmt.Errorf("%w: outbound send scope does not match target app %q", model.ErrForbidden, req.AppID)
+	}
+	r.mu.RLock()
+	c, ok := r.compiled[req.AppID]
+	var host *ExternalPluginHost
+	if ok {
+		host = r.hosts[c.App.PluginID]
+	}
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown app: %q", req.AppID)
+	}
+	if !c.App.Enabled || host == nil || !host.isEnabled() {
+		return nil, fmt.Errorf("%w: app %q is disabled", model.ErrForbidden, req.AppID)
+	}
+	if !c.App.MessageSender {
+		return nil, fmt.Errorf("app %q does not support outbound send", req.AppID)
+	}
+	return host.sendAppMessage(ctx, scope, req)
 }
 
 // ComposeMessage constructs an Event for an app target from a SendRequest. An
@@ -1716,6 +1757,7 @@ func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) erro
 				c.App.Resources = append([]model.AppResource(nil), app.Resources...)
 				c.App.ScheduleHandler = app.ScheduleHandler
 				c.App.ReadReceipts = app.ReadReceipts
+				c.App.MessageSender = app.MessageSender
 			}
 		}
 		r.mu.Unlock()

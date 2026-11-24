@@ -75,6 +75,11 @@ type App struct {
 
 	// OnManage handles trusted-network management actions for this App.
 	OnManage ManageFunc
+
+	// OnSend handles outbound amg_send requests targeting a concrete resource
+	// owned by this App. The scope carries the calling session, owner and
+	// operation identity, and supports bot-channel reply preflight/recording.
+	OnSend SendFunc
 }
 
 // Tool is one model-dispatchable tool of an App.
@@ -133,6 +138,9 @@ type ScheduleFunc func(ctx context.Context, app model.AppContext, fire model.Sch
 
 // ManageFunc handles one trusted-network management action for an App.
 type ManageFunc func(ctx context.Context, app model.AppContext, action string, input json.RawMessage) (any, error)
+
+// SendFunc handles one outbound amg_send request targeting this App.
+type SendFunc func(ctx context.Context, scope model.ToolCallScope, req model.AppSendRequest) (any, error)
 
 // RuntimeStatusFunc reports one Runtime's live state.
 type RuntimeStatusFunc func(ctx context.Context) RuntimeStatus

@@ -77,6 +77,35 @@ func (h *ExternalPluginHost) callAppTool(ctx context.Context, call model.AppTool
 	if _, err := g.request(ctx, "app.tool.call", params, &raw); err != nil {
 		return nil, err
 	}
+	return decodeAppJSONResult(h.manifest.ID, "tool", raw)
+}
+
+func (h *ExternalPluginHost) sendAppMessage(ctx context.Context, scope model.ToolCallScope, req model.AppSendRequest) (any, error) {
+	g, err := h.currentGeneration()
+	if err != nil {
+		return nil, err
+	}
+	scopeID, release := g.bindToolScope(req.AppID, scope)
+	defer release()
+	caller := scope.Caller()
+	params := map[string]any{
+		"app_id":   req.AppID,
+		"scope_id": scopeID,
+		"request":  req,
+		"caller": map[string]any{
+			"session_id":   caller.SessionID,
+			"owner_id":     caller.OwnerID,
+			"operation_id": caller.OperationID,
+		},
+	}
+	var raw json.RawMessage
+	if _, err := g.request(ctx, "app.message.send", params, &raw); err != nil {
+		return nil, err
+	}
+	return decodeAppJSONResult(h.manifest.ID, "outbound send", raw)
+}
+
+func decodeAppJSONResult(pluginID, kind string, raw json.RawMessage) (any, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -88,7 +117,7 @@ func (h *ExternalPluginHost) callAppTool(ctx context.Context, call model.AppTool
 	// so a single decode is the whole result.
 	dec.UseNumber()
 	if err := dec.Decode(&decoded); err != nil {
-		return nil, fmt.Errorf("plugin %s returned an invalid tool result: %w", h.manifest.ID, err)
+		return nil, fmt.Errorf("plugin %s returned an invalid %s result: %w", pluginID, kind, err)
 	}
 	return decoded, nil
 }

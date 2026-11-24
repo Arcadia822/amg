@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -4432,36 +4433,178 @@ func (s *Service) Triggers(ctx context.Context, subscriberID string) ([]model.Tr
 // broadcast is not part of this contract. Deduplication is scoped to session +
 // operation ID when an operation ID is present.
 func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequest) (model.Event, error) {
+	outcome, err := s.sendMessage(ctx, sessionID, req, false)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if outcome.Event == nil {
+		return model.Event{}, fmt.Errorf("%w: target resolved to outbound delivery without an internal event", ErrInvalid)
+	}
+	return *outcome.Event, nil
+}
+
+// SendWithOutcome publishes or delivers one message on behalf of a session.
+// For event-composing Apps (such as Inbox), it admits an Event and returns
+// outcome.Event; for Apps implementing AppOutboundSender (such as the Feishu
+// channel plugin), it authorizes the bound resource owner, opens a ToolCallScope,
+// delivers through the App, and returns outcome.Receipt.
+func (s *Service) SendWithOutcome(ctx context.Context, sessionID string, req model.SendRequest) (model.SendOutcome, error) {
+	return s.sendMessage(ctx, sessionID, req, true)
+}
+
+func (s *Service) sendMessage(ctx context.Context, sessionID string, req model.SendRequest, allowOutbound bool) (model.SendOutcome, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return model.Event{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
+		return model.SendOutcome{}, fmt.Errorf("%w: session ID is required", ErrInvalid)
 	}
 	sub, err := s.Subscriber(ctx, sessionID)
 	if err != nil {
-		return model.Event{}, fmt.Errorf("%w: session %q: %v", ErrInvalid, sessionID, err)
+		return model.SendOutcome{}, fmt.Errorf("%w: session %q: %v", ErrInvalid, sessionID, err)
 	}
 	if sub.Kind != "session" {
-		return model.Event{}, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, sub.Kind)
+		return model.SendOutcome{}, fmt.Errorf("%w: %s is a %s, not a session", ErrInvalid, sessionID, sub.Kind)
 	}
 	if sub.Status == "ended" {
-		return model.Event{}, fmt.Errorf("%w: session %q has ended", ErrInvalid, sessionID)
+		return model.SendOutcome{}, fmt.Errorf("%w: session %q has ended", ErrInvalid, sessionID)
 	}
+	target, err := normalizeAndValidateSendRequest(&req)
+	if err != nil {
+		return model.SendOutcome{}, err
+	}
+
+	app, resourceID := s.resolveSendTarget(target)
+	if app == "" {
+		// A bare session id was the removed agent_message direct path. Default
+		// addresses are retired Inbox routes too, so a registered session or owner
+		// id is not a destination by itself: it is reached through a named Inbox it
+		// subscribed to, or through the Task message API.
+		hint := ""
+		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
+			hint = fmt.Sprintf("; %q is a registered session, which is reached through a named Inbox it subscribed to", target)
+		}
+		return model.SendOutcome{}, fmt.Errorf("%w: target %q does not resolve to an App: use a named inbox.<id> or a registered app resource%s", ErrInvalid, target, hint)
+	}
+
+	s.mu.Lock()
+	composer := s.composer
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return model.SendOutcome{}, ErrClosed
+	}
+	if composer == nil {
+		return model.SendOutcome{}, fmt.Errorf("%w: app %q does not compose messages", ErrInvalid, app)
+	}
+
+	if allowOutbound {
+		if outbound, ok := composer.(model.AppOutboundSender); ok && outbound.SupportsOutboundSend(app) {
+			return s.sendOutboundAppMessage(ctx, outbound, sub, app, resourceID, req)
+		}
+	}
+
+	if hasSendExtensions(req) {
+		return model.SendOutcome{}, fmt.Errorf("%w: app %q does not support reply or card rendering extensions", ErrInvalid, app)
+	}
+
+	composed, err := composer.ComposeMessage(ctx, app, sessionID, req)
+	if err != nil {
+		return model.SendOutcome{}, err
+	}
+
+	// A send is one-way: the retired default addresses provide no routable reply
+	// target, so reply_to stays empty for every App. Task messages are the only
+	// route with an explicit reply address, and they use agent://@amg/<task_id>
+	// through the participant-checked Task message API.
+
+	accessCtx := model.AccessContextFrom(ctx)
+	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
+		composed.DedupKey = operationDedupKey(sessionID, opID)
+	}
+
+	admitted, err := s.Ingest(ctx, composed)
+	if err != nil {
+		return model.SendOutcome{}, err
+	}
+	return model.SendOutcome{Event: &admitted}, nil
+}
+
+func normalizeAndValidateSendRequest(req *model.SendRequest) (string, error) {
 	if req.Format == "" {
 		req.Format = "amg.message.v1"
 	} else if req.Format != "amg.message.v1" {
-		return model.Event{}, fmt.Errorf("%w: unsupported format %q, must be amg.message.v1", ErrInvalid, req.Format)
+		return "", fmt.Errorf("%w: unsupported format %q, must be amg.message.v1", ErrInvalid, req.Format)
 	}
 
 	target := strings.TrimSpace(req.Target)
 	if target == "" {
-		return model.Event{}, fmt.Errorf("%w: target is required", ErrInvalid)
+		return "", fmt.Errorf("%w: target is required", ErrInvalid)
 	}
 	if strings.HasPrefix(target, "channel:") {
-		return model.Event{}, fmt.Errorf("%w: channel broadcast was removed with the agent_message App; send to a named Inbox or a registered app resource", ErrInvalid)
+		return "", fmt.Errorf("%w: channel broadcast was removed with the agent_message App; send to a named Inbox or a registered app resource", ErrInvalid)
 	}
 
-	app := ""
-	if resolver, ok := s.composer.(model.AppTargetResolver); ok && resolver != nil {
+	req.Mode = strings.TrimSpace(req.Mode)
+	req.ReplyToEventID = strings.TrimSpace(req.ReplyToEventID)
+	req.RenderMode = strings.TrimSpace(req.RenderMode)
+
+	switch req.Mode {
+	case "":
+		if req.ReplyToEventID != "" {
+			req.Mode = "reply"
+		} else {
+			req.Mode = "send"
+		}
+	case "send":
+		if req.ReplyToEventID != "" {
+			return "", fmt.Errorf("%w: reply_to_event_id cannot be set when mode is send", ErrInvalid)
+		}
+	case "reply":
+		if req.ReplyToEventID == "" {
+			return "", fmt.Errorf("%w: reply_to_event_id is required when mode is reply", ErrInvalid)
+		}
+	default:
+		return "", fmt.Errorf("%w: unsupported mode %q, must be send or reply", ErrInvalid, req.Mode)
+	}
+
+	if req.ReplyInThread && req.Mode != "reply" {
+		return "", fmt.Errorf("%w: reply_in_thread is only supported when mode is reply", ErrInvalid)
+	}
+
+	if req.RenderMode != "" && req.RenderMode != "card" && req.RenderMode != "text" {
+		return "", fmt.Errorf("%w: unsupported render_mode %q, must be card or text", ErrInvalid, req.RenderMode)
+	}
+
+	trimmedCard := bytes.TrimSpace(req.Card)
+	if len(trimmedCard) > 0 && !bytes.Equal(trimmedCard, []byte("null")) {
+		if !bytes.HasPrefix(trimmedCard, []byte("{")) || !bytes.HasSuffix(trimmedCard, []byte("}")) {
+			return "", fmt.Errorf("%w: card must be a JSON object", ErrInvalid)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmedCard, &obj); err != nil || obj == nil {
+			return "", fmt.Errorf("%w: card must be a JSON object", ErrInvalid)
+		}
+		req.Card = json.RawMessage(trimmedCard)
+		if req.RenderMode == "text" {
+			return "", fmt.Errorf("%w: card cannot be combined with render_mode \"text\"", ErrInvalid)
+		}
+	} else {
+		req.Card = nil
+	}
+
+	return target, nil
+}
+
+func hasSendExtensions(req model.SendRequest) bool {
+	return req.Mode == "reply" || req.ReplyToEventID != "" || req.ReplyInThread || req.RenderMode != "" || len(req.Card) > 0
+}
+
+func (s *Service) resolveSendTarget(target string) (string, string) {
+	var app, resourceID string
+	if resolver, ok := s.composer.(model.AppTargetResourceResolver); ok && resolver != nil {
+		app, resourceID = resolver.ResolveTarget(target)
+	} else if resolver, ok := s.catalog.(model.AppTargetResourceResolver); ok && resolver != nil {
+		app, resourceID = resolver.ResolveTarget(target)
+	} else if resolver, ok := s.composer.(model.AppTargetResolver); ok && resolver != nil {
 		app = resolver.ResolveTargetApp(target)
 	} else if resolver, ok := s.catalog.(model.AppTargetResolver); ok && resolver != nil {
 		app = resolver.ResolveTargetApp(target)
@@ -4469,7 +4612,7 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 		for _, a := range s.catalog.Apps() {
 			for _, res := range a.Resources {
 				if res.ID == target || res.Channel == target {
-					app = a.ID
+					app, resourceID = a.ID, res.ID
 					break
 				}
 			}
@@ -4483,46 +4626,73 @@ func (s *Service) Send(ctx context.Context, sessionID string, req model.SendRequ
 	// removed agent_message spellings (a bare session id, channel:<name>) do not.
 	if app == "" && (strings.HasPrefix(target, "inbox.") || strings.HasPrefix(target, "inb_")) {
 		app = "inbox"
+		resourceID = strings.TrimPrefix(target, "inbox.")
 	}
-	if app == "" {
-		// A bare session id was the removed agent_message direct path. Default
-		// addresses are retired Inbox routes too, so a registered session or owner
-		// id is not a destination by itself: it is reached through a named Inbox it
-		// subscribed to, or through the Task message API.
-		hint := ""
-		if direct, subErr := s.Subscriber(ctx, target); subErr == nil && direct.Kind == "session" {
-			hint = fmt.Sprintf("; %q is a registered session, which is reached through a named Inbox it subscribed to", target)
-		}
-		return model.Event{}, fmt.Errorf("%w: target %q does not resolve to an App: use a named inbox.<id> or a registered app resource%s", ErrInvalid, target, hint)
+	return app, resourceID
+}
+
+func (s *Service) sendOutboundAppMessage(ctx context.Context, outbound model.AppOutboundSender, sub model.Subscriber, appID, resourceID string, req model.SendRequest) (model.SendOutcome, error) {
+	if resourceID == "" {
+		return model.SendOutcome{}, fmt.Errorf("%w: outbound send to app %q requires a concrete resource target", ErrForbidden, appID)
 	}
+	gate := s.resourceGate(appID, resourceID)
+	gate.RLock()
+	defer gate.RUnlock()
 
 	s.mu.Lock()
-	composer := s.composer
-	closed := s.closed
+	if s.closed {
+		s.mu.Unlock()
+		return model.SendOutcome{}, ErrClosed
+	}
+	catalogApp, appOK := s.catalogAppLocked(appID)
+	if !appOK || !catalogApp.Enabled {
+		s.mu.Unlock()
+		return model.SendOutcome{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	}
+	if _, declared := s.declaredResourceLocked(appID, resourceID); !declared {
+		s.mu.Unlock()
+		return model.SendOutcome{}, fmt.Errorf("%w: resource %q is not declared by enabled app %q", ErrForbidden, resourceID, appID)
+	}
+	if err := s.reconcileResourcesLocked(ctx, appID); err != nil {
+		s.mu.Unlock()
+		return model.SendOutcome{}, err
+	}
+	resource, err := s.resourceLocked(ctx, appID, resourceID)
 	s.mu.Unlock()
-	if closed {
-		return model.Event{}, ErrClosed
-	}
-	if composer == nil {
-		return model.Event{}, fmt.Errorf("%w: app %q does not compose messages", ErrInvalid, app)
-	}
-
-	composed, err := composer.ComposeMessage(ctx, app, sessionID, req)
 	if err != nil {
-		return model.Event{}, err
+		return model.SendOutcome{}, fmt.Errorf("%w: resource %q is unavailable: %v", ErrForbidden, resourceID, err)
+	}
+	if resource.BindingMode == explicitOwnerBinding {
+		boundOwner := strings.TrimSpace(resource.OwnerID)
+		if boundOwner == "" {
+			return model.SendOutcome{}, fmt.Errorf("%w: resource %q is not bound to an owner; binding is a separate authorized action", ErrForbidden, resourceID)
+		}
+		if strings.TrimSpace(sub.OwnerID) != boundOwner {
+			return model.SendOutcome{}, fmt.Errorf("%w: only the bound owner may send to resource %q", ErrForbidden, resourceID)
+		}
 	}
 
-	// A send is one-way: the retired default addresses provide no routable reply
-	// target, so reply_to stays empty for every App. Task messages are the only
-	// route with an explicit reply address, and they use agent://@amg/<task_id>
-	// through the participant-checked Task message API.
-
-	accessCtx := model.AccessContextFrom(ctx)
-	if opID := strings.TrimSpace(accessCtx.OperationID); opID != "" && composed.DedupKey == "" {
-		composed.DedupKey = operationDedupKey(sessionID, opID)
+	callAccess := model.AccessContextFrom(ctx)
+	callAccess.SessionID = sub.ID
+	callAccess.ResourceID = resourceID
+	callCtx := model.WithAccessContext(ctx, callAccess)
+	scope, err := s.ToolCall(callCtx, appID)
+	if err != nil {
+		return model.SendOutcome{}, err
 	}
+	defer scope.Release()
 
-	return s.Ingest(ctx, composed)
+	receipt, err := outbound.SendAppMessage(callCtx, scope, model.AppSendRequest{
+		AppID:           appID,
+		ResourceID:      resourceID,
+		SenderSessionID: sub.ID,
+		SenderOwnerID:   sub.OwnerID,
+		Request:         req,
+	})
+	if err != nil {
+		return model.SendOutcome{}, err
+	}
+	return model.SendOutcome{Receipt: receipt}, nil
 }
 
 // operationDedupKey is the one derivation of a transport operation's persistent

@@ -24,7 +24,7 @@ Unread counts, reminders, and notification summaries never read event bodies or 
 - `amg_apps`: list apps and unread counts without changing state.
 - `amg_app`: page event summaries without marking them seen (`scope: "retained"` reads historical events of an owner-bound resource).
 - `amg_open`: read one event's full payload and mark it seen for this session.
-- `amg_send`: send a five-argument message (`format: "amg.message.v1"`, `target`, `content`, optional `title`/`data`).
+- `amg_send`: send a message (`format: "amg.message.v1"`, `target`, `content`, optional `title`/`data`, plus channel extensions `mode` (`send`/`reply`), `reply_to_event_id`, `reply_in_thread`, `render_mode` (`card`/`text`), and `card` for owner-bound Feishu/Lark resources).
 - `amg_delegate`: dispatch a remote task to `agent: "amg:<owner_id>"`.
 - `amg_reply`: reply to a task with `path: "agent://@amg/<task_id>"` and `content`.
 - `amg_clear`: clear notifications or badges without marking seen.

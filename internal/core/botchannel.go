@@ -374,12 +374,14 @@ func (s *Service) PrepareBotChannelReply(ctx context.Context, appID, resourceID 
 	}
 	key := botChannelReplyKey(appID, resourceID, eventID)
 	now := s.now()
+	inboundMessageID, _ := conversationValue(target.event.Data, "data.message_id")
 	plan := model.BotChannelReplyPlan{
-		AppID:          appID,
-		ResourceID:     resourceID,
-		InboundEventID: eventID,
-		ConversationID: target.conversation,
-		IdempotencyKey: key,
+		AppID:            appID,
+		ResourceID:       resourceID,
+		InboundEventID:   eventID,
+		InboundMessageID: inboundMessageID,
+		ConversationID:   target.conversation,
+		IdempotencyKey:   key,
 	}
 	content := req.Content
 	digest := botChannelRequestDigest(target.conversation, content)
