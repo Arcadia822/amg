@@ -52,9 +52,15 @@ WATCH_READ_TIMEOUT = 65.0
 PID_POLL_SECONDS = 2.0
 IDLE_WAKE_POLL_SECONDS = 5.0
 IDLE_DIAG_REPEAT_SECONDS = 60.0
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+WAKE_CMD_MAX_RETRIES = 3
 
 WAKE_MARKER = "[AMG wake] Check the AMG event context attached to this turn."
 _SUB_FRACTION_RE = re.compile(r"(\.\d{6})\d+")
+_DIAG_SECRET_RE = re.compile(
+    r"(?i)(bearer\s+\S+|(?:csrf[_-]?token|x-antigravity-csrf-token|token|secret|password)\s*[:=]\s*\S+)"
+)
+_DESIRED_SUB_KEYS = ("app", "mode", "resource_id", "channel", "filters", "enable-notify", "deadline", "delivery-policy")
 _CONVERSATION_RPC_PATHS = (
     "/product.v1.ConversationService/GetConversation",
     "/jetski.product.v1.ConversationService/GetConversation",
@@ -713,6 +719,25 @@ def _ls_cred_paths(session_id: str) -> list[Path]:
     return [root / sid / "ls-credential.json" for root in _ls_state_roots()]
 
 
+def _host_ls_cred_paths(host_pid: int) -> list[Path]:
+    if not isinstance(host_pid, int) or isinstance(host_pid, bool) or host_pid <= 1:
+        return []
+    return [root / f"host-ls-{host_pid}.json" for root in _ls_state_roots()]
+
+
+def _sanitize_diag_text(raw: bytes | str | None, limit: int = 200) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return ""
+    redacted = _DIAG_SECRET_RE.sub("[redacted]", collapsed)
+    if len(redacted) > limit:
+        return redacted[: max(0, limit - 3)] + "..."
+    return redacted
+
+
 def _valid_wake_command(raw: str) -> str:
     cleaned = raw.strip()
     if cleaned and os.path.isabs(cleaned):
@@ -729,6 +754,7 @@ def _sync_ls_cred_file(
     wake_cmd: str,
     source: str,
     now: float,
+    host_pid: int | None = None,
 ) -> tuple[bool, dict[str, object]]:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     has_ls_pair = bool(ls_addr and ls_csrf)
@@ -748,6 +774,9 @@ def _sync_ls_cred_file(
         if wake_cmd and updated.get("wake_command") != wake_cmd:
             updated["wake_command"] = wake_cmd
             changed = True
+        if isinstance(host_pid, int) and not isinstance(host_pid, bool) and host_pid > 1 and updated.get("host_pid") != host_pid:
+            updated["host_pid"] = host_pid
+            changed = True
         if source and (changed or not updated.get("source")):
             updated["source"] = source
         wrote = changed or not existing
@@ -757,8 +786,8 @@ def _sync_ls_cred_file(
     return wrote, updated
 
 
-def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, object]:
-    """Persist available Antigravity LS credentials from the current environment to session state."""
+def sync_ls_credentials(session_id: str, *, source: str = "", host_pid: int | None = None) -> dict[str, object]:
+    """Persist available Antigravity LS credentials to session and live host-pid state."""
     ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     ls_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
     agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
@@ -768,6 +797,11 @@ def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, objec
     if not has_ls_pair and not agentapi_exe and not wake_cmd:
         return {"synced": False, "has_ls": False, "has_wake_command": False}
 
+    effective_host_pid = (
+        host_pid
+        if isinstance(host_pid, int) and not isinstance(host_pid, bool) and host_pid > 1
+        else _find_agy_host()
+    )
     now = time.time()
     any_wrote = False
     primary_updated: dict[str, object] = {}
@@ -785,26 +819,60 @@ def sync_ls_credentials(session_id: str, *, source: str = "") -> dict[str, objec
             primary_updated = updated
         if wrote:
             any_wrote = True
+    if effective_host_pid > 1:
+        for path in _host_ls_cred_paths(effective_host_pid):
+            wrote, _ = _sync_ls_cred_file(
+                path,
+                ls_addr=ls_addr,
+                ls_csrf=ls_csrf,
+                agentapi_exe=agentapi_exe,
+                wake_cmd=wake_cmd,
+                source=source,
+                now=now,
+                host_pid=effective_host_pid,
+            )
+            if wrote:
+                any_wrote = True
     return {
         "synced": any_wrote,
         "has_ls": bool(primary_updated.get("ls_address") and primary_updated.get("csrf_token")),
         "ls_address": str(primary_updated.get("ls_address") or ""),
         "has_wake_command": bool(_valid_wake_command(str(primary_updated.get("wake_command") or ""))),
+        "host_pid": effective_host_pid if effective_host_pid > 1 else 0,
         "source": str(primary_updated.get("source") or source or ""),
     }
 
 
-def resolve_ls_credentials(session_id: str) -> dict[str, str]:
-    """Resolve LS address/CSRF/agentapi/wake command from env first, then synced session state."""
+def _load_sorted_cred_records(paths: list[Path], *, required_host_pid: int | None = None) -> list[dict]:
     candidates: list[tuple[float, int, dict]] = []
-    for idx, path in enumerate(_ls_cred_paths(session_id)):
+    for idx, path in enumerate(paths):
         data = load_json(path)
-        if data:
-            raw_ts = data.get("updated_at")
-            ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
-            candidates.append((ts, -idx, data))
+        if not data:
+            continue
+        if required_host_pid is not None and data.get("host_pid") != required_host_pid:
+            continue
+        raw_ts = data.get("updated_at")
+        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
+        candidates.append((ts, -idx, data))
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    stored_list = [item[2] for item in candidates]
+    return [item[2] for item in candidates]
+
+
+def resolve_ls_credentials(session_id: str, *, host_pid: int | None = None) -> dict[str, str]:
+    """Resolve LS address/CSRF/agentapi/wake command from env, session state, or live enclosing agy host cache."""
+    session_records = _load_sorted_cred_records(_ls_cred_paths(session_id))
+    effective_host_pid = (
+        host_pid
+        if isinstance(host_pid, int) and not isinstance(host_pid, bool) and host_pid > 1
+        else _find_agy_host()
+    )
+    host_records: list[dict] = []
+    if effective_host_pid > 1 and _pid_alive(effective_host_pid):
+        host_records = _load_sorted_cred_records(
+            _host_ls_cred_paths(effective_host_pid),
+            required_host_pid=effective_host_pid,
+        )
+    stored_list = session_records + host_records
 
     env_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     env_csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
@@ -812,12 +880,16 @@ def resolve_ls_credentials(session_id: str) -> dict[str, str]:
         ls_addr, ls_csrf, source = env_addr, env_csrf, "env"
     else:
         ls_addr, ls_csrf, source = "", "", ""
-        for stored in stored_list:
-            st_addr = str(stored.get("ls_address") or "").strip()
-            st_csrf = str(stored.get("csrf_token") or "").strip()
-            if st_addr and st_csrf:
-                ls_addr, ls_csrf = st_addr, st_csrf
-                source = str(stored.get("source") or "synced").strip() or "synced"
+        for records, prefix in ((session_records, ""), (host_records, "host:")):
+            for stored in records:
+                st_addr = str(stored.get("ls_address") or "").strip()
+                st_csrf = str(stored.get("csrf_token") or "").strip()
+                if st_addr and st_csrf:
+                    ls_addr, ls_csrf = st_addr, st_csrf
+                    raw_src = str(stored.get("source") or "synced").strip() or "synced"
+                    source = prefix + raw_src if prefix and not raw_src.startswith("host:") else raw_src
+                    break
+            if ls_addr and ls_csrf:
                 break
 
     agentapi_exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
@@ -879,8 +951,8 @@ def _agentapi_command(session_id: str, marker: str, agentapi_exe: str = "") -> l
     return None
 
 
-def _probe_conversation_idle(session_id: str) -> tuple[bool, str, dict[str, object]]:
-    creds = resolve_ls_credentials(session_id)
+def _probe_conversation_idle(session_id: str, *, host_pid: int | None = None) -> tuple[bool, str, dict[str, object]]:
+    creds = resolve_ls_credentials(session_id, host_pid=host_pid)
     ls_addr = creds["ls_address"]
     csrf = creds["csrf_token"]
     if not ls_addr or not csrf:
@@ -949,14 +1021,14 @@ def _probe_conversation_idle(session_id: str) -> tuple[bool, str, dict[str, obje
     }
 
 
-def conversation_is_idle(session_id: str) -> bool:
-    is_idle, reason, meta = _probe_conversation_idle(session_id)
+def conversation_is_idle(session_id: str, *, host_pid: int | None = None) -> bool:
+    is_idle, reason, meta = _probe_conversation_idle(session_id, host_pid=host_pid)
     _record_idle_probe(session_id, reason, meta)
     return is_idle
 
 
-def send_wake_marker(session_id: str, log_fn) -> bool:
-    creds = resolve_ls_credentials(session_id)
+def send_wake_marker(session_id: str, log_fn, *, host_pid: int | None = None) -> bool:
+    creds = resolve_ls_credentials(session_id, host_pid=host_pid)
     cmd = _agentapi_command(session_id, WAKE_MARKER, creds["agentapi_exe"])
     if not cmd:
         log_fn("agentapi executable not found; skipping idle wake")
@@ -993,14 +1065,14 @@ def wake_if_needed(
     if not pending or not batch or state.get("wake_sent"):
         return
 
-    creds = resolve_ls_credentials(session_id)
+    creds = resolve_ls_credentials(session_id, host_pid=host_pid or None)
     wake_command = creds["wake_command"]
 
     if not wake_command:
         if not still_owner():
             return
         _pop_idle_probe(session_id)
-        is_idle = conversation_is_idle(session_id)
+        is_idle = conversation_is_idle(session_id, host_pid=host_pid) if host_pid else conversation_is_idle(session_id)
         probe = _pop_idle_probe(session_id)
         if not is_idle:
             if diag_fn and probe is not None:
@@ -1043,17 +1115,68 @@ def wake_if_needed(
                 sent = True
             elif result.returncode == 75:
                 retryable = True
+                stderr_snippet = _sanitize_diag_text(result.stderr)
                 if diag_fn:
-                    diag_fn("idle_wake_deferred_retryable", exit_code=result.returncode, batch=str(batch)[:8])
+                    diag_fn(
+                        "idle_wake_deferred_retryable",
+                        exit_code=result.returncode,
+                        batch=str(batch)[:8],
+                        **({"stderr": stderr_snippet} if stderr_snippet else {}),
+                    )
             else:
-                log_fn(f"host wake command returned {result.returncode}; will not submit this batch again")
+                stderr_snippet = _sanitize_diag_text(result.stderr)
+                with path.with_suffix(".lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    state = load_json(path)
+                    if state.get("batch") == batch and state.get("pending"):
+                        prev_retries = state.get("wake_cmd_retries")
+                        retries = (
+                            prev_retries
+                            if isinstance(prev_retries, int) and not isinstance(prev_retries, bool)
+                            else 0
+                        ) + 1
+                        state["wake_cmd_retries"] = retries
+                        if retries < WAKE_CMD_MAX_RETRIES:
+                            state.pop("wake_sent", None)
+                        save_json(path, state)
+                    else:
+                        retries = WAKE_CMD_MAX_RETRIES
+                detail = f" ({stderr_snippet})" if stderr_snippet else ""
+                if retries < WAKE_CMD_MAX_RETRIES:
+                    if diag_fn:
+                        diag_fn(
+                            "idle_wake_command_retry",
+                            exit_code=result.returncode,
+                            attempt=retries,
+                            max_retries=WAKE_CMD_MAX_RETRIES,
+                            batch=str(batch)[:8],
+                            **({"stderr": stderr_snippet} if stderr_snippet else {}),
+                        )
+                    log_fn(
+                        f"host wake command returned {result.returncode} "
+                        f"(attempt {retries}/{WAKE_CMD_MAX_RETRIES}){detail}; will retry"
+                    )
+                else:
+                    if diag_fn:
+                        diag_fn(
+                            "idle_wake_command_failed",
+                            exit_code=result.returncode,
+                            attempts=retries,
+                            batch=str(batch)[:8],
+                            **({"stderr": stderr_snippet} if stderr_snippet else {}),
+                        )
+                    log_fn(
+                        f"host wake command returned {result.returncode} after {retries} attempts{detail}; "
+                        "will not submit this batch again"
+                    )
         except subprocess.TimeoutExpired:
             log_fn("host wake command timed out; submission outcome unknown")
         except OSError as error:
             retryable = True
             log_fn(f"host wake command could not start: {type(error).__name__}")
     else:
-        if send_wake_marker(session_id, log_fn):
+        sent_ok = send_wake_marker(session_id, log_fn, host_pid=host_pid) if host_pid else send_wake_marker(session_id, log_fn)
+        if sent_ok:
             sent = True
         else:
             retryable = True
@@ -1244,17 +1367,49 @@ def watch_main(session_id: str, host_pid: int) -> int:
                 pass
         return IDLE_WAKE_POLL_SECONDS
 
+    def _heartbeat_interval_seconds() -> float:
+        raw = (os.environ.get("AMG_AGY_HEARTBEAT_SECONDS") or "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if 0.05 <= val <= 120.0:
+                    return val
+            except ValueError:
+                pass
+        return HEARTBEAT_INTERVAL_SECONDS
+
+    def heartbeat_loop() -> None:
+        hb_interval = _heartbeat_interval_seconds()
+        hb_path = f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}/heartbeat"
+        while not stop_event.is_set() and owns_watcher() and _pid_alive(host_pid):
+            try:
+                request("POST", hb_path, {}, session=session_id)
+            except GatewayError as err:
+                if err.status in (404, 405):
+                    log(f"session heartbeat unsupported by gateway ({err.status}); stopping periodic heartbeat")
+                    return
+                if 400 <= err.status < 500:
+                    log(f"session heartbeat rejected ({err.status})")
+                    if "ended" in err.body.lower():
+                        return
+            except (CredentialError, OSError, ValueError):
+                pass
+            if stop_event.wait(hb_interval):
+                return
+
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+
     raw_wake_cmd = (os.environ.get("AMG_AGY_WAKE_COMMAND") or "").strip()
     if raw_wake_cmd and not _valid_wake_command(raw_wake_cmd):
         log("ignoring a non-absolute host wake command")
 
-    _try_sync_ls_credentials(session_id, source="watch")
+    _try_sync_ls_credentials(session_id, source="watch", host_pid=host_pid)
 
     if os.environ.get("AMG_AGY_IDLE_WAKE") == "0":
         log("idle wake disabled (AMG_AGY_IDLE_WAKE=0)")
     else:
         diag = _IdleDiagTracker(log)
-        init_creds = resolve_ls_credentials(session_id)
+        init_creds = resolve_ls_credentials(session_id, host_pid=host_pid)
         if init_creds["wake_command"]:
             log(_format_diag("idle_wake_enabled", mode="wake_command", source=init_creds["source"] or "env"))
             last_cred_key: tuple[str, bool, str] = ("", False, init_creds["wake_command"])
@@ -1278,7 +1433,7 @@ def watch_main(session_id: str, host_pid: int) -> int:
             nonlocal last_cred_key
             while not stop_event.wait(poll_seconds):
                 try:
-                    creds = resolve_ls_credentials(session_id)
+                    creds = resolve_ls_credentials(session_id, host_pid=host_pid)
                     cred_key = (
                         creds["ls_address"],
                         bool(creds["ls_address"] and creds["csrf_token"]),
@@ -1463,6 +1618,201 @@ def _extract_workspace(payload: dict) -> str:
     return os.getcwd()
 
 
+def _desired_subs_path(session_id: str) -> Path:
+    return session_dir(session_id) / "desired-subscriptions.json"
+
+
+def _canonical_sub_signature(spec: dict) -> str:
+    raw_filters = spec.get("filters")
+    norm_filters: list[str] = []
+    if isinstance(raw_filters, list):
+        for item in raw_filters:
+            if isinstance(item, dict):
+                norm_filters.append(json.dumps(item, sort_keys=True, ensure_ascii=True))
+            else:
+                norm_filters.append(json.dumps(item, ensure_ascii=True))
+        norm_filters.sort()
+    key = {
+        "app": str(spec.get("app") or "").strip(),
+        "resource_id": str(spec.get("resource_id") or "").strip(),
+        "channel": str(spec.get("channel") or "").strip(),
+        "filters": norm_filters,
+    }
+    return json.dumps(key, sort_keys=True, ensure_ascii=True)
+
+
+def _sub_not_expired(spec: dict, now: float) -> bool:
+    deadline = spec.get("deadline")
+    if not deadline:
+        return True
+    try:
+        return _parse_rfc3339(str(deadline)) > now
+    except (AttributeError, ValueError, OverflowError):
+        return False
+
+
+def _extract_restorable_subscriptions(rows: list, session_id: str, now: float) -> list[dict]:
+    restorable: list[dict] = []
+    seen_sigs: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        owner = row.get("owner_id") or row.get("created_by_session_id")
+        if (
+            row.get("mode") != "in-session"
+            or owner != session_id
+            or row.get("status") != "active"
+            or row.get("enabled") is not True
+            or row.get("once") is True
+            or not _sub_not_expired(row, now)
+        ):
+            continue
+        app = str(row.get("app") or "").strip()
+        if not app:
+            continue
+        spec: dict[str, object] = {"app": app, "mode": "in-session"}
+        for key in ("resource_id", "channel", "filters", "enable-notify", "deadline", "delivery-policy"):
+            val = row.get(key)
+            if val is not None and val != "":
+                spec[key] = val
+        if isinstance(row.get("id"), str) and row["id"].strip():
+            spec["id"] = row["id"].strip()
+        sig = _canonical_sub_signature(spec)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        spec["signature"] = sig
+        restorable.append(spec)
+    return restorable
+
+
+def _sync_desired_from_live(session_id: str, rows: list, now: float) -> None:
+    restorable = _extract_restorable_subscriptions(rows, session_id, now)
+    if not restorable:
+        return
+    path = _desired_subs_path(session_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save_json(path, {"subscriptions": restorable})
+
+
+def _record_desired_subscription(session_id: str, args: dict, response: object) -> None:
+    mode = str(args.get("mode") or "in-session").strip() or "in-session"
+    app = str(args.get("app") or "").strip()
+    if mode != "in-session" or not app or args.get("once") is True or args.get("enabled") is False:
+        return
+    now = time.time()
+    if not _sub_not_expired(args, now):
+        return
+    spec: dict[str, object] = {"app": app, "mode": "in-session"}
+    for key in ("resource_id", "channel", "filters", "enable-notify", "deadline", "delivery-policy"):
+        val = args.get(key)
+        if val is not None and val != "":
+            spec[key] = val
+    if isinstance(response, dict) and isinstance(response.get("id"), str) and response["id"].strip():
+        spec["id"] = response["id"].strip()
+    sig = _canonical_sub_signature(spec)
+    spec["signature"] = sig
+    path = _desired_subs_path(session_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_json(path)
+        existing = data.get("subscriptions")
+        items = [e for e in existing if isinstance(e, dict) and e.get("signature") != sig] if isinstance(existing, list) else []
+        items.append(spec)
+        save_json(path, {"subscriptions": items})
+
+
+def _remove_desired_subscription(session_id: str, subscription_id: str) -> None:
+    sub_id = subscription_id.strip()
+    if not sub_id:
+        return
+    path = _desired_subs_path(session_id)
+    if not path.exists():
+        return
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_json(path)
+        existing = data.get("subscriptions")
+        if not isinstance(existing, list):
+            return
+        kept = [e for e in existing if isinstance(e, dict) and str(e.get("id") or "").strip() != sub_id]
+        save_json(path, {"subscriptions": kept})
+
+
+def _restore_desired_subscriptions(session_id: str, now: float) -> tuple[int, int]:
+    path = _desired_subs_path(session_id)
+    if not path.exists():
+        return 0, 0
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_json(path)
+        raw_desired = data.get("subscriptions")
+        desired = [e for e in raw_desired if isinstance(e, dict)] if isinstance(raw_desired, list) else []
+    if not desired:
+        return 0, 0
+
+    try:
+        live_rows = request("POST", "/api/v1/tools/amg_subscriptions", {}, session=session_id)
+    except (GatewayError, CredentialError, OSError, ValueError):
+        return 0, len(desired)
+
+    live_list = live_rows if isinstance(live_rows, list) else []
+    live_by_sig = {
+        entry["signature"]: entry
+        for entry in _extract_restorable_subscriptions(live_list, session_id, now)
+    }
+
+    restored = 0
+    failed = 0
+    updated_desired: list[dict] = []
+    for entry in desired:
+        if entry.get("once") is True or not _sub_not_expired(entry, now):
+            continue
+        sig = str(entry.get("signature") or _canonical_sub_signature(entry))
+        if sig in live_by_sig:
+            updated_desired.append(live_by_sig[sig])
+            continue
+        body = {k: entry[k] for k in _DESIRED_SUB_KEYS if k in entry and entry[k] is not None and entry[k] != ""}
+        body["mode"] = "in-session"
+        try:
+            created = request("POST", "/api/v1/tools/amg_subscribe", body, session=session_id)
+        except (GatewayError, CredentialError, OSError, ValueError):
+            failed += 1
+            updated_desired.append(entry)
+            continue
+        refreshed = dict(entry)
+        refreshed["signature"] = sig
+        if isinstance(created, dict) and isinstance(created.get("id"), str) and created["id"].strip():
+            refreshed["id"] = created["id"].strip()
+        updated_desired.append(refreshed)
+        restored += 1
+
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save_json(path, {"subscriptions": updated_desired})
+    if restored > 0:
+        (session_dir(session_id) / "subscriptions.json").unlink(missing_ok=True)
+    return restored, failed
+
+
+def _idle_wake_status_line(session_id: str, *, host_pid: int | None = None) -> str:
+    if (os.environ.get("AMG_AGY_IDLE_WAKE") or "").strip() == "0":
+        return "AMG：空闲自动唤醒已禁用（AMG_AGY_IDLE_WAKE=0）。"
+    creds = resolve_ls_credentials(session_id, host_pid=host_pid)
+    if creds["wake_command"]:
+        return "AMG：空闲自动唤醒已就绪（mode=wake_command）。"
+    if creds["ls_address"] and creds["csrf_token"]:
+        return "AMG：空闲自动唤醒已就绪（mode=agentapi）。"
+    script_path = os.path.abspath(__file__)
+    return (
+        "AMG：空闲自动唤醒待就绪（尚未同步 LS 凭证，空闲时需用 amg_wait；"
+        f"请通过终端运行 `python3 {script_path} sync-ls` 同步一次当前宿主凭证）。"
+    )
+
+
 def active_subscriptions_context(session_id: str, *, refresh: bool = False) -> str:
     path = session_dir(session_id) / "subscriptions.json"
     now = time.time()
@@ -1475,6 +1825,8 @@ def active_subscriptions_context(session_id: str, *, refresh: bool = False) -> s
             records = None
         snapshot = {"checked_at": now, "records": records if isinstance(records, list) else []}
         save_json(path, snapshot)
+        if isinstance(records, list):
+            _sync_desired_from_live(session_id, records, now)
     rows = snapshot.get("records")
     if not isinstance(rows, list):
         return ""
@@ -1625,8 +1977,15 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
 
     if watcher_ok:
         lines.append("AMG：已启动会话通知监听；实时事件通过 <amg-live-events> 注入，空闲时可用 amg_wait 等待。")
+        lines.append(_idle_wake_status_line(session_id, host_pid=host_pid))
     else:
         lines.append("AMG：实时通知监听启动失败，可用 amg_notifications / amg_wait 手动拉取。")
+
+    restored_subs, failed_subs = _restore_desired_subscriptions(session_id, now)
+    if restored_subs > 0:
+        lines.append(f"AMG：已自动恢复 {restored_subs} 条持久会话订阅。")
+    if failed_subs > 0:
+        lines.append(f"AMG：自动恢复 {failed_subs} 条会话订阅失败，请调用 amg_subscriptions 核对。")
 
     subs = active_subscriptions_context(session_id, refresh=True)
     if subs:
@@ -1637,9 +1996,9 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
     return lines
 
 
-def _try_sync_ls_credentials(session_id: str, source: str) -> None:
+def _try_sync_ls_credentials(session_id: str, source: str, host_pid: int | None = None) -> None:
     try:
-        sync_ls_credentials(session_id, source=source)
+        sync_ls_credentials(session_id, source=source, host_pid=host_pid)
     except (OSError, ValueError):
         pass
 
@@ -1650,9 +2009,9 @@ def hook_session_start() -> int:
     if not session_id:
         print("{}")
         return 0
-    _try_sync_ls_credentials(session_id, "session-start")
     workspace = _extract_workspace(payload)
     host_pid = _find_agy_host()
+    _try_sync_ls_credentials(session_id, "session-start", host_pid=host_pid)
     lines = _startup_connect_and_context(session_id, workspace, host_pid, resumed=False)
     _emit_inject_steps(lines)
     return 0
@@ -1664,7 +2023,8 @@ def hook_pre_invocation() -> int:
     if not session_id:
         print("{}")
         return 0
-    _try_sync_ls_credentials(session_id, "pre-invocation")
+    host_pid = _find_agy_host()
+    _try_sync_ls_credentials(session_id, "pre-invocation", host_pid=host_pid)
 
     inv_raw = payload.get("invocationNum")
     inv_num = inv_raw if isinstance(inv_raw, int) and not isinstance(inv_raw, bool) else 0
@@ -1674,7 +2034,6 @@ def hook_pre_invocation() -> int:
         return 0
 
     sdir = session_dir(session_id)
-    host_pid = _find_agy_host()
     host_init = load_json(sdir / "host-init.json")
     standing = host_init.get("standing")
     init_matches = host_init.get("host_pid") == host_pid and standing in ("registered", "runtime", "failed")
@@ -1706,6 +2065,10 @@ def hook_pre_invocation() -> int:
     subs = active_subscriptions_context(session_id)
     if subs:
         lines.append(subs)
+        if (os.environ.get("AMG_AGY_IDLE_WAKE") or "").strip() != "0":
+            creds = resolve_ls_credentials(session_id, host_pid=host_pid)
+            if not creds["wake_command"] and not (creds["ls_address"] and creds["csrf_token"]):
+                lines.append(_idle_wake_status_line(session_id, host_pid=host_pid))
     live = take_live_context(session_id)
     if live:
         lines.append(live)
@@ -1898,6 +2261,16 @@ def _post_tool_call_effects(session_id: str, tool_name: str, arguments: dict, te
     if tool_name == "amg_inbox_create":
         try:
             adopt_inbox_credential(session_id, parsed_res)
+        except OSError:
+            pass
+    if tool_name == "amg_subscribe":
+        try:
+            _record_desired_subscription(session_id, arguments, parsed_res)
+        except OSError:
+            pass
+    if tool_name == "amg_unsubscribe":
+        try:
+            _remove_desired_subscription(session_id, str(arguments.get("subscription_id") or ""))
         except OSError:
             pass
     if tool_name in ("amg_inbox_create", "amg_subscribe", "amg_unsubscribe"):

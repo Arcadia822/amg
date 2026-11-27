@@ -27,8 +27,10 @@ Unread counts, reminders, and notification summaries never read event bodies or 
 - `amg_send`: send or update a message (`format: "amg.message.v1"`, `target`, `content` (optional when `mode: "update"` provides `card`), optional `title`/`data`, plus channel extensions `mode` (`send`/`reply`/`update`), `message_id`, `reply_to_event_id`, `reply_in_thread`, `render_mode` (`card`/`text`), and `card` for owner-bound Feishu/Lark resources). Use `mode: "update"` with `message_id` and Schema 2.0 `card` (or `title`/`content`) to patch interactive cards in place.
 - `amg_delegate`: dispatch a remote task to `agent: "amg:<owner_id>"`.
 - `amg_reply`: reply to a task with `path: "agent://@amg/<task_id>"` and `content`.
+- `amg_agent_claim`: claim or take over a stable Agent `name` (auto-creating it if absent). If another live session currently holds that `name`, takeover succeeds once its heartbeat has been dead for > 2 minutes (and automatically cancels its active `in-session` subscriptions).
 - `amg_clear`: clear notifications or badges without marking seen.
 
 ## Inheriting an existing stable owner
 
-By default, AMG derives a session's owner from `(harness, workspace)`. To register under an existing stable Agent identity (for example when sharing or replacing a session on an owner-bound Feishu/Lark resource), set `AMG_OWNER_ID` / `AMG_AGENT_ID` or write the stable ID into `<workspace>/.amg/owner_id` or `~/.amg/owner_id` before starting Antigravity.
+- **Live in-place claim / takeover (recommended)**: call `amg_agent_claim` with `name` (or `PUT /api/v1/sessions/<id>/agent`) to claim or take over a stable name without restarting the session. The plugin's background watcher sends session heartbeats every 30s so active holders are protected until > 2 minutes after heartbeat loss.
+- **Pre-start binding**: you can also set `AMG_OWNER_ID` / `AMG_AGENT_ID` or write the stable ID into `<workspace>/.amg/owner_id` or `~/.amg/owner_id` before starting Antigravity (note that workspace `.amg/owner_id` applies to all sessions started in that workspace).

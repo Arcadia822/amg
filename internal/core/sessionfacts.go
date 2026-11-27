@@ -17,7 +17,7 @@ import (
 // its delivery.
 const sessionFactSubscriptionSize = 64
 
-const sessionFactColumns = `id, trigger_id, owner_id, title, harness, workspace, status, created_at, ended_at, endpoint_online, endpoint_seen_at, endpoint_lease_expires_at`
+const sessionFactColumns = `id, trigger_id, owner_id, title, harness, workspace, status, created_at, ended_at, endpoint_online, endpoint_seen_at, endpoint_lease_expires_at, last_heartbeat_at`
 
 // factSubscription is one App's fact mailbox. Core creates and closes the
 // channel; the App only receives from it. The subscription pointer is its
@@ -97,6 +97,14 @@ func copySessionFactUpdate(update model.SessionFactUpdate) model.SessionFactUpda
 		seen := *update.Fact.EndpointSeenAt
 		copied.Fact.EndpointSeenAt = &seen
 	}
+	if update.Fact.EndpointLeaseExpiresAt != nil {
+		exp := *update.Fact.EndpointLeaseExpiresAt
+		copied.Fact.EndpointLeaseExpiresAt = &exp
+	}
+	if update.Fact.LastHeartbeatAt != nil {
+		hb := *update.Fact.LastHeartbeatAt
+		copied.Fact.LastHeartbeatAt = &hb
+	}
 	return copied
 }
 
@@ -174,10 +182,10 @@ func (s *Service) sessionFactLocked(ctx context.Context, sessionID string) (mode
 func scanSessionFact(row subscriberRowScanner) (model.SessionFact, error) {
 	var fact model.SessionFact
 	var triggerID, ownerID sql.NullString
-	var endedAt, endpointSeenAt, endpointLease sql.NullTime
+	var endedAt, endpointSeenAt, endpointLease, lastHeartbeat sql.NullTime
 	var endpointOnline int
 	if err := row.Scan(&fact.SessionID, &triggerID, &ownerID, &fact.Title, &fact.Harness, &fact.Workspace,
-		&fact.Status, &fact.RegisteredAt, &endedAt, &endpointOnline, &endpointSeenAt, &endpointLease); err != nil {
+		&fact.Status, &fact.RegisteredAt, &endedAt, &endpointOnline, &endpointSeenAt, &endpointLease, &lastHeartbeat); err != nil {
 		return model.SessionFact{}, err
 	}
 	fact.TriggerID = triggerID.String
@@ -194,6 +202,10 @@ func scanSessionFact(row subscriberRowScanner) (model.SessionFact, error) {
 	if endpointLease.Valid {
 		expires := endpointLease.Time
 		fact.EndpointLeaseExpiresAt = &expires
+	}
+	if lastHeartbeat.Valid {
+		hb := lastHeartbeat.Time
+		fact.LastHeartbeatAt = &hb
 	}
 	return fact, nil
 }

@@ -353,6 +353,20 @@ type SessionFact struct {
 	// one-use challenge. An online endpoint whose lease has expired is no longer
 	// a usable delivery path, so a reader must judge both facts together.
 	EndpointLeaseExpiresAt *time.Time `json:"endpoint_lease_expires_at,omitempty"`
+	// LastHeartbeatAt is the most recent plugin/endpoint heartbeat observed for
+	// this session, used to determine liveness for agent name takeover.
+	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
+}
+
+// SessionAgentAttachment is the result of claiming or taking over a stable
+// agent name on a live session via PUT /api/v1/sessions/{id}/agent or
+// amg_agent_claim.
+type SessionAgentAttachment struct {
+	ID                     string   `json:"id"`
+	OwnerID                string   `json:"owner_id"`
+	Name                   string   `json:"name"`
+	TakenOverSessions      []string `json:"taken_over_sessions,omitempty"`
+	CancelledSubscriptions int      `json:"cancelled_subscriptions,omitempty"`
 }
 
 // SessionFactUpdate is one committed lifecycle transition, delivered on the

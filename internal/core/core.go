@@ -47,7 +47,14 @@ var (
 	// request: the original registration stands, and the caller must not treat
 	// its changed payload as registered.
 	ErrScheduleConflict = errors.New("schedule operation conflict")
+	// ErrConflict reports an ownership or liveness conflict (such as trying to
+	// claim an agent name held by a session whose heartbeat is still active).
+	ErrConflict = errors.New("conflict")
 )
+
+// AgentTakeoverStaleHeartbeat is how long an active session's heartbeat must
+// stay silent before another session can claim and take over its agent name.
+const AgentTakeoverStaleHeartbeat = 2 * time.Minute
 
 // Behavior execution result states (coordinator-owned vocabulary).
 const (
@@ -90,6 +97,8 @@ type Options struct {
 	// ScheduleMinInterval floors both the lead time of a one-shot schedule and
 	// the gap of a recurring one. Zero uses DefaultScheduleMinInterval.
 	ScheduleMinInterval time.Duration
+	// AgentTakeoverTTL overrides AgentTakeoverStaleHeartbeat when positive.
+	AgentTakeoverTTL time.Duration
 }
 
 type Service struct {
@@ -162,6 +171,7 @@ type Service struct {
 	endpointsMu     sync.Mutex
 	endpoints       map[string]*sessionEndpoint
 	endpointsClosed bool
+	agentTakeoverTTL time.Duration
 }
 
 // endpointNotificationBuffer bounds one endpoint stream's in-flight frames. The
@@ -401,6 +411,10 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if scheduleMinInterval <= 0 {
 		scheduleMinInterval = DefaultScheduleMinInterval
 	}
+	agentTakeoverTTL := opts.AgentTakeoverTTL
+	if agentTakeoverTTL <= 0 {
+		agentTakeoverTTL = AgentTakeoverStaleHeartbeat
+	}
 
 	svcCtx, cancel := context.WithCancel(context.Background())
 	svc := &Service{
@@ -429,6 +443,7 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		vault:               vault,
 		factSubs:            make(map[string]*factSubscription),
 		endpoints:           make(map[string]*sessionEndpoint),
+		agentTakeoverTTL:    agentTakeoverTTL,
 		ctx:                 svcCtx,
 		cancel:              cancel,
 	}

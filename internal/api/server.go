@@ -193,7 +193,7 @@ func reply(w http.ResponseWriter, r *http.Request, value any, err error) {
 			status = http.StatusForbidden
 		case errors.Is(err, model.ErrHistoryGap):
 			status = http.StatusGone
-		case errors.Is(err, model.ErrVaultConflict):
+		case errors.Is(err, model.ErrVaultConflict), errors.Is(err, core.ErrConflict):
 			status = http.StatusConflict
 		case errors.Is(err, model.ErrVaultUnknown):
 			status = http.StatusNotFound
@@ -487,6 +487,45 @@ func (s *Server) routes() error {
 	// session id, and a new attach replaces the previous one.
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/endpoint", s.sessionEndpoint)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/endpoint/heartbeat", s.sessionEndpointHeartbeat)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if id == "" || strings.TrimSpace(r.Header.Get("X-AMG-Session-ID")) != id {
+			reply(w, r, nil, fmt.Errorf("%w: X-AMG-Session-ID must equal the session id", core.ErrForbidden))
+			return
+		}
+		ts, err := s.Core.RecordSessionHeartbeat(r.Context(), id)
+		if err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		reply(w, r, map[string]any{"ok": true, "session_id": id, "last_heartbeat_at": ts}, nil)
+	})
+	s.mux.HandleFunc("PUT /api/v1/sessions/{id}/agent", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if caller := strings.TrimSpace(model.AccessContextFrom(r.Context()).SessionID); caller != "" && caller != id {
+			reply(w, r, nil, fmt.Errorf("%w: a session may claim an agent only for itself", core.ErrForbidden))
+			return
+		}
+		var p struct {
+			Name    string `json:"name"`
+			AgentID string `json:"agent_id"`
+		}
+		if err := decode(w, r, &p); err != nil {
+			reply(w, r, nil, err)
+			return
+		}
+		name := strings.TrimSpace(p.Name)
+		agentID := strings.TrimSpace(p.AgentID)
+		if name != "" && agentID != "" && name != agentID {
+			reply(w, r, nil, fmt.Errorf("%w: name and agent_id disagree", core.ErrInvalid))
+			return
+		}
+		if name == "" {
+			name = agentID
+		}
+		att, err := s.Core.AttachSessionAgent(r.Context(), id, name)
+		reply(w, r, att, err)
+	})
 	s.mux.HandleFunc("GET /api/v1/owners/{owner_id}/mail-holds", func(w http.ResponseWriter, r *http.Request) {
 		includeResolved := r.URL.Query().Get("all") == "1" || r.URL.Query().Get("all") == "true"
 		holds, err := s.Core.ListOwnerMailHolds(r.Context(), r.PathValue("owner_id"), includeResolved)

@@ -113,9 +113,9 @@ func (s *Service) AcknowledgeEndpointHeartbeat(ctx context.Context, sessionID, g
 	next := generateID("chal")
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE subscribers
-		SET endpoint_challenge = ?, endpoint_challenge_at = ?, endpoint_lease_expires_at = ?
+		SET endpoint_challenge = ?, endpoint_challenge_at = ?, endpoint_lease_expires_at = ?, last_heartbeat_at = ?
 		WHERE id = ? AND endpoint_generation = ?
-	`, next, now, now.Add(endpointLeaseDuration), sessionID, generation); err != nil {
+	`, next, now, now.Add(endpointLeaseDuration), now, sessionID, generation); err != nil {
 		return fmt.Errorf("failed to renew endpoint lease: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
