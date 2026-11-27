@@ -1435,6 +1435,9 @@ class AmgAgyPluginTest(unittest.TestCase):
             self.assertEqual(json.loads(pdata_cred.read_text(encoding="utf-8"))["ls_address"], "127.0.0.1:51111")
 
         # 4. End-to-end: watcher runs with PLUGIN_DATA, plain CLI sync-ls runs WITHOUT PLUGIN_DATA, watcher wakes!
+        # Clear any host-level cache written by step 1 when running without an enclosing agy process (e.g. CI).
+        for hp in list(legacy_root.glob("host-ls-*.json")) + list(pdata_state_root.glob("host-ls-*.json")):
+            hp.unlink(missing_ok=True)
         secret_e2e = "csrf_cross_e2e_secret_99"
 
         class LsHandler(http.server.BaseHTTPRequestHandler):
