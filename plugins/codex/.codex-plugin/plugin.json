@@ -1,6 +1,6 @@
 {
   "name": "amg",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "AMG Agent Message Gateway plugin for Codex: live event and subscription context, an optional payload-free idle wake marker, and gateway MCP tools.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
