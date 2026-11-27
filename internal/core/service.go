@@ -2381,14 +2381,14 @@ func (s *Service) AttachEndpointOwnership(ctx context.Context, sessionID, previo
 	} else if generation == "" {
 		generation = generateID("ep")
 	}
-	seenAt := time.Now().UTC()
+	seenAt := s.now().UTC()
 	expiresAt := seenAt.Add(endpointLeaseDuration)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE subscribers
 		SET endpoint_online = 1, endpoint_seen_at = ?, endpoint_generation = ?, endpoint_challenge = '',
-		    endpoint_challenge_at = NULL, endpoint_lease_expires_at = ?
+		    endpoint_challenge_at = NULL, endpoint_lease_expires_at = ?, last_heartbeat_at = ?
 		WHERE id = ?
-	`, seenAt, generation, expiresAt, sessionID); err != nil {
+	`, seenAt, generation, expiresAt, seenAt, sessionID); err != nil {
 		return nil, fmt.Errorf("failed to record the endpoint attach of %s: %w", sessionID, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -2507,6 +2507,245 @@ func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings m
 		return fmt.Errorf("failed to put agent: %w", err)
 	}
 	return nil
+}
+
+// RecordSessionHeartbeat records a fresh liveness heartbeat from a session's
+// plugin or endpoint watcher.
+func (s *Service) RecordSessionHeartbeat(ctx context.Context, sessionID string) (time.Time, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return time.Time{}, fmt.Errorf("%w: session id is required", ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return time.Time{}, ErrClosed
+	}
+	var kind, status string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return time.Time{}, ErrSessionNotFound
+	case err != nil:
+		return time.Time{}, fmt.Errorf("failed to read session %s: %w", sessionID, err)
+	}
+	if kind != "session" {
+		return time.Time{}, fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, sessionID, kind)
+	}
+	if status == "ended" {
+		return time.Time{}, ErrAlreadyEnded
+	}
+	now := s.now().UTC()
+	if _, err := s.db.ExecContext(ctx, `UPDATE subscribers SET last_heartbeat_at = ? WHERE id = ? AND kind = 'session'`, now, sessionID); err != nil {
+		return time.Time{}, fmt.Errorf("failed to record session heartbeat: %w", err)
+	}
+	return now, nil
+}
+
+func validAgentClaimName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" || len(name) > 128 {
+		return "", fmt.Errorf("%w: agent name must be 1..128 characters", ErrInvalid)
+	}
+	if strings.HasPrefix(name, "superseded:") {
+		return "", fmt.Errorf("%w: agent name cannot use reserved prefix", ErrInvalid)
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: agent name cannot contain whitespace or control characters", ErrInvalid)
+		}
+	}
+	return name, nil
+}
+
+// AttachSessionAgent claims a stable agent name for a live session. Anyone can
+// claim an unoccupied name (which auto-creates the agent subscriber if needed).
+// If another active session already holds that name, takeover succeeds only
+// after that holder's heartbeat has been silent for longer than agentTakeoverTTL
+// (default 2 minutes); otherwise ErrConflict is returned. On takeover, the old
+// holder's active in-session subscriptions are cancelled and its endpoint is closed.
+func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName string) (model.SessionAgentAttachment, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return model.SessionAgentAttachment{}, fmt.Errorf("%w: session id is required", ErrInvalid)
+	}
+	name, err := validAgentClaimName(rawName)
+	if err != nil {
+		return model.SessionAgentAttachment{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return model.SessionAgentAttachment{}, ErrClosed
+	}
+
+	var kind, status string
+	var currentOwner sql.NullString
+	var currentHB sql.NullTime
+	err = s.db.QueryRowContext(ctx, `
+		SELECT kind, status, owner_id, last_heartbeat_at FROM subscribers WHERE id = ?
+	`, sessionID).Scan(&kind, &status, &currentOwner, &currentHB)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return model.SessionAgentAttachment{}, ErrSessionNotFound
+	case err != nil:
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to read session %s: %w", sessionID, err)
+	}
+	if kind != "session" {
+		return model.SessionAgentAttachment{}, fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, sessionID, kind)
+	}
+	if status == "ended" {
+		return model.SessionAgentAttachment{}, ErrAlreadyEnded
+	}
+
+	var agentKind string
+	agentExists := false
+	err = s.db.QueryRowContext(ctx, `SELECT kind FROM subscribers WHERE id = ?`, name).Scan(&agentKind)
+	switch {
+	case err == nil:
+		if agentKind != "agent" {
+			return model.SessionAgentAttachment{}, fmt.Errorf("%w: %q is already registered as %s, not an agent name", ErrInvalid, name, agentKind)
+		}
+		agentExists = true
+	case errors.Is(err, sql.ErrNoRows):
+		agentExists = false
+	default:
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to inspect agent %q: %w", name, err)
+	}
+
+	now := s.now().UTC()
+	ttl := s.agentTakeoverTTL
+	if ttl <= 0 {
+		ttl = AgentTakeoverStaleHeartbeat
+	}
+
+	type staleHolder struct {
+		id string
+	}
+	var stale []staleHolder
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, last_heartbeat_at, endpoint_challenge_at, endpoint_seen_at, created_at
+		FROM subscribers
+		WHERE kind = 'session' AND owner_id = ? AND id != ? AND status != 'ended'
+	`, name, sessionID)
+	if err != nil {
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to inspect existing holders of %q: %w", name, err)
+	}
+	for rows.Next() {
+		var holderID string
+		var hbAt, chalAt, seenAt sql.NullTime
+		var createdAt time.Time
+		if scanErr := rows.Scan(&holderID, &hbAt, &chalAt, &seenAt, &createdAt); scanErr != nil {
+			_ = rows.Close()
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to scan holder %q: %w", name, scanErr)
+		}
+		effectiveHB := createdAt.UTC()
+		if seenAt.Valid {
+			effectiveHB = seenAt.Time.UTC()
+		}
+		if chalAt.Valid {
+			effectiveHB = chalAt.Time.UTC()
+		}
+		if hbAt.Valid {
+			effectiveHB = hbAt.Time.UTC()
+		}
+		elapsed := now.Sub(effectiveHB)
+		if elapsed <= ttl {
+			_ = rows.Close()
+			remainingSec := int((ttl - elapsed + time.Second - 1) / time.Second)
+			if remainingSec < 1 {
+				remainingSec = 1
+			}
+			return model.SessionAgentAttachment{}, fmt.Errorf(
+				"%w: agent %q is held by active session %s (last heartbeat %s ago; takeover allowed after %ds)",
+				ErrConflict, name, holderID, elapsed.Truncate(time.Second), remainingSec,
+			)
+		}
+		stale = append(stale, staleHolder{id: holderID})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to iterate holders of %q: %w", name, err)
+	}
+	_ = rows.Close()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to begin agent claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if !agentExists {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO subscribers (id, kind, title, harness, workspace, status, connected, created_at, settings_json, trigger_id)
+			VALUES (?, 'agent', ?, '', '', 'active', 1, ?, '{}', '')
+		`, name, name, now); err != nil {
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to create agent %q: %w", name, err)
+		}
+	}
+
+	if !currentOwner.Valid || currentOwner.String != name || !currentHB.Valid {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE subscribers
+			SET owner_id = ?, last_heartbeat_at = COALESCE(last_heartbeat_at, ?)
+			WHERE id = ? AND kind = 'session'
+		`, name, now, sessionID); err != nil {
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to update session owner: %w", err)
+		}
+	}
+
+	takenOver := make([]string, 0, len(stale))
+	cancelledTotal := 0
+	for _, h := range stale {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE subscriptions
+			SET enabled = 0, status = 'cancelled', terminated_at = ?
+			WHERE mode = 'in-session' AND status = 'active' AND (owner_id = ? OR created_by_session_id = ?)
+		`, now, h.id, h.id)
+		if err != nil {
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to cancel stale subscriptions for %s: %w", h.id, err)
+		}
+		if affected, affErr := res.RowsAffected(); affErr == nil {
+			cancelledTotal += int(affected)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE subscribers
+			SET owner_id = ?, endpoint_online = 0, endpoint_generation = '', endpoint_challenge = '', endpoint_challenge_at = NULL, endpoint_lease_expires_at = NULL
+			WHERE id = ? AND kind = 'session'
+		`, "superseded:"+h.id, h.id); err != nil {
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to supersede session %s: %w", h.id, err)
+		}
+		takenOver = append(takenOver, h.id)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return model.SessionAgentAttachment{}, fmt.Errorf("failed to commit agent claim tx: %w", err)
+	}
+
+	if len(takenOver) > 0 {
+		s.endpointsMu.Lock()
+		for _, oldID := range takenOver {
+			if ep := s.endpoints[oldID]; ep != nil {
+				delete(s.endpoints, oldID)
+				ep.close()
+			}
+		}
+		s.endpointsMu.Unlock()
+	}
+
+	if fact, factErr := s.sessionFactLocked(ctx, sessionID); factErr == nil {
+		s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventRegistered, Fact: fact})
+	}
+
+	return model.SessionAgentAttachment{
+		ID:                     sessionID,
+		OwnerID:                name,
+		Name:                   name,
+		TakenOverSessions:      takenOver,
+		CancelledSubscriptions: cancelledTotal,
+	}, nil
 }
 
 // normalizeSubscriptionMode validates the mode instead of trusting it: an unknown

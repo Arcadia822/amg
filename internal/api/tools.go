@@ -77,7 +77,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 	specs := []ToolSpec{
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
-		{"amg_session_facts", "只读读取当前会话自身的事实：状态、稳定 owner、endpoint 在线与租约到期时间、注册时间。只能读调用方自己的会话；不绑定、不订阅、不改变任何状态。", map[string]any{}, nil, nil, nil},
+		{"amg_session_facts", "只读读取当前会话自身的事实：状态、稳定 owner、endpoint 在线与租约到期时间、注册时间、活跃会话订阅数。只能读调用方自己的会话；不绑定、不订阅、不改变任何状态。", map[string]any{}, nil, nil, nil},
 		{"amg_channels", "只读读取 bot_channel 能力：分别给出提供方声明（supported）、显式 owner 绑定（bound）与已记录的双向收发验证（verified）；不绑定资源、不创建订阅、不选择 runtime。", map[string]any{}, nil, nil, nil},
 		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
 			"app_id":      str("应用标识"),
@@ -234,6 +234,9 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"group_id": str("群 ID 或群 key"),
 			"reason":   str("可选关闭原因"),
 		}, []string{"group_id"}, nil, nil},
+		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。若该名称尚未创建则自动登记；若正被其他活跃会话持有，须等其心跳失联超过 2 分钟后才允许顶替并自动清理其活跃会话订阅。", map[string]any{
+			"name": str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
+		}, []string{"name"}, nil, nil},
 	}
 	if len(defs) > 0 {
 		for i := range specs {
@@ -742,14 +745,31 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err != nil {
 			return nil, err
 		}
+		activeSubs := 0
+		if subs, subsErr := t.Core.SubscriptionsForSubscriber(ctx, sessionID); subsErr == nil {
+			now := time.Now().UTC()
+			for _, sub := range subs {
+				if sub.Mode != model.SubscriptionModeInSession || sub.OwnerID != sessionID || !sub.Enabled || sub.Status != model.SubscriptionStatusActive {
+					continue
+				}
+				if sub.Deadline != "" {
+					if dl, dlErr := time.Parse(time.RFC3339Nano, sub.Deadline); dlErr == nil && !dl.After(now) {
+						continue
+					}
+				}
+				activeSubs++
+			}
+		}
 		return sessionFactsAnswer{Session: sessionFactsWire{
-			ID:             fact.SessionID,
-			Kind:           "session",
-			OwnerID:        fact.OwnerID,
-			Status:         fact.Status,
-			EndpointOnline: fact.EndpointOnline,
-			LeaseExpiresAt: fact.EndpointLeaseExpiresAt,
-			RegisteredAt:   fact.RegisteredAt,
+			ID:                  fact.SessionID,
+			Kind:                "session",
+			OwnerID:             fact.OwnerID,
+			Status:              fact.Status,
+			EndpointOnline:      fact.EndpointOnline,
+			LeaseExpiresAt:      fact.EndpointLeaseExpiresAt,
+			RegisteredAt:        fact.RegisteredAt,
+			LastHeartbeatAt:     fact.LastHeartbeatAt,
+			ActiveSubscriptions: activeSubs,
 		}}, nil
 	case "amg_channels":
 		return t.Core.BotChannels(ctx)
@@ -1238,6 +1258,14 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		}
 		by := callerGroupAttribution("", primaryMember, subscriber.OwnerID, sessionID)
 		return t.Core.CloseGroup(ctx, grp.ID, by, p.Reason)
+	case "amg_agent_claim":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		return t.Core.AttachSessionAgent(ctx, sessionID, p.Name)
 	}
 	return nil, errors.New("unhandled tool")
 }
@@ -1582,13 +1610,15 @@ type sessionFactsAnswer struct {
 }
 
 type sessionFactsWire struct {
-	ID             string     `json:"id"`
-	Kind           string     `json:"kind"`
-	OwnerID        string     `json:"owner_id"`
-	Status         string     `json:"status"`
-	EndpointOnline bool       `json:"endpoint_online"`
-	LeaseExpiresAt *time.Time `json:"lease_expires_at"`
-	RegisteredAt   time.Time  `json:"registered_at"`
+	ID                  string     `json:"id"`
+	Kind                string     `json:"kind"`
+	OwnerID             string     `json:"owner_id"`
+	Status              string     `json:"status"`
+	EndpointOnline      bool       `json:"endpoint_online"`
+	LeaseExpiresAt      *time.Time `json:"lease_expires_at"`
+	RegisteredAt        time.Time  `json:"registered_at"`
+	LastHeartbeatAt     *time.Time `json:"last_heartbeat_at,omitempty"`
+	ActiveSubscriptions int        `json:"active_subscriptions"`
 }
 
 func parseSendCardParam(raw json.RawMessage) (json.RawMessage, error) {

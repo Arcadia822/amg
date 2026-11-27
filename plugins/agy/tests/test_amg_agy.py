@@ -27,6 +27,8 @@ class MockState:
         self.ended_sessions: set[str] = set()
         self.ended_calls: list[dict] = []
         self.heartbeat_acks: list[dict] = []
+        self.session_heartbeats: list[dict] = []
+        self.session_heartbeat_status: int | None = None
         self.tool_calls: list[dict] = []
         self.endpoint_auth: list[dict] = []
         self.unread = 2
@@ -224,6 +226,16 @@ def make_handler(state: MockState):
                 with state.lock:
                     state.heartbeat_acks.append(body)
                 self._send_json(200, {"ok": True})
+                return
+            if self.path.startswith("/api/v1/sessions/") and self.path.endswith("/heartbeat"):
+                sid = self.headers.get("X-AMG-Session-ID") or ""
+                with state.lock:
+                    status_override = state.session_heartbeat_status
+                    state.session_heartbeats.append({"path": self.path, "session": sid})
+                if status_override is not None:
+                    self._send_json(status_override, {"error": "unsupported" if status_override == 404 else "rejected"})
+                    return
+                self._send_json(200, {"ok": True, "session_id": sid})
                 return
             if self.path.endswith("/end"):
                 with state.lock:
@@ -1160,6 +1172,139 @@ class AmgAgyPluginTest(unittest.TestCase):
             ls_srv.shutdown()
             ls_srv.server_close()
 
+    def test_wake_command_retries_bounded_with_sanitized_stderr(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["wake_if_needed"].__globals__
+        attempt_file = self.root / "wake-attempts.txt"
+        wake_cmd = self.root / "flaky-wake.py"
+        wake_cmd.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(attempt_file)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "sys.stderr.write(f'fail attempt {n} Bearer super_secret_tok csrf_token=leak_me\\n')\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        os.chmod(wake_cmd, 0o755)
+
+        logs: list[str] = []
+        diags: list[tuple[str, dict]] = []
+        diag_fn = lambda kind, **meta: diags.append((kind, meta))
+
+        with patch.dict(os.environ, {**self.env, "AMG_AGY_WAKE_COMMAND": str(wake_cmd)}):
+            g["buffer_context"]("conv_wake_retry", "k1", "notification", "ping")
+            # Attempts 1 and 2 fail rc=2 -> retryable, clears wake_sent
+            g["wake_if_needed"]("conv_wake_retry", lambda: True, logs.append, diag_fn=diag_fn)
+            g["wake_if_needed"]("conv_wake_retry", lambda: True, logs.append, diag_fn=diag_fn)
+            ctx_mid = json.loads((self.root / "state" / "conv_wake_retry" / "live-context.json").read_text())
+            self.assertNotIn("wake_sent", ctx_mid)
+            self.assertEqual(ctx_mid["wake_cmd_retries"], 2)
+
+            # Attempt 3 hits WAKE_CMD_MAX_RETRIES -> stops retrying
+            g["wake_if_needed"]("conv_wake_retry", lambda: True, logs.append, diag_fn=diag_fn)
+            ctx_end = json.loads((self.root / "state" / "conv_wake_retry" / "live-context.json").read_text())
+            self.assertTrue(ctx_end.get("wake_sent"))
+            self.assertEqual(ctx_end["wake_cmd_retries"], 3)
+
+            # Attempt 4 is a no-op because wake_sent stays True
+            g["wake_if_needed"]("conv_wake_retry", lambda: True, logs.append, diag_fn=diag_fn)
+
+        self.assertEqual(attempt_file.read_text(), "3")
+        self.assertEqual([d[0] for d in diags], ["idle_wake_command_retry", "idle_wake_command_retry", "idle_wake_command_failed"])
+        joined_logs = "\n".join(logs)
+        self.assertIn("fail attempt 1", joined_logs)
+        self.assertIn("[redacted]", joined_logs)
+        self.assertNotIn("super_secret_tok", joined_logs)
+        self.assertNotIn("leak_me", joined_logs)
+
+    def test_persistent_subscriptions_restore_on_resume_and_respect_unsubscribe(self) -> None:
+        # 1. Subscribe via MCP -> persisted to desired-subscriptions.json
+        self._mcp_exchange([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "amg_subscribe",
+                    "arguments": {
+                        "app": "lark",
+                        "resource_id": "feishu_main",
+                        "mode": "in-session",
+                        "enable-notify": True,
+                        "filters": [{"field": "type", "op": "in", "value": ["message.received"]}],
+                    },
+                    "_meta": {"antigravity.google/conversation_id": "conv_restore_1"},
+                },
+            },
+        ])
+        desired_path = self.root / "state" / "conv_restore_1" / "desired-subscriptions.json"
+        self.assertTrue(desired_path.exists())
+        desired_data = json.loads(desired_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(desired_data["subscriptions"]), 1)
+
+        # 2. Simulate host restart where gateway reports empty live subscriptions -> resume auto-restores
+        self.state.subscriptions = []
+        self.state.tool_calls.clear()
+        resumed = self._run_hook(
+            "pre-invocation",
+            {"conversationId": "conv_restore_1", "cwd": "/tmp/ws", "invocationNum": 0, "initialNumSteps": 5},
+            extra_env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:59999", "ANTIGRAVITY_CSRF_TOKEN": "csrf_test"},
+        )
+        resumed_msg = resumed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("已自动恢复 1 条持久会话订阅", resumed_msg)
+        self.assertIn("空闲自动唤醒已就绪（mode=agentapi）", resumed_msg)
+        subscribe_calls = [c for c in self.state.tool_calls if c["tool"] == "amg_subscribe"]
+        self.assertEqual(len(subscribe_calls), 1)
+        self.assertEqual(subscribe_calls[0]["body"]["resource_id"], "feishu_main")
+        self._kill_watcher("conv_restore_1")
+
+        # 3. If subscription is already active on resume, do NOT duplicate amg_subscribe
+        self.state.subscriptions = [{
+            "id": "sub_live_1",
+            "app": "lark",
+            "resource_id": "feishu_main",
+            "mode": "in-session",
+            "owner_id": "conv_restore_1",
+            "status": "active",
+            "enabled": True,
+            "filters": [{"field": "type", "op": "in", "value": ["message.received"]}],
+        }]
+        self.state.tool_calls.clear()
+        self._run_hook("session-start", {"conversationId": "conv_restore_1", "cwd": "/tmp/ws"})
+        self.assertEqual([c for c in self.state.tool_calls if c["tool"] == "amg_subscribe"], [])
+        self._kill_watcher("conv_restore_1")
+
+        # 4. Explicit amg_unsubscribe removes from desired-subscriptions.json so it is NOT restored
+        self._mcp_exchange([
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "amg_unsubscribe",
+                    "arguments": {"subscription_id": "sub_live_1"},
+                    "_meta": {"antigravity.google/conversation_id": "conv_restore_1"},
+                },
+            },
+        ])
+        # Simulate another host restart (stale host_pid + missing LS creds)
+        (self.root / "state" / "conv_restore_1" / "host-init.json").unlink(missing_ok=True)
+        (self.root / "state" / "conv_restore_1" / "ls-credential.json").unlink(missing_ok=True)
+        for hp in (self.root / "state").glob("host-ls-*.json"):
+            hp.unlink(missing_ok=True)
+        self.state.subscriptions = []
+        self.state.tool_calls.clear()
+        resumed_after_unsub = self._run_hook(
+            "pre-invocation",
+            {"conversationId": "conv_restore_1", "cwd": "/tmp/ws", "invocationNum": 0, "initialNumSteps": 9},
+        )
+        msg2 = resumed_after_unsub["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("已自动恢复", msg2)
+        self.assertIn("空闲自动唤醒待就绪", msg2)
+        self.assertEqual([c for c in self.state.tool_calls if c["tool"] == "amg_subscribe"], [])
+        self._kill_watcher("conv_restore_1")
+
     def test_cross_state_dir_ls_credential_sync_and_resolution(self) -> None:
         g = runpy.run_path(str(SCRIPT))["resolve_ls_credentials"].__globals__
         cross_home = self.root / "cross-home"
@@ -1290,6 +1435,9 @@ class AmgAgyPluginTest(unittest.TestCase):
             self.assertEqual(json.loads(pdata_cred.read_text(encoding="utf-8"))["ls_address"], "127.0.0.1:51111")
 
         # 4. End-to-end: watcher runs with PLUGIN_DATA, plain CLI sync-ls runs WITHOUT PLUGIN_DATA, watcher wakes!
+        # Clear any host-level cache written by step 1 when running without an enclosing agy process (e.g. CI).
+        for hp in list(legacy_root.glob("host-ls-*.json")) + list(pdata_state_root.glob("host-ls-*.json")):
+            hp.unlink(missing_ok=True)
         secret_e2e = "csrf_cross_e2e_secret_99"
 
         class LsHandler(http.server.BaseHTTPRequestHandler):
@@ -1383,6 +1531,136 @@ class AmgAgyPluginTest(unittest.TestCase):
                 watcher.communicate(timeout=5)
             ls_srv.shutdown()
             ls_srv.server_close()
+
+    def test_host_scoped_ls_credential_sharing_and_isolation(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["resolve_ls_credentials"].__globals__
+        # 1. Sync LS credentials from Session A without PLUGIN_DATA/env leak into Session B's hook env
+        secret = "csrf_host_share_secret"
+        sync_res = subprocess.run(
+            [sys.executable, str(SCRIPT), "sync-ls"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                **self.env,
+                "ANTIGRAVITY_CONVERSATION_ID": "conv_host_a",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:52222",
+                "ANTIGRAVITY_CSRF_TOKEN": secret,
+                "ANTIGRAVITY_AGENTAPI_EXE": "/usr/bin/true",
+            },
+        )
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        sync_payload = json.loads(sync_res.stdout)
+        host_pid = sync_payload["host_pid"]
+        self.assertGreater(host_pid, 1)
+        host_cred = self.root / "state" / f"host-ls-{host_pid}.json"
+        self.assertTrue(host_cred.exists())
+        self.assertEqual(host_cred.stat().st_mode & 0o777, 0o600)
+
+        # 2. Brand-new Session B under the SAME live host_pid inherits LS creds automatically on SessionStart
+        res = self._run_hook("session-start", {"conversationId": "conv_host_b", "cwd": "/tmp/ws"})
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("空闲自动唤醒已就绪（mode=agentapi）", msg)
+        self._kill_watcher("conv_host_b")
+
+        # 3. Different or dead host_pid must NOT inherit Session A's host cache
+        with patch.dict(os.environ, self.env):
+            isolated = g["resolve_ls_credentials"]("conv_host_other", host_pid=99999999)
+            self.assertEqual(isolated["ls_address"], "")
+            self.assertEqual(isolated["csrf_token"], "")
+
+    def test_watcher_sends_periodic_session_heartbeat_and_handles_404(self) -> None:
+        sdir = self.root / "state" / "conv_hb_1"
+        sdir.mkdir(parents=True, exist_ok=True)
+        watch_log = sdir / "watch.log"
+        import fcntl
+
+        watcher: subprocess.Popen | None = None
+        try:
+            with (sdir / "launch.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with watch_log.open("a", encoding="utf-8") as logf:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_hb_1", "--host-pid", str(os.getpid())],
+                        env={
+                            **self.env,
+                            "AMG_AGY_HEARTBEAT_SECONDS": "0.08",
+                            "AMG_AGY_IDLE_WAKE": "0",
+                        },
+                        stdout=subprocess.DEVNULL,
+                        stderr=logf,
+                    )
+                (sdir / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self.state.lock:
+                    if len(self.state.session_heartbeats) >= 2:
+                        break
+                time.sleep(0.04)
+            with self.state.lock:
+                self.assertGreaterEqual(len(self.state.session_heartbeats), 2)
+                self.assertEqual(self.state.session_heartbeats[0]["session"], "conv_hb_1")
+        finally:
+            if watcher is not None:
+                watcher.terminate()
+                watcher.communicate(timeout=5)
+
+        # Older gateway returning 404 stops periodic heartbeat cleanly without killing SSE watcher
+        self.state.session_heartbeats.clear()
+        self.state.session_heartbeat_status = 404
+        sdir2 = self.root / "state" / "conv_hb_404"
+        sdir2.mkdir(parents=True, exist_ok=True)
+        watch_log2 = sdir2 / "watch.log"
+        try:
+            with (sdir2 / "launch.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with watch_log2.open("a", encoding="utf-8") as logf:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_hb_404", "--host-pid", str(os.getpid())],
+                        env={
+                            **self.env,
+                            "AMG_AGY_HEARTBEAT_SECONDS": "0.08",
+                            "AMG_AGY_IDLE_WAKE": "0",
+                        },
+                        stdout=subprocess.DEVNULL,
+                        stderr=logf,
+                    )
+                (sdir2 / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if watch_log2.exists() and "session heartbeat unsupported" in watch_log2.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.04)
+            self.assertIn("session heartbeat unsupported", watch_log2.read_text(encoding="utf-8"))
+        finally:
+            if watcher is not None:
+                watcher.terminate()
+                watcher.communicate(timeout=5)
+
+    def test_pre_invocation_prompts_sync_ls_when_subscribed_without_creds(self) -> None:
+        self._run_hook("session-start", {"conversationId": "conv_pre_sync", "cwd": "/tmp/ws"})
+        self._kill_watcher("conv_pre_sync")
+        self.state.subscriptions = [{
+            "id": "sub_pre_1",
+            "app": "lark",
+            "resource_id": "feishu_main",
+            "mode": "in-session",
+            "owner_id": "conv_pre_sync",
+            "status": "active",
+            "enabled": True,
+            "filters": [{"field": "type", "op": "in", "value": ["message.received"]}],
+        }]
+        (self.root / "state" / "conv_pre_sync" / "subscriptions.json").unlink(missing_ok=True)
+        res = self._run_hook(
+            "pre-invocation",
+            {"conversationId": "conv_pre_sync", "cwd": "/tmp/ws", "invocationNum": 0, "initialNumSteps": 5},
+        )
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("amg-active-subscriptions", msg)
+        self.assertIn("空闲自动唤醒待就绪", msg)
+        self.assertIn("sync-ls", msg)
+        self._kill_watcher("conv_pre_sync")
 
 
 if __name__ == "__main__":

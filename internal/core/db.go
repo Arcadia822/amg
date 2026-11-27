@@ -48,7 +48,8 @@ const schemaTables = `
 		endpoint_generation TEXT NOT NULL DEFAULT '',
 		endpoint_challenge TEXT NOT NULL DEFAULT '',
 		endpoint_challenge_at TIMESTAMP,
-		endpoint_lease_expires_at TIMESTAMP
+		endpoint_lease_expires_at TIMESTAMP,
+		last_heartbeat_at TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS session_endpoint_claims (
@@ -444,6 +445,7 @@ func initSchema(db *sql.DB) error {
 		{"subscribers", "endpoint_challenge", "TEXT NOT NULL DEFAULT ''"},
 		{"subscribers", "endpoint_challenge_at", "TIMESTAMP"},
 		{"subscribers", "endpoint_lease_expires_at", "TIMESTAMP"},
+		{"subscribers", "last_heartbeat_at", "TIMESTAMP"},
 		{"events", "dedup_key", "TEXT"},
 		{"events", "merge_key", "TEXT"},
 		{"events", "audience_mode", "TEXT NOT NULL DEFAULT ''"},
