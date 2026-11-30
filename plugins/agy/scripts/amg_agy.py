@@ -52,7 +52,6 @@ WATCH_READ_TIMEOUT = 65.0
 PID_POLL_SECONDS = 2.0
 IDLE_WAKE_POLL_SECONDS = 5.0
 IDLE_DIAG_REPEAT_SECONDS = 60.0
-HEARTBEAT_INTERVAL_SECONDS = 30.0
 WAKE_CMD_MAX_RETRIES = 3
 
 WAKE_MARKER = "[AMG wake] Check the AMG event context attached to this turn."
@@ -1366,38 +1365,6 @@ def watch_main(session_id: str, host_pid: int) -> int:
             except ValueError:
                 pass
         return IDLE_WAKE_POLL_SECONDS
-
-    def _heartbeat_interval_seconds() -> float:
-        raw = (os.environ.get("AMG_AGY_HEARTBEAT_SECONDS") or "").strip()
-        if raw:
-            try:
-                val = float(raw)
-                if 0.05 <= val <= 120.0:
-                    return val
-            except ValueError:
-                pass
-        return HEARTBEAT_INTERVAL_SECONDS
-
-    def heartbeat_loop() -> None:
-        hb_interval = _heartbeat_interval_seconds()
-        hb_path = f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}/heartbeat"
-        while not stop_event.is_set() and owns_watcher() and _pid_alive(host_pid):
-            try:
-                request("POST", hb_path, {}, session=session_id)
-            except GatewayError as err:
-                if err.status in (404, 405):
-                    log(f"session heartbeat unsupported by gateway ({err.status}); stopping periodic heartbeat")
-                    return
-                if 400 <= err.status < 500:
-                    log(f"session heartbeat rejected ({err.status})")
-                    if "ended" in err.body.lower():
-                        return
-            except (CredentialError, OSError, ValueError):
-                pass
-            if stop_event.wait(hb_interval):
-                return
-
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
 
     raw_wake_cmd = (os.environ.get("AMG_AGY_WAKE_COMMAND") or "").strip()
     if raw_wake_cmd and not _valid_wake_command(raw_wake_cmd):

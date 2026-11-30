@@ -123,6 +123,7 @@ curl -s "$AMG_URL/api/v1/subscriptions?owner_id=<owner>" | jq '.[] | {id, delive
 | `amg_inbox_create` | 申请收件箱 | Inbox App 提供，仅接收 `name`，返回资源与订阅 token；不自动订阅 | 创建 App 资源 |
 | `amg_task_message` | 任务内问答 | `task_id`、`content`、可选 `data`；不接收 sender/recipient，两个参与者由 Task 记录派生。仅在 Task 为 `accepted` 时可用，`reply_to=agent://@amg/<task_id>`，不落离线队列 | 追加一条私有受众 `task.message` 事件并尝试一次实时帧 |
 | `amg_runtimes` | 发现执行目标 | 返回插件声明的 Runtime、支持的 Harness、在线状态及最后成功心跳 | 无 |
+| `amg_agent_claim` | 认领稳定 Agent 名称 | 传入 `name`。若当前由 agy 会话持有，可以立即接管。其他活跃会话须心跳失联超过 2 分钟才可接管 | 更新归属，断开旧端点并取消旧会话的活跃 `in-session` 订阅 |
 
 CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异步任务。工具不要求 MCP Tasks。事件何时进入上下文由 Harness 与适配器决定。`new-session` 订阅触发的新 Session 启动后，Agent 同样使用 `amg_open` 传入初始输入中的事件标识读取完整事件。订阅在管理界面 Pad 中以只读列表展示（含状态、截止/到期时间与投递窗口摘要），Agent 设定仅在 Agent 级订阅者显示；两者都不由会话内的工具修改。持久配置由 JSON 配置文件（`amg serve --config`，结构为 `agents[]` / `subscriptions[]` / `plugins[]`，行字段为 `id` / `owner_id` / `mode` / `app` / `filters` / `enabled` / `enable-notify` / `once` / `deadline` / `new-session-setup` / `delivery-policy` / `launch-budget`）与 CLI（`amg subscription put ID --json <object>` / `amg subscription delete ID`）维护，界面不提供编辑入口；配置解码拒绝未知字段，`once` / `deadline` 的显式 `null` 在配置、管理 API 与工具入口一律拒绝，旧 `rules[]` 会显式报错而不是被静默忽略。`new-session` 订阅归属稳定身份，创建它的会话结束后同一身份的后续会话仍可发现（`amg_subscriptions`）并取消（`amg_unsubscribe`）；已结束的调用方可以读取历史，但不能创建或取消订阅。
 
@@ -144,6 +145,7 @@ CLI 提供同一组语义，可以同步等待，也可以由 Harness 放进异�
 - **`new-session` 订阅**归属稳定 `owner_id`，而不是某次会话行：创建它的会话结束后订阅继续生效。启动配置是订阅创建时的快照，之后修改 Agent 设定不会隐式重写它。停用或取消只影响未来到达的事件是否触发新 Session，不终止已经启动的会话；`once` 在首个匹配事件被选中时即终止（启动结果如实记录，不自动重试），`deadline` 到期后不再匹配。
 - **`in-session` 订阅**归属具体运行中的会话，会话结束时失效，且不会拉起已结束的旧会话。连接断开不等于会话结束；只有显式 finalization 才置为 `ended`，`idle` 与无活动阈值尚未实现。结束后的 Session 不可重新登记或连接，已授权历史仍可读取，产生副作用的操作被拒绝。
   `POST /api/v1/sessions/{id}/end` 的 Session 调用方必须以 `X-AMG-Session-ID` 指明自身，并携带当前 `X-AMG-Endpoint-Generation` 或 `X-AMG-Endpoint-Claim`；两者同时提供时必须匹配。claim 的取得与保留见[端点所有权契约](../extensions/README.md#notification-path)。仅当 Session 从未取得端点所有权且请求未携带 generation 时，尚无 receipt 的 claim 才可用于显式结束；一旦存在所有权，未知或过期的证明均被拒绝。可信管理面和 Runtime 进程退出报告仍可不带 Session header 与端点证明显式结束会话。
+- **agy 心跳**：插件通过 `/api/v1/sessions/{id}/endpoint/heartbeat` 回应 SSE 保活挑战。独立的 `/api/v1/sessions/{id}/heartbeat` 对 agy 会话返回 `404`，旧版插件收到后会停止定时发送。
 - 会话不再因登记自动获得任何地址订阅：命名 Inbox 必须由会话在请求中同时出示该实例的 token 与精确 `(owner_id, harness, canonical workspace)` tuple 显式订阅；`task.message` 由 Task App 的两参与者受众直接投递，不需要也不可能靠订阅创建。
 - 订阅由会话用 `amg_subscribe` 创建和调整（`new-session` 需要稳定身份），`amg_subscriptions` 发现、`amg_unsubscribe` 取消，管理界面对所有订阅只读展示（复用原会话订阅的规则列表逻辑），配置经 JSON 配置文件与 CLI 写入，管理界面不提供编辑入口。
 - 多个接收者（多个会话或 `new-session` 订阅）匹配同一事件时各自独立处理：各会话独立维护红点与通知状态，各命中的启用 `new-session` 订阅按各自快照独立触发一次新 Session，不采用竞争消费。

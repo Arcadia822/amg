@@ -92,7 +92,7 @@ func TestSessionAgentClaimHeartbeatAndStaleTakeover(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := svc.RegisterSession(ctx, model.Subscriber{
-		ID: "sess_alpha", Title: "Alpha", Harness: "agy", Workspace: "/tmp/proj",
+		ID: "sess_alpha", Title: "Alpha", Harness: "codex", Workspace: "/tmp/proj",
 	}); err != nil {
 		t.Fatalf("register sess_alpha: %v", err)
 	}
@@ -200,5 +200,48 @@ func TestSessionAgentClaimHeartbeatAndStaleTakeover(t *testing.T) {
 	status, idemBody := call(http.MethodPut, "/api/v1/sessions/sess_beta/agent", `{"agent_id":"proj.luna"}`, "sess_beta")
 	if status != http.StatusOK {
 		t.Fatalf("idempotent re-claim failed: HTTP %d %s", status, idemBody)
+	}
+}
+
+func TestSessionAgentClaimImmediatelyReplacesAGYHolder(t *testing.T) {
+	baseURL, svc, call := newTakeoverEnv(t, time.Hour)
+	ctx := context.Background()
+	for _, session := range []model.Subscriber{
+		{ID: "agy-old", Harness: "agy", Workspace: "/tmp/proj"},
+		{ID: "next", Harness: "omp", Workspace: "/tmp/proj"},
+	} {
+		if _, err := svc.RegisterSession(ctx, session); err != nil {
+			t.Fatalf("register %s: %v", session.ID, err)
+		}
+	}
+	const claim = `{"name":"proj.luna"}`
+	status, body := call(http.MethodPut, "/api/v1/sessions/agy-old/agent", claim, "agy-old")
+	if status != http.StatusOK {
+		t.Fatalf("initial claim: HTTP %d %s", status, body)
+	}
+	status, body = call(http.MethodPost, "/api/v1/sessions/agy-old/heartbeat", `{}`, "agy-old")
+	if status != http.StatusNotFound {
+		t.Fatalf("legacy agy heartbeat must stop: HTTP %d %s", status, body)
+	}
+	endpoint := openClaimedEndpoint(t, baseURL, "agy-old", "agy-test-endpoint", "")
+	endpoint.awaitEvent(t, "ready")
+	if facts := callSessionFacts(t, call, "agy-old"); !facts.Session.EndpointOnline {
+		t.Fatalf("agy endpoint did not come online: %+v", facts.Session)
+	}
+
+	status, body = call(http.MethodPost, "/api/v1/tools/amg_agent_claim", claim, "next")
+	if status != http.StatusOK {
+		t.Fatalf("immediate takeover: HTTP %d %s", status, body)
+	}
+	var takeover model.SessionAgentAttachment
+	if err := json.Unmarshal([]byte(body), &takeover); err != nil {
+		t.Fatalf("decode takeover: %v", err)
+	}
+	if takeover.OwnerID != "proj.luna" || len(takeover.TakenOverSessions) != 1 || takeover.TakenOverSessions[0] != "agy-old" {
+		t.Fatalf("unexpected takeover: %+v", takeover)
+	}
+	endpoint.expectEnd(t)
+	if facts := callSessionFacts(t, call, "agy-old"); facts.Session.OwnerID == "proj.luna" || facts.Session.EndpointOnline {
+		t.Fatalf("old holder retains its name or endpoint: %+v", facts.Session)
 	}
 }

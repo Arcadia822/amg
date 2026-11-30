@@ -2521,8 +2521,8 @@ func (s *Service) RecordSessionHeartbeat(ctx context.Context, sessionID string) 
 	if s.closed {
 		return time.Time{}, ErrClosed
 	}
-	var kind, status string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status)
+	var kind, status, harness string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status, harness FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status, &harness)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return time.Time{}, ErrSessionNotFound
@@ -2534,6 +2534,9 @@ func (s *Service) RecordSessionHeartbeat(ctx context.Context, sessionID string) 
 	}
 	if status == "ended" {
 		return time.Time{}, ErrAlreadyEnded
+	}
+	if harness == "agy" {
+		return time.Time{}, fmt.Errorf("%w: standalone session heartbeat unavailable for agy", ErrNotFound)
 	}
 	now := s.now().UTC()
 	if _, err := s.db.ExecContext(ctx, `UPDATE subscribers SET last_heartbeat_at = ? WHERE id = ? AND kind = 'session'`, now, sessionID); err != nil {
@@ -2560,10 +2563,9 @@ func validAgentClaimName(raw string) (string, error) {
 
 // AttachSessionAgent claims a stable agent name for a live session. Anyone can
 // claim an unoccupied name (which auto-creates the agent subscriber if needed).
-// If another active session already holds that name, takeover succeeds only
-// after that holder's heartbeat has been silent for longer than agentTakeoverTTL
-// (default 2 minutes); otherwise ErrConflict is returned. On takeover, the old
-// holder's active in-session subscriptions are cancelled and its endpoint is closed.
+// An agy holder can be replaced immediately. Other holders must have been
+// silent for longer than agentTakeoverTTL (default 2 minutes). A takeover
+// cancels the old holder's active in-session subscriptions and closes its endpoint.
 func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName string) (model.SessionAgentAttachment, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -2620,13 +2622,10 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 		ttl = AgentTakeoverStaleHeartbeat
 	}
 
-	type staleHolder struct {
-		id string
-	}
-	var stale []staleHolder
+	var holdersToReplace []string
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, last_heartbeat_at, endpoint_challenge_at, endpoint_seen_at, created_at
+		SELECT id, harness, last_heartbeat_at, endpoint_challenge_at, endpoint_seen_at, created_at
 		FROM subscribers
 		WHERE kind = 'session' AND owner_id = ? AND id != ? AND status != 'ended'
 	`, name, sessionID)
@@ -2634,10 +2633,10 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 		return model.SessionAgentAttachment{}, fmt.Errorf("failed to inspect existing holders of %q: %w", name, err)
 	}
 	for rows.Next() {
-		var holderID string
+		var holderID, harness string
 		var hbAt, chalAt, seenAt sql.NullTime
 		var createdAt time.Time
-		if scanErr := rows.Scan(&holderID, &hbAt, &chalAt, &seenAt, &createdAt); scanErr != nil {
+		if scanErr := rows.Scan(&holderID, &harness, &hbAt, &chalAt, &seenAt, &createdAt); scanErr != nil {
 			_ = rows.Close()
 			return model.SessionAgentAttachment{}, fmt.Errorf("failed to scan holder %q: %w", name, scanErr)
 		}
@@ -2652,7 +2651,7 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 			effectiveHB = hbAt.Time.UTC()
 		}
 		elapsed := now.Sub(effectiveHB)
-		if elapsed <= ttl {
+		if harness != "agy" && elapsed <= ttl {
 			_ = rows.Close()
 			remainingSec := int((ttl - elapsed + time.Second - 1) / time.Second)
 			if remainingSec < 1 {
@@ -2663,7 +2662,7 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 				ErrConflict, name, holderID, elapsed.Truncate(time.Second), remainingSec,
 			)
 		}
-		stale = append(stale, staleHolder{id: holderID})
+		holdersToReplace = append(holdersToReplace, holderID)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -2696,16 +2695,16 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 		}
 	}
 
-	takenOver := make([]string, 0, len(stale))
+	takenOver := make([]string, 0, len(holdersToReplace))
 	cancelledTotal := 0
-	for _, h := range stale {
+	for _, oldID := range holdersToReplace {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE subscriptions
 			SET enabled = 0, status = 'cancelled', terminated_at = ?
 			WHERE mode = 'in-session' AND status = 'active' AND (owner_id = ? OR created_by_session_id = ?)
-		`, now, h.id, h.id)
+		`, now, oldID, oldID)
 		if err != nil {
-			return model.SessionAgentAttachment{}, fmt.Errorf("failed to cancel stale subscriptions for %s: %w", h.id, err)
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to cancel subscriptions for replaced session %s: %w", oldID, err)
 		}
 		if affected, affErr := res.RowsAffected(); affErr == nil {
 			cancelledTotal += int(affected)
@@ -2714,10 +2713,10 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 			UPDATE subscribers
 			SET owner_id = ?, endpoint_online = 0, endpoint_generation = '', endpoint_challenge = '', endpoint_challenge_at = NULL, endpoint_lease_expires_at = NULL
 			WHERE id = ? AND kind = 'session'
-		`, "superseded:"+h.id, h.id); err != nil {
-			return model.SessionAgentAttachment{}, fmt.Errorf("failed to supersede session %s: %w", h.id, err)
+		`, "superseded:"+oldID, oldID); err != nil {
+			return model.SessionAgentAttachment{}, fmt.Errorf("failed to supersede session %s: %w", oldID, err)
 		}
-		takenOver = append(takenOver, h.id)
+		takenOver = append(takenOver, oldID)
 	}
 
 	if err := tx.Commit(); err != nil {
