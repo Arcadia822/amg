@@ -234,7 +234,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"group_id": str("群 ID 或群 key"),
 			"reason":   str("可选关闭原因"),
 		}, []string{"group_id"}, nil, nil},
-		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。若该名称尚未创建则自动登记；若正被其他活跃会话持有，须等其心跳失联超过 2 分钟后才允许顶替并自动清理其活跃会话订阅。", map[string]any{
+		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。名称不存在时自动登记。当前持有者为 agy 会话时可立即顶替。其他活跃会话须心跳失联超过 2 分钟才可顶替。顶替会取消旧会话的活跃会话订阅。", map[string]any{
 			"name": str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
 		}, []string{"name"}, nil, nil},
 	}

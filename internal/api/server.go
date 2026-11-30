@@ -494,6 +494,10 @@ func (s *Server) routes() error {
 			return
 		}
 		ts, err := s.Core.RecordSessionHeartbeat(r.Context(), id)
+		if errors.Is(err, core.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
 		if err != nil {
 			reply(w, r, nil, err)
 			return

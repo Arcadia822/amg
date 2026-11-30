@@ -27,8 +27,7 @@ class MockState:
         self.ended_sessions: set[str] = set()
         self.ended_calls: list[dict] = []
         self.heartbeat_acks: list[dict] = []
-        self.session_heartbeats: list[dict] = []
-        self.session_heartbeat_status: int | None = None
+        self.session_heartbeats: list[str] = []
         self.tool_calls: list[dict] = []
         self.endpoint_auth: list[dict] = []
         self.unread = 2
@@ -230,11 +229,7 @@ def make_handler(state: MockState):
             if self.path.startswith("/api/v1/sessions/") and self.path.endswith("/heartbeat"):
                 sid = self.headers.get("X-AMG-Session-ID") or ""
                 with state.lock:
-                    status_override = state.session_heartbeat_status
-                    state.session_heartbeats.append({"path": self.path, "session": sid})
-                if status_override is not None:
-                    self._send_json(status_override, {"error": "unsupported" if status_override == 404 else "rejected"})
-                    return
+                    state.session_heartbeats.append(sid)
                 self._send_json(200, {"ok": True, "session_id": sid})
                 return
             if self.path.endswith("/end"):
@@ -564,6 +559,7 @@ class AmgAgyPluginTest(unittest.TestCase):
             watcher.communicate(timeout=8)
             self.assertEqual(watcher.returncode, 0)
             self.assertEqual(self.state.ended_calls, [])
+            self.assertEqual(self.state.session_heartbeats, [])
         finally:
             if parent.poll() is None:
                 parent.kill()
@@ -1568,75 +1564,6 @@ class AmgAgyPluginTest(unittest.TestCase):
             isolated = g["resolve_ls_credentials"]("conv_host_other", host_pid=99999999)
             self.assertEqual(isolated["ls_address"], "")
             self.assertEqual(isolated["csrf_token"], "")
-
-    def test_watcher_sends_periodic_session_heartbeat_and_handles_404(self) -> None:
-        sdir = self.root / "state" / "conv_hb_1"
-        sdir.mkdir(parents=True, exist_ok=True)
-        watch_log = sdir / "watch.log"
-        import fcntl
-
-        watcher: subprocess.Popen | None = None
-        try:
-            with (sdir / "launch.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                with watch_log.open("a", encoding="utf-8") as logf:
-                    watcher = subprocess.Popen(
-                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_hb_1", "--host-pid", str(os.getpid())],
-                        env={
-                            **self.env,
-                            "AMG_AGY_HEARTBEAT_SECONDS": "0.08",
-                            "AMG_AGY_IDLE_WAKE": "0",
-                        },
-                        stdout=subprocess.DEVNULL,
-                        stderr=logf,
-                    )
-                (sdir / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
-
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                with self.state.lock:
-                    if len(self.state.session_heartbeats) >= 2:
-                        break
-                time.sleep(0.04)
-            with self.state.lock:
-                self.assertGreaterEqual(len(self.state.session_heartbeats), 2)
-                self.assertEqual(self.state.session_heartbeats[0]["session"], "conv_hb_1")
-        finally:
-            if watcher is not None:
-                watcher.terminate()
-                watcher.communicate(timeout=5)
-
-        # Older gateway returning 404 stops periodic heartbeat cleanly without killing SSE watcher
-        self.state.session_heartbeats.clear()
-        self.state.session_heartbeat_status = 404
-        sdir2 = self.root / "state" / "conv_hb_404"
-        sdir2.mkdir(parents=True, exist_ok=True)
-        watch_log2 = sdir2 / "watch.log"
-        try:
-            with (sdir2 / "launch.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                with watch_log2.open("a", encoding="utf-8") as logf:
-                    watcher = subprocess.Popen(
-                        [sys.executable, str(SCRIPT), "watch", "--session", "conv_hb_404", "--host-pid", str(os.getpid())],
-                        env={
-                            **self.env,
-                            "AMG_AGY_HEARTBEAT_SECONDS": "0.08",
-                            "AMG_AGY_IDLE_WAKE": "0",
-                        },
-                        stdout=subprocess.DEVNULL,
-                        stderr=logf,
-                    )
-                (sdir2 / "watch.pid").write_text(json.dumps({"pid": watcher.pid, "host_pid": os.getpid()}))
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if watch_log2.exists() and "session heartbeat unsupported" in watch_log2.read_text(encoding="utf-8"):
-                    break
-                time.sleep(0.04)
-            self.assertIn("session heartbeat unsupported", watch_log2.read_text(encoding="utf-8"))
-        finally:
-            if watcher is not None:
-                watcher.terminate()
-                watcher.communicate(timeout=5)
 
     def test_pre_invocation_prompts_sync_ls_when_subscribed_without_creds(self) -> None:
         self._run_hook("session-start", {"conversationId": "conv_pre_sync", "cwd": "/tmp/ws"})

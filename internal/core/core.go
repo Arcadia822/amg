@@ -52,8 +52,8 @@ var (
 	ErrConflict = errors.New("conflict")
 )
 
-// AgentTakeoverStaleHeartbeat is how long an active session's heartbeat must
-// stay silent before another session can claim and take over its agent name.
+// AgentTakeoverStaleHeartbeat is the quiet period required to take over an agent
+// name from an active non-agy session.
 const AgentTakeoverStaleHeartbeat = 2 * time.Minute
 
 // Behavior execution result states (coordinator-owned vocabulary).
