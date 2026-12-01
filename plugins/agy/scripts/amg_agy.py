@@ -355,11 +355,11 @@ def unread_total(session_id: str) -> int | None:
     return total
 
 
-def register_session(session_id: str, workspace: str) -> str:
-    if (os.environ.get("AMG_TRIGGER_ID") or "").strip():
-        return "runtime"
-    launch_settings: dict[str, str] = {"harness": HARNESS, "workspace": workspace}
+def register_session(session_id: str, workspace: str, *, include_trigger: bool = True) -> str:
+    trigger_id = (os.environ.get("AMG_TRIGGER_ID") or "").strip()
     runtime_id = (os.environ.get("AMG_RUNTIME_ID") or "").strip()
+    effective_workspace = (os.environ.get("AMG_WORKSPACE") or "").strip() or workspace
+    launch_settings: dict[str, str] = {"harness": HARNESS, "workspace": effective_workspace}
     if runtime_id:
         launch_settings["runtime"] = runtime_id
     payload: dict[str, object] = {
@@ -367,17 +367,22 @@ def register_session(session_id: str, workspace: str) -> str:
         "kind": "session",
         "title": f"AGY Session {session_id[:8]}",
         "harness": HARNESS,
-        "workspace": workspace,
+        "workspace": effective_workspace,
         "status": "active",
         "connected": True,
         "launch_settings": launch_settings,
     }
-    owner_id = configured_owner_id(workspace)
-    if owner_id:
-        payload["owner_id"] = owner_id
+    if trigger_id:
+        payload["launch_bound"] = True
+        if include_trigger:
+            payload["trigger_id"] = trigger_id
+    else:
+        owner_id = configured_owner_id(effective_workspace)
+        if owner_id:
+            payload["owner_id"] = owner_id
     try:
         request("POST", "/api/v1/sessions", payload)
-        return "registered"
+        return "runtime" if trigger_id else "registered"
     except GatewayError as err:
         if err.status in (400, 409) and "ended" in err.body.lower():
             return "ended"
@@ -1899,7 +1904,7 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
     now = time.time()
     try:
         hello()
-        standing = register_session(session_id, workspace)
+        standing = register_session(session_id, workspace, include_trigger=not resumed)
     except ProtocolError as err:
         save_json(
             sdir / "host-init.json",

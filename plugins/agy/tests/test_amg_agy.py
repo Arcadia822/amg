@@ -480,15 +480,38 @@ class AmgAgyPluginTest(unittest.TestCase):
         out = self._run_hook("session-start", {"conversationId": "conv_ended", "cwd": "/tmp/ws"})
         self.assertIn("已结束，不能复用", out["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-        # 5. AMG_TRIGGER_ID yields registration to Runtime while still starting watcher
+        # 5. AMG_TRIGGER_ID registers with trigger_id, omits owner_id, and starts watcher
         out = self._run_hook(
             "session-start",
             {"conversationId": "conv_runtime_1", "cwd": "/tmp/ws"},
-            {"AMG_TRIGGER_ID": "trg_123"},
+            {"AMG_TRIGGER_ID": "trg_123", "AMG_RUNTIME_ID": "tern-local", "AMG_WORKSPACE": "/tmp/ws-env"},
         )
         self.assertIn("由 Runtime 启动登记", out["injectSteps"][0]["systemMessage"]["systemMessage"])
-        self.assertEqual(self.state.sessions, [])
+        self.assertEqual(len(self.state.sessions), 1)
+        rt_sess = self.state.sessions[0]
+        self.assertEqual(rt_sess["id"], "conv_runtime_1")
+        self.assertEqual(rt_sess["trigger_id"], "trg_123")
+        self.assertTrue(rt_sess["launch_bound"])
+        self.assertEqual(rt_sess["harness"], "agy")
+        self.assertEqual(rt_sess["workspace"], "/tmp/ws-env")
+        self.assertEqual(rt_sess["launch_settings"]["runtime"], "tern-local")
+        self.assertNotIn("owner_id", rt_sess)
         self._kill_watcher("conv_runtime_1")
+
+        # 5b. Resumed runtime session omits trigger_id and owner_id while keeping runtime standing
+        out = self._run_hook(
+            "pre-invocation",
+            {"conversationId": "conv_runtime_resumed", "cwd": "/tmp/ws", "invocationNum": 0},
+            {"AMG_TRIGGER_ID": "trg_123", "AMG_RUNTIME_ID": "tern-local"},
+        )
+        self.assertIn("由 Runtime 启动登记", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(len(self.state.sessions), 2)
+        resumed_sess = self.state.sessions[1]
+        self.assertEqual(resumed_sess["id"], "conv_runtime_resumed")
+        self.assertTrue(resumed_sess["launch_bound"])
+        self.assertNotIn("trigger_id", resumed_sess)
+        self.assertNotIn("owner_id", resumed_sess)
+        self._kill_watcher("conv_runtime_resumed")
 
         # 6. Unreachable gateway exits 0 gracefully
         out = self._run_hook(
