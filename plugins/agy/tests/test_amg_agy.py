@@ -524,6 +524,22 @@ class AmgAgyPluginTest(unittest.TestCase):
             self.assertIn("stop event", out["reason"])
             self.assertEqual(self.state.ended_calls, [])
 
+    def test_stop_continues_when_notification_arrives_during_opt_in_wait(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["buffer_context"].__globals__
+        payload = {"conversationId": "conv_stop_wait", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "executionNum": 0}
+        with patch.dict(os.environ, self.env):
+            timer = threading.Timer(0.45, g["buffer_context"], args=(
+                "conv_stop_wait", "notification:evt_wait", "notification", "new message",
+            ))
+            timer.start()
+            try:
+                out = self._run_hook("stop", payload, {"AMG_AGY_STOP_WAIT_SECONDS": "2"})
+            finally:
+                timer.join()
+        self.assertEqual(out["decision"], "continue")
+        entries = [json.loads(line) for line in out["reason"].splitlines() if line.startswith("{")]
+        self.assertEqual(entries, [{"type": "notification", "text": "new message", "event_id": "evt_wait"}])
+
     def test_sse_watcher_frames_dedup_generation_reset_and_clean_detach(self) -> None:
         self.state.reject_stale_generation = True
         ep_file = self.root / "state" / "conv_watch" / "endpoint.json"
@@ -547,6 +563,8 @@ class AmgAgyPluginTest(unittest.TestCase):
             entries = [json.loads(line) for line in msg.splitlines() if line.startswith("{")]
             self.assertEqual(len(entries), 4)
             self.assertIn("完整正文", entries[0]["text"])
+            self.assertEqual(entries[0]["event_id"], "evt_complete")
+            self.assertEqual(entries[0]["app_id"], "lark")
             self.assertNotIn("amg_open", entries[0]["text"])
             self.assertIn('amg_open({"event_id": "evt_trunc"})', entries[1]["text"])
             self.assertIn("task tsk_1 message from agent_a (reply_to=agent://@amg/tsk_1): hi from worker", entries[2]["text"])

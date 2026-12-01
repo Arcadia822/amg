@@ -16,6 +16,7 @@ This plugin connects the current Antigravity (`agy`) session to your AMG gateway
 
 - During an active turn (`PreInvocation` after tools and `Stop`), buffered live events wake continuation cleanly.
 - Spontaneous wake while completely idle requires Antigravity Language Server credentials (`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`, synced automatically from hooks or via `amg_agy.py sync-ls`) or `AMG_AGY_WAKE_COMMAND` to queue a fixed payload-free `[AMG wake]` marker via `agentapi`. When those credentials have not been synced, events stay buffered until your next turn; use `amg_wait` when you explicitly want to wait while idle.
+- Standalone CLI can continue an idle turn on events received during the opt-in `AMG_AGY_STOP_WAIT_SECONDS` window. Live notification entries carry `event_id` for an authorized reply.
 
 ## Read before you claim
 
