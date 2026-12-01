@@ -32,19 +32,29 @@ substitutes for the required daemon integration.
 
 ## Registered Runtime Targets
 
-Three runtime ids are declared, with no aliases. They are this plugin's own durable
+Four runtime ids are declared, with no aliases. They are this plugin's own durable
 identities: a Runtime id is a frozen snapshot key that survives plugin removal, so they are
 deliberately *not* the ids any other provider uses.
 
-| Runtime id | Native target | Tern executable (default) | Connection |
+| Runtime id | Native target | Backend executable (default) | Connection |
 | :--- | :--- | :--- | :--- |
 | `tern-local` | local machine | `tern` on `PATH`, else `~/.local/bin/tern`, else `/Applications/Tern.app/Contents/MacOS/tern` | direct process execution |
+| `tmux-local` | local machine | `tmux` on `PATH`, else `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux` | direct process execution |
 | `tern-host-c1` | `host-c1` | `/root/.local/bin/tern` | `ssh host-c1` (existing SSH config alias) |
 | `tern-box-c1` | `box-c1` | `/opt/homebrew/bin/tern` | `ssh box-c1` (existing SSH config alias) |
 
-Supported harnesses: `omp` on every target, and `codex` on `tern-local`. Every
-new-session snapshot must name a registered Runtime id explicitly, including the
-local one.
+Supported harnesses: `omp`, `codex`, and `agy` on `tern-local` and `tmux-local`; `omp` on
+`tern-host-c1` and `tern-box-c1`. Every new-session snapshot must name a registered Runtime id
+explicitly, including `tern-local` or `tmux-local`.
+
+## Antigravity (`agy`) harness & Swarm Mode (`tern-local` / `tmux-local`)
+
+`agy` runs interactively via `agy <args> -i "<prompt>"` inside a Tern pane or tmux session:
+
+- The provider resolves the local `agy` binary from `AMG_TERN_AGY_BIN_LOCAL`, `~/.local/bin/agy`, or `PATH` (and `tmux` from `AMG_TERN_TMUX_BIN_LOCAL` / `AMG_TMUX_BIN_LOCAL` / `PATH`).
+- Outer `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and `ANTIGRAVITY_AGENTAPI_EXE` variables are explicitly unset before `exec agy`, preventing parent LS credentials from leaking into the spawned session.
+- **Swarm Mode**: pass `--amg-swarm` in the receiver Agent's `settings.args` (or start `new-session-setup.instruction` with `/swarm`). The provider strips `--amg-swarm` from `agy` CLI flags and places `/swarm <instruction>` at byte 0 of `initial-input.md`, followed by the `[AMG] Event ID / Summary` metadata block so native Swarm Mode triggers cleanly.
+- To separate normal and Swarm dispatch with Task App without changing Core, configure two Agent profiles (`agent:agy` and `agent:agy-swarm` with `settings.args: ["--amg-swarm"]`), each owning a `new-session` subscription on `app="task"`.
 
 ## Codex harness (`tern-local`)
 

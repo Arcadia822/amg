@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -80,8 +82,15 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 		{
 			ID:          RuntimeIDLocal,
 			Name:        "Local Tern",
-			Harnesses:   []string{"omp", "codex"}, // codex runs as its real TUI in a Tern pane
+			Harnesses:   []string{"omp", "codex", "agy"},
 			Description: "Local Tern runtime target",
+			Enabled:     true,
+		},
+		{
+			ID:          RuntimeIDTmuxLocal,
+			Name:        "Local tmux",
+			Harnesses:   []string{"omp", "codex", "agy"},
+			Description: "Local tmux runtime target",
 			Enabled:     true,
 		},
 		{
@@ -101,6 +110,15 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 	}
 }
 
+func (p *Provider) targetSupportsHarness(runtimeID, harness string) bool {
+	for _, spec := range p.Runtimes() {
+		if spec.ID == runtimeID {
+			return slices.Contains(spec.Harnesses, harness)
+		}
+	}
+	return false
+}
+
 // statusProbeTimeout bounds one read-only native probe.
 //
 // It bounds `runtime.status`, and it bounds the reachability pre-flight inside
@@ -115,7 +133,7 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 // carries post-dispatch uncertainty that a blanket deadline would misreport as a
 // rejection, so that path keeps its caller's own deadline and its native-evidence
 // classification.
-const statusProbeTimeout = 2500 * time.Millisecond
+var statusProbeTimeout = 2500 * time.Millisecond
 
 // HandleStatus handles the runtime.status RPC. Online reflects a real reachable
 // native target, never the existence of a plugin process.
@@ -184,8 +202,8 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(err.Error())
 	}
 
-	if req.Harness != "omp" && req.Harness != "codex" {
-		return rejected(fmt.Sprintf("unsupported harness %q: the tern provider supports 'omp' and 'codex'", req.Harness))
+	if !p.targetSupportsHarness(req.Runtime, req.Harness) {
+		return rejected(fmt.Sprintf("unsupported harness %q for runtime %q", req.Harness, req.Runtime))
 	}
 
 	sessionName, err := TernSessionName(req.RequestID)
@@ -227,7 +245,16 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// Harness as a single file argument, and bounded before anything is recorded
 	// or dispatched.
 	input := composeOperatorMessage(req)
-	if len(input) > maxInitialInputBytes {
+	var agyArgs []string
+	var agyPrompt string
+	if req.Harness == "agy" {
+		agyArgs, agyPrompt, _ = prepareAgyLaunch(req)
+		if len(agyPrompt) > maxAgyInputBytes {
+			msg := fmt.Sprintf("the composed initial input is %d bytes, above this provider's %d-byte bound for agy; no session was created", len(agyPrompt), maxAgyInputBytes)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
+	} else if len(input) > maxInitialInputBytes {
 		msg := fmt.Sprintf("the composed initial input is %d bytes, above this provider's %d-byte bound for one file argument; no session was created", len(input), maxInitialInputBytes)
 		_ = p.journal.RecordRejection(req.RequestID, msg)
 		return rejected(msg)
@@ -296,7 +323,8 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// never adopted.
 	var extensionPath, overlayPath, inputPath, launchScriptPath string
 	hooksDir := ""
-	if req.Harness == "codex" {
+	switch req.Harness {
+	case "codex":
 		// The Codex TUI refuses a redirected stdin ("stdin is not a terminal"), so
 		// this run's instruction travels through the pane's own composer after the
 		// session is live; a payload the pane could not carry is refused here,
@@ -321,7 +349,23 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
 		}
-	} else {
+	case "agy":
+		if strings.TrimSpace(agyPrompt) != "" {
+			inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(agyPrompt))
+			if err != nil {
+				return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
+			}
+		}
+		agyBin := strings.TrimSpace(target.AgyPath)
+		if agyBin == "" {
+			agyBin = "agy"
+		}
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
+			agyLaunchScript(envPairs, agyBin, agyArgs, inputPath))
+		if err != nil {
+			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
+		}
+	default:
 		// Load the real OMP extension as a complete bundle: the entrypoint and every
 		// shared module it imports. There is no partial fallback: a missing or empty
 		// dependency is an explicit failure here, before any session exists, not a
@@ -509,7 +553,7 @@ func (p *Provider) verifyObservedSession(ctx context.Context, target TargetConfi
 // The lookup only asks whether the recorded native session is present, and it
 // runs on a provider that serves one RPC at a time, so an unreachable target must
 // not be able to turn "query the original request" into a stall.
-const requestStatusLookupTimeout = 2500 * time.Millisecond
+var requestStatusLookupTimeout = 2500 * time.Millisecond
 
 // HandleRequestStatus handles the runtime.request_status RPC using the original
 // request id, native evidence and the journal only. It never dispatches anything.
@@ -731,8 +775,11 @@ func (p *Provider) persistCreated(reqID string, target TargetConfig, observed na
 	}
 
 	sessionRef := fmt.Sprintf("tern://%s/session/%s/block/%d", target.ID, sessionName, blockID)
+	if target.isTmux() {
+		sessionRef = fmt.Sprintf("tmux:%s:%s:%s", target.ID, sessionName, formatTmuxPaneID(blockID))
+	}
 
-	entry, err := json.Marshal(buildEntry(p.config.LocalTernPath, sessionName))
+	entry, err := json.Marshal(buildEntryForTarget(p.config, target, sessionName))
 	if err != nil {
 		msg := fmt.Sprintf("native session %s exists but its interaction entry could not be encoded: %v", sessionRef, err)
 		if errNote != "" {
@@ -779,6 +826,33 @@ func buildEntry(localTernPath, sessionName string) RuntimeEntry {
 		Kind:    "command",
 		Command: []string{localTernPath, "ctl", "session", "switch", sessionName},
 	}
+}
+
+func buildEntryForTarget(cfg ProviderConfig, target TargetConfig, sessionName string) RuntimeEntry {
+	if target.isTmux() {
+		if target.SSHHost != "" {
+			remoteTmux := strings.TrimSpace(target.TmuxPath)
+			if remoteTmux == "" {
+				remoteTmux = "tmux"
+			}
+			return RuntimeEntry{
+				Kind:    "command",
+				Command: []string{"ssh", "-t", target.SSHHost, remoteTmux, "attach-session", "-t", sessionName},
+			}
+		}
+		tmuxBin := strings.TrimSpace(cfg.LocalTmuxPath)
+		if tmuxBin == "" {
+			tmuxBin = strings.TrimSpace(target.TmuxPath)
+		}
+		if tmuxBin == "" {
+			tmuxBin = "tmux"
+		}
+		return RuntimeEntry{
+			Kind:    "command",
+			Command: []string{tmuxBin, "attach-session", "-t", sessionName},
+		}
+	}
+	return buildEntry(cfg.LocalTernPath, sessionName)
 }
 
 // launchEnvPairs composes the environment the launched Harness must run with.
@@ -962,10 +1036,85 @@ func tomlQuote(value string) string {
 	return b.String()
 }
 
-// composeOperatorMessage builds the single operator message exactly once:
-// event identifier, event summary and the resolved instruction. The original
-// event body is never duplicated here, and no credential ever enters the text.
-func composeOperatorMessage(req RuntimeCreateRequest) string {
+const (
+	maxAgyInputBytes = 128 * 1024
+	agySwarmFlag     = "--amg-swarm"
+)
+
+// prepareAgyLaunch strips AMG-specific flags (such as --amg-swarm) from req.Args
+// and composes the initial agy prompt. In swarm mode, "/swarm " is strictly placed
+// at byte 0 so agy dispatches native Swarm Mode before reading the AMG metadata.
+func prepareAgyLaunch(req RuntimeCreateRequest) (agyArgs []string, prompt string, swarmMode bool) {
+	for _, arg := range req.Args {
+		if arg == agySwarmFlag {
+			swarmMode = true
+			continue
+		}
+		agyArgs = append(agyArgs, arg)
+	}
+
+	inst := strings.TrimSpace(req.Instruction)
+	if inst == "/swarm" {
+		swarmMode = true
+		inst = ""
+	} else if strings.HasPrefix(inst, "/swarm") {
+		rest := inst[len("/swarm"):]
+		if r, _ := utf8.DecodeRuneInString(rest); unicode.IsSpace(r) {
+			swarmMode = true
+			inst = strings.TrimSpace(rest)
+		}
+	}
+
+	meta := composeEventMetadata(req)
+	if !swarmMode {
+		return agyArgs, composeOperatorMessage(req), false
+	}
+
+	switch {
+	case inst != "" && meta != "":
+		prompt = "/swarm " + inst + "\n\n" + meta
+	case inst != "":
+		prompt = "/swarm " + inst
+	case meta != "":
+		prompt = "/swarm " + meta
+	default:
+		prompt = "/swarm"
+	}
+	return agyArgs, prompt, true
+}
+
+// agyLaunchScript builds the private launch script for an Antigravity CLI session.
+// Outer ANTIGRAVITY_* LS variables are explicitly cleared so a parent agy session's
+// language server and conversation id never leak into the new session.
+func agyLaunchScript(envPairs [][2]string, agyPath string, agyArgs []string, inputPath string) []byte {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("# AMG runtime launch for one agy request.\n")
+	for _, pair := range envPairs {
+		fmt.Fprintf(&b, "export %s=%s\n", pair[0], shellQuote(pair[1]))
+	}
+	b.WriteString("unset ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_AGENTAPI_EXE\n")
+	if inputPath != "" {
+		fmt.Fprintf(&b, "amg_agy_prompt=$(cat %s)\n", shellQuote(inputPath))
+	}
+
+	tail := make([]string, 0, len(agyArgs)+3)
+	tail = append(tail, agyPath)
+	tail = append(tail, agyArgs...)
+	b.WriteString("exec")
+	for _, element := range tail {
+		b.WriteString(" ")
+		b.WriteString(shellQuote(element))
+	}
+	if inputPath != "" {
+		b.WriteString(" -i \"$amg_agy_prompt\"")
+	}
+	b.WriteString("\n")
+	return []byte(b.String())
+}
+
+// composeEventMetadata builds the [AMG] metadata lines without the instruction.
+func composeEventMetadata(req RuntimeCreateRequest) string {
 	var b strings.Builder
 
 	if req.Event.ID != "" {
@@ -982,6 +1131,18 @@ func composeOperatorMessage(req RuntimeCreateRequest) string {
 	}
 	if req.Event.Summary.Body != "" {
 		fmt.Fprintf(&b, "[AMG] %s\n", req.Event.Summary.Body)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// composeOperatorMessage builds the single operator message exactly once:
+// event identifier, event summary and the resolved instruction. The original
+// event body is never duplicated here, and no credential ever enters the text.
+func composeOperatorMessage(req RuntimeCreateRequest) string {
+	var b strings.Builder
+	if meta := composeEventMetadata(req); meta != "" {
+		b.WriteString(meta)
+		b.WriteByte('\n')
 	}
 	if strings.TrimSpace(req.Instruction) != "" {
 		fmt.Fprintf(&b, "\n%s\n", strings.TrimSpace(req.Instruction))

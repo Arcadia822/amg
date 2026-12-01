@@ -318,11 +318,11 @@ const probeHangGuard = 8 * time.Second
 
 // statusAnswerBudget is the most one probe may cost: the provider's own bound
 // plus the pipe-wait bound that makes the cancellation itself complete.
-const statusAnswerBudget = statusProbeTimeout + commandWaitDelay + 500*time.Millisecond
+var statusAnswerBudget = statusProbeTimeout + commandWaitDelay + 500*time.Millisecond
 
 // requestStatusBudget is the same bound for the lookup that settles an original
 // request id.
-const requestStatusBudget = requestStatusLookupTimeout + commandWaitDelay + 500*time.Millisecond
+var requestStatusBudget = requestStatusLookupTimeout + commandWaitDelay + 500*time.Millisecond
 
 // probeStatus runs one runtime.status RPC and reports how long it took.
 func probeStatus(t *testing.T, provider *Provider, runtimeID string) (RuntimeStatusResult, time.Duration) {

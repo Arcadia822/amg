@@ -48,9 +48,10 @@ func TestTernSessionNameIsDerivedAndBounded(t *testing.T) {
 
 func TestRuntimeIDsAreThisPluginsOwnFrozenIdentities(t *testing.T) {
 	cfg := ProviderConfig{Targets: map[string]TargetConfig{
-		RuntimeIDLocal:  {ID: RuntimeIDLocal},
-		RuntimeIDHostC1: {ID: RuntimeIDHostC1},
-		RuntimeIDBoxC1:  {ID: RuntimeIDBoxC1},
+		RuntimeIDLocal:     {ID: RuntimeIDLocal},
+		RuntimeIDTmuxLocal: {ID: RuntimeIDTmuxLocal, Backend: BackendTmux},
+		RuntimeIDHostC1:    {ID: RuntimeIDHostC1},
+		RuntimeIDBoxC1:     {ID: RuntimeIDBoxC1},
 	}}
 	provider := NewProvider(cfg, nil)
 
@@ -59,9 +60,10 @@ func TestRuntimeIDsAreThisPluginsOwnFrozenIdentities(t *testing.T) {
 	otherProviderIDs := map[string]bool{"local": true, "host-c1": true, "box-c1": true}
 	seen := map[string]bool{}
 	wantHarnesses := map[string][]string{
-		RuntimeIDLocal:  {"omp", "codex"},
-		RuntimeIDHostC1: {"omp"},
-		RuntimeIDBoxC1:  {"omp"},
+		RuntimeIDLocal:     {"omp", "codex", "agy"},
+		RuntimeIDTmuxLocal: {"omp", "codex", "agy"},
+		RuntimeIDHostC1:    {"omp"},
+		RuntimeIDBoxC1:     {"omp"},
 	}
 	for _, spec := range provider.Runtimes() {
 		if otherProviderIDs[spec.ID] {
@@ -82,13 +84,13 @@ func TestRuntimeIDsAreThisPluginsOwnFrozenIdentities(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{RuntimeIDLocal, RuntimeIDHostC1, RuntimeIDBoxC1} {
+	for _, want := range []string{RuntimeIDLocal, RuntimeIDTmuxLocal, RuntimeIDHostC1, RuntimeIDBoxC1} {
 		if !seen[want] {
 			t.Errorf("runtime %q is not declared", want)
 		}
 	}
-	if len(seen) != 3 {
-		t.Errorf("expected exactly three runtimes, got %d", len(seen))
+	if len(seen) != 4 {
+		t.Errorf("expected exactly four runtimes, got %d", len(seen))
 	}
 }
 
