@@ -9,8 +9,14 @@
     {
       "id": "tern-local",
       "name": "Local Tern",
-      "harnesses": ["omp", "codex"],
+      "harnesses": ["omp", "codex", "agy"],
       "description": "Local Tern runtime target"
+    },
+    {
+      "id": "tmux-local",
+      "name": "Local tmux",
+      "harnesses": ["omp", "codex", "agy"],
+      "description": "Local tmux runtime target"
     },
     {
       "id": "tern-host-c1",

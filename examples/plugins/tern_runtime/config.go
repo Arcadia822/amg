@@ -10,11 +10,12 @@ import (
 	"strings"
 )
 
-// TargetConfig describes one Tern execution target: where the Tern CLI lives and
-// how this machine reaches it.
+// TargetConfig describes one Tern or tmux execution target: where the CLI lives
+// and how this machine reaches it.
 type TargetConfig struct {
-	ID   string
-	Name string
+	ID      string
+	Name    string
+	Backend string
 
 	// SSHHost is empty for the local target, and the existing SSH config alias
 	// for a remote one. Every remote native invocation travels through `ssh
@@ -24,12 +25,19 @@ type TargetConfig struct {
 	// TernPath is the native Tern CLI on the target itself.
 	TernPath string
 
+	// TmuxPath is the native tmux CLI on the target itself.
+	TmuxPath string
+
 	// OMPPath is the Harness the session launches on the target.
 	OMPPath string
 
 	// CodexPath is the local Codex CLI for the local target. It is resolved
 	// from AMG_TERN_CODEX_BIN_LOCAL, PATH, or ~/.local/bin/codex.
 	CodexPath string
+
+	// AgyPath is the local Antigravity CLI for the local target. It is resolved
+	// from AMG_TERN_AGY_BIN_LOCAL, ~/.local/bin/agy, or PATH.
+	AgyPath string
 
 	// GatewayURLOverride is the address THIS target can reach the gateway at. It
 	// is what lets a target's own loopback (an SSH reverse mapping) be used
@@ -42,6 +50,10 @@ type TargetConfig struct {
 	ExtraEnv [][2]string
 }
 
+func (t TargetConfig) isTmux() bool {
+	return t.Backend == BackendTmux
+}
+
 // ProviderConfig is the plugin's whole private configuration.
 type ProviderConfig struct {
 	JournalPath string
@@ -51,6 +63,10 @@ type ProviderConfig struct {
 	// this binary, never the target's.
 	LocalTernPath string
 
+	// LocalTmuxPath is the tmux CLI of the machine the gateway runs this plugin
+	// on, used for local tmux attach interaction entries.
+	LocalTmuxPath string
+
 	Targets map[string]TargetConfig
 }
 
@@ -58,9 +74,13 @@ type ProviderConfig struct {
 // durable snapshot key that survives plugin removal, so two Runtime providers
 // may never share one.
 const (
-	RuntimeIDLocal  = "tern-local"
-	RuntimeIDHostC1 = "tern-host-c1"
-	RuntimeIDBoxC1  = "tern-box-c1"
+	RuntimeIDLocal     = "tern-local"
+	RuntimeIDHostC1    = "tern-host-c1"
+	RuntimeIDBoxC1     = "tern-box-c1"
+	RuntimeIDTmuxLocal = "tmux-local"
+
+	BackendTern = "tern"
+	BackendTmux = "tmux"
 )
 
 // RemoteDirectory is the provider-owned, session-scoped directory on a target,
@@ -73,9 +93,13 @@ var envKeyRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // fails instead of substituting a default for a value the operator set but that
 // cannot be used as given.
 func LoadConfig() (ProviderConfig, error) {
+	localTmux := defaultLocalTmux()
 	localTern, err := defaultLocalTern()
 	if err != nil {
-		return ProviderConfig{}, err
+		if strings.TrimSpace(os.Getenv("AMG_TERN_BIN_LOCAL")) != "" || localTmux == "" {
+			return ProviderConfig{}, err
+		}
+		localTern = ""
 	}
 
 	journalPath := os.Getenv("AMG_TERN_JOURNAL")
@@ -138,18 +162,35 @@ func LoadConfig() (ProviderConfig, error) {
 		boxC1OMP = "/opt/homebrew/bin/omp"
 	}
 
+	localOMP := defaultLocalOMP()
+	localCodex := defaultLocalCodex()
+	localAgy := defaultLocalAgy()
+
 	targets := map[string]TargetConfig{
 		RuntimeIDLocal: {
 			ID:        RuntimeIDLocal,
 			Name:      "Local Tern",
+			Backend:   BackendTern,
 			TernPath:  localTern,
-			OMPPath:   defaultLocalOMP(),
-			CodexPath: defaultLocalCodex(),
+			OMPPath:   localOMP,
+			CodexPath: localCodex,
+			AgyPath:   localAgy,
+			ExtraEnv:  localEnv,
+		},
+		RuntimeIDTmuxLocal: {
+			ID:        RuntimeIDTmuxLocal,
+			Name:      "Local tmux",
+			Backend:   BackendTmux,
+			TmuxPath:  localTmux,
+			OMPPath:   localOMP,
+			CodexPath: localCodex,
+			AgyPath:   localAgy,
 			ExtraEnv:  localEnv,
 		},
 		RuntimeIDHostC1: {
 			ID:                 RuntimeIDHostC1,
 			Name:               "host-c1 Tern",
+			Backend:            BackendTern,
 			SSHHost:            hostC1SSH,
 			TernPath:           hostC1Tern,
 			OMPPath:            hostC1OMP,
@@ -159,6 +200,7 @@ func LoadConfig() (ProviderConfig, error) {
 		RuntimeIDBoxC1: {
 			ID:                 RuntimeIDBoxC1,
 			Name:               "box-c1 Tern",
+			Backend:            BackendTern,
 			SSHHost:            boxC1SSH,
 			TernPath:           boxC1Tern,
 			OMPPath:            boxC1OMP,
@@ -170,6 +212,7 @@ func LoadConfig() (ProviderConfig, error) {
 	return ProviderConfig{
 		JournalPath:   journalPath,
 		LocalTernPath: localTern,
+		LocalTmuxPath: localTmux,
 		Targets:       targets,
 	}, nil
 }
@@ -210,6 +253,41 @@ func defaultLocalCodex() string {
 		return path
 	}
 	return "codex"
+}
+
+// defaultLocalAgy resolves the local Antigravity CLI for the local target.
+func defaultLocalAgy() string {
+	if explicit := strings.TrimSpace(os.Getenv("AMG_TERN_AGY_BIN_LOCAL")); explicit != "" {
+		return explicit
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		candidate := filepath.Join(home, ".local", "bin", "agy")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	if path, err := exec.LookPath("agy"); err == nil {
+		return path
+	}
+	return "agy"
+}
+
+// defaultLocalTmux resolves the local tmux CLI for the local target.
+func defaultLocalTmux() string {
+	for _, envKey := range []string{"AMG_TERN_TMUX_BIN_LOCAL", "AMG_TMUX_BIN_LOCAL"} {
+		if explicit := strings.TrimSpace(os.Getenv(envKey)); explicit != "" {
+			return explicit
+		}
+	}
+	if path, err := exec.LookPath("tmux"); err == nil {
+		return path
+	}
+	for _, candidate := range []string{"/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"} {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // defaultLocalOMP resolves the Harness for the local target. Tern's own bundled
@@ -269,8 +347,8 @@ func (c *ProviderConfig) ResolveTarget(targetID string) (TargetConfig, error) {
 	if tc, ok := c.Targets[targetID]; ok {
 		return tc, nil
 	}
-	return TargetConfig{}, fmt.Errorf("unknown runtime target %q (valid: %s, %s, %s)",
-		targetID, RuntimeIDLocal, RuntimeIDHostC1, RuntimeIDBoxC1)
+	return TargetConfig{}, fmt.Errorf("unknown runtime target %q (valid: %s, %s, %s, %s)",
+		targetID, RuntimeIDLocal, RuntimeIDTmuxLocal, RuntimeIDHostC1, RuntimeIDBoxC1)
 }
 
 // ResolveGatewayURL determines the gateway URL the target can actually reach.

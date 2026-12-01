@@ -222,6 +222,12 @@ func statusProbeCommand(ternPath string) string {
 // CheckStatus probes one target. Online reflects a reachable native CLI whose
 // daemon answers, never the existence of a plugin process.
 func (c *TernClient) CheckStatus(ctx context.Context, target TargetConfig) (bool, string, string) {
+	if target.isTmux() {
+		return c.checkTmuxStatus(ctx, target)
+	}
+	if strings.TrimSpace(target.TernPath) == "" {
+		return false, "unreachable", "tern binary not configured"
+	}
 	out, err := c.runShell(ctx, target, statusProbeCommand(target.TernPath))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -333,6 +339,9 @@ type inspectResponse struct {
 // ever created. A non-nil error means the listing could not be read at all, so
 // nothing about the session is known.
 func (c *TernClient) FindSession(ctx context.Context, target TargetConfig, name string) (nativeSession, error) {
+	if target.isTmux() {
+		return c.findTmuxSession(ctx, target, name)
+	}
 	out, err := c.runTern(ctx, target, []string{"ls", "--json"})
 	if err != nil {
 		return nativeSession{}, fmt.Errorf("native session listing failed: %w", err)
@@ -387,6 +396,9 @@ func LaunchMaterialSignature(sessionName string) string {
 // present=false with err=nil means the pane tree was read and does not contain
 // that block. A non-nil error means the tree could not be read.
 func (c *TernClient) paneFacts(ctx context.Context, target TargetConfig, blockID int64) (present bool, cwd string, running bool, err error) {
+	if target.isTmux() {
+		return c.tmuxPaneFacts(ctx, target, blockID)
+	}
 	out, runErr := c.runTern(ctx, target, []string{"inspect", "--json"})
 	if runErr != nil {
 		return false, "", false, fmt.Errorf("native pane inspection failed: %w", runErr)
@@ -430,6 +442,9 @@ type sessionLaunch struct {
 // compute. The launch command is one argv: no shell of this provider's is
 // involved, so no instruction or path can be re-interpreted on the way.
 func (c *TernClient) CreateSession(ctx context.Context, target TargetConfig, launch sessionLaunch) (nativeSession, error) {
+	if target.isTmux() {
+		return c.createTmuxSession(ctx, target, launch)
+	}
 	if launch.SessionName == "" || launch.Workspace == "" || len(launch.Command) == 0 {
 		return nativeSession{}, fmt.Errorf("a session launch needs a name, a workspace and a command")
 	}
@@ -598,6 +613,9 @@ func (c *TernClient) DeployLaunchScript(ctx context.Context, target TargetConfig
 // the instruction cannot travel as a redirect; it is typed into the pane this
 // provider itself only just created.
 func (c *TernClient) SendPaneText(ctx context.Context, target TargetConfig, sessionName string, blockID int64, text string) error {
+	if target.isTmux() {
+		return c.sendTmuxPaneText(ctx, target, blockID, text)
+	}
 	if strings.TrimSpace(text) == "" {
 		return errors.New("pane input is empty")
 	}
@@ -607,6 +625,9 @@ func (c *TernClient) SendPaneText(ctx context.Context, target TargetConfig, sess
 
 // SendPaneEnter submits whatever the pane's composer currently holds.
 func (c *TernClient) SendPaneEnter(ctx context.Context, target TargetConfig, sessionName string, blockID int64) error {
+	if target.isTmux() {
+		return c.sendTmuxPaneEnter(ctx, target, blockID)
+	}
 	_, err := c.runTern(ctx, target, []string{"send", paneSpec(sessionName, blockID), "keys", "Enter"})
 	return err
 }
@@ -617,6 +638,9 @@ func (c *TernClient) SendPaneEnter(ctx context.Context, target TargetConfig, ses
 // the Harness's own composer to appear before typing into it, so an update dialog
 // or a still-starting TUI can never swallow the instruction.
 func (c *TernClient) CapturePane(ctx context.Context, target TargetConfig, sessionName string, blockID int64) (string, error) {
+	if target.isTmux() {
+		return c.captureTmuxPane(ctx, target, blockID)
+	}
 	out, err := c.runTern(ctx, target, []string{"capture", paneSpec(sessionName, blockID), "--surfaces"})
 	return string(out), err
 }
