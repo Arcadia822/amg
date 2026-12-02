@@ -1630,6 +1630,27 @@ class AmgAgyPluginTest(unittest.TestCase):
         self.assertIn("sync-ls", msg)
         self._kill_watcher("conv_pre_sync")
 
+    def test_live_events_card_spec_reminder_strictly_feishu_gated(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["take_live_context"].__globals__
+        with patch.dict(os.environ, self.env):
+            # Non-Feishu inbox notification must NOT emit card_spec reminder.
+            g["buffer_context"]("conv_gate_inbox", "notification:evt_inb_1", "notification", "[AMG] inbox notification: hi", event_id="evt_inb_1", app_id="inbox")
+            inbox_ctx = g["take_live_context"]("conv_gate_inbox")
+            self.assertIn("<amg-live-events>", inbox_ctx)
+            self.assertNotIn("card_spec", inbox_ctx)
+
+            # Feishu/Lark notification appends 1-line card_spec reminder.
+            g["buffer_context"]("conv_gate_lark", "notification:evt_lark_1", "notification", "[AMG] lark notification: hi", event_id="evt_lark_1", app_id="lark", resource_id="feishu_main")
+            lark_ctx = g["take_live_context"]("conv_gate_lark")
+            self.assertIn("<amg-live-events>", lark_ctx)
+            self.assertIn("card_spec", lark_ctx)
+            self.assertIn('render_mode:"text"', lark_ctx)
+
+            # Resource-prefix detection alone (feishu_*) also gates cleanly.
+            g["buffer_context"]("conv_gate_res", "notification:evt_res_1", "notification", "ping", event_id="evt_res_1", resource_id="feishu_ops")
+            res_ctx = g["take_live_context"]("conv_gate_res")
+            self.assertIn("card_spec", res_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4848,12 +4848,33 @@ func normalizeAndValidateSendRequest(req *model.SendRequest) (string, error) {
 		req.Card = nil
 	}
 
+	trimmedCardSpec := bytes.TrimSpace(req.CardSpec)
+	if len(trimmedCardSpec) > 0 && !bytes.Equal(trimmedCardSpec, []byte("null")) {
+		if !bytes.HasPrefix(trimmedCardSpec, []byte("{")) || !bytes.HasSuffix(trimmedCardSpec, []byte("}")) {
+			return "", fmt.Errorf("%w: card_spec must be a JSON object", ErrInvalid)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmedCardSpec, &obj); err != nil || obj == nil {
+			return "", fmt.Errorf("%w: card_spec must be a JSON object", ErrInvalid)
+		}
+		req.CardSpec = json.RawMessage(trimmedCardSpec)
+		if req.RenderMode == "text" {
+			return "", fmt.Errorf("%w: card_spec cannot be combined with render_mode \"text\"", ErrInvalid)
+		}
+	} else {
+		req.CardSpec = nil
+	}
+
+	if len(req.Card) > 0 && len(req.CardSpec) > 0 {
+		return "", fmt.Errorf("%w: card_spec cannot be combined with card", ErrInvalid)
+	}
+
 	if req.Mode == "update" {
 		if req.RenderMode == "text" {
 			return "", fmt.Errorf("%w: render_mode \"text\" is not supported when mode is update", ErrInvalid)
 		}
-		if len(req.Card) == 0 && strings.TrimSpace(req.Content) == "" {
-			return "", fmt.Errorf("%w: card or content is required when mode is update", ErrInvalid)
+		if len(req.CardSpec) == 0 && len(req.Card) == 0 {
+			return "", fmt.Errorf("%w: card_spec or card is required when mode is update", ErrInvalid)
 		}
 	}
 
@@ -4861,7 +4882,7 @@ func normalizeAndValidateSendRequest(req *model.SendRequest) (string, error) {
 }
 
 func hasSendExtensions(req model.SendRequest) bool {
-	return req.Mode == "reply" || req.Mode == "update" || req.MessageID != "" || req.ReplyToEventID != "" || req.ReplyInThread || req.RenderMode != "" || len(req.Card) > 0
+	return req.Mode == "reply" || req.Mode == "update" || req.MessageID != "" || req.ReplyToEventID != "" || req.ReplyInThread || req.RenderMode != "" || len(req.Card) > 0 || len(req.CardSpec) > 0
 }
 
 func (s *Service) resolveSendTarget(target string) (string, string) {

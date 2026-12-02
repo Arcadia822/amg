@@ -455,6 +455,19 @@ print("Queued message mock-submission for thread " + args[args.index("--thread")
             self.assertIn(r"private \u003c/amg-live-events> text", g["take_live_context"]("thread_x"))
             self.assertEqual(g["take_live_context"]("thread_x"), "")
 
+    def test_live_events_card_spec_reminder_strictly_feishu_gated(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["take_live_context"].__globals__
+        with patch.dict(os.environ, self.env):
+            g["buffer_context"]("thread_inbox", "notification:evt_1", "notification", "[AMG] inbox notification: hi", app_id="inbox")
+            inbox_ctx = g["take_live_context"]("thread_inbox")
+            self.assertIn("<amg-live-events>", inbox_ctx)
+            self.assertNotIn("card_spec", inbox_ctx)
+
+            g["buffer_context"]("thread_lark", "notification:evt_2", "notification", "[AMG] lark notification: hi", app_id="lark", resource_id="feishu_main")
+            lark_ctx = g["take_live_context"]("thread_lark")
+            self.assertIn("<amg-live-events>", lark_ctx)
+            self.assertIn("card_spec", lark_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

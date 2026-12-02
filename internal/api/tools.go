@@ -132,18 +132,19 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		}, []string{"app"}, branches, subscribeConditions(catalog)},
 		{"amg_subscriptions", "列出调用方可管理的统一订阅：本会话的 in-session 订阅，以及同一稳定身份的 new-session 订阅；status 为 active/consumed/expired/cancelled，expired_at 是失效的截止时间。", map[string]any{}, nil, nil, nil},
 		{"amg_unsubscribe", "取消指定订阅的未来动作，不终止已启动会话；只接受调用方拥有的订阅。", map[string]any{"subscription_id": str("订阅标识")}, []string{"subscription_id"}, nil, nil},
-		{"amg_send", "发送或更新消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空；针对支持外发编排的渠道 App 资源（如 feishu_<resource_id>），支持主动外发（mode: send）、回复入站事件（mode: reply / reply_to_event_id）及原地更新交互卡片（mode: update / message_id），并将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片（或透传自定义 card JSON / 在 send、reply 下显式选择纯文本 render_mode: text）；任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
+		{"amg_send", "发送或更新消息，target 只接受具名 inbox.<id>、Inbox 资源 ID 或注册 App 资源 ID；session.<id>/agent.<owner> 默认地址已停用。具名 Inbox 投递为单向，reply_to 为空，只需传 content。针对飞书渠道资源（feishu_<resource_id>），支持主动外发（mode: send）、回复入站事件（mode: reply / reply_to_event_id）及原地更新交互卡片（mode: update / message_id）；卡片模式（默认或 render_mode: card）必须提供结构化 card_spec（推荐，自动编译为 Schema 2.0 卡片）或完整 Schema 2.0 card 对象，不支持纯 Markdown content 兜底渲染为卡片；render_mode: text 仅用于 send/reply 下的简短单行纯文本确认。任务消息使用 agent://@amg/<task_id> 与 amg_task_message。", map[string]any{
 			"format":            map[string]any{"type": "string", "enum": []string{"amg.message.v1"}, "description": "消息协议格式，固定为 amg.message.v1"},
 			"target":            str("目标地址：inbox.<id> 或裸 Inbox 资源 ID（具名 Inbox），或注册 App 资源 ID（如 feishu_<resource_id>）。session.<id>、agent.<owner> 默认地址与裸 session ID 已停用"),
-			"title":             map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题，省略或空串时按应用名或地址生成概要；渠道卡片模式下作为卡片标题"},
-			"content":           str("消息正文（支持 Markdown；渠道卡片模式下默认渲染为 Schema 2.0 交互卡片正文；mode 为 update 且提供 card 时可省略）"),
+			"title":             map[string]any{"type": []string{"string", "null"}, "description": "可选消息标题（用于 Inbox 或 render_mode: text）；飞书卡片模式请在 card_spec.title 中设置"},
+			"content":           str("消息正文（Inbox 及 render_mode: text 时必填；提供 card_spec 或 card 时可省略）"),
 			"data":              map[string]any{"type": "object", "description": "可选结构化业务KV数据，按JSON原样保存（大整数不转浮点），mentions等键无特殊语义；省略时规范化为空对象", "additionalProperties": true},
-			"mode":              map[string]any{"type": "string", "enum": []string{"send", "reply", "update"}, "description": "可选发送模式：send（默认，主动外发）、reply（回复入站事件，需提供 reply_to_event_id）或 update（原地更新已发送交互卡片，需提供 message_id 与 card 或 content）"},
+			"mode":              map[string]any{"type": "string", "enum": []string{"send", "reply", "update"}, "description": "可选发送模式：send（默认，主动外发）、reply（回复入站事件，需提供 reply_to_event_id）或 update（原地更新已发送交互卡片，需提供 message_id 与 card_spec 或 card）"},
 			"message_id":        map[string]any{"type": "string", "minLength": 1, "description": "可选目标平台消息 ID（如飞书 om_...）；mode 为 update 时必填，指定后默认进入 update 模式并调用平台 PATCH 原地更新交互卡片"},
 			"reply_to_event_id": str("可选被回复的入站事件 ID（来自 amg_app/amg_open）；指定后默认进入 reply 模式，复用独占认领、幂等键与 amg_channels 双向 verified 记录"),
 			"reply_in_thread":   map[string]any{"type": "boolean", "description": "可选是否回复到该入站消息的话题线程内（仅 reply 模式有效，默认 false）"},
-			"render_mode":       map[string]any{"type": "string", "enum": []string{"card", "text"}, "description": "可选渠道渲染模式：card（默认，将 title + Markdown content 渲染为飞书 Schema 2.0 交互卡片，或配合 card 透传）或 text（显式纯文本，不支持 update 模式）"},
-			"card":              map[string]any{"type": []string{"string", "object", "null"}, "description": "可选自定义飞书 Schema 2.0 交互卡片 JSON（字符串或 JSON 对象）；指定后按交互卡片原样发送或更新"},
+			"render_mode":       map[string]any{"type": "string", "enum": []string{"card", "text"}, "description": "可选渠道渲染模式：card（默认，要求提供 card_spec 或 Schema 2.0 card）或 text（显式纯文本，仅用于 send/reply，不可与 card_spec/card 同用）"},
+			"card_spec":         map[string]any{"type": []string{"object", "string", "null"}, "description": "飞书结构化卡片规范（推荐，自动编译为 Schema 2.0 交互卡片；支持 kind/title/subtitle/template/status/tags/revision/resolved/summary/body/facts/events/handoffs/details/tasks/footer/card_id/nonce/since/until/timeline/expanded/tasks_expanded）。与 card 和 render_mode: text 互斥。"},
+			"card":              map[string]any{"type": []string{"string", "object", "null"}, "description": "可选自定义飞书 Schema 2.0 交互卡片 JSON（字符串或 JSON 对象）；与 card_spec 和 render_mode: text 互斥"},
 		}, []string{"format", "target"}, nil, []map[string]any{
 			{
 				"if": map[string]any{
@@ -153,8 +154,8 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 				"then": map[string]any{
 					"required": []string{"message_id"},
 					"anyOf": []map[string]any{
+						{"required": []string{"card_spec"}, "properties": map[string]any{"card_spec": map[string]any{"type": []string{"object", "string"}}}},
 						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
-						{"required": []string{"content"}},
 					},
 				},
 			},
@@ -165,8 +166,8 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 				},
 				"then": map[string]any{
 					"anyOf": []map[string]any{
+						{"required": []string{"card_spec"}, "properties": map[string]any{"card_spec": map[string]any{"type": []string{"object", "string"}}}},
 						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
-						{"required": []string{"content"}},
 					},
 				},
 			},
@@ -175,7 +176,11 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 					"not": map[string]any{"required": []string{"message_id"}},
 				},
 				"then": map[string]any{
-					"required": []string{"content"},
+					"anyOf": []map[string]any{
+						{"required": []string{"content"}},
+						{"required": []string{"card_spec"}, "properties": map[string]any{"card_spec": map[string]any{"type": []string{"object", "string"}}}},
+						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
+					},
 				},
 			},
 			{
@@ -184,8 +189,12 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 					"properties": map[string]any{"mode": map[string]any{"enum": []string{"send", "reply"}}},
 				},
 				"then": map[string]any{
-					"required":   []string{"content"},
 					"properties": map[string]any{"message_id": false},
+					"anyOf": []map[string]any{
+						{"required": []string{"content"}},
+						{"required": []string{"card_spec"}, "properties": map[string]any{"card_spec": map[string]any{"type": []string{"object", "string"}}}},
+						{"required": []string{"card"}, "properties": map[string]any{"card": map[string]any{"type": []string{"string", "object"}}}},
+					},
 				},
 			},
 		}},
@@ -952,21 +961,33 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		rejectedParams := []string{"app", "channel", "dedup_key", "mentions", "from", "reply_to", "correlation_id"}
 		for _, param := range rejectedParams {
 			if _, exists := rawMap[param]; exists {
-				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes format, target, title, content, data, and optional mode/message_id/reply_to_event_id/reply_in_thread/render_mode/card; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
+				return nil, fmt.Errorf("parameter %q is not accepted: amg_send takes format, target, title, content, data, and optional mode/message_id/reply_to_event_id/reply_in_thread/render_mode/card_spec/card; from and reply_to derive from the registered session, and correlation_id is filled by Task", param)
 			}
 		}
 
 		var p model.SendRequest
-		if rawCard, ok := rawMap["card"]; ok {
-			cardBytes, err := parseSendCardParam(rawCard)
+		var cardBytes, cardSpecBytes json.RawMessage
+		_, hasRawCard := rawMap["card"]
+		_, hasRawCardSpec := rawMap["card_spec"]
+		if hasRawCard {
+			var err error
+			cardBytes, err = parseSendJSONObjectParam("card", rawMap["card"])
 			if err != nil {
 				return nil, err
 			}
-			p.Card = cardBytes
-			// Temporarily decode the remaining fields without failing on string card.
+		}
+		if hasRawCardSpec {
+			var err error
+			cardSpecBytes, err = parseSendJSONObjectParam("card_spec", rawMap["card_spec"])
+			if err != nil {
+				return nil, err
+			}
+		}
+		if hasRawCard || hasRawCardSpec {
+			// Temporarily decode the remaining fields without failing on stringified card/card_spec.
 			sanitized := make(map[string]json.RawMessage, len(rawMap))
 			for k, v := range rawMap {
-				if k != "card" {
+				if k != "card" && k != "card_spec" {
 					sanitized[k] = v
 				}
 			}
@@ -978,6 +999,7 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				return nil, err
 			}
 			p.Card = cardBytes
+			p.CardSpec = cardSpecBytes
 		} else if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
@@ -1026,23 +1048,27 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 				return nil, errors.New("render_mode must be \"card\" or \"text\"")
 			}
 		}
+		if len(p.Card) > 0 && len(p.CardSpec) > 0 {
+			return nil, errors.New("card_spec cannot be combined with card")
+		}
 		effectiveMode := strings.TrimSpace(p.Mode)
 		if effectiveMode == "" && strings.TrimSpace(p.MessageID) != "" && strings.TrimSpace(p.ReplyToEventID) == "" {
 			effectiveMode = "update"
 		}
+		hasCardPayload := len(p.Card) > 0 || len(p.CardSpec) > 0
 		if rawContent, ok := rawMap["content"]; ok {
 			if bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
 				return nil, errors.New("content is required")
 			}
-		} else if effectiveMode != "update" {
-			return nil, errors.New("content is required")
+		} else if effectiveMode != "update" && !hasCardPayload {
+			return nil, errors.New("content, card_spec, or card is required")
 		}
 		if effectiveMode == "update" {
 			if strings.TrimSpace(p.MessageID) == "" {
 				return nil, errors.New("message_id is required when mode is \"update\"")
 			}
-			if len(p.Card) == 0 && strings.TrimSpace(p.Content) == "" {
-				return nil, errors.New("card or content is required when mode is \"update\"")
+			if !hasCardPayload {
+				return nil, errors.New("card_spec or card is required when mode is \"update\"")
 			}
 		}
 		if rawData, ok := rawMap["data"]; ok {
@@ -1621,28 +1647,28 @@ type sessionFactsWire struct {
 	ActiveSubscriptions int        `json:"active_subscriptions"`
 }
 
-func parseSendCardParam(raw json.RawMessage) (json.RawMessage, error) {
+func parseSendJSONObjectParam(name string, raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	if bytes.HasPrefix(trimmed, []byte(`"`)) {
-		var cardStr string
-		if err := json.Unmarshal(trimmed, &cardStr); err != nil {
-			return nil, fmt.Errorf("card must be a JSON object or JSON string: %w", err)
+		var strVal string
+		if err := json.Unmarshal(trimmed, &strVal); err != nil {
+			return nil, fmt.Errorf("%s must be a JSON object or JSON string: %w", name, err)
 		}
-		cardStr = strings.TrimSpace(cardStr)
-		if cardStr == "" {
+		strVal = strings.TrimSpace(strVal)
+		if strVal == "" {
 			return nil, nil
 		}
-		trimmed = []byte(cardStr)
+		trimmed = []byte(strVal)
 	}
 	if !bytes.HasPrefix(trimmed, []byte("{")) || !bytes.HasSuffix(trimmed, []byte("}")) {
-		return nil, errors.New("card must be a JSON object")
+		return nil, fmt.Errorf("%s must be a JSON object", name)
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return nil, errors.New("card must be a JSON object")
+		return nil, fmt.Errorf("%s must be a JSON object", name)
 	}
 	return json.RawMessage(trimmed), nil
 }

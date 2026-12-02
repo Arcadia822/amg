@@ -18,6 +18,7 @@ Unread counts and reminders never read event bodies or mark anything seen.
 - `amg_apps`: list apps and unread counts without changing state.
 - `amg_app`: page event summaries without marking them seen (`scope: "retained"` reads historical events of an owner-bound resource).
 - `amg_open`: read one event's full payload and mark it seen for this session.
+- `amg_send`: send or update a message (`format: "amg.message.v1"`, `target`, plus `content` for Inbox / `render_mode: "text"`, or `card_spec` / Schema 2.0 `card` for Feishu `feishu_*` resources). On Feishu (`feishu_*`), card mode (default) requires `card_spec` (recommended structured Schema 2.0 spec with `summary`, `facts`, `handoffs`, single-line collapsed-by-default `tasks`, `details`, `resolved`, `revision`) or a valid Schema 2.0 `card` object — flat Markdown card fallback is disabled; use `render_mode: "text"` only for a brief one-line plain-text ack, and `mode: "update"` with `message_id` + `card_spec`/`card` to update cards in place. Non-Feishu targets (`inbox.*`) are unaffected.
 - `amg_delegate`: dispatch a remote task to `agent: "amg:<owner_id>"`.
 - `amg_reply`: reply to a task with `path: "agent://@amg/<task_id>"` and `content`.
 - `amg_clear`: clear notifications or badges without marking seen.

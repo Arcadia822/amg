@@ -1090,6 +1090,7 @@ type SendRequest struct {
 	ReplyInThread  bool            `json:"reply_in_thread,omitempty"`
 	RenderMode     string          `json:"render_mode,omitempty"`
 	Card           json.RawMessage `json:"card,omitempty"`
+	CardSpec       json.RawMessage `json:"card_spec,omitempty"`
 }
 
 type Field struct {

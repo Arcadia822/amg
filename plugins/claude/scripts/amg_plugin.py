@@ -175,18 +175,38 @@ def ensure_registered(session_id: str, workspace: str) -> str:
     return "registered"
 
 
-def unread_total(session_id: str) -> int | None:
+def _is_feishu_app_badge(item: dict) -> bool:
+    app = item.get("app") if isinstance(item.get("app"), dict) else {}
+    app_id = str(app.get("id") or item.get("app_id") or "").strip().lower()
+    if app_id == "lark":
+        return True
+    resources = app.get("resources") if isinstance(app.get("resources"), list) else []
+    for res in resources:
+        if isinstance(res, dict) and str(res.get("id") or "").strip().lower().startswith("feishu_"):
+            return True
+    return False
+
+
+def unread_summary(session_id: str) -> tuple[int | None, bool]:
     result = request("POST", "/api/v1/tools/amg_apps", {}, session=session_id)
     if not isinstance(result, list):
-        return None
+        return None, False
     total = 0
+    has_feishu = False
     for item in result:
         if not isinstance(item, dict):
-            return None
+            return None, False
         count = item.get("unread_count", 0)
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            return None
+            return None, False
         total += count
+        if count > 0 and _is_feishu_app_badge(item):
+            has_feishu = True
+    return total, has_feishu
+
+
+def unread_total(session_id: str) -> int | None:
+    total, _ = unread_summary(session_id)
     return total
 
 
@@ -262,9 +282,9 @@ def session_start() -> int:
         return 0
 
     try:
-        total = unread_total(session_id)
+        total, has_feishu = unread_summary(session_id)
     except (GatewayError, OSError, ValueError):
-        total = None
+        total, has_feishu = None, False
 
     if total is None:
         print(f"AMG：会话已登记（{HARNESS}），未读状态暂不可读。")
@@ -274,6 +294,8 @@ def session_start() -> int:
         return 0
     print(f"AMG：会话已登记（{HARNESS}），{total} 条未读，可用 amg_apps 查看。")
     print("AMG：默认只记录未读、不推送；需要及时通知时用 amg_subscribe 开启 enable-notify，再用 amg_wait 接收。")
+    if has_feishu:
+        print('AMG：回复飞书资源（feishu_*）时 amg_send 卡片模式必须传 card_spec（或 Schema 2.0 card）；仅单行纯文本确认才用 render_mode: "text"。')
     return 0
 
 
@@ -287,16 +309,18 @@ def user_prompt() -> int:
     state = load_state(session_id)
     checked_at = state.get("checked_at")
     total = state.get("total")
+    has_feishu = bool(state.get("has_feishu"))
 
     if not isinstance(checked_at, (int, float)) or now - checked_at >= CHECK_INTERVAL_SECONDS:
         try:
             hello()
-            total = unread_total(session_id)
+            total, has_feishu = unread_summary(session_id)
         except (GatewayError, ProtocolError, OSError, ValueError):
-            total = None
+            total, has_feishu = None, False
         checked_at = now
         state["checked_at"] = checked_at
         state["total"] = total
+        state["has_feishu"] = has_feishu
         save_state(session_id, state)
 
     if not isinstance(checked_at, (int, float)) or now - checked_at > SNAPSHOT_FRESHNESS_SECONDS:
@@ -312,6 +336,8 @@ def user_prompt() -> int:
     save_state(session_id, state)
     stamp = time.strftime("%H:%M", time.localtime(now))
     print(f"AMG 截至 {stamp} 有 {total} 条未读，可用 amg_apps 查看。可自行决定何时查看。")
+    if has_feishu:
+        print('AMG：回复飞书资源（feishu_*）时 amg_send 卡片模式必须传 card_spec（或 Schema 2.0 card）；仅单行纯文本确认才用 render_mode: "text"。')
     return 0
 
 

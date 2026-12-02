@@ -18,7 +18,7 @@ Unread state is passive. The session start line and the throttled turn hints rep
 
 ## Send a message
 
-`amg_send` takes `format`, `target`, `title`, `content` (optional when `mode: "update"` provides `card`), `data`, plus optional channel extensions (`mode`: `send`/`reply`/`update`, `message_id`, `reply_to_event_id`, `reply_in_thread`, `render_mode`, `card`) for outbound-capable App resources such as `feishu_<resource_id>`. Use `mode: "update"` with `message_id` to patch interactive Schema 2.0 cards in place. The sender identity comes from the registered session, never from an argument. Use `target` values such as `inbox.<id>` or a registered App resource ID.
+`amg_send` takes `format`, `target`, `title`, `content` (required for Inbox and `render_mode: "text"`, optional when `card_spec` or `card` is provided), `data`, plus optional channel extensions (`mode`: `send`/`reply`/`update`, `message_id`, `reply_to_event_id`, `reply_in_thread`, `render_mode`, `card_spec`, `card`) for outbound-capable App resources such as `feishu_<resource_id>`. On Feishu (`feishu_*`), card mode (default) requires `card_spec` (recommended structured Schema 2.0 spec with `summary`, `facts`, `handoffs`, single-line collapsed-by-default `tasks`, `details`, `resolved`, `revision`) or a valid Schema 2.0 `card` object — flat Markdown card fallback is disabled; use `render_mode: "text"` only for a brief one-line plain-text ack, and `mode: "update"` with `message_id` + `card_spec`/`card` to patch interactive cards in place. Non-Feishu targets (`inbox.<id>`) are unaffected. The sender identity comes from the registered session, never from an argument.
 
 ## Subscribe
 

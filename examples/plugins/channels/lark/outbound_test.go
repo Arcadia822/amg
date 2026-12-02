@@ -11,28 +11,27 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
-func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
+func TestHandleSendProactiveCardSpecEnforcementAndPlainText(t *testing.T) {
 	platform := fakelark.New(t)
 	app := newFakeApp()
 	b := newThreadBridge(t, platform, app)
 	scope := newFakeToolCall(app, "sess_worker")
 	scope.caller.OperationID = "op-proactive-1"
 
-	// 1. Default Markdown-as-card rendering with title.
+	// 1. Default card send with card_spec compiles to Feishu Schema 2.0 interactive card.
 	raw, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
 		AppID:           "lark",
 		ResourceID:      b.resource.ID,
 		SenderSessionID: "sess_worker",
 		SenderOwnerID:   "agent_owner",
 		Request: model.SendRequest{
-			Format:  "amg.message.v1",
-			Target:  b.resource.ID,
-			Title:   "每日进展汇总",
-			Content: "## 完成项\n- 构建通过\n- 覆盖测试",
+			Format:   "amg.message.v1",
+			Target:   b.resource.ID,
+			CardSpec: json.RawMessage(`{"title":"每日进展汇总","summary":"构建与测试均通过。","facts":[{"label":"构建","state":"pass"},{"label":"覆盖测试","state":"pass"}],"tasks":[{"id":"T-1","title":"发布检查","state":"running"}]}`),
 		},
 	})
 	if err != nil {
-		t.Fatalf("proactive card send failed: %v", err)
+		t.Fatalf("proactive card_spec send failed: %v", err)
 	}
 	receipt, ok := raw.(outboundReceipt)
 	if !ok {
@@ -65,17 +64,8 @@ func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
 	if titleObj["content"] != "每日进展汇总" {
 		t.Fatalf("expected card title, got %+v", card["header"])
 	}
-	body, _ := card["body"].(map[string]any)
-	elements, _ := body["elements"].([]any)
-	if len(elements) != 1 {
-		t.Fatalf("expected 1 markdown element, got %+v", body)
-	}
-	elem, _ := elements[0].(map[string]any)
-	if elem["tag"] != "markdown" || elem["content"] != "## 完成项\n- 构建通过\n- 覆盖测试" {
-		t.Fatalf("unexpected markdown element: %+v", elem)
-	}
 
-	// 2. Proactive send without title omits header.
+	// 2. Hard enforcement (Option A): flat markdown content without card_spec or card is REJECTED.
 	scope.caller.OperationID = ""
 	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
 		AppID:      "lark",
@@ -83,15 +73,41 @@ func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
 		Request: model.SendRequest{
 			Format:  "amg.message.v1",
 			Target:  b.resource.ID,
+			Title:   "禁止兜底",
 			Content: "plain markdown body",
 		},
-	}); err != nil {
-		t.Fatalf("titleless card send failed: %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "card_spec") || !strings.Contains(err.Error(), `render_mode:"text"`) {
+		t.Fatalf("expected actionable card_spec hard enforcement error, got %v", err)
 	}
-	var titleless map[string]any
-	_ = json.Unmarshal([]byte(platform.Sends()[1].Content), &titleless)
-	if _, hasHeader := titleless["header"]; hasHeader {
-		t.Fatalf("titleless card should omit header, got %+v", titleless["header"])
+	if len(platform.Sends()) != 1 {
+		t.Fatalf("rejected flat markdown send must not touch platform, got %d sends", len(platform.Sends()))
+	}
+
+	// 2b. Reject combining card_spec with card, and card_spec with render_mode=text.
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:   "amg.message.v1",
+			Target:   b.resource.ID,
+			CardSpec: json.RawMessage(`{"summary":"hi"}`),
+			Card:     json.RawMessage(`{"schema":"2.0","body":{"elements":[]}}`),
+		},
+	}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected card_spec+card rejection, got %v", err)
+	}
+	if _, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+		AppID:      "lark",
+		ResourceID: b.resource.ID,
+		Request: model.SendRequest{
+			Format:     "amg.message.v1",
+			Target:     b.resource.ID,
+			RenderMode: renderModeText,
+			Content:    "ack",
+			CardSpec:   json.RawMessage(`{"summary":"hi"}`),
+		},
+	}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected card_spec+text rejection, got %v", err)
 	}
 
 	// 3. Explicit plain-text option.
@@ -113,7 +129,7 @@ func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
 	if textReceipt.RenderMode != renderModeText || textReceipt.MessageID == "" {
 		t.Fatalf("unexpected plain-text receipt: %+v", textReceipt)
 	}
-	last := platform.Sends()[2]
+	last := platform.Sends()[1]
 	if last.MsgType != msgTypeText || !strings.Contains(last.Content, "纯文本标题") || !strings.Contains(last.Content, "正文第一行") {
 		t.Fatalf("expected plain-text message, got %+v", last)
 	}
@@ -132,7 +148,7 @@ func TestHandleSendProactiveMarkdownCardAndPlainText(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("custom card send failed: %v", err)
 	}
-	if got := platform.Sends()[3]; got.MsgType != msgTypeInteractive || got.Content != customCard {
+	if got := platform.Sends()[2]; got.MsgType != msgTypeInteractive || got.Content != customCard {
 		t.Fatalf("custom card must pass through verbatim, got %+v", got)
 	}
 }
@@ -145,15 +161,14 @@ func TestHandleSendReplyModeCardThreadAndReplay(t *testing.T) {
 	recorder := &replyRecorder{}
 	scope.recorder = recorder
 
-	// 1. Reply mode renders Markdown card by default and records verified receipt.
+	// 1. Reply mode renders card_spec into Schema 2.0 card and records verified receipt.
 	raw, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
 		AppID:      "lark",
 		ResourceID: b.resource.ID,
 		Request: model.SendRequest{
 			Format:         "amg.message.v1",
 			Target:         b.resource.ID,
-			Title:          "任务回复",
-			Content:        "已完成：\n1. 第一步\n2. 第二步",
+			CardSpec:       json.RawMessage(`{"title":"任务回复","summary":"已完成全部两步。","status":"done"}`),
 			Mode:           sendModeReply,
 			ReplyToEventID: "evt_inbound_card_1",
 		},
@@ -189,7 +204,7 @@ func TestHandleSendReplyModeCardThreadAndReplay(t *testing.T) {
 		Request: model.SendRequest{
 			Format:         "amg.message.v1",
 			Target:         b.resource.ID,
-			Content:        "线程卡片回复",
+			CardSpec:       json.RawMessage(`{"summary":"线程卡片回复"}`),
 			ReplyToEventID: "evt_inbound_thread_2",
 			ReplyInThread:  true,
 		},
@@ -222,7 +237,7 @@ func TestHandleSendReplyModeCardThreadAndReplay(t *testing.T) {
 		Request: model.SendRequest{
 			Format:         "amg.message.v1",
 			Target:         b.resource.ID,
-			Content:        "retry wording",
+			CardSpec:       json.RawMessage(`{"summary":"retry wording"}`),
 			ReplyToEventID: "evt_inbound_replayed",
 		},
 	})
@@ -279,7 +294,7 @@ func TestHandleSendRefusalsAndAbandonmentBoundaries(t *testing.T) {
 		Request: model.SendRequest{
 			Format:         "amg.message.v1",
 			Target:         b.resource.ID,
-			Content:        "will be refused",
+			CardSpec:       json.RawMessage(`{"summary":"will be refused"}`),
 			ReplyToEventID: "evt_refused_1",
 		},
 	}); err == nil {
@@ -296,7 +311,7 @@ func TestHandleSendRefusalsAndAbandonmentBoundaries(t *testing.T) {
 		Request: model.SendRequest{
 			Format:         "amg.message.v1",
 			Target:         b.resource.ID,
-			Content:        "unknown outcome",
+			CardSpec:       json.RawMessage(`{"summary":"unknown outcome"}`),
 			ReplyToEventID: "evt_500_1",
 		},
 	}); err == nil {
@@ -347,24 +362,23 @@ func TestHandleSendUpdateCardViaPatchAndBoundaries(t *testing.T) {
 		t.Fatalf("unexpected platform patch: %+v", patches)
 	}
 
-	// 2. Omitted mode with message_id + title/Markdown content renders Schema 2.0 Markdown card and patches.
-	rawMD, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
+	// 2. Omitted mode with message_id + card_spec compiles Schema 2.0 card and patches.
+	rawSpec, err := b.handleSend(context.Background(), scope, model.AppSendRequest{
 		AppID:      "lark",
 		ResourceID: b.resource.ID,
 		Request: model.SendRequest{
 			Format:    "amg.message.v1",
 			Target:    b.resource.ID,
 			MessageID: "om_decision_card_2",
-			Title:     "交接状态更新",
-			Content:   "- 状态：`resolved`\n- 按钮已锁定",
+			CardSpec:  json.RawMessage(`{"title":"交接状态更新","resolved":"已处理，按钮已锁定","revision":"18:30"}`),
 		},
 	})
 	if err != nil {
-		t.Fatalf("update markdown card failed: %v", err)
+		t.Fatalf("update card_spec failed: %v", err)
 	}
-	mdReceipt := rawMD.(outboundReceipt)
-	if mdReceipt.Mode != sendModeUpdate || mdReceipt.MessageID != "om_decision_card_2" || mdReceipt.Verified {
-		t.Fatalf("unexpected markdown update receipt: %+v", mdReceipt)
+	specReceipt := rawSpec.(outboundReceipt)
+	if specReceipt.Mode != sendModeUpdate || specReceipt.MessageID != "om_decision_card_2" || specReceipt.Verified {
+		t.Fatalf("unexpected card_spec update receipt: %+v", specReceipt)
 	}
 	patches = platform.Patches()
 	if len(patches) != 2 || patches[1].MessageID != "om_decision_card_2" {
@@ -374,12 +388,23 @@ func TestHandleSendUpdateCardViaPatchAndBoundaries(t *testing.T) {
 	if err := json.Unmarshal([]byte(patches[1].Content), &patchedCard); err != nil || patchedCard["schema"] != "2.0" {
 		t.Fatalf("expected valid Schema 2.0 patched card, got %q (%v)", patches[1].Content, err)
 	}
+	if patchedCard["header"].(map[string]any)["template"] != "grey" {
+		t.Fatalf("expected grey resolved header on patched card, got %+v", patchedCard["header"])
+	}
 
 	// 3. Invalid update inputs must fail before any platform PATCH.
 	for _, tc := range []struct {
 		name string
 		req  model.AppSendRequest
 	}{
+		{
+			name: "update with flat content only rejected",
+			req: model.AppSendRequest{
+				AppID:      "lark",
+				ResourceID: b.resource.ID,
+				Request:    model.SendRequest{Format: "amg.message.v1", Target: b.resource.ID, Mode: sendModeUpdate, MessageID: "om_1", Title: "T", Content: "plain markdown"},
+			},
+		},
 		{
 			name: "non-owner-dm resource",
 			req: model.AppSendRequest{

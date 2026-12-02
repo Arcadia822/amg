@@ -105,12 +105,29 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("rejected authorization checks must not touch platform, got %+v", e.fake.Sends())
 	}
 
-	// 3. Proactive amg_send targeting owner-bound feishu_<resource_id> renders Schema 2.0 Markdown card.
-	proactiveRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+	// 3a. Hard enforcement (Option A): flat markdown content without card_spec or card must fail before touching platform.
+	if _, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
 		"format":"amg.message.v1",
 		"target":"`+resource.ID+`",
 		"title":"定时进展汇报",
 		"content":"### 当前状态\n- CI 全部绿灯"
+	}`)); err == nil || !strings.Contains(err.Error(), "card_spec") {
+		t.Fatalf("flat markdown card fallback must be rejected with card_spec guidance, got %v", err)
+	}
+	if len(e.fake.Sends()) != 0 {
+		t.Fatalf("rejected flat markdown send must not touch platform, got %+v", e.fake.Sends())
+	}
+
+	// 3b. Proactive amg_send targeting owner-bound feishu_<resource_id> with card_spec (no content) renders Schema 2.0 card.
+	proactiveRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"card_spec":{
+			"title":"定时进展汇报",
+			"summary":"CI 全部绿灯。",
+			"facts":[{"label":"CI","value":"100%","state":"pass"}],
+			"tasks":[{"id":"T-1","title":"发布检查","state":"running"}]
+		}
 	}`))
 	if err != nil {
 		t.Fatalf("proactive amg_send failed: %v", err)
@@ -223,14 +240,13 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		t.Fatal("timed out waiting for inbound wake notification 1")
 	}
 
-	// Reply using unified amg_send with Markdown card rendering.
+	// Reply using unified amg_send with card_spec (no content required).
 	replyRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
 		"format":"amg.message.v1",
 		"target":"`+resource.ID+`",
 		"mode":"reply",
 		"reply_to_event_id":"`+inboundEventID+`",
-		"title":"进度汇报",
-		"content":"- 已完成 **amg_send** 卡片接入"
+		"card_spec":{"title":"进度汇报","summary":"已完成 amg_send card_spec 接入。","status":"done"}
 	}`))
 	if err != nil {
 		t.Fatalf("unified amg_send reply failed: %v", err)
@@ -272,8 +288,7 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		"format":"amg.message.v1",
 		"target":"`+resource.ID+`",
 		"reply_to_event_id":"`+inboundEventID+`",
-		"title":"进度汇报",
-		"content":"- 已完成 **amg_send** 卡片接入"
+		"card_spec":{"title":"进度汇报","summary":"已完成 amg_send card_spec 接入。","status":"done"}
 	}`))
 	if err != nil {
 		t.Fatalf("replay amg_send failed: %v", err)
@@ -290,7 +305,7 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		"format":"amg.message.v1",
 		"target":"`+resource.ID+`",
 		"reply_to_event_id":"`+inboundEventID+`",
-		"content":"never delivered to me"
+		"card_spec":{"summary":"never delivered to me"}
 	}`)); !errors.Is(err, core.ErrForbidden) {
 		t.Fatalf("non-woken session must be forbidden from replying, got %v", err)
 	}
@@ -382,7 +397,7 @@ func TestLarkUnifiedAmgSendProactiveReplyCardAndAuthBoundaries(t *testing.T) {
 		"target":"`+resource.ID+`",
 		"mode":"reply",
 		"reply_to_event_id":"`+groupEventID+`",
-		"content":"should refuse group reply"
+		"card_spec":{"summary":"should refuse group reply"}
 	}`)); !errors.Is(err, core.ErrForbidden) {
 		t.Fatalf("group inbound event reply via amg_send must be forbidden, got %v", err)
 	}
@@ -544,23 +559,32 @@ func TestLarkAmgSendUpdateCardInPlaceAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("expected Schema 2.0 card with disabled button, got %+v", patchedObj)
 	}
 
-	// 5. Update via title + Markdown content renders Schema 2.0 card and patches in place without sending a new message.
-	sendsCountBeforeMDUpdate := len(e.fake.Sends())
-	mdUpdateRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+	// 5. Flat content-only update is rejected; update via card_spec compiles Schema 2.0 card and patches in place without sending a new message.
+	sendsCountBeforeSpecUpdate := len(e.fake.Sends())
+	if _, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
 		"format":"amg.message.v1",
 		"target":"`+resource.ID+`",
 		"mode":"update",
 		"message_id":"`+cardMsgID+`",
-		"title":"后续进展 (resolved)",
-		"content":"- 已同步锁定交互状态"
+		"title":"禁止兜底",
+		"content":"plain markdown"
+	}`)); err == nil || !strings.Contains(err.Error(), "card_spec or card is required") {
+		t.Fatalf("expected content-only update rejection, got %v", err)
+	}
+	specUpdateRes, err := e.tools.Call(ctx, ownerSess.ID, "amg_send", json.RawMessage(`{
+		"format":"amg.message.v1",
+		"target":"`+resource.ID+`",
+		"mode":"update",
+		"message_id":"`+cardMsgID+`",
+		"card_spec":{"title":"后续进展 (resolved)","resolved":"已同步锁定交互状态","revision":"18:45"}
 	}`))
 	if err != nil {
-		t.Fatalf("markdown card update failed: %v", err)
+		t.Fatalf("card_spec update failed: %v", err)
 	}
-	if mdMap := mdUpdateRes.(map[string]any); mdMap["mode"] != "update" || mdMap["message_id"] != cardMsgID || mdMap["verified"] != false {
-		t.Fatalf("unexpected markdown update receipt: %+v", mdMap)
+	if specMap := specUpdateRes.(map[string]any); specMap["mode"] != "update" || specMap["message_id"] != cardMsgID || specMap["verified"] != false {
+		t.Fatalf("unexpected card_spec update receipt: %+v", specMap)
 	}
-	if len(e.fake.Sends()) != sendsCountBeforeMDUpdate {
+	if len(e.fake.Sends()) != sendsCountBeforeSpecUpdate {
 		t.Fatalf("in-place card update must not create new messages")
 	}
 	if len(e.fake.Patches()) != 2 || e.fake.Patches()[1].MessageID != cardMsgID {

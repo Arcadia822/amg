@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/arcadia/amg/pkg/model"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -183,10 +184,28 @@ func buildOutboundPayload(req model.SendRequest) (replyPayloadSpec, string, erro
 	if rawCard == "null" {
 		rawCard = ""
 	}
+	rawCardSpec := strings.TrimSpace(string(req.CardSpec))
+	if rawCardSpec == "null" {
+		rawCardSpec = ""
+	}
+	if rawCard != "" && rawCardSpec != "" {
+		return replyPayloadSpec{}, "", fmt.Errorf("card_spec cannot be combined with card")
+	}
 
 	switch renderMode {
 	case "", renderModeCard:
-		renderMode = renderModeCard
+		if rawCardSpec != "" {
+			cardJSON, err := compileCardSpecJSON(rawCardSpec, time.Now())
+			if err != nil {
+				return replyPayloadSpec{}, "", err
+			}
+			return replyPayloadSpec{
+				MsgType:       msgTypeInteractive,
+				Content:       cardJSON,
+				ReplyInThread: req.ReplyInThread,
+				RenderMode:    renderModeCard,
+			}, "", nil
+		}
 		if rawCard != "" {
 			normalized, err := normalizeSchema2Card(rawCard)
 			if err != nil {
@@ -199,21 +218,16 @@ func buildOutboundPayload(req model.SendRequest) (replyPayloadSpec, string, erro
 				RenderMode:    renderModeCard,
 			}, "", nil
 		}
-		if strings.TrimSpace(req.Content) == "" {
-			return replyPayloadSpec{}, "", fmt.Errorf("content is required when card is omitted")
-		}
-		cardJSON, err := renderMarkdownCard(req.Title, req.Content)
-		if err != nil {
-			return replyPayloadSpec{}, "", err
-		}
-		return replyPayloadSpec{
-			MsgType:       msgTypeInteractive,
-			Content:       cardJSON,
-			ReplyInThread: req.ReplyInThread,
-			RenderMode:    renderModeCard,
-		}, "", nil
+		return replyPayloadSpec{}, "", fmt.Errorf(
+			`Feishu card sends require "card_spec" (recommended) or a Schema 2.0 "card" object; flat markdown fallback is disabled. ` +
+				`Example: card_spec={"title":"标题","summary":"1-2句结论","facts":[{"label":"状态","state":"pass"}],"tasks":[{"id":"T-1","title":"任务","state":"running"}]}. ` +
+				`For a brief one-line plain-text ack (send/reply only), set render_mode:"text"`,
+		)
 
 	case renderModeText:
+		if rawCardSpec != "" {
+			return replyPayloadSpec{}, "", fmt.Errorf("card_spec cannot be combined with render_mode %q", renderModeText)
+		}
 		if rawCard != "" {
 			return replyPayloadSpec{}, "", fmt.Errorf("card cannot be combined with render_mode %q", renderModeText)
 		}
