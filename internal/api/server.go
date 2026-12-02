@@ -511,8 +511,9 @@ func (s *Server) routes() error {
 			return
 		}
 		var p struct {
-			Name    string `json:"name"`
-			AgentID string `json:"agent_id"`
+			Name                 string `json:"name"`
+			AgentID              string `json:"agent_id"`
+			MigrateSubscriptions *bool  `json:"migrate_subscriptions,omitempty"`
 		}
 		if err := decode(w, r, &p); err != nil {
 			reply(w, r, nil, err)
@@ -527,7 +528,9 @@ func (s *Server) routes() error {
 		if name == "" {
 			name = agentID
 		}
-		att, err := s.Core.AttachSessionAgent(r.Context(), id, name)
+		att, err := s.Core.AttachSessionAgent(r.Context(), id, name, core.AttachSessionAgentOptions{
+			MigrateSubscriptions: p.MigrateSubscriptions,
+		})
 		reply(w, r, att, err)
 	})
 	s.mux.HandleFunc("GET /api/v1/owners/{owner_id}/mail-holds", func(w http.ResponseWriter, r *http.Request) {

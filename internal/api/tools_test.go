@@ -678,6 +678,19 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 			},
 			rejects: []string{`{"conditions":[]}`, `{"app_id":"github","unknown":true}`},
 		},
+		{
+			tool: "amg_agent_claim",
+			accepts: []string{
+				`{"name":"factory-io-mono.luna"}`,
+				`{"name":"factory-io-mono.luna","migrate_subscriptions":true}`,
+				`{"name":"factory-io-mono.luna","migrate_subscriptions":false}`,
+			},
+			rejects: []string{
+				`{}`,
+				`{"name":"factory-io-mono.luna","migrate_subscriptions":"yes"}`,
+				`{"name":"factory-io-mono.luna","extra":1}`,
+			},
+		},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			schema := compileTool(t, definitions, tc.tool)

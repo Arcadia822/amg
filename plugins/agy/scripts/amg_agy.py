@@ -2305,7 +2305,7 @@ def _post_tool_call_effects(session_id: str, tool_name: str, arguments: dict, te
             _remove_desired_subscription(session_id, str(arguments.get("subscription_id") or ""))
         except OSError:
             pass
-    if tool_name in ("amg_inbox_create", "amg_subscribe", "amg_unsubscribe"):
+    if tool_name in ("amg_inbox_create", "amg_subscribe", "amg_unsubscribe", "amg_agent_claim", "amg_timer_set", "amg_timer_cancel"):
         try:
             (session_dir(session_id) / "subscriptions.json").unlink(missing_ok=True)
         except OSError:

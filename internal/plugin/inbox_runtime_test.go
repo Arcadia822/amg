@@ -1143,3 +1143,122 @@ func TestRuntimeCreateWriteIsBoundedWhenPluginStalls(t *testing.T) {
 		t.Fatal("Registry.Close deadlocked on the stalled plugin")
 	}
 }
+
+func TestInboxListToolOwnerScopedAndNoTokenLeak(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := New(context.Background(), Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("New registry: %v", err)
+	}
+	defer reg.Close()
+
+	// Verify amg_inbox_list is published in AppTools under InboxAppID.
+	found := false
+	for _, tool := range reg.AppTools() {
+		if tool.Name == "amg_inbox_list" {
+			found = true
+			if tool.App != InboxAppID {
+				t.Fatalf("expected amg_inbox_list to belong to %q, got %q", InboxAppID, tool.App)
+			}
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("amg_inbox_list not found in AppTools")
+	}
+
+	lunaProfile := model.NewSessionProfile("factory-io-mono.luna", "agy", "/tmp/mono")
+	otherProfile := model.NewSessionProfile("other.agent", "agy", "/tmp/other")
+
+	activeBox, activeToken, err := reg.Inbox().CreateInbox("Luna Active", lunaProfile, "sess_old")
+	if err != nil {
+		t.Fatalf("create active inbox: %v", err)
+	}
+	closedBox, closedToken, err := reg.Inbox().CreateInbox("Luna Closed", lunaProfile, "sess_old")
+	if err != nil {
+		t.Fatalf("create closed inbox: %v", err)
+	}
+	if _, err := reg.Inbox().CloseInbox(closedBox.ID); err != nil {
+		t.Fatalf("close inbox: %v", err)
+	}
+	_, otherToken, err := reg.Inbox().CreateInbox("Other Inbox", otherProfile, "sess_other")
+	if err != nil {
+		t.Fatalf("create other inbox: %v", err)
+	}
+
+	// A new session taking over factory-io-mono.luna sees owner-scoped inboxes without tokens.
+	ctx := context.Background()
+	newLunaScope := fixtureToolCall{appID: InboxAppID, caller: model.CallerRef{SessionID: "sess_new", OwnerID: "factory-io-mono.luna"}}
+	rawActive, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: newLunaScope}, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("amg_inbox_list active: %v", err)
+	}
+	activeJSON, err := json.Marshal(rawActive)
+	if err != nil {
+		t.Fatalf("marshal active result: %v", err)
+	}
+	if strings.Contains(string(activeJSON), activeToken) || strings.Contains(string(activeJSON), closedToken) ||
+		strings.Contains(string(activeJSON), otherToken) || strings.Contains(string(activeJSON), `"token"`) {
+		t.Fatalf("amg_inbox_list leaked token in payload: %s", activeJSON)
+	}
+	var parsedActive struct {
+		Inboxes []InboxSummary `json:"inboxes"`
+	}
+	if err := json.Unmarshal(activeJSON, &parsedActive); err != nil {
+		t.Fatalf("decode active result: %v", err)
+	}
+	if len(parsedActive.Inboxes) != 1 {
+		t.Fatalf("expected 1 active inbox for luna, got %d: %s", len(parsedActive.Inboxes), activeJSON)
+	}
+	got := parsedActive.Inboxes[0]
+	if got.ID != activeBox.ID || got.Name != "Luna Active" || got.Channel != "inbox."+activeBox.ID ||
+		got.OwnerID != "factory-io-mono.luna" || got.Status != AppResourceStatusActive || got.CreatedAt.IsZero() {
+		t.Fatalf("unexpected inbox summary: %+v", got)
+	}
+
+	// status="all" includes closed inboxes of the same owner, still without tokens.
+	rawAll, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: newLunaScope}, json.RawMessage(`{"status":"all"}`))
+	if err != nil {
+		t.Fatalf("amg_inbox_list all: %v", err)
+	}
+	allJSON, _ := json.Marshal(rawAll)
+	if strings.Contains(string(allJSON), activeToken) || strings.Contains(string(allJSON), closedToken) || strings.Contains(string(allJSON), `"token"`) {
+		t.Fatalf("amg_inbox_list(all) leaked token: %s", allJSON)
+	}
+	var parsedAll struct {
+		Inboxes []InboxSummary `json:"inboxes"`
+	}
+	if err := json.Unmarshal(allJSON, &parsedAll); err != nil {
+		t.Fatalf("decode all result: %v", err)
+	}
+	if len(parsedAll.Inboxes) != 2 {
+		t.Fatalf("expected 2 inboxes with status=all, got %d: %s", len(parsedAll.Inboxes), allJSON)
+	}
+
+	// Unrelated owner cannot see luna's inboxes.
+	otherScope := fixtureToolCall{appID: InboxAppID, caller: model.CallerRef{SessionID: "sess_other", OwnerID: "other.agent"}}
+	rawOther, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: otherScope}, json.RawMessage(`{"status":"all"}`))
+	if err != nil {
+		t.Fatalf("amg_inbox_list other: %v", err)
+	}
+	otherJSON, _ := json.Marshal(rawOther)
+	var parsedOther struct {
+		Inboxes []InboxSummary `json:"inboxes"`
+	}
+	_ = json.Unmarshal(otherJSON, &parsedOther)
+	if len(parsedOther.Inboxes) != 1 || parsedOther.Inboxes[0].OwnerID != "other.agent" {
+		t.Fatalf("expected only other.agent's inbox, got %s", otherJSON)
+	}
+
+	// Cross-app scope, invalid status, and unknown arguments are rejected.
+	wrongAppScope := fixtureToolCall{appID: "github", caller: model.CallerRef{SessionID: "sess_new", OwnerID: "factory-io-mono.luna"}}
+	if _, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: wrongAppScope}, json.RawMessage(`{}`)); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected cross-app scope to fail with ErrForbidden, got %v", err)
+	}
+	if _, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: newLunaScope}, json.RawMessage(`{"status":"bogus"}`)); err == nil {
+		t.Fatalf("expected invalid status to be rejected")
+	}
+	if _, err := reg.CallAppTool(ctx, model.AppToolCall{Name: "amg_inbox_list", App: InboxAppID, Scope: newLunaScope}, json.RawMessage(`{"owner_id":"other.agent"}`)); err == nil {
+		t.Fatalf("expected unknown argument to be rejected")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -190,6 +191,30 @@ type Response struct {
 	NextFireAt           string `json:"next_fire_at,omitempty"`
 	Fire                 string `json:"fire,omitempty"`
 	TerminalAt           string `json:"terminal_at,omitempty"`
+}
+
+// TimerSummary is one entry returned by amg_timer_list.
+type TimerSummary struct {
+	ID             string          `json:"id"`
+	OwnerID        string          `json:"owner_id,omitempty"`
+	SessionID      string          `json:"session_id,omitempty"`
+	Target         string          `json:"target"`
+	Status         string          `json:"status"`
+	Kind           string          `json:"kind"`
+	At             string          `json:"at,omitempty"`
+	In             string          `json:"in,omitempty"`
+	Every          string          `json:"every,omitempty"`
+	Cron           string          `json:"cron,omitempty"`
+	Note           string          `json:"note,omitempty"`
+	Data           json.RawMessage `json:"data,omitempty"`
+	NextFireAt     string          `json:"next_fire_at,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	SubscriptionID string          `json:"subscription_id,omitempty"`
+}
+
+// ListResponse is the tool result for amg_timer_list.
+type ListResponse struct {
+	Timers []TimerSummary `json:"timers"`
 }
 
 // App is the Timer App. It binds its long-lived scope once at startup and reads
@@ -449,4 +474,55 @@ func responseFor(record *Record) Response {
 		out.TerminalAt = record.TerminalAt.UTC().Format(time.RFC3339)
 	}
 	return out
+}
+
+func summaryFor(record *Record) TimerSummary {
+	target := "session"
+	if record.Mode == modeAgent {
+		target = "agent"
+	}
+	summary := TimerSummary{
+		ID:             record.ID,
+		OwnerID:        record.Caller.OwnerID,
+		SessionID:      record.Caller.SessionID,
+		Target:         target,
+		Status:         record.Status,
+		Kind:           string(record.Kind),
+		Note:           record.Note,
+		Data:           record.Data,
+		CreatedAt:      record.CreatedAt.UTC().Format(time.RFC3339),
+		SubscriptionID: record.Prepare.SubscriptionID,
+	}
+	switch {
+	case !record.Spec.At.IsZero():
+		summary.Kind = "at"
+		summary.At = record.Spec.At.UTC().Format(time.RFC3339)
+	case record.Spec.In > 0:
+		summary.Kind = "in"
+		summary.In = formatCompactDuration(record.Spec.In)
+	case record.Spec.Every > 0:
+		summary.Kind = "every"
+		summary.Every = formatCompactDuration(record.Spec.Every)
+	case record.Spec.Cron != "":
+		summary.Kind = "cron"
+		summary.Cron = record.Spec.Cron
+	}
+	if record.Status == StatusArmed && !record.DueAt.IsZero() {
+		summary.NextFireAt = record.DueAt.UTC().Format(time.RFC3339)
+	}
+	return summary
+}
+
+// formatCompactDuration formats a duration without redundant trailing zero
+// units (e.g. "15m0s" -> "15m", "1h0m0s" -> "1h") so round-tripped schedule
+// strings match canonical human-authored durations.
+func formatCompactDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }

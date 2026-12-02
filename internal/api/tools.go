@@ -243,8 +243,9 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"group_id": str("群 ID 或群 key"),
 			"reason":   str("可选关闭原因"),
 		}, []string{"group_id"}, nil, nil},
-		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。名称不存在时自动登记。当前持有者为 agy 会话时可立即顶替。其他活跃会话须心跳失联超过 2 分钟才可顶替。顶替会取消旧会话的活跃会话订阅。", map[string]any{
-			"name": str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
+		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。名称不存在时自动登记。当前持有者为 agy 会话时可立即顶替。其他活跃会话须心跳失联超过 2 分钟才可顶替。默认将旧会话活跃的 in-session 订阅迁移到当前会话（去重）；显式传 migrate_subscriptions=false 时改为取消旧订阅。", map[string]any{
+			"name":                  str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
+			"migrate_subscriptions": map[string]any{"type": "boolean", "description": "顶替旧会话时是否迁移其活跃的 in-session 订阅到当前会话（默认 true；false 时取消旧订阅）"},
 		}, []string{"name"}, nil, nil},
 	}
 	if len(defs) > 0 {
@@ -1286,12 +1287,15 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		return t.Core.CloseGroup(ctx, grp.ID, by, p.Reason)
 	case "amg_agent_claim":
 		var p struct {
-			Name string `json:"name"`
+			Name                 string `json:"name"`
+			MigrateSubscriptions *bool  `json:"migrate_subscriptions,omitempty"`
 		}
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		return t.Core.AttachSessionAgent(ctx, sessionID, p.Name)
+		return t.Core.AttachSessionAgent(ctx, sessionID, p.Name, core.AttachSessionAgentOptions{
+			MigrateSubscriptions: p.MigrateSubscriptions,
+		})
 	}
 	return nil, errors.New("unhandled tool")
 }

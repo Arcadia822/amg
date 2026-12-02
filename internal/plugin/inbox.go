@@ -197,6 +197,71 @@ func (s *InboxStore) Resources() []model.AppResource {
 	return out
 }
 
+// InboxSummary is the compact, token-free view returned by amg_inbox_list.
+type InboxSummary struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Channel   string    `json:"channel"`
+	OwnerID   string    `json:"owner_id"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func inboxOwnedBy(record inboxRecord, sessionID, ownerID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID != "" && record.Inbox.OwnerID == ownerID {
+		return true
+	}
+	if sessionID != "" && (record.Inbox.OwnerID == sessionID || (record.Inbox.OwnerID == "" && record.CreatorSessionID == sessionID)) {
+		return true
+	}
+	return false
+}
+
+// ListOwned returns token-free summaries of named Inboxes owned by sessionID or
+// ownerID, ordered oldest first. status must be "active" (default) or "all".
+func (s *InboxStore) ListOwned(sessionID, ownerID, status string) ([]InboxSummary, error) {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = AppResourceStatusActive
+	}
+	if status != AppResourceStatusActive && status != "all" {
+		return nil, fmt.Errorf("status must be %q or %q", AppResourceStatusActive, "all")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	records := sortInboxRecords(s.instances)
+	out := make([]InboxSummary, 0)
+	for _, record := range records {
+		if !inboxOwnedBy(record, sessionID, ownerID) {
+			continue
+		}
+		recStatus := record.Inbox.Status
+		if recStatus == "" {
+			recStatus = AppResourceStatusActive
+		}
+		if status == AppResourceStatusActive && recStatus != AppResourceStatusActive {
+			continue
+		}
+		createdAt := record.Inbox.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = record.CreatedAt
+		}
+		out = append(out, InboxSummary{
+			ID:        record.Inbox.ID,
+			Name:      record.Inbox.Name,
+			Channel:   record.Inbox.Channel,
+			OwnerID:   record.Inbox.OwnerID,
+			Status:    recStatus,
+			CreatedAt: createdAt.UTC(),
+		})
+	}
+	return out, nil
+}
+
 // ResourceByID resolves one instance by its stable identifier.
 func (s *InboxStore) ResourceByID(id string) (model.AppResource, bool) {
 	id = strings.TrimSpace(id)

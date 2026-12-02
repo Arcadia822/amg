@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -925,6 +926,23 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 				"required": []string{"name"},
 			},
 		},
+		{
+			Name:        "amg_inbox_list",
+			Description: "List named Inbox instances owned by the calling session or its stable owner (without exposing receiver tokens).",
+			App:         InboxAppID,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{
+						"type":        "string",
+						"enum":        []string{"active", "all"},
+						"default":     "active",
+						"description": "Filter Inboxes by status: active (default) or all (includes closed)",
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1025,6 +1043,8 @@ func (r *Registry) CallAppTool(ctx context.Context, call model.AppToolCall, args
 	switch name {
 	case "amg_inbox_create":
 		return r.callInboxCreate(ctx, call.Scope.Caller(), args)
+	case "amg_inbox_list":
+		return r.callInboxList(ctx, call.Scope.Caller(), args)
 	default:
 		return r.callExternalTool(ctx, call, args)
 	}
@@ -1064,6 +1084,35 @@ func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, 
 			"token":    token,
 			"how":      "store the Inbox id and token in the repository's private configuration and hand the token to this process through AMG_TOKEN_FILE; AMG does not write native Harness configuration",
 		},
+	}, nil
+}
+
+func (r *Registry) callInboxList(ctx context.Context, caller model.CallerRef, args json.RawMessage) (any, error) {
+	if r.inbox == nil {
+		return nil, fmt.Errorf("inbox app is unavailable")
+	}
+	var input struct {
+		Status string `json:"status"`
+	}
+	if len(bytes.TrimSpace(args)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(args))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	ownerID := strings.TrimSpace(caller.OwnerID)
+	if ownerID == "" && r.profileResolver != nil && caller.SessionID != "" {
+		if resolved, ok, resolveErr := r.profileResolver.SessionProfile(ctx, caller.SessionID); resolveErr == nil && ok {
+			ownerID = resolved.OwnerID
+		}
+	}
+	inboxes, err := r.inbox.ListOwned(caller.SessionID, ownerID, input.Status)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"inboxes": inboxes,
 	}, nil
 }
 
@@ -1973,6 +2022,7 @@ func (r *Registry) activateHost(host *ExternalPluginHost) {
 		claimed[name] = ""
 	}
 	claimed["amg_inbox_create"] = InboxAppID
+	claimed["amg_inbox_list"] = InboxAppID
 	for appID, defs := range tools {
 		if c, ok := r.compiled[appID]; !ok || c.App.PluginID != host.manifest.ID {
 			host.recordErr(fmt.Errorf("plugin %q declared a tool for unregistered app %q", host.manifest.ID, appID))

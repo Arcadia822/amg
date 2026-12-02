@@ -5,7 +5,7 @@ description: Use when this session needs to send or read AMG messages, Inboxes, 
 
 # AMG messaging
 
-This plugin registers the current session with an AMG gateway and exposes the gateway's own tools over MCP. The tool list is not defined here: it is whatever `GET /api/v1/tool-schemas` publishes, so `amg_apps`, `amg_app`, `amg_open`, `amg_send`, `amg_subscribe`, `amg_wait`, `amg_inbox_create` and the rest are available exactly as the gateway defines them.
+This plugin registers the current session with an AMG gateway and exposes the gateway's own tools over MCP. The tool list is not defined here: it is whatever `GET /api/v1/tool-schemas` publishes, so `amg_apps`, `amg_app`, `amg_open`, `amg_send`, `amg_subscribe`, `amg_wait`, `amg_inbox_create`, `amg_inbox_list`, `amg_timer_set`, `amg_timer_list`, `amg_timer_cancel`, `amg_agent_claim` and the rest are available exactly as the gateway defines them.
 
 ## Read before you claim
 
@@ -23,6 +23,12 @@ Unread state is passive. The session start line and the throttled turn hints rep
 ## Subscribe
 
 `amg_subscribe` creates an `in-session` subscription by default; it ends with this session. Pass `mode: "new-session"` only when a matching event should launch a fresh session. `enable-notify` controls notifications only — unread badges are always recorded. `amg_wait` is the pull path for notifications.
+
+## Session takeover & owner-scoped discovery
+
+- `amg_agent_claim` claims or takes over a stable Agent `name`. By default (`migrate_subscriptions: true`), active `in-session` subscriptions from the replaced session (`lark`, `inbox.*`, `timer.sub.*`, etc.) are automatically migrated to the claiming session with duplicate elimination; pass `migrate_subscriptions: false` to cancel them instead.
+- `amg_timer_list` (`status`: `"active"` default or `"all"`) lists timers owned by this session or its stable owner across session rotations.
+- `amg_inbox_list` (`status`: `"active"` default or `"all"`) lists named Inboxes owned by this session or its stable owner without exposing receiver tokens.
 
 ## When the gateway is unreachable
 

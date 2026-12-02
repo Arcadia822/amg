@@ -38,6 +38,7 @@ The gateway's own tool catalog is authoritative. Discover it with ` + "`amg_apps
 
 - ` + "`amg_send`" + ` takes ` + "`format`" + `, ` + "`target`" + `, ` + "`title`" + `, ` + "`content`" + ` (required for Inbox and ` + "`render_mode: \"text\"`" + `, optional when ` + "`card_spec`" + ` or ` + "`card`" + ` is supplied), and ` + "`data`" + `, plus optional channel extensions ` + "`mode`" + ` (` + "`send`" + ` / ` + "`reply`" + ` / ` + "`update`" + `), ` + "`message_id`" + `, ` + "`reply_to_event_id`" + `, ` + "`reply_in_thread`" + `, ` + "`render_mode`" + ` (` + "`card`" + ` / ` + "`text`" + `), ` + "`card_spec`" + `, and ` + "`card`" + `. Sender identity comes from the registered session, never an argument.
 - ` + "`amg_subscribe`" + ` defaults to the App's declared mode. Pass ` + "`mode`" + ` and ` + "`enable-notify`" + ` explicitly when the lifecycle matters.
+- ` + "`amg_agent_claim`" + ` claims or takes over a stable Agent ` + "`name`" + ` and automatically migrates active ` + "`in-session`" + ` subscriptions from the replaced session by default (` + "`migrate_subscriptions: false`" + ` cancels them instead). Use ` + "`amg_timer_list`" + ` and ` + "`amg_inbox_list`" + ` to inspect owner-scoped timers and named Inboxes (without leaking tokens) across session rotations.
 - Opening or clearing an event is not proof that the business task completed. Report the actual result.
 
 ## Human channel

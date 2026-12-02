@@ -636,6 +636,7 @@ func TestToolSchemasMatchTheirArguments(t *testing.T) {
 	}
 	check(toolSet, setArgs{})
 	check(toolCancel, cancelArgs{})
+	check(toolList, listArgs{})
 	oneOf, ok := byName[toolSet].InputSchema["oneOf"].([]any)
 	if !ok || len(oneOf) != 4 {
 		t.Fatalf("expected exactly one required schedule field per branch, got %v", oneOf)
@@ -997,6 +998,7 @@ func TestToolsRefuseWithoutAnAttachedScope(t *testing.T) {
 	for _, call := range []struct{ name, args string }{
 		{toolSet, `{"in":"1s"}`},
 		{toolCancel, `{"id":"tmr_1"}`},
+		{toolList, `{}`},
 	} {
 		if _, err := app.Call(context.Background(), model.AppToolCall{Name: call.name, App: AppID, Scope: tool}, json.RawMessage(call.args)); err == nil {
 			t.Fatalf("%s worked without an attached App scope", call.name)
@@ -1004,5 +1006,109 @@ func TestToolsRefuseWithoutAnAttachedScope(t *testing.T) {
 	}
 	if _, err := app.Call(context.Background(), model.AppToolCall{Name: toolSet}, json.RawMessage(`{"in":"1s"}`)); !errors.Is(err, model.ErrForbidden) {
 		t.Fatalf("expected a call without a caller scope to be refused, got %v", err)
+	}
+	if _, err := app.Call(context.Background(), model.AppToolCall{Name: toolList}, json.RawMessage(`{}`)); !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected amg_timer_list without a caller scope to be refused, got %v", err)
+	}
+}
+
+func TestListTimersOwnerScopedAndFiltered(t *testing.T) {
+	oldSess := newHarness(t, model.CallerRef{SessionID: "sess_old", OwnerID: "proj.luna"})
+	futureAt := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+
+	tAt, err := oldSess.set(`{"at":"` + futureAt.Format(time.RFC3339) + `","note":"one-shot-at","data":{"k":1}}`)
+	if err != nil {
+		t.Fatalf("set at: %v", err)
+	}
+	tIn, err := oldSess.set(`{"in":"10m","note":"one-shot-in"}`)
+	if err != nil {
+		t.Fatalf("set in: %v", err)
+	}
+	tEvery, err := oldSess.set(`{"every":"15m","note":"repeat-every","target":"agent"}`)
+	if err != nil {
+		t.Fatalf("set every: %v", err)
+	}
+	tCron, err := oldSess.set(`{"cron":"0 * * * *","note":"repeat-cron"}`)
+	if err != nil {
+		t.Fatalf("set cron: %v", err)
+	}
+
+	// Cancel one and fire one so we test active vs all.
+	if _, err := oldSess.call(toolCancel, `{"id":"`+tIn.TimerID+`"}`); err != nil {
+		t.Fatalf("cancel in timer: %v", err)
+	}
+	oldSess.app.handleFire(context.Background(), model.ScheduleFire{ScheduleID: tAt.ScheduleID, DueAt: futureAt})
+
+	// New session taking over the same stable owner sees all timers owned by proj.luna.
+	newSess := newHarnessFor(oldSess, model.CallerRef{SessionID: "sess_new", OwnerID: "proj.luna"})
+	callList := func(h *harness, args string) (ListResponse, error) {
+		raw, err := h.raw(toolList, args)
+		if err != nil {
+			return ListResponse{}, err
+		}
+		var out ListResponse
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode list response: %v (%s)", err, raw)
+		}
+		return out, nil
+	}
+	activeResp, err := callList(newSess, `{}`)
+	if err != nil {
+		t.Fatalf("list active: %v", err)
+	}
+	if len(activeResp.Timers) != 2 {
+		t.Fatalf("expected 2 active timers, got %d: %+v", len(activeResp.Timers), activeResp.Timers)
+	}
+	byID := map[string]TimerSummary{}
+	for _, item := range activeResp.Timers {
+		byID[item.ID] = item
+	}
+	everySummary, ok := byID[tEvery.TimerID]
+	if !ok || everySummary.OwnerID != "proj.luna" || everySummary.SessionID != "sess_old" ||
+		everySummary.Target != "agent" || everySummary.Kind != "every" || everySummary.Every != "15m" ||
+		everySummary.Status != StatusArmed || everySummary.SubscriptionID != tEvery.SubscriptionID || everySummary.NextFireAt == "" {
+		t.Fatalf("unexpected every summary: %+v", everySummary)
+	}
+	cronSummary, ok := byID[tCron.TimerID]
+	if !ok || cronSummary.Target != "session" || cronSummary.Kind != "cron" || cronSummary.Cron != "0 * * * *" ||
+		cronSummary.Note != "repeat-cron" || cronSummary.CreatedAt == "" {
+		t.Fatalf("unexpected cron summary: %+v", cronSummary)
+	}
+
+	// status="all" includes fired and cancelled timers as well.
+	allResp, err := callList(newSess, `{"status":"all"}`)
+	if err != nil {
+		t.Fatalf("list all: %v", err)
+	}
+	if len(allResp.Timers) != 4 {
+		t.Fatalf("expected 4 timers with status=all, got %d", len(allResp.Timers))
+	}
+	allByID := map[string]TimerSummary{}
+	for _, item := range allResp.Timers {
+		allByID[item.ID] = item
+	}
+	if atItem := allByID[tAt.TimerID]; atItem.Kind != "at" || atItem.At != futureAt.Format(time.RFC3339) || atItem.Status != StatusFired || string(atItem.Data) != `{"k":1}` {
+		t.Fatalf("unexpected fired at summary: %+v", atItem)
+	}
+	if inItem := allByID[tIn.TimerID]; inItem.Kind != "in" || inItem.In != "10m" || inItem.Status != StatusCancelled {
+		t.Fatalf("unexpected cancelled in summary: %+v", inItem)
+	}
+
+	// Unrelated agent cannot see proj.luna's timers.
+	stranger := newHarnessFor(oldSess, model.CallerRef{SessionID: "sess_other", OwnerID: "other.agent"})
+	strangerResp, err := callList(stranger, `{"status":"all"}`)
+	if err != nil {
+		t.Fatalf("stranger list: %v", err)
+	}
+	if got := strangerResp.Timers; len(got) != 0 {
+		t.Fatalf("stranger must not see other owner's timers, got %+v", got)
+	}
+
+	// Invalid status and unknown arguments are rejected.
+	if _, err := callList(newSess, `{"status":"bogus"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected invalid status error, got %v", err)
+	}
+	if _, err := callList(newSess, `{"owner_id":"proj.luna"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected unknown arg error, got %v", err)
 	}
 }

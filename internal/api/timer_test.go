@@ -222,7 +222,7 @@ func TestTimerFiresIntoTheCallingSessionWithTheExactPayload(t *testing.T) {
 	for _, definition := range env.registry.AppTools() {
 		names[definition.Name] = true
 	}
-	if !names["amg_timer_set"] || !names["amg_timer_cancel"] {
+	if !names["amg_timer_set"] || !names["amg_timer_cancel"] || !names["amg_timer_list"] {
 		t.Fatalf("the timer tools are missing from discovery: %v", names)
 	}
 }

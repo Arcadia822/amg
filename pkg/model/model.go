@@ -358,15 +358,28 @@ type SessionFact struct {
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 }
 
+// SubscriptionSummary is a compact summary of a subscription migrated during
+// session agent takeover.
+type SubscriptionSummary struct {
+	ID         string      `json:"id"`
+	AppID      string      `json:"app_id"`
+	ResourceID string      `json:"resource_id,omitempty"`
+	Channel    string      `json:"channel,omitempty"`
+	Mode       string      `json:"mode"`
+	Filters    []Condition `json:"filters,omitempty"`
+	Behaviors  []string    `json:"behaviors,omitempty"`
+}
+
 // SessionAgentAttachment is the result of claiming or taking over a stable
 // agent name on a live session via PUT /api/v1/sessions/{id}/agent or
 // amg_agent_claim.
 type SessionAgentAttachment struct {
-	ID                     string   `json:"id"`
-	OwnerID                string   `json:"owner_id"`
-	Name                   string   `json:"name"`
-	TakenOverSessions      []string `json:"taken_over_sessions,omitempty"`
-	CancelledSubscriptions int      `json:"cancelled_subscriptions,omitempty"`
+	ID                     string                `json:"id"`
+	OwnerID                string                `json:"owner_id"`
+	Name                   string                `json:"name"`
+	TakenOverSessions      []string              `json:"taken_over_sessions,omitempty"`
+	CancelledSubscriptions int                   `json:"cancelled_subscriptions,omitempty"`
+	MigratedSubscriptions  []SubscriptionSummary `json:"migrated_subscriptions,omitempty"`
 }
 
 // SessionFactUpdate is one committed lifecycle transition, delivered on the

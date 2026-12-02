@@ -1269,7 +1269,7 @@ def mcp_main() -> int:
                         # The Inbox was already created. Return its token even
                         # if this host cannot persist the private credential.
                         pass
-                if tool_name in {"amg_subscribe", "amg_unsubscribe", "amg_inbox_create"}:
+                if tool_name in {"amg_subscribe", "amg_unsubscribe", "amg_inbox_create", "amg_agent_claim", "amg_timer_set", "amg_timer_cancel"}:
                     try:
                         (session_dir(session_id) / "subscriptions.json").unlink(missing_ok=True)
                     except OSError:

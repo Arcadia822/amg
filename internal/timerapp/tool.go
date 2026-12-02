@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 const (
 	toolSet    = "amg_timer_set"
 	toolCancel = "amg_timer_cancel"
+	toolList   = "amg_timer_list"
 )
 
-// ToolDefinitions is the single declaration of the Timer's two tools. The
+// ToolDefinitions is the single declaration of the Timer's tools. The
 // property sets here and the argument structs below are checked against each
-// other by TestToolSchemasMatchArguments.
+// other by TestToolSchemasMatchTheirArguments.
 func ToolDefinitions() []model.AppToolDefinition {
 	return []model.AppToolDefinition{
 		{
@@ -87,6 +89,23 @@ func ToolDefinitions() []model.AppToolDefinition {
 				"additionalProperties": false,
 			},
 		},
+		{
+			Name:        toolList,
+			App:         AppID,
+			Description: "List timers owned by the calling session or its stable owner.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{
+						"type":        "string",
+						"enum":        []string{"active", "all"},
+						"default":     "active",
+						"description": "Filter timers by lifecycle state: active (armed/preparing, default) or all (includes fired and cancelled)",
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
 	}
 }
 
@@ -106,6 +125,10 @@ type cancelArgs struct {
 	ID string `json:"id"`
 }
 
+type listArgs struct {
+	Status string `json:"status"`
+}
+
 // Call dispatches one Timer tool call. The caller comes from the bound scope;
 // nothing in the arguments can restate it.
 func (a *App) Call(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
@@ -114,6 +137,8 @@ func (a *App) Call(ctx context.Context, call model.AppToolCall, args json.RawMes
 		return a.set(ctx, call, args)
 	case toolCancel:
 		return a.cancel(ctx, call, args)
+	case toolList:
+		return a.list(ctx, call, args)
 	default:
 		return nil, fmt.Errorf("unknown timer tool %q", call.Name)
 	}
@@ -545,6 +570,54 @@ func (a *App) cancel(ctx context.Context, call model.AppToolCall, args json.RawM
 	result := responseFor(updated)
 	result.SubscriptionRetained = updated.Prepare.SubscriptionID != ""
 	return result, nil
+}
+
+// list returns timers owned by the calling session or its stable owner.
+func (a *App) list(ctx context.Context, call model.AppToolCall, args json.RawMessage) (any, error) {
+	if call.Scope == nil {
+		return nil, fmt.Errorf("%w: a timer tool call requires the caller's scope", model.ErrForbidden)
+	}
+	caller := callerOf(call.Scope)
+	var in listArgs
+	if err := decodeArgs(args, &in); err != nil {
+		return nil, err
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = "active"
+	}
+	if status != "active" && status != "all" {
+		return nil, fmt.Errorf("%w: status must be active or all", ErrInvalidSchedule)
+	}
+
+	var records []*Record
+	if _, err := a.transact(ctx, func(doc *document) (bool, error) {
+		for _, record := range doc.Timers {
+			if !ownedBy(caller, record) {
+				continue
+			}
+			if status == "active" && (record.Status == StatusFired || record.Status == StatusCancelled) {
+				continue
+			}
+			snapshot := *record
+			records = append(records, &snapshot)
+		}
+		return false, nil
+	}); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].CreatedAt.Equal(records[j].CreatedAt) {
+			return records[i].CreatedAt.Before(records[j].CreatedAt)
+		}
+		return records[i].ID < records[j].ID
+	})
+	timers := make([]TimerSummary, 0, len(records))
+	for _, record := range records {
+		timers = append(timers, summaryFor(record))
+	}
+	return ListResponse{Timers: timers}, nil
 }
 
 func isScheduleAbsent(err error) bool {
