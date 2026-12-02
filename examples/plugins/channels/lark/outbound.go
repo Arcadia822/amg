@@ -218,9 +218,9 @@ func buildOutboundPayload(req model.SendRequest) (replyPayloadSpec, string, erro
 				RenderMode:    renderModeCard,
 			}, "", nil
 		}
-		return replyPayloadSpec{}, "", fmt.Errorf(
-			`Feishu card sends require "card_spec" (recommended) or a Schema 2.0 "card" object; flat markdown fallback is disabled. ` +
-				`Example: card_spec={"title":"标题","summary":"1-2句结论","facts":[{"label":"状态","state":"pass"}],"tasks":[{"id":"T-1","title":"任务","state":"running"}]}. ` +
+		return replyPayloadSpec{}, "", fmt.Errorf("%s",
+			`Feishu card sends require "card_spec" (recommended) or a Schema 2.0 "card" object; flat markdown fallback is disabled. `+
+				`Example: card_spec={"title":"进展汇报","epics":[{"title":"模块A","progress":85,"summary":"验收通过"}],"tasks":[{"issue":"FAC-1","title":"任务","state":"running","progress":"85%"}]}. `+
 				`For a brief one-line plain-text ack (send/reply only), set render_mode:"text"`,
 		)
 

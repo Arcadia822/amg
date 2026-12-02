@@ -143,7 +143,7 @@ func laneCard(lane channel.Lane, state string, fact *model.SessionFact, title st
 	fullTitle := fmt.Sprintf("%s · %s", taskName, laneStateTitleLabel[state])
 	card := map[string]any{
 		"schema": "2.0",
-		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
+		"config": map[string]any{"wide_screen_mode": true},
 		"header": map[string]any{
 			"template": laneStateTemplate[state],
 			"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(fullTitle, 80)},

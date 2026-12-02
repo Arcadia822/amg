@@ -305,6 +305,20 @@ func (s nativeSession) evidenceFor(blockID int64) string {
 	return ""
 }
 
+// findBlockBySignature returns the block id inside this session whose command
+// line contains the given per-request launch material signature, or 0 if none.
+func (s nativeSession) findBlockBySignature(signature string) int64 {
+	if signature == "" {
+		return 0
+	}
+	for _, block := range s.Blocks {
+		if strings.Contains(block.Evidence, signature) {
+			return block.ID
+		}
+	}
+	return 0
+}
+
 // sessionListResponse is the document `tern ls --json` prints.
 type sessionListResponse struct {
 	Sessions []struct {
@@ -429,18 +443,42 @@ type sessionCreateResponse struct {
 // sessionLaunch is one native session creation: the name this provider chose,
 // the workspace it must start in, and the command the new pane runs.
 type sessionLaunch struct {
-	SessionName string
-	Workspace   string
-	Command     []string
+	SessionName   string
+	Workspace     string
+	Command       []string
+	SharedSession bool
+	TabTitle      string
 }
 
-// CreateSession creates one Tern session with a single tab whose pane runs the
-// launch command, and returns the native ids Tern reported for it.
+func isSessionAlreadyExistsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate") || strings.Contains(msg, "exists")
+}
+
+func isSessionNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "no session") ||
+		strings.Contains(msg, "no such session") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "unknown session")
+}
+
+// CreateSession creates one Tern session (or adds a tab to an existing shared
+// session) whose pane runs the launch command, and returns the native ids Tern
+// reported for it.
 //
-// The workspace is created first, and the CLI is asked for `--json` so the ids
-// come from Tern's own reply rather than from anything this provider could
-// compute. The launch command is one argv: no shell of this provider's is
-// involved, so no instruction or path can be re-interpreted on the way.
+// For exclusive per-request sessions (!SharedSession), this creates a new
+// session with `--keep-open`. For shared sessions (SharedSession == true, e.g.
+// `<ABBR>-Tasks`), it reuses an existing session via `tern new tab` (or creates
+// it via `tern new session` without `--keep-open`, retrying `tern new tab` on
+// concurrent creation race) and renames the tab to `launch.TabTitle`.
 func (c *TernClient) CreateSession(ctx context.Context, target TargetConfig, launch sessionLaunch) (nativeSession, error) {
 	if target.isTmux() {
 		return c.createTmuxSession(ctx, target, launch)
@@ -453,23 +491,96 @@ func (c *TernClient) CreateSession(ctx context.Context, target TargetConfig, lau
 		return nativeSession{}, fmt.Errorf("failed to ensure workspace directory %q: %w", launch.Workspace, err)
 	}
 
-	args := []string{"new", "session", launch.SessionName, "--cwd", launch.Workspace, "--keep-open", "--json", "--"}
-	args = append(args, launch.Command...)
+	if !launch.SharedSession {
+		args := []string{"new", "session", launch.SessionName, "--cwd", launch.Workspace, "--keep-open", "--json", "--"}
+		args = append(args, launch.Command...)
 
-	out, err := c.runTern(ctx, target, args)
+		out, err := c.runTern(ctx, target, args)
+		if err != nil {
+			return nativeSession{}, fmt.Errorf("tern new session failed: %w", err)
+		}
+
+		var created sessionCreateResponse
+		if err := decodeJSONObject(out, &created); err != nil {
+			return nativeSession{}, fmt.Errorf("tern new session returned no usable JSON: %w", err)
+		}
+		if created.Session == 0 || created.Block == 0 {
+			return nativeSession{}, fmt.Errorf("tern new session reported no session or block id")
+		}
+
+		return nativeSession{Found: true, ID: created.Session, Blocks: []nativeBlock{{ID: created.Block}}, BlockID: created.Block}, nil
+	}
+
+	existing, findErr := c.FindSession(ctx, target, launch.SessionName)
+	if findErr != nil {
+		return nativeSession{}, fmt.Errorf("failed to check shared session %q: %w", launch.SessionName, findErr)
+	}
+
+	newTabArgs := append([]string{"new", "tab", launch.SessionName, "--cwd", launch.Workspace, "--json", "--"}, launch.Command...)
+	newSessionArgs := append([]string{"new", "session", launch.SessionName, "--cwd", launch.Workspace, "--json", "--"}, launch.Command...)
+
+	var out []byte
+	var err error
+	opName := "tern new session"
+	if existing.Found {
+		opName = "tern new tab"
+		out, err = c.runTern(ctx, target, newTabArgs)
+		if err != nil && isSessionNotFoundErr(err) {
+			// Reverse race: the shared session's last auto-closing tab exited
+			// between FindSession and `tern new tab`. Recreate the session,
+			// falling back once more to `tern new tab` if another creator raced us.
+			opName = "tern new session"
+			out, err = c.runTern(ctx, target, newSessionArgs)
+			if err != nil && isSessionAlreadyExistsErr(err) {
+				opName = "tern new tab"
+				out, err = c.runTern(ctx, target, newTabArgs)
+			}
+		}
+	} else {
+		out, err = c.runTern(ctx, target, newSessionArgs)
+		if err != nil && isSessionAlreadyExistsErr(err) {
+			opName = "tern new tab"
+			out, err = c.runTern(ctx, target, newTabArgs)
+		}
+	}
 	if err != nil {
-		return nativeSession{}, fmt.Errorf("tern new session failed: %w", err)
+		return nativeSession{}, fmt.Errorf("%s failed: %w", opName, err)
 	}
 
 	var created sessionCreateResponse
 	if err := decodeJSONObject(out, &created); err != nil {
-		return nativeSession{}, fmt.Errorf("tern new session returned no usable JSON: %w", err)
+		return nativeSession{}, fmt.Errorf("%s returned no usable JSON: %w", opName, err)
+	}
+	if created.Session == 0 && existing.Found && existing.ID != 0 {
+		created.Session = existing.ID
+	}
+	if created.Session == 0 && created.Block != 0 {
+		if refreshed, rErr := c.FindSession(ctx, target, launch.SessionName); rErr == nil && refreshed.Found {
+			created.Session = refreshed.ID
+		}
 	}
 	if created.Session == 0 || created.Block == 0 {
-		return nativeSession{}, fmt.Errorf("tern new session reported no session or block id")
+		return nativeSession{}, fmt.Errorf("%s reported no session or block id", opName)
+	}
+
+	if title := strings.TrimSpace(launch.TabTitle); title != "" {
+		_, _ = c.runTern(ctx, target, []string{"rename", paneSpec(launch.SessionName, created.Block), title, "--json"})
 	}
 
 	return nativeSession{Found: true, ID: created.Session, Blocks: []nativeBlock{{ID: created.Block}}, BlockID: created.Block}, nil
+}
+
+// DeployDir returns the absolute path of this request's owned deployment
+// directory on the target: <home>/.amg/extensions/tern_runtime/<deployKey>.
+func (c *TernClient) DeployDir(ctx context.Context, target TargetConfig, deployKey string) (string, error) {
+	home, err := c.remoteHomeDir(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	if home == "" {
+		return "", fmt.Errorf("home directory is unknown; cannot resolve deploy directory")
+	}
+	return path.Join(home, RemoteDirectory, deployKey), nil
 }
 
 // ensureDir creates a directory on the target.

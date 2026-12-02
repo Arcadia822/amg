@@ -103,11 +103,18 @@ func (p *Provider) Runtimes() []RuntimeSpec {
 		{
 			ID:          RuntimeIDBoxC1,
 			Name:        "box-c1 Tern",
-			Harnesses:   []string{"omp"},
+			Harnesses:   boxC1Harnesses(p.config.Targets[RuntimeIDBoxC1]),
 			Description: "Remote Tern runtime on box-c1",
 			Enabled:     true,
 		},
 	}
+}
+
+func boxC1Harnesses(target TargetConfig) []string {
+	if target.SSHHost == "" && target.AgyPath != "" {
+		return []string{"omp", "codex", "agy"}
+	}
+	return []string{"omp"}
 }
 
 func (p *Provider) targetSupportsHarness(runtimeID, harness string) bool {
@@ -206,12 +213,12 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(fmt.Sprintf("unsupported harness %q for runtime %q", req.Harness, req.Runtime))
 	}
 
-	sessionName, err := TernSessionName(req.RequestID)
+	deployKey, err := TernSessionName(req.RequestID)
 	if err != nil {
 		return rejected(err.Error())
 	}
 
-	// Idempotency: one request_id maps to exactly one native session. A prior
+	// Idempotency: one request_id maps to exactly one native session/tab. A prior
 	// outcome is reported from recorded facts plus native evidence, never by
 	// blindly re-running the creation.
 	if existing, ok := p.journal.GetRecord(req.RequestID); ok {
@@ -241,14 +248,22 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(fmt.Sprintf("workspace %q is not an absolute path: Tern's --cwd is passed as argv and is never expanded by a shell here", workspace))
 	}
 
+	sessionName, sharedSession, cleanedArgs, err := resolveTargetSession(req, target, deployKey)
+	if err != nil {
+		_ = p.journal.RecordRejection(req.RequestID, err.Error())
+		return rejected(err.Error())
+	}
+	launchReq := req
+	launchReq.Args = cleanedArgs
+
 	// The instruction is composed exactly once, as the bytes that travel to the
 	// Harness as a single file argument, and bounded before anything is recorded
 	// or dispatched.
-	input := composeOperatorMessage(req)
+	input := composeOperatorMessage(launchReq)
 	var agyArgs []string
 	var agyPrompt string
 	if req.Harness == "agy" {
-		agyArgs, agyPrompt, _ = prepareAgyLaunch(req)
+		agyArgs, agyPrompt, _ = prepareAgyLaunch(launchReq)
 		if len(agyPrompt) > maxAgyInputBytes {
 			msg := fmt.Sprintf("the composed initial input is %d bytes, above this provider's %d-byte bound for agy; no session was created", len(agyPrompt), maxAgyInputBytes)
 			_ = p.journal.RecordRejection(req.RequestID, msg)
@@ -273,7 +288,7 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// script: a native command line is readable from any process listing on the
 	// target and from the pane listing, so a credential placed there would be
 	// published.
-	envPairs := launchEnvPairs(req, reachableGateway, target)
+	envPairs := launchEnvPairs(req, reachableGateway, target, sharedSession)
 	if envErr := validateEnvValues(envPairs); envErr != nil {
 		_ = p.journal.RecordRejection(req.RequestID, envErr.Error())
 		return rejected(envErr.Error())
@@ -292,35 +307,35 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		return rejected(msg)
 	}
 
-	// Collision guard, before anything is dispatched: Tern assigns names freely, so
-	// a session that already carries this request's name is not this request's. It
-	// could be a user's own session or a leftover this provider never recorded, and
-	// dispatching on top of it would make every later recovery ambiguous. The check
-	// is read-only, and failing to read the listing fails closed.
-	collisionCtx, cancelCollision := context.WithTimeout(ctx, statusProbeTimeout)
-	existing, collisionErr := p.client.FindSession(collisionCtx, target, sessionName)
-	cancelCollision()
-	if collisionErr != nil {
-		msg := fmt.Sprintf("the target's session listing could not be read to check whether %q is already taken: %v; refusing to dispatch", sessionName, collisionErr)
-		_ = p.journal.RecordRejection(req.RequestID, msg)
-		return rejected(msg)
-	}
-	if existing.Found {
-		msg := fmt.Sprintf("a native session named %q already exists (native id %d) and is not this request's; refusing to dispatch", sessionName, existing.ID)
-		_ = p.journal.RecordRejection(req.RequestID, msg)
-		return rejected(msg)
+	// Collision guard for exclusive per-request sessions: Tern assigns names
+	// freely, so a session that already carries this request's name is not this
+	// request's. Shared sessions (e.g. <ABBR>-Tasks) intentionally reuse an
+	// existing session by adding a new tab.
+	if !sharedSession {
+		collisionCtx, cancelCollision := context.WithTimeout(ctx, statusProbeTimeout)
+		existing, collisionErr := p.client.FindSession(collisionCtx, target, sessionName)
+		cancelCollision()
+		if collisionErr != nil {
+			msg := fmt.Sprintf("the target's session listing could not be read to check whether %q is already taken: %v; refusing to dispatch", sessionName, collisionErr)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
+		if existing.Found {
+			msg := fmt.Sprintf("a native session named %q already exists (native id %d) and is not this request's; refusing to dispatch", sessionName, existing.ID)
+			_ = p.journal.RecordRejection(req.RequestID, msg)
+			return rejected(msg)
+		}
 	}
 
 	// Write-ahead journal entry. No native mutation is dispatched until this
 	// attempt is durably recorded.
-	if _, attemptErr := p.journal.RecordAttempt(req, sessionName); attemptErr != nil {
+	if _, attemptErr := p.journal.RecordAttemptWithSession(req, sessionName, deployKey, sharedSession); attemptErr != nil {
 		return rejected(fmt.Sprintf("the write-ahead attempt for this request is not durably recorded: %v", attemptErr))
 	}
 
-	// Bootstrapping this run's own files. These are native mutations, but none of
-	// them is the session: a failure here is therefore a rejection, and a session
-	// that already carries this request's name belongs to somebody else and is
-	// never adopted.
+	// Bootstrapping this run's own files under deployKey. These are native
+	// mutations, but none of them is the session: a failure here is therefore a
+	// rejection.
 	var extensionPath, overlayPath, inputPath, launchScriptPath string
 	hooksDir := ""
 	switch req.Harness {
@@ -340,18 +355,18 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 			_ = p.journal.RecordRejection(req.RequestID, msg)
 			return rejected(msg)
 		}
-		hooksDir, err = p.client.DeployCodexMaterial(ctx, target, sessionName, material)
+		hooksDir, err = p.client.DeployCodexMaterial(ctx, target, deployKey, material)
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "codex material deployment", err)
 		}
-		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
-			codexLaunchScript(envPairs, target.CodexPath, req.Args, hooksDir, workspace))
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, deployKey,
+			codexLaunchScript(envPairs, target.CodexPath, cleanedArgs, hooksDir, workspace))
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
 		}
 	case "agy":
 		if strings.TrimSpace(agyPrompt) != "" {
-			inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(agyPrompt))
+			inputPath, err = p.client.DeployInitialInput(ctx, target, deployKey, []byte(agyPrompt))
 			if err != nil {
 				return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
 			}
@@ -360,8 +375,15 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 		if agyBin == "" {
 			agyBin = "agy"
 		}
-		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
-			agyLaunchScript(envPairs, agyBin, agyArgs, inputPath))
+		cleanupDeployDir := ""
+		if sharedSession {
+			cleanupDeployDir, err = p.client.DeployDir(ctx, target, deployKey)
+			if err != nil {
+				return p.rejectBeforeDispatch(req.RequestID, "deploy directory resolution", err)
+			}
+		}
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, deployKey,
+			agyLaunchScript(envPairs, agyBin, agyArgs, inputPath, cleanupDeployDir))
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
 		}
@@ -377,23 +399,23 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 			return rejected(msg)
 		}
 
-		extensionPath, err = p.client.DeployExtension(ctx, target, sessionName, extensionBundle)
+		extensionPath, err = p.client.DeployExtension(ctx, target, deployKey, extensionBundle)
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "extension deployment", err)
 		}
 
-		overlayPath, err = p.client.DeployConfigOverlay(ctx, target, sessionName, []byte("autoResume: false\n"))
+		overlayPath, err = p.client.DeployConfigOverlay(ctx, target, deployKey, []byte("autoResume: false\n"))
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "session overlay deployment", err)
 		}
 
-		inputPath, err = p.client.DeployInitialInput(ctx, target, sessionName, []byte(input))
+		inputPath, err = p.client.DeployInitialInput(ctx, target, deployKey, []byte(input))
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "initial input deployment", err)
 		}
 
-		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, sessionName,
-			launchScript(envPairs, target.OMPPath, req.Args, extensionPath, overlayPath, inputPath))
+		launchScriptPath, err = p.client.DeployLaunchScript(ctx, target, deployKey,
+			launchScript(envPairs, target.OMPPath, cleanedArgs, extensionPath, overlayPath, inputPath))
 		if err != nil {
 			return p.rejectBeforeDispatch(req.RequestID, "launch script deployment", err)
 		}
@@ -411,14 +433,18 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// Tern's LAUNCH argument is one argv of its own, so it names the interpreter
 	// and the script, and nothing else.
 	launch := sessionLaunch{
-		SessionName: sessionName,
-		Workspace:   workspace,
-		Command:     []string{"/bin/sh", launchScriptPath},
+		SessionName:   sessionName,
+		Workspace:     workspace,
+		Command:       []string{"/bin/sh", launchScriptPath},
+		SharedSession: sharedSession,
+	}
+	if sharedSession {
+		launch.TabTitle = deriveTabTitle(req)
 	}
 
 	created, err := p.client.CreateSession(ctx, target, launch)
 	if err != nil {
-		return p.classifyAfterDispatch(ctx, target, req.RequestID, sessionName, workspace, "session create", err)
+		return p.classifyAfterDispatch(ctx, target, req.RequestID, sessionName, deployKey, workspace, "session create", err)
 	}
 	// Record the native identity immediately upon receiving the creation reply
 	// before any observation. If persisting fails, the create outcome stays unknown
@@ -431,7 +457,11 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 	// The session exists; confirm it natively before issuing a creation receipt.
 	// The creation reply's ids are the identity this request now owns, and they
 	// must match exactly.
-	verified, verifyErr := p.observeAndVerify(ctx, target, sessionName, sessionIdentity{SessionID: created.ID, BlockID: created.BlockID}, workspace)
+	verified, verifyErr := p.observeAndVerify(ctx, target, sessionName, sessionIdentity{
+		SessionID: created.ID,
+		BlockID:   created.BlockID,
+		DeployKey: deployKey,
+	}, workspace)
 	if verifyErr != nil {
 		return p.unresolvedAfterDispatch(req.RequestID,
 			fmt.Sprintf("session create reported success but the native session could not be confirmed: %v", verifyErr))
@@ -457,6 +487,10 @@ func (p *Provider) HandleCreateSession(ctx context.Context, req RuntimeCreateReq
 type sessionIdentity struct {
 	SessionID int64
 	BlockID   int64
+	// DeployKey identifies this request's private launch directory
+	// (~/.amg/extensions/tern_runtime/<DeployKey>/launch.sh). When empty,
+	// sessionName is used for legacy exclusive sessions.
+	DeployKey string
 	// RequireLaunchMaterial demands that the session's own command line name this
 	// run's private launch material. It is how a request whose session create was
 	// dispatched before any id could be recorded is still settled on real launch
@@ -502,10 +536,26 @@ func (p *Provider) verifyObservedSession(ctx context.Context, target TargetConfi
 		return nativeSession{}, fmt.Errorf("session %q carries native id %d, not the id %d this request already recorded; a session that merely shares the name is not this request's", sessionName, observed.ID, expected.SessionID)
 	}
 
+	sigKey := expected.DeployKey
+	if sigKey == "" {
+		sigKey = sessionName
+	}
+
 	blockID := expected.BlockID
 	switch {
 	case blockID == 0:
-		blockID = observed.firstBlockID()
+		if expected.RequireLaunchMaterial {
+			signature := LaunchMaterialSignature(sigKey)
+			blockID = observed.findBlockBySignature(signature)
+			if blockID == 0 {
+				if len(observed.Blocks) == 0 {
+					return nativeSession{}, fmt.Errorf("session %q has no block to interact with", sessionName)
+				}
+				return nativeSession{}, fmt.Errorf("session %q has no block showing this request's own launch material (%q), so the session is not this request's", sessionName, signature)
+			}
+		} else {
+			blockID = observed.firstBlockID()
+		}
 	case !observed.hasBlock(blockID):
 		return nativeSession{}, fmt.Errorf("session %q does not list block %d, the block this request already recorded; a different block is not substituted for it", sessionName, blockID)
 	}
@@ -514,7 +564,7 @@ func (p *Provider) verifyObservedSession(ctx context.Context, target TargetConfi
 	}
 
 	if expected.RequireLaunchMaterial {
-		signature := LaunchMaterialSignature(sessionName)
+		signature := LaunchMaterialSignature(sigKey)
 		if !strings.Contains(observed.evidenceFor(blockID), signature) {
 			return nativeSession{}, fmt.Errorf("block %d of session %q does not show this request's own launch material (%q), so the session is not this request's", blockID, sessionName, signature)
 		}
@@ -632,7 +682,16 @@ func (p *Provider) confirmedResult(ctx context.Context, rec *JournalRecord) (Run
 
 	// A block that was never recorded can only be chosen from what the target
 	// lists, so the session is claimed on this run's own launch material as well.
-	identity := sessionIdentity{SessionID: rec.NativeSessionID, BlockID: rec.NativeBlockID, RequireLaunchMaterial: rec.NativeBlockID == 0}
+	deployKey := recordDeployKey(rec)
+	if deployKey == "" {
+		deployKey = sessionName
+	}
+	identity := sessionIdentity{
+		SessionID:             rec.NativeSessionID,
+		BlockID:               rec.NativeBlockID,
+		DeployKey:             deployKey,
+		RequireLaunchMaterial: rec.NativeBlockID == 0,
+	}
 	verified, verifyErr := p.observeAndVerify(ctx, target, sessionName, identity, rec.Workspace)
 	if verifyErr != nil {
 		return pendingResult(rec, fmt.Sprintf("the session this request dispatched could not be confirmed: %v", verifyErr)), nil
@@ -696,11 +755,14 @@ func (p *Provider) rejectBeforeDispatch(reqID, stage string, stageErr error) (Ru
 // the frozen workspace before it is recorded as created, so a same-named session
 // is never adopted; a session that cannot be observed, or that fails that check,
 // leaves the outcome unknown and the record still marked as dispatched.
-func (p *Provider) classifyAfterDispatch(ctx context.Context, target TargetConfig, reqID, sessionName, workspace, stage string, stageErr error) (RuntimeCreateResult, error) {
+func (p *Provider) classifyAfterDispatch(ctx context.Context, target TargetConfig, reqID, sessionName, deployKey, workspace, stage string, stageErr error) (RuntimeCreateResult, error) {
 	// No id was recorded — the create failed before it could be observed — so the
 	// session is claimed on this run's own launch material, the workspace and a
 	// live pane, never on the name alone.
-	verified, verifyErr := p.observeAndVerify(ctx, target, sessionName, sessionIdentity{RequireLaunchMaterial: true}, workspace)
+	verified, verifyErr := p.observeAndVerify(ctx, target, sessionName, sessionIdentity{
+		DeployKey:             deployKey,
+		RequireLaunchMaterial: true,
+	}, workspace)
 	if verifyErr != nil {
 		return p.unresolvedAfterDispatch(reqID,
 			fmt.Sprintf("%s failed (%v) and the session this request dispatched could not be confirmed: %v", stage, stageErr, verifyErr))
@@ -864,7 +926,7 @@ func buildEntryForTarget(cfg ProviderConfig, target TargetConfig, sessionName st
 //
 // These pairs travel in this run's private launch script only. They are never
 // arguments of any native command.
-func launchEnvPairs(req RuntimeCreateRequest, gatewayURL string, target TargetConfig) [][2]string {
+func launchEnvPairs(req RuntimeCreateRequest, gatewayURL string, target TargetConfig, sharedSession bool) [][2]string {
 	pairs := [][2]string{
 		{"AMG_URL", gatewayURL},
 		{"AMG_TRIGGER_ID", req.TriggerID},
@@ -872,6 +934,9 @@ func launchEnvPairs(req RuntimeCreateRequest, gatewayURL string, target TargetCo
 		{"AMG_HARNESS", req.Harness},
 		{"AMG_WORKSPACE", req.Workspace},
 		{"OMP_SKIP_SETUP", "1"},
+	}
+	if sharedSession && req.Harness == "agy" {
+		pairs = append(pairs, [2]string{"AMG_AUTO_CLOSE_ON_COMPLETE", "1"})
 	}
 	return append(pairs, target.ExtraEnv...)
 }
@@ -1039,54 +1104,85 @@ func tomlQuote(value string) string {
 const (
 	maxAgyInputBytes = 128 * 1024
 	agySwarmFlag     = "--amg-swarm"
+	agyTeamworkFlag  = "--amg-teamwork"
 )
 
-// prepareAgyLaunch strips AMG-specific flags (such as --amg-swarm) from req.Args
-// and composes the initial agy prompt. In swarm mode, "/swarm " is strictly placed
-// at byte 0 so agy dispatches native Swarm Mode before reading the AMG metadata.
-func prepareAgyLaunch(req RuntimeCreateRequest) (agyArgs []string, prompt string, swarmMode bool) {
+// prepareAgyLaunch strips AMG-specific flags (such as --amg-swarm and --amg-teamwork)
+// from req.Args and composes the initial agy prompt. In swarm/teamwork mode, the
+// slash command is strictly placed at byte 0 so agy dispatches the native workflow
+// before reading the AMG metadata.
+func prepareAgyLaunch(req RuntimeCreateRequest) (agyArgs []string, prompt string, slashMode bool) {
+	slashPrefix := ""
 	for _, arg := range req.Args {
-		if arg == agySwarmFlag {
-			swarmMode = true
-			continue
+		switch arg {
+		case agySwarmFlag:
+			slashPrefix = "/swarm"
+		case agyTeamworkFlag:
+			slashPrefix = "/teamwork"
+		default:
+			agyArgs = append(agyArgs, arg)
 		}
-		agyArgs = append(agyArgs, arg)
 	}
 
 	inst := strings.TrimSpace(req.Instruction)
-	if inst == "/swarm" {
-		swarmMode = true
-		inst = ""
-	} else if strings.HasPrefix(inst, "/swarm") {
-		rest := inst[len("/swarm"):]
-		if r, _ := utf8.DecodeRuneInString(rest); unicode.IsSpace(r) {
-			swarmMode = true
-			inst = strings.TrimSpace(rest)
+	for _, candidate := range []string{"/swarm", "/teamwork"} {
+		if inst == candidate {
+			slashPrefix = candidate
+			inst = ""
+			break
+		}
+		if strings.HasPrefix(inst, candidate) {
+			rest := inst[len(candidate):]
+			if r, _ := utf8.DecodeRuneInString(rest); unicode.IsSpace(r) {
+				slashPrefix = candidate
+				inst = strings.TrimSpace(rest)
+				break
+			}
 		}
 	}
 
 	meta := composeEventMetadata(req)
-	if !swarmMode {
+	if slashPrefix == "" {
 		return agyArgs, composeOperatorMessage(req), false
 	}
 
 	switch {
 	case inst != "" && meta != "":
-		prompt = "/swarm " + inst + "\n\n" + meta
+		prompt = slashPrefix + " " + inst + "\n\n" + meta
 	case inst != "":
-		prompt = "/swarm " + inst
+		prompt = slashPrefix + " " + inst
 	case meta != "":
-		prompt = "/swarm " + meta
+		prompt = slashPrefix + " " + meta
 	default:
-		prompt = "/swarm"
+		prompt = slashPrefix
 	}
 	return agyArgs, prompt, true
+}
+
+// deriveTabTitle builds a clean single-line tab title (<= 36 runes) for a
+// shared Tern session tab from req.Event.Summary.Title, falling back to
+// req.RequestID.
+func deriveTabTitle(req RuntimeCreateRequest) string {
+	raw := strings.TrimSpace(req.Event.Summary.Title)
+	if raw == "" {
+		raw = strings.TrimSpace(req.RequestID)
+	}
+	cleaned := strings.Join(strings.Fields(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(raw)), " ")
+	runes := []rune(cleaned)
+	if len(runes) > 36 {
+		return string(runes[:36])
+	}
+	return cleaned
 }
 
 // agyLaunchScript builds the private launch script for an Antigravity CLI session.
 // Outer ANTIGRAVITY_* LS variables are explicitly cleared so a parent agy session's
 // language server and conversation id never leak into the new session.
-func agyLaunchScript(envPairs [][2]string, agyPath string, agyArgs []string, inputPath string) []byte {
+//
+// When cleanupDeployDir is non-empty (shared Tern session runs), agy runs as a
+// child process so exit status 0 prunes this request's private deploy directory
+// and lets Tern auto-close the tab cleanly while leaving the shared session alive.
+func agyLaunchScript(envPairs [][2]string, agyPath string, agyArgs []string, inputPath string, cleanupDeployDir string) []byte {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# AMG runtime launch for one agy request.\n")
@@ -1101,15 +1197,30 @@ func agyLaunchScript(envPairs [][2]string, agyPath string, agyArgs []string, inp
 	tail := make([]string, 0, len(agyArgs)+3)
 	tail = append(tail, agyPath)
 	tail = append(tail, agyArgs...)
-	b.WriteString("exec")
-	for _, element := range tail {
-		b.WriteString(" ")
-		b.WriteString(shellQuote(element))
+	if cleanupDeployDir == "" {
+		b.WriteString("exec")
+		for _, element := range tail {
+			b.WriteString(" ")
+			b.WriteString(shellQuote(element))
+		}
+		if inputPath != "" {
+			b.WriteString(" -i \"$amg_agy_prompt\"")
+		}
+		b.WriteString("\n")
+		return []byte(b.String())
 	}
+
+	quoted := make([]string, 0, len(tail))
+	for _, element := range tail {
+		quoted = append(quoted, shellQuote(element))
+	}
+	b.WriteString(strings.Join(quoted, " "))
 	if inputPath != "" {
 		b.WriteString(" -i \"$amg_agy_prompt\"")
 	}
-	b.WriteString("\n")
+	b.WriteString("\namg_agy_status=$?\n")
+	fmt.Fprintf(&b, "if [ \"$amg_agy_status\" -eq 0 ]; then\n  rm -rf %s\nfi\n", shellQuote(cleanupDeployDir))
+	b.WriteString("exit \"$amg_agy_status\"\n")
 	return []byte(b.String())
 }
 

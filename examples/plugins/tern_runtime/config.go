@@ -166,6 +166,34 @@ func LoadConfig() (ProviderConfig, error) {
 	localCodex := defaultLocalCodex()
 	localAgy := defaultLocalAgy()
 
+	boxC1Local := strings.TrimSpace(os.Getenv("AMG_TERN_BOX_C1_LOCAL")) == "1"
+	boxC1Target := TargetConfig{
+		ID:                 RuntimeIDBoxC1,
+		Name:               "box-c1 Tern",
+		Backend:            BackendTern,
+		SSHHost:            boxC1SSH,
+		TernPath:           boxC1Tern,
+		OMPPath:            boxC1OMP,
+		GatewayURLOverride: boxC1Gateway,
+		ExtraEnv:           boxC1Env,
+	}
+	if boxC1Local {
+		boxC1LocalEnv := boxC1Env
+		if len(boxC1LocalEnv) == 0 {
+			boxC1LocalEnv = localEnv
+		}
+		boxC1Target = TargetConfig{
+			ID:        RuntimeIDBoxC1,
+			Name:      "box-c1 Tern",
+			Backend:   BackendTern,
+			TernPath:  localTern,
+			OMPPath:   localOMP,
+			CodexPath: localCodex,
+			AgyPath:   localAgy,
+			ExtraEnv:  boxC1LocalEnv,
+		}
+	}
+
 	targets := map[string]TargetConfig{
 		RuntimeIDLocal: {
 			ID:        RuntimeIDLocal,
@@ -197,16 +225,7 @@ func LoadConfig() (ProviderConfig, error) {
 			GatewayURLOverride: hostC1Gateway,
 			ExtraEnv:           hostC1Env,
 		},
-		RuntimeIDBoxC1: {
-			ID:                 RuntimeIDBoxC1,
-			Name:               "box-c1 Tern",
-			Backend:            BackendTern,
-			SSHHost:            boxC1SSH,
-			TernPath:           boxC1Tern,
-			OMPPath:            boxC1OMP,
-			GatewayURLOverride: boxC1Gateway,
-			ExtraEnv:           boxC1Env,
-		},
+		RuntimeIDBoxC1: boxC1Target,
 	}
 
 	return ProviderConfig{
@@ -387,6 +406,7 @@ func (c *ProviderConfig) ResolveGatewayURL(targetID, reqGatewayURL string) (stri
 var (
 	requestIDRegex       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
 	ternSessionNameRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	projectAbbrRegex     = regexp.MustCompile(`^[A-Z][A-Z0-9]{2,3}$`)
 )
 
 // TernSessionName derives the native Tern session name for one request.
@@ -410,4 +430,204 @@ func TernSessionName(requestID string) (string, error) {
 // native session name and as its own deployment directory name.
 func ValidTernSessionName(name string) bool {
 	return ternSessionNameRegex.MatchString(name)
+}
+
+const amgTernSessionFlag = "--amg-tern-session"
+
+// extractTernSessionArg strips AMG's internal --amg-tern-session flag from
+// req.Args so it never leaks to the launched harness. Supports both
+// "--amg-tern-session=<NAME>" and "--amg-tern-session <NAME>".
+func extractTernSessionArg(args []string) (explicit string, cleaned []string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == amgTernSessionFlag {
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requires a session name", amgTernSessionFlag)
+			}
+			i++
+			explicit = strings.TrimSpace(args[i])
+			if explicit == "" {
+				return "", nil, fmt.Errorf("%s requires a non-empty session name", amgTernSessionFlag)
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, amgTernSessionFlag+"=") {
+			explicit = strings.TrimSpace(strings.TrimPrefix(arg, amgTernSessionFlag+"="))
+			if explicit == "" {
+				return "", nil, fmt.Errorf("%s requires a non-empty session name", amgTernSessionFlag)
+			}
+			continue
+		}
+		cleaned = append(cleaned, arg)
+	}
+	if explicit != "" && !ValidTernSessionName(explicit) {
+		return "", nil, fmt.Errorf("%s value %q is not a valid Tern session name", amgTernSessionFlag, explicit)
+	}
+	return explicit, cleaned, nil
+}
+
+// targetSessionEnvKey returns the target-specific shared session env var name,
+// e.g. tern-local -> AMG_TERN_SESSION_LOCAL, tern-box-c1 -> AMG_TERN_SESSION_BOX_C1.
+func targetSessionEnvKey(runtimeID string) string {
+	suffix := strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(runtimeID, "tern-"), "-", "_"))
+	return "AMG_TERN_SESSION_" + suffix
+}
+
+// detectFactorySessionName inspects <workspace>/.factory/factory.yaml for a
+// top-level short_name or name field and derives "<ABBR>-Tasks" (e.g.
+// factory-io-mono -> FAC-Tasks). Returns "" when no Factory config is present.
+func detectFactorySessionName(workspace string) string {
+	if strings.TrimSpace(workspace) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(workspace, ".factory", "factory.yaml"))
+	if err != nil {
+		return ""
+	}
+	var shortName, name string
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
+			continue
+		}
+		key, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key != "short_name" && key != "name" {
+			continue
+		}
+		val := parseSimpleYAMLScalar(rest)
+		if val == "" {
+			continue
+		}
+		if key == "short_name" {
+			shortName = val
+		} else if key == "name" {
+			name = val
+		}
+	}
+
+	var abbr string
+	if shortName != "" {
+		sn := strings.ToUpper(strings.TrimSpace(shortName))
+		if projectAbbrRegex.MatchString(sn) {
+			abbr = sn
+		}
+	}
+	if abbr == "" && name != "" {
+		abbr = deriveFactoryAbbr(name)
+	}
+	if abbr == "" {
+		return ""
+	}
+	candidate := abbr + "-Tasks"
+	if !ValidTernSessionName(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+func parseSimpleYAMLScalar(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+		quote := s[0]
+		if end := strings.IndexByte(s[1:], quote); end >= 0 {
+			return strings.TrimSpace(s[1 : 1+end])
+		}
+	}
+	if hash := strings.IndexByte(s, '#'); hash >= 0 {
+		s = s[:hash]
+	}
+	return strings.TrimSpace(s)
+}
+
+// deriveFactoryAbbr mirrors factory-io-skillset's resolveProjectAbbr /
+// deriveProjectAbbr (^[A-Z][A-Z0-9]{2,3}$):
+//   - Split on non-alphanumeric delimiters.
+//   - First segment 3-4 chars -> uppercased (amg->AMG, taco->TACO).
+//   - First segment >4 chars -> first 3 chars uppercased (factory-io-mono->FAC, skillset->SKI).
+//   - First segment <3 chars -> append following segments until len>=3, then if >4 take first 3 (io-foo->IOF, go-x-bar->GOX).
+//   - If result fails ^[A-Z][A-Z0-9]{2,3}$ (e.g. 123-foo), strip leading non-letters from concatenated segments and take 3-4 chars (123-foo->FOO).
+func deriveFactoryAbbr(raw string) string {
+	segments := strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
+		return !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	if len(segments) == 0 {
+		return ""
+	}
+	first := segments[0]
+	var candidate string
+	switch {
+	case len(first) >= 3 && len(first) <= 4:
+		candidate = strings.ToUpper(first)
+	case len(first) > 4:
+		candidate = strings.ToUpper(first[:3])
+	default:
+		acc := first
+		for i := 1; i < len(segments) && len(acc) < 3; i++ {
+			acc += segments[i]
+		}
+		if len(acc) > 4 {
+			candidate = strings.ToUpper(acc[:3])
+		} else {
+			candidate = strings.ToUpper(acc)
+		}
+	}
+	if !projectAbbrRegex.MatchString(candidate) {
+		joined := strings.Join(segments, "")
+		idx := 0
+		for idx < len(joined) && !((joined[idx] >= 'A' && joined[idx] <= 'Z') || (joined[idx] >= 'a' && joined[idx] <= 'z')) {
+			idx++
+		}
+		letters := strings.ToUpper(joined[idx:])
+		if len(letters) >= 3 {
+			if len(letters) <= 4 {
+				candidate = letters
+			} else {
+				candidate = letters[:3]
+			}
+		}
+	}
+	if !projectAbbrRegex.MatchString(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+// resolveTargetSession determines the native session name for one request and
+// whether that session is shared across multiple tasks.
+//
+// Priority order for Tern targets:
+//  1. Explicit --amg-tern-session=<NAME> in req.Args (always stripped from harness args)
+//  2. Target env var AMG_TERN_SESSION_<UPPER_TARGET> or AMG_TERN_SESSION
+//  3. Workspace .factory/factory.yaml auto-detection -> <ABBR>-Tasks
+//  4. Legacy exclusive per-request session deployKey ("amg-" + req.RequestID)
+func resolveTargetSession(req RuntimeCreateRequest, target TargetConfig, deployKey string) (sessionName string, shared bool, cleanedArgs []string, err error) {
+	explicit, cleanedArgs, err := extractTernSessionArg(req.Args)
+	if err != nil {
+		return "", false, nil, err
+	}
+	if target.isTmux() {
+		return deployKey, false, cleanedArgs, nil
+	}
+	if explicit != "" {
+		return explicit, true, cleanedArgs, nil
+	}
+	for _, envKey := range []string{targetSessionEnvKey(req.Runtime), "AMG_TERN_SESSION"} {
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			if !ValidTernSessionName(val) {
+				return "", false, nil, fmt.Errorf("%s value %q is not a valid Tern session name", envKey, val)
+			}
+			return val, true, cleanedArgs, nil
+		}
+	}
+	if detected := detectFactorySessionName(req.Workspace); detected != "" {
+		return detected, true, cleanedArgs, nil
+	}
+	return deployKey, false, cleanedArgs, nil
 }

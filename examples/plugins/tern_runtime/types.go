@@ -116,12 +116,14 @@ type RuntimeRequestStatusParams struct {
 // the session id and the block id of the pane the launch command runs in. No
 // identifier is ever derived, predicted or incremented here.
 type JournalRecord struct {
-	RequestID   string `json:"request_id"`
-	TriggerID   string `json:"trigger_id"`
-	RuntimeID   string `json:"runtime_id"`
-	SessionName string `json:"session_name"`
-	Harness     string `json:"harness"`
-	Workspace   string `json:"workspace"`
+	RequestID     string `json:"request_id"`
+	TriggerID     string `json:"trigger_id"`
+	RuntimeID     string `json:"runtime_id"`
+	SessionName   string `json:"session_name"`
+	DeployKey     string `json:"deploy_key,omitempty"`
+	SharedSession bool   `json:"shared_session,omitempty"`
+	Harness       string `json:"harness"`
+	Workspace     string `json:"workspace"`
 
 	NativeSessionID int64 `json:"native_session_id,omitempty"`
 	NativeBlockID   int64 `json:"native_block_id,omitempty"`

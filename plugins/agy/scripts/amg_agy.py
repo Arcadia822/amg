@@ -53,6 +53,8 @@ PID_POLL_SECONDS = 2.0
 IDLE_WAKE_POLL_SECONDS = 5.0
 IDLE_DIAG_REPEAT_SECONDS = 60.0
 WAKE_CMD_MAX_RETRIES = 3
+AUTO_CLOSE_DELAY_SECONDS = 5.0
+_TERMINAL_TASK_STATUSES = frozenset({"completed", "cancelled"})
 
 WAKE_MARKER = "[AMG wake] Check the AMG event context attached to this turn."
 _SUB_FRACTION_RE = re.compile(r"(\.\d{6})\d+")
@@ -2324,6 +2326,161 @@ def _post_tool_call_effects(session_id: str, tool_name: str, arguments: dict, te
                 drop_buffered_context(session_id, key)
             except (OSError, ValueError):
                 pass
+    if (
+        tool_name == "amg_task_update"
+        and str(arguments.get("status") or "").strip().lower() in _TERMINAL_TASK_STATUSES
+        and (os.environ.get("AMG_AUTO_CLOSE_ON_COMPLETE") or "").strip() == "1"
+        and bool((os.environ.get("AMG_TRIGGER_ID") or "").strip())
+    ):
+        _schedule_auto_close(session_id)
+
+
+def _auto_close_delay_seconds() -> float:
+    raw = (os.environ.get("AMG_AUTO_CLOSE_DELAY_SECONDS") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 0.0 <= val <= 60.0:
+                return val
+        except ValueError:
+            pass
+    return AUTO_CLOSE_DELAY_SECONDS
+
+
+def _find_tern_bin() -> str:
+    explicit = (os.environ.get("AMG_TERN_BIN") or "").strip()
+    if explicit and os.path.exists(explicit):
+        return explicit
+    found = shutil.which("tern")
+    if found:
+        return found
+    for candidate in (
+        Path("/opt/homebrew/bin/tern"),
+        Path.home() / ".local" / "bin" / "tern",
+        Path("/Applications/Tern.app/Contents/MacOS/tern"),
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return ""
+
+
+def _pid_comm_basename(pid: int) -> str:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "comm=", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return os.path.basename(out).lower() if out else ""
+
+
+def _is_agy_cli_comm(base: str) -> bool:
+    """Strictly match the agy CLI process (never language_server or arbitrary ancestors)."""
+    return base == "agy" or base.startswith("agy-")
+
+
+def _find_agy_cli_pid() -> int:
+    """Walk ancestors and return a verified agy CLI PID, or 0 if none is found."""
+    pid = os.getppid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            break
+        if not out:
+            break
+        parts = out.split(None, 1)
+        if len(parts) < 2:
+            break
+        ppid_str, comm = parts[0], parts[1].strip()
+        base = os.path.basename(comm).lower()
+        if _is_agy_cli_comm(base):
+            return pid
+        try:
+            pid = int(ppid_str)
+        except ValueError:
+            break
+    return 0
+
+
+def _schedule_auto_close(session_id: str) -> bool:
+    """Spawn a detached helper to close this task's Tern pane (or verified agy CLI PID) after a short grace sleep."""
+    delay = _auto_close_delay_seconds()
+    tern_pane = (os.environ.get("TERN_PANE") or "").strip()
+    host_pid = _find_agy_cli_pid()
+    if not tern_pane and host_pid <= 1:
+        debug_log(f"skipping auto-close for {session_id[:8]}: no TERN_PANE and no verified agy CLI ancestor")
+        return False
+    script = os.path.abspath(__file__)
+    args = [
+        sys.executable,
+        script,
+        "auto-close",
+        "--delay",
+        str(delay),
+        "--host-pid",
+        str(host_pid),
+        "--tern-pane",
+        tern_pane,
+    ]
+    try:
+        subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        debug_log(f"scheduled auto-close for {session_id[:8]} delay={delay} tern_pane={tern_pane!r} host_pid={host_pid}")
+        return True
+    except OSError:
+        return False
+
+
+def cmd_auto_close(delay: float, host_pid: int, tern_pane: str) -> int:
+    if delay > 0:
+        time.sleep(delay)
+    pane = tern_pane.strip()
+    if pane:
+        tern_bin = _find_tern_bin()
+        if tern_bin:
+            try:
+                res = subprocess.run(
+                    [tern_bin, "close", pane],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    return 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if (
+        isinstance(host_pid, int)
+        and not isinstance(host_pid, bool)
+        and host_pid > 1
+        and _pid_alive(host_pid)
+        and _is_agy_cli_comm(_pid_comm_basename(host_pid))
+    ):
+        try:
+            os.kill(host_pid, signal.SIGTERM)
+        except OSError:
+            pass
+    return 0
 
 
 def mcp_main() -> int:
@@ -2495,6 +2652,10 @@ def main() -> int:
     watch_p.add_argument("--host-pid", type=int, required=True)
     sync_p = sub.add_parser("sync-ls")
     sync_p.add_argument("--session", default="")
+    ac_p = sub.add_parser("auto-close")
+    ac_p.add_argument("--delay", type=float, default=AUTO_CLOSE_DELAY_SECONDS)
+    ac_p.add_argument("--host-pid", type=int, default=0)
+    ac_p.add_argument("--tern-pane", default="")
     sub.add_parser("mcp")
     args = parser.parse_args()
 
@@ -2508,6 +2669,8 @@ def main() -> int:
         return watch_main(args.session, args.host_pid)
     if args.cmd == "sync-ls":
         return cmd_sync_ls(args.session)
+    if args.cmd == "auto-close":
+        return cmd_auto_close(args.delay, args.host_pid, args.tern_pane)
     return mcp_main()
 
 

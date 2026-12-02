@@ -27,7 +27,7 @@ func TestHandleSendProactiveCardSpecEnforcementAndPlainText(t *testing.T) {
 		Request: model.SendRequest{
 			Format:   "amg.message.v1",
 			Target:   b.resource.ID,
-			CardSpec: json.RawMessage(`{"title":"每日进展汇总","summary":"构建与测试均通过。","facts":[{"label":"构建","state":"pass"},{"label":"覆盖测试","state":"pass"}],"tasks":[{"id":"T-1","title":"发布检查","state":"running"}]}`),
+			CardSpec: json.RawMessage(`{"title":"每日进展汇总","summary":"构建与测试均通过。","epics":[{"title":"发布检查","progress":90,"summary":"构建与测试通过"}],"tasks":[{"issue":"FAC-1","title":"发布检查","state":"running","progress":"90%"}]}`),
 		},
 	})
 	if err != nil {

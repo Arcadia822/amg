@@ -157,7 +157,7 @@ Core 维护显式绑定，App 继续维护平台连接、线程卡片和回执�
 - **记录已满**：`lane_store_full`。上限 `LaneMax=256` 条；满了先挤掉最旧的**已关闭**记录，只有全部记录都还开着才拒绝——不肯为一条新线程丢掉一条还在路由回复的旧线程。容量在写平台之前检查，所以不会留下一条永远收不到回复的线程。
 - 平台创建了线程却**没回 `thread_id`** 时直接报错：没有线程身份就没有频道，编一个频道名只会匹配到别的线程。
 
-状态卡片（`card.go` 的 `laneCard`，`update_multi=true`，没有表单和按钮）：
+状态卡片（`card.go` 的 `laneCard`，Schema 2.0，无表单和按钮）：
 
 | 状态 | 判定 | 卡片文案与颜色 |
 | :--- | :--- | :--- |
@@ -212,8 +212,8 @@ manifest 的 `modes` 是这份实现的权威开关：`["core","thread","group",
 
 - **主动外发（`mode: "send"`，默认）**：当 `target` 为当前 `owner_id` 所绑定在线会话指向的 `feishu_<resource_id>` 时，通过 `lark/owner_open_id` 直接向 owner 私聊发送消息，并返回平台 `message_id` / `conversation_id` 回执。未绑定、跨 owner、已结束会话、客户群资源（`feishu_grp_*`）及未授权群聊目标一律在写入平台前拒绝；仅出站主动发送不会将 `amg_channels` 伪记为 `verified: true`。传 `Idempotency-Key` / `amg/operation-id` 时按 `(resource, session, operation_id)` 派生稳定飞书 `uuid`。
 - **回复模式（`mode: "reply"` 或传入 `reply_to_event_id`）**：指定被回复的入站 `event_id`（以及可选的 `reply_in_thread: true` 在原消息话题内回复），完全复用 Core 预检（`PrepareBotChannelReply`）、独占认领、幂等键 `(app, resource, event_id)` 与 `amg_channels` 双向 `verified` 记录（`RecordBotChannelReply`），拒绝路径调用 `AbandonBotChannelReply`。
-- **原地卡片更新（`mode: "update"` 或传入 `message_id`）**：指定目标交互卡片的平台 `message_id` 及新的 Schema 2.0 `card` JSON（或 `title` + Markdown `content` 渲染为 Schema 2.0 卡片），复用 `Im.Message.Patch` 原地替换卡片内容（例如将已处理的决策卡 / 交接卡更新为 `resolved` 并设置按钮 `disabled: true`），不产生新消息也不将 `amg_channels` 伪记为 `verified: true`；拒绝 `render_mode: "text"`、缺少 `message_id`、非法 `message_id`、非 Schema 2.0 卡片、客户群资源及未授权调用方。
-- **统一 Schema 2.0 卡片与纯文本渲染（`render_mode` / `card`）**：`amg_send` 主动外发与回复模式默认 `render_mode: "card"` 将 `title` + Markdown `content` 渲染为飞书 Schema 2.0 交互卡片（`msg_type: "interactive"`），传入 `card`（Schema 2.0 JSON 字符串或对象）时按交互卡片透传，传 `render_mode: "text"` 时显式发送普通文本（`msg_type: "text"`）；`update` 模式固定使用 Schema 2.0 交互卡片。卡片字节上限 `30000`。
+- **原地卡片更新（`mode: "update"` 或传入 `message_id`）**：指定目标交互卡片的平台 `message_id` 及新的标准 `card_spec`（推荐，自动编译为 Schema 2.0 卡片）或完整 Schema 2.0 `card` JSON，复用 `Im.Message.Patch` 原地替换卡片内容（例如将已处理的决策卡 / 交接卡更新为 `resolved` 并设置按钮 `disabled: true`），不产生新消息也不将 `amg_channels` 伪记为 `verified: true`；拒绝 `render_mode: "text"`、缺少 `message_id`、非法 `message_id`、纯文本 `content` 兜底、非 Schema 2.0 卡片、客户群资源及未授权调用方。
+- **统一 Schema 2.0 卡片与纯文本渲染（`render_mode` / `card_spec` / `card`）**：`amg_send` 主动外发与回复模式默认 `render_mode: "card"` 要求提供唯一标准 `card_spec`（按 Epic 分组汇报 `epics[]`、零散任务 `other_tasks`、仅真实阻塞/需接管时填 `blockers`/`handoffs[]`、默认折叠单行 `tasks[]`，自动编译为 Schema 2.0 `msg_type: "interactive"`，组件上限 190、报文上限 24000 字节）或完整 Schema 2.0 `card` JSON 对象（已禁用纯 Markdown `content` 兜底渲染为卡片）；仅在需要简短单行纯文本确认时传 `render_mode: "text"`（`msg_type: "text"`）。`update` 模式固定使用 Schema 2.0 交互卡片。
 - **向后兼容 `lark_reply`**：继续保留为纯文本直接回复工具（输入 `event_id` 与 `content`，固定使用 `msg_type: "text"`），内部与 `amg_send` 回复模式共用同一套预检、认领、发送与验证逻辑。
 
 ### 使用顺序：channel mode 优先
@@ -223,7 +223,7 @@ manifest 的 `modes` 是这份实现的权威开关：`["core","thread","group",
 `lark_thread_open` 只用于当前 Session 的临时工作线程（thread mode），不是人机主通道，也不能替代「回答某一条来信」：线程消息不会被当成 channel 证据，编排汇报也不该静默开一条人不会去读的线程。
 
 - 三级事实分开看：`supported` 只是 manifest 的提供方声明；`bound` 是 `explicit-owner` 绑定；`verified` 只有一次真实的「入站已唤醒本 Session + 同会话发送回执」被 Core 记录后才成立。`bound` 不等于 `verified`，只出站、临时线程与手动补读都不算。
-- `amg_send`（主动外发与回复模式）均支持飞书 Schema 2.0 Markdown 卡片渲染与自定义 `card` JSON；`lark_reply` 仍只发普通文本。
+- `amg_send`（主动外发、回复与更新模式）均通过标准 `card_spec` 或自定义 Schema 2.0 `card` JSON 渲染交互卡片（纯文本确认显式传 `render_mode: "text"`）；`lark_reply` 仍只发普通文本。
 - 预检被拒（未绑定、事件没有真正唤醒本 Session、不是单聊、跨 owner 或未授权群聊）时没有任何平台副作用，不得改用线程工具把同一段话发出去；传输失败、5xx 与无法解析的应答属于结果未知，不得盲目重发，认领会按租约转为 `ambiguous`。
 
 `lark_thread_open` 建立的会话线程是临时工作通道，**不构成** bot_channel 验证证据。真实飞书双向收发仍需在已授权的真实应用上按验收脚本执行；本仓库的假平台测试只证明逻辑与判定，不代表真实通道已通过。

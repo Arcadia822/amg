@@ -218,3 +218,41 @@ func TestRecordDispatchedIdentityPersistsAndRefusesConflict(t *testing.T) {
 		t.Errorf("unexpected reloaded record: %+v", reloadedRec)
 	}
 }
+
+func TestJournalSharedSessionAllowsSameSessionNameWithUniqueDeployKeys(t *testing.T) {
+	_, journal, journalPath := newTestProvider(t)
+
+	req1 := RuntimeCreateRequest{RequestID: "rtreq_s1", Runtime: RuntimeIDLocal, Harness: "agy", Workspace: "/tmp/fac"}
+	req2 := RuntimeCreateRequest{RequestID: "rtreq_s2", Runtime: RuntimeIDLocal, Harness: "agy", Workspace: "/tmp/fac"}
+	req3 := RuntimeCreateRequest{RequestID: "rtreq_s3", Runtime: RuntimeIDLocal, Harness: "agy", Workspace: "/tmp/fac"}
+
+	if _, err := journal.RecordAttemptWithSession(req1, "FAC-Tasks", "amg-rtreq_s1", true); err != nil {
+		t.Fatalf("first shared attempt failed: %v", err)
+	}
+	if _, err := journal.RecordAttemptWithSession(req2, "FAC-Tasks", "amg-rtreq_s2", true); err != nil {
+		t.Fatalf("second shared attempt on same FAC-Tasks failed: %v", err)
+	}
+	// Duplicate deployKey must still be rejected!
+	if _, err := journal.RecordAttemptWithSession(req3, "FAC-Tasks", "amg-rtreq_s1", true); err == nil {
+		t.Fatalf("expected duplicate deployKey to be rejected")
+	}
+	// Shared session must NOT collide with an existing exclusive session name, and vice versa.
+	exclReq := RuntimeCreateRequest{RequestID: "rtreq_excl_1", Runtime: RuntimeIDLocal, Harness: "agy", Workspace: "/tmp/fac"}
+	if _, err := journal.RecordAttemptWithSession(exclReq, "amg-rtreq_excl_1", "amg-rtreq_excl_1", false); err != nil {
+		t.Fatalf("exclusive attempt failed: %v", err)
+	}
+	if _, err := journal.RecordAttemptWithSession(req3, "amg-rtreq_excl_1", "amg-rtreq_s3", true); err == nil {
+		t.Fatalf("expected shared session colliding with existing exclusive session to be rejected")
+	}
+
+	reloaded, err := NewJournal(journalPath)
+	if err != nil {
+		t.Fatalf("reload shared journal failed: %v", err)
+	}
+	if r1, ok := reloaded.GetRecord(req1.RequestID); !ok || !r1.SharedSession || r1.DeployKey != "amg-rtreq_s1" {
+		t.Fatalf("unexpected r1: %+v", r1)
+	}
+	if r2, ok := reloaded.GetRecord(req2.RequestID); !ok || !r2.SharedSession || r2.DeployKey != "amg-rtreq_s2" {
+		t.Fatalf("unexpected r2: %+v", r2)
+	}
+}

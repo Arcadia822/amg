@@ -95,6 +95,9 @@ capture)
 send)
 	# Recorded by the invocation log above; nothing to answer.
 	;;
+rename)
+	echo '{"ok":true}'
+	;;
 *)
 	echo "fake tern: unexpected arguments: $*" >&2
 	exit 2

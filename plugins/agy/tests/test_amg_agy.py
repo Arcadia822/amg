@@ -1651,6 +1651,88 @@ class AmgAgyPluginTest(unittest.TestCase):
             res_ctx = g["take_live_context"]("conv_gate_res")
             self.assertIn("card_spec", res_ctx)
 
+    def test_auto_close_gating_on_terminal_task_update(self) -> None:
+        g = runpy.run_path(str(SCRIPT))["_post_tool_call_effects"].__globals__
+        scheduled: list[str] = []
+
+        def fake_schedule(session_id: str) -> bool:
+            scheduled.append(session_id)
+            return True
+
+        with patch.dict(g, {"_schedule_auto_close": fake_schedule}):
+            # 1. Manual session (no AMG_AUTO_CLOSE_ON_COMPLETE / AMG_TRIGGER_ID) never triggers.
+            base_env = {k: v for k, v in self.env.items() if k not in ("AMG_AUTO_CLOSE_ON_COMPLETE", "AMG_TRIGGER_ID")}
+            with patch.dict(os.environ, base_env, clear=True):
+                g["_post_tool_call_effects"]("conv_manual", "amg_task_update", {"status": "completed"}, "{}")
+                self.assertEqual(scheduled, [])
+
+            # 2. AMG_AUTO_CLOSE_ON_COMPLETE=1 without AMG_TRIGGER_ID never triggers.
+            with patch.dict(os.environ, {**base_env, "AMG_AUTO_CLOSE_ON_COMPLETE": "1"}, clear=True):
+                g["_post_tool_call_effects"]("conv_no_trg", "amg_task_update", {"status": "completed"}, "{}")
+                self.assertEqual(scheduled, [])
+
+            # 3. Non-terminal statuses do NOT trigger even when both env vars are set.
+            task_env = {**base_env, "AMG_AUTO_CLOSE_ON_COMPLETE": "1", "AMG_TRIGGER_ID": "trg_123"}
+            with patch.dict(os.environ, task_env, clear=True):
+                for st in ("in_progress", "pending", "blocked", "failed", ""):
+                    g["_post_tool_call_effects"]("conv_task", "amg_task_update", {"status": st}, "{}")
+                self.assertEqual(scheduled, [])
+
+                # 4. Terminal completed and cancelled DO trigger.
+                g["_post_tool_call_effects"]("conv_done", "amg_task_update", {"status": "completed"}, "{}")
+                g["_post_tool_call_effects"]("conv_cancel", "amg_task_update", {"status": "cancelled"}, "{}")
+                self.assertEqual(scheduled, ["conv_done", "conv_cancel"])
+
+    def test_auto_close_cmd_uses_tern_close_and_falls_back_to_sigterm(self) -> None:
+        # 1. When TERN_PANE is set, cmd_auto_close invokes `tern close <TERN_PANE>`.
+        tern_log = self.root / "tern-close.log"
+        fake_tern = self.root / "fake-tern"
+        fake_tern.write_text(f"#!/bin/sh\necho \"$@\" >> {tern_log}\nexit 0\n", encoding="utf-8")
+        fake_tern.chmod(0o755)
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "auto-close", "--delay", "0", "--host-pid", "0", "--tern-pane", "FAC-Tasks/42"],
+            env={**self.env, "AMG_TERN_BIN": str(fake_tern)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(tern_log.read_text(encoding="utf-8").strip(), "close FAC-Tasks/42")
+
+        # 2. When TERN_PANE is empty, cmd_auto_close MUST refuse to kill non-agy processes (e.g. python3 / language_server).
+        g = runpy.run_path(str(SCRIPT))["cmd_auto_close"].__globals__
+        self.assertTrue(g["_is_agy_cli_comm"]("agy"))
+        self.assertTrue(g["_is_agy_cli_comm"]("agy-cli"))
+        self.assertFalse(g["_is_agy_cli_comm"]("language_server_macos_arm"))
+        self.assertFalse(g["_is_agy_cli_comm"]("python3"))
+        self.assertFalse(g["_is_agy_cli_comm"]("zsh"))
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            res2 = subprocess.run(
+                [sys.executable, str(SCRIPT), "auto-close", "--delay", "0", "--host-pid", str(sleeper.pid), "--tern-pane", ""],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIsNone(sleeper.poll(), "cmd_auto_close must NOT kill non-agy PID when TERN_PANE is missing")
+
+            # 3. Verified agy CLI process IS terminated via SIGTERM when TERN_PANE is missing.
+            killed: list[tuple[int, int]] = []
+            with patch.dict(g, {
+                "_pid_alive": lambda pid: pid == sleeper.pid,
+                "_pid_comm_basename": lambda pid: "agy" if pid == sleeper.pid else "",
+            }), patch.object(os, "kill", side_effect=lambda pid, sig: killed.append((pid, sig))):
+                rc = g["cmd_auto_close"](0.0, sleeper.pid, "")
+                self.assertEqual(rc, 0)
+                self.assertEqual(killed, [(sleeper.pid, g["signal"].SIGTERM)])
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

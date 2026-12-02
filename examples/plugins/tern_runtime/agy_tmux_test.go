@@ -253,6 +253,18 @@ func TestAgySwarmHoistsLeadingSlashSwarmInstructionWithoutDuplicating(t *testing
 	if !strings.HasPrefix(plainPrompt, "[AMG] Event ID: evt_agy_1") {
 		t.Fatalf("normal prompt should keep standard [AMG] header first, got:\n%q", plainPrompt)
 	}
+
+	teamReq := agyTestRequest(RuntimeIDLocal, home, "Build BYOK tenant module", "--amg-teamwork", "--model", "pro")
+	teamArgs, teamPrompt, teamMode := prepareAgyLaunch(teamReq)
+	if !teamMode {
+		t.Fatalf("expected slashMode=true for --amg-teamwork")
+	}
+	if len(teamArgs) != 2 || teamArgs[0] != "--model" || teamArgs[1] != "pro" {
+		t.Fatalf("must strip --amg-teamwork from agy args, got %v", teamArgs)
+	}
+	if !strings.HasPrefix(teamPrompt, "/teamwork Build BYOK tenant module\n\n[AMG] Event ID: evt_agy_1") {
+		t.Fatalf("unexpected teamwork prompt:\n%q", teamPrompt)
+	}
 }
 
 func TestAgyRejectedOnRemoteTernTargets(t *testing.T) {

@@ -5,11 +5,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arcadia/amg/examples/plugins/channels/internal/channel"
 )
 
 func mustCompileSpec(t *testing.T, raw string) map[string]any {
 	t.Helper()
-	fixedNow := time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC)
+	fixedNow := time.Date(2026, 12, 2, 17, 28, 0, 0, time.UTC)
 	out, err := compileCardSpecJSON(raw, fixedNow)
 	if err != nil {
 		t.Fatalf("compileCardSpecJSON failed: %v\nspec=%s", err, raw)
@@ -27,6 +29,13 @@ func mustCompileSpec(t *testing.T, raw string) map[string]any {
 				t.Fatalf("compiled card must NOT emit config.update_multi: %+v", cfgMap)
 			}
 		}
+	}
+	header, _ := card["header"].(map[string]any)
+	if _, hasSubtitle := header["subtitle"]; hasSubtitle {
+		t.Fatalf("1-line header must NOT emit subtitle: %+v", header)
+	}
+	if _, hasTags := header["text_tag_list"]; hasTags {
+		t.Fatalf("1-line header must NOT emit text_tag_list: %+v", header)
 	}
 	return card
 }
@@ -67,211 +76,254 @@ func collectButtons(node any) []map[string]any {
 	return out
 }
 
-func TestCardSpecKindInferenceAndNoDroppedFields(t *testing.T) {
-	// 1. Only tasks -> inferred overview, indigo header, title 📊 任务总览, collapsed by default!
-	overview := mustCompileSpec(t, `{
+func TestCardSpecCanonicalProgressReportLayout(t *testing.T) {
+	card := mustCompileSpec(t, `{
+		"title": "17:30 研发进度汇报",
+		"status": "active",
+		"summary": "两个主线稳步推进。",
+		"epics": [
+			{
+				"title": "租户 BYOK",
+				"progress": 85,
+				"color": "purple",
+				"icon": "🔑",
+				"summary": "全套验收通过，正在独立代码审查。"
+			},
+			{
+				"title": "Cloudwise BI",
+				"progress": "25%",
+				"summary": "模板仓 PR #3 已合入，主仓稳步推进。"
+			},
+			{
+				"title": "架构整理",
+				"summary": "收尾中，暂无量化进度。"
+			}
+		],
+		"other_tasks": "修复 2 处 CI 缓存失效问题。",
+		"body": "补充说明：晚间按计划汇总。",
 		"tasks": [
-			{"id": "T-1", "title": "构建镜像", "state": "running"}
+			{"issue": "BYOK", "title": "租户自定义模型与供应商接入", "state": "running", "progress": "85%", "note": "独立 CR 中", "env": "box-c1", "harness": "agy", "model": "pro"},
+			{"issue": "FAC-531", "title": "特性分类与 Hover 飞线图谱", "state": "running", "progress": "80% · 45 项 E2E 通过"}
 		]
 	}`)
-	header := overview["header"].(map[string]any)
-	if header["template"] != "indigo" {
-		t.Fatalf("expected indigo header for overview, got %v", header["template"])
+
+	header := card["header"].(map[string]any)
+	if header["template"] != "blue" {
+		t.Fatalf("expected blue header, got %v", header["template"])
 	}
-	if header["title"].(map[string]any)["content"] != "📊 任务总览" {
-		t.Fatalf("unexpected overview title: %+v", header["title"])
-	}
-	panels := findPanels(overview)
-	if len(panels) != 1 || panels[0]["expanded"] != false {
-		t.Fatalf("overview tasks panel must default to collapsed (expanded=false), got %+v", panels)
+	if header["title"].(map[string]any)["content"] != "17:30 研发进度汇报" {
+		t.Fatalf("unexpected title: %+v", header["title"])
 	}
 
-	// 2. Events present -> inferred report, blue header, title 📋 任务动态.
-	report := mustCompileSpec(t, `{
-		"events": [
-			{"at": "2026-12-01T14:00:00Z", "issue": "FAC-1", "type": "start", "title": "启动"}
-		]
-	}`)
-	rHeader := report["header"].(map[string]any)
-	if rHeader["template"] != "blue" {
-		t.Fatalf("expected blue header for report, got %v", rHeader["template"])
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	if len(elements) != 8 {
+		t.Fatalf("expected 8 elements, got %d: %+v", len(elements), elements)
 	}
-	if rHeader["title"].(map[string]any)["content"] != "📋 任务动态" {
-		t.Fatalf("unexpected report title: %+v", rHeader["title"])
+	if got := elements[0].(map[string]any)["content"].(string); got != "两个主线稳步推进。" {
+		t.Fatalf("unexpected summary: %q", got)
+	}
+	if got := elements[1].(map[string]any)["content"].(string); got != "<font color='purple'>🔑 **租户 BYOK · 85%**</font>：全套验收通过，正在独立代码审查。" {
+		t.Fatalf("unexpected epic[0]: %q", got)
+	}
+	if got := elements[2].(map[string]any)["content"].(string); got != "<font color='blue'>📊 **Cloudwise BI · 25%**</font>：模板仓 PR #3 已合入，主仓稳步推进。" {
+		t.Fatalf("unexpected epic[1]: %q", got)
+	}
+	if got := elements[3].(map[string]any)["content"].(string); got != "<font color='indigo'>🚀 **架构整理**</font>：收尾中，暂无量化进度。" {
+		t.Fatalf("unexpected epic[2]: %q", got)
+	}
+	if got := elements[4].(map[string]any)["content"].(string); got != "<font color='grey'>📌 **其他任务**</font>：修复 2 处 CI 缓存失效问题。" {
+		t.Fatalf("unexpected other_tasks: %q", got)
+	}
+	if got := elements[5].(map[string]any)["content"].(string); got != "补充说明：晚间按计划汇总。" {
+		t.Fatalf("unexpected body: %q", got)
+	}
+	if elements[6].(map[string]any)["tag"] != "hr" {
+		t.Fatalf("expected hr before tasks panel, got %+v", elements[6])
 	}
 
-	// 3. Cross-kind fields (summary + body + facts + events + handoffs + details + tasks + footer) all preserved!
-	combined := mustCompileSpec(t, `{
-		"kind": "message",
-		"title": "综合巡检",
-		"revision": "14:30 v2",
-		"tags": [{"text": "P1", "color": "red"}, {"text": "CI"}],
-		"summary": "发现 1 项待决策与 1 项告警。",
-		"body": ["第一段说明", "第二段说明"],
-		"facts": [
-			{"label": "单测", "value": "12/12", "state": "pass"},
-			{"label": "覆盖率", "value": "74%", "state": "warn", "detail": "低于 80% 阈值"}
-		],
-		"events": [
-			{"at": "2026-12-01T14:10:00Z", "id": "EV-1", "type": "done", "text": "部署完成"}
-		],
-		"handoffs": [{
-			"type": "action",
-			"id": "ACT-1",
-			"title": "刷新密钥",
-			"request": "请在控制台轮换令牌",
-			"steps": ["打开控制台", "点击轮换"]
-		}],
-		"details": [{"title": "日志摘录", "content": "line1\nline2"}],
-		"tasks": [{"id": "T-1", "title": "清理缓存", "state": "done"}],
-		"footer": "由巡检任务自动生成"
-	}`)
-	rawBytes, _ := json.Marshal(combined)
+	rawBytes, _ := json.Marshal(card)
 	raw := string(rawBytes)
-	for _, want := range []string{
-		"更新于 14:30 v2",
-		"发现 1 项待决策与 1 项告警。",
-		"第一段说明",
-		"第二段说明",
-		"状态详情",
-		"部署完成",
-		"需要你处理 · 1",
-		"刷新密钥",
-		"日志摘录",
-		"任务列表",
-		"由巡检任务自动生成",
-	} {
-		if !strings.Contains(raw, want) {
-			t.Fatalf("expected combined card to retain %q, got %s", want, raw)
+	if strings.Contains(raw, "阻塞") {
+		t.Fatalf("empty blockers must never emit blocker text, got %s", raw)
+	}
+	for _, banned := range []string{"box-c1", "agy", "pro", "█", "▓", "░"} {
+		if strings.Contains(raw, banned) {
+			t.Fatalf("card leaked forbidden token %q: %s", banned, raw)
 		}
 	}
-	tags := combined["header"].(map[string]any)["text_tag_list"].([]any)
-	if len(tags) != 2 {
-		t.Fatalf("expected 2 header tags, got %+v", tags)
+
+	panels := findPanels(card)
+	if len(panels) != 1 || panels[0]["expanded"] != false {
+		t.Fatalf("tasks panel must default to collapsed (expanded=false), got %+v", panels)
+	}
+	taskLine0 := panels[0]["elements"].([]any)[0].(map[string]any)["content"].(string)
+	wantLine0 := "• <font color='blue'>进行中</font>  **BYOK** 租户自定义模型与供应商接入  <font color='grey'>85% · 独立 CR 中</font>"
+	if taskLine0 != wantLine0 {
+		t.Fatalf("task[0] = %q, want %q", taskLine0, wantLine0)
 	}
 }
 
-func TestCardSpecHeaderPolarity(t *testing.T) {
+func TestCardSpecOtherTasksObjectAndEmptyOmission(t *testing.T) {
+	card := mustCompileSpec(t, `{
+		"other_tasks": {"title": "零散事项", "icon": "🧹", "color": "wathet", "summary": "清理历史分支"}
+	}`)
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	if len(elements) != 1 {
+		t.Fatalf("expected 1 element, got %d", len(elements))
+	}
+	want := "<font color='wathet'>🧹 **零散事项**</font>：清理历史分支"
+	if got := elements[0].(map[string]any)["content"].(string); got != want {
+		t.Fatalf("other_tasks object = %q, want %q", got, want)
+	}
+
+	emptyOther := mustCompileSpec(t, `{
+		"summary": "正常推进",
+		"other_tasks": {"title": "其他任务", "summary": "   "}
+	}`)
+	if len(emptyOther["body"].(map[string]any)["elements"].([]any)) != 1 {
+		t.Fatalf("empty other_tasks should be omitted, got %+v", emptyOther["body"])
+	}
+}
+
+func TestCardSpecBlockersRenderingAndPolarity(t *testing.T) {
+	single := mustCompileSpec(t, `{
+		"epics": [{"title": "主线", "progress": 50, "summary": "等待测试账号"}],
+		"blockers": "缺少测试环境密钥"
+	}`)
+	if single["header"].(map[string]any)["template"] != "orange" {
+		t.Fatalf("non-empty blockers must bump default header to orange, got %v", single["header"].(map[string]any)["template"])
+	}
+	elems := single["body"].(map[string]any)["elements"].([]any)
+	if got := elems[1].(map[string]any)["content"].(string); got != "<font color='red'>🚧 **阻塞**</font>：缺少测试环境密钥" {
+		t.Fatalf("single blocker = %q", got)
+	}
+
+	multi := mustCompileSpec(t, `{
+		"blockers": ["缺少密钥", "上游接口 503"]
+	}`)
+	mElems := multi["body"].(map[string]any)["elements"].([]any)
+	wantMulti := "<font color='red'>🚧 **阻塞**</font>\n• 缺少密钥\n• 上游接口 503"
+	if got := mElems[0].(map[string]any)["content"].(string); got != wantMulti {
+		t.Fatalf("multi blocker = %q, want %q", got, wantMulti)
+	}
+
+	multiStr := mustCompileSpec(t, `{
+		"blockers": "缺少密钥\n\n上游接口 503"
+	}`)
+	msElems := multiStr["body"].(map[string]any)["elements"].([]any)
+	if got := msElems[0].(map[string]any)["content"].(string); got != wantMulti {
+		t.Fatalf("multiline string blocker = %q, want %q", got, wantMulti)
+	}
+
+	none := mustCompileSpec(t, `{
+		"summary": "一切正常",
+		"blockers": ["", "   "]
+	}`)
+	if none["header"].(map[string]any)["template"] != "blue" {
+		t.Fatalf("empty blockers must keep blue header, got %v", none["header"].(map[string]any)["template"])
+	}
+	if len(none["body"].(map[string]any)["elements"].([]any)) != 1 {
+		t.Fatalf("empty blockers must not add elements, got %+v", none["body"])
+	}
+}
+
+func TestCardSpecHeaderPolarityAndDedicatedHandoffTitles(t *testing.T) {
 	cases := []struct {
-		name string
-		spec string
-		want string
+		name      string
+		spec      string
+		wantColor string
+		wantTitle string
 	}{
 		{
-			name: "resolved overrides everything including explicit template and error",
-			spec: `{"resolved":"已手动解决","template":"red","facts":[{"label":"构建","state":"fail"}]}`,
-			want: "grey",
+			name:      "default progress card -> blue & 📋 进展汇报",
+			spec:      `{"epics":[{"title":"A","summary":"进行中"}]}`,
+			wantColor: "blue",
+			wantTitle: "📋 进展汇报",
 		},
 		{
-			name: "all handoffs resolved -> grey",
-			spec: `{"template":"orange","handoffs":[{"type":"action","id":"A-1","title":"确认","request":"ok","resolved":"已完成"}]}`,
-			want: "grey",
+			name:      "status done -> green",
+			spec:      `{"summary":"全部完成","status":"done"}`,
+			wantColor: "green",
+			wantTitle: "📋 进展汇报",
 		},
 		{
-			name: "explicit template overrides derived red/orange/green",
-			spec: `{"template":"purple","facts":[{"label":"构建","state":"fail"}]}`,
-			want: "purple",
+			name:      "status blocked -> orange",
+			spec:      `{"summary":"等待依赖","status":"blocked"}`,
+			wantColor: "orange",
+			wantTitle: "📋 进展汇报",
 		},
 		{
-			name: "unresolved error handoff -> red",
-			spec: `{"handoffs":[{"type":"error","id":"E-1","title":"崩溃","reason":"OOM"}]}`,
-			want: "red",
+			name:      "status error -> red",
+			spec:      `{"summary":"服务异常","status":"error"}`,
+			wantColor: "red",
+			wantTitle: "📋 进展汇报",
 		},
 		{
-			name: "fail fact -> red",
-			spec: `{"summary":"失败","facts":[{"label":"单测","state":"fail"},{"label":"构建","state":"warn"}]}`,
-			want: "red",
+			name:      "unresolved decision handoff -> orange & 🙋 待你决策 · prefix",
+			spec:      `{"title":"选择发布策略","handoff":{"type":"decision","issue":"FAC-2","title":"选方案","question":"选哪个?","options":[{"id":"opt_fast","label":"先灰度发布","effect":"快"},{"id":"opt_full","label":"全量上线","effect":"稳"}]}}`,
+			wantColor: "orange",
+			wantTitle: "🙋 待你决策 · 选择发布策略",
 		},
 		{
-			name: "unresolved decision handoff -> orange",
-			spec: `{"handoffs":[{"type":"decision","id":"D-1","title":"选方案","question":"选哪个?","options":[{"id":"A","label":"方案A","effect":"快"},{"id":"B","label":"方案B","effect":"稳"}]}]}`,
-			want: "orange",
+			name:      "unresolved decision default title -> 🙋 待你决策 · ref",
+			spec:      `{"handoff":{"type":"decision","issue":"FAC-2","title":"选方案","question":"选哪个?","options":[{"id":"opt_a","label":"先灰度","effect":"快"},{"id":"opt_b","label":"全量","effect":"稳"}]}}`,
+			wantColor: "orange",
+			wantTitle: "🙋 待你决策 · FAC-2",
 		},
 		{
-			name: "warn fact -> orange",
-			spec: `{"summary":"告警","facts":[{"label":"延迟","state":"warn"},{"label":"健康","state":"pass"}]}`,
-			want: "orange",
+			name:      "unresolved action handoff -> orange & 🛠 待你操作 · prefix",
+			spec:      `{"title":"轮换令牌","handoff":{"type":"action","issue":"FAC-3","title":"刷新密钥","request":"请在后台刷新"}}`,
+			wantColor: "orange",
+			wantTitle: "🛠 待你操作 · 轮换令牌",
 		},
 		{
-			name: "status error -> red",
-			spec: `{"summary":"服务异常","status":"error"}`,
-			want: "red",
+			name:      "unresolved error handoff -> red & ⛔ 异常待处理 · prefix",
+			spec:      `{"handoff":{"type":"error","issue":"FAC-1","title":"构建崩溃","reason":"OOM"}}`,
+			wantColor: "red",
+			wantTitle: "⛔ 异常待处理 · FAC-1",
 		},
 		{
-			name: "status blocked -> orange",
-			spec: `{"summary":"等待依赖","status":"blocked"}`,
-			want: "orange",
+			name:      "resolved overrides explicit template and error -> grey & ☑️ 已处理",
+			spec:      `{"resolved":"已手动解决","template":"red","status":"error"}`,
+			wantColor: "grey",
+			wantTitle: "☑️ 已处理",
 		},
 		{
-			name: "status done -> green",
-			spec: `{"summary":"全部完成","status":"done"}`,
-			want: "green",
+			name:      "top-level resolved with unresolved handoff -> grey & ☑️ 已处理 · ref",
+			spec:      `{"resolved":"已由值班处理","handoff":{"type":"error","issue":"FAC-88","title":"崩溃","reason":"OOM"}}`,
+			wantColor: "grey",
+			wantTitle: "☑️ 已处理 · FAC-88",
 		},
 		{
-			name: "status active -> blue",
-			spec: `{"summary":"运行中","status":"active"}`,
-			want: "blue",
+			name:      "handoff resolved replaces stale unresolved title prefix -> ☑️ 已处理 · ...",
+			spec:      `{"title":"🙋 待你决策 · 选择方案","handoff":{"type":"action","issue":"FAC-9","title":"确认","request":"ok","resolved":"已完成"}}`,
+			wantColor: "grey",
+			wantTitle: "☑️ 已处理 · 选择方案",
 		},
 		{
-			name: "overview -> indigo",
-			spec: `{"tasks":[{"id":"T-1","title":"运行中","state":"running"}]}`,
-			want: "indigo",
-		},
-		{
-			name: "default message -> blue",
-			spec: `{"summary":"普通通知"}`,
-			want: "blue",
+			name:      "explicit template overrides derived orange on non-resolved card",
+			spec:      `{"template":"purple","blockers":"b1"}`,
+			wantColor: "purple",
+			wantTitle: "📋 进展汇报",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			card := mustCompileSpec(t, tc.spec)
-			got := card["header"].(map[string]any)["template"]
-			if got != tc.want {
-				t.Fatalf("header.template = %v, want %v", got, tc.want)
+			header := card["header"].(map[string]any)
+			if got := header["template"]; got != tc.wantColor {
+				t.Fatalf("header.template = %v, want %v", got, tc.wantColor)
+			}
+			if got := header["title"].(map[string]any)["content"]; got != tc.wantTitle {
+				t.Fatalf("header.title = %v, want %v", got, tc.wantTitle)
 			}
 		})
 	}
 }
 
-func TestCardSpecFactsDeterministicOrderingAndDetailsPanel(t *testing.T) {
-	card := mustCompileSpec(t, `{
-		"facts": [
-			{"label": "备注", "state": "info", "value": "v1"},
-			{"label": "单测", "state": "pass", "value": "10/10"},
-			{"label": "编译", "state": "running", "value": "50%"},
-			{"label": "覆盖率", "state": "warn", "value": "60%", "detail": "需要补充边界测试"},
-			{"label": "构建", "state": "fail", "value": "exit 1", "detail": "syntax error"}
-		]
-	}`)
-	body := card["body"].(map[string]any)
-	elements := body["elements"].([]any)
-	strip := elements[0].(map[string]any)["content"].(string)
-
-	// Verify deterministic severity order: fail -> warn -> running -> pass -> info.
-	order := []string{"构建", "覆盖率", "编译", "单测", "备注"}
-	lastPos := -1
-	for _, label := range order {
-		pos := strings.Index(strip, label)
-		if pos <= lastPos {
-			t.Fatalf("facts strip not sorted fail->warn->running->pass->info: %q", strip)
-		}
-		lastPos = pos
-	}
-
-	panels := findPanels(card)
-	if len(panels) != 1 {
-		t.Fatalf("expected 1 collapsed detail panel for facts with detail, got %d", len(panels))
-	}
-	if panels[0]["expanded"] != false {
-		t.Fatalf("facts detail panel must be collapsed by default")
-	}
-}
-
 func TestCardSpecTasksSingleLineSortingCountsAndCollapsedByDefault(t *testing.T) {
 	card := mustCompileSpec(t, `{
-		"kind": "overview",
 		"tasks": [
 			{"id": "T-done", "title": "已完成任务\n第二行换行", "state": "done", "note": "耗时\n2m"},
 			{"id": "T-back", "title": "待办任务", "state": "backlog"},
@@ -289,7 +341,7 @@ func TestCardSpecTasksSingleLineSortingCountsAndCollapsedByDefault(t *testing.T)
 	}
 	panel := panels[0]
 	if panel["expanded"] != false {
-		t.Fatalf("tasks panel must default to collapsed even on overview, got expanded=%v", panel["expanded"])
+		t.Fatalf("tasks panel must default to collapsed, got expanded=%v", panel["expanded"])
 	}
 
 	headerContent := panel["header"].(map[string]any)["title"].(map[string]any)["content"].(string)
@@ -315,9 +367,13 @@ func TestCardSpecTasksSingleLineSortingCountsAndCollapsedByDefault(t *testing.T)
 		if !strings.Contains(content, wantOrder[i]) {
 			t.Fatalf("task[%d] expected ref %q (action-proximity sort), got %q", i, wantOrder[i], content)
 		}
+		for _, leaked := range []string{"prod", "codex", "o3"} {
+			if strings.Contains(content, leaked) {
+				t.Fatalf("task[%d] must never render env/harness/model (%q): %q", i, leaked, content)
+			}
+		}
 	}
 
-	// Verify explicit tasks_expanded: true expands it, zero counts are omitted, and duplicate title==ref is deduplicated.
 	expandedCard := mustCompileSpec(t, `{
 		"tasks": [{"id": "T-1", "title": "T-1", "state": "running"}],
 		"tasks_expanded": true
@@ -336,39 +392,59 @@ func TestCardSpecTasksSingleLineSortingCountsAndCollapsedByDefault(t *testing.T)
 	}
 }
 
-func TestCardSpecHandoffsCallbacksRecommendedAndResolvedLock(t *testing.T) {
-	// Active decision with recommended option + open_url link + error handoff with confirm.
+func TestCardSpecFocusedHandoffPureChineseOptionsNoSnoozeRefreshAndSingleResolvedBanner(t *testing.T) {
+	// 1. Singular `handoff` with pure Chinese option labels, button_label override, no opt.id rendered, no snooze/refresh.
 	card := mustCompileSpec(t, `{
 		"card_id": "hc_test1234",
 		"nonce": "nonce123",
-		"handoffs": [
-			{
-				"type": "decision",
-				"issue": "FAC-99",
-				"title": "选择发布策略",
-				"waiting": "12m",
-				"question": "是否先灰度 10%？",
-				"options": [
-					{"id": "A", "label": "先灰度", "effect": "低风险", "recommended": true},
-					{"id": "B", "label": "全量发布", "effect": "一步到位"}
-				],
-				"link": {"label": "查看变更", "url": "https://example.com/pr/1", "app_url": "feishu://open/pr/1"}
-			},
-			{
-				"type": "error",
-				"id": "ERR-1",
-				"title": "构建进程退出",
-				"reason": "exit status 137"
-			}
+		"revision": "17:30",
+		"handoff": {
+			"type": "decision",
+			"issue": "FAC-99",
+			"title": "选择发布策略",
+			"waiting": "12m",
+			"detail": "单字符串说明行",
+			"question": "是否先灰度 10%？",
+			"options": [
+				{"id": "opt_canary_10", "label": "先灰度放量", "button_label": "灰度 10%", "effect": "低风险", "recommended": true},
+				{"id": "opt_full_rollout", "label": "直接全量发布", "effect": "一步到位"}
+			],
+			"link": {"label": "查看变更", "url": "https://example.com/pr/1", "app_url": "feishu://open/pr/1"}
+		},
+		"tasks": [
+			{"issue": "FAC-99", "title": "发布准备", "state": "waiting"}
 		]
 	}`)
 
+	rawBytes, _ := json.Marshal(card)
+	raw := string(rawBytes)
+	for _, want := range []string{
+		"更新于 17:30",
+		"单字符串说明行",
+		`**先灰度放量**  \u003cfont color='blue'\u003e(推荐)\u003c/font\u003e`,
+		`**直接全量发布**`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("expected %q in compiled handoff card, got %s", want, raw)
+		}
+	}
+	for _, banned := range []string{"需要你处理", "稍后提醒", "刷新", "card.snooze", "status.task"} {
+		if strings.Contains(raw, banned) {
+			t.Fatalf("handoff card must NOT contain %q, got %s", banned, raw)
+		}
+	}
+
 	buttons := collectButtons(card)
-	var sawRecommended, sawSecondaryOpt, sawSnooze, sawRefresh, sawOpenURL, sawRelaunchConfirm bool
+	if len(buttons) != 3 {
+		t.Fatalf("expected exactly 3 buttons (2 options + 1 open_url), got %d: %+v", len(buttons), buttons)
+	}
+	var sawRecommended, sawSecondaryOpt, sawOpenURL bool
 	for _, btn := range buttons {
 		label := btn["text"].(map[string]any)["content"].(string)
-		behaviors := btn["behaviors"].([]any)
-		beh := behaviors[0].(map[string]any)
+		if strings.Contains(label, "opt_canary_10") || strings.Contains(label, "opt_full_rollout") {
+			t.Fatalf("opt.id must NEVER appear in button text: %q", label)
+		}
+		beh := btn["behaviors"].([]any)[0].(map[string]any)
 		if beh["type"] == "open_url" {
 			sawOpenURL = true
 			if beh["default_url"] != "https://example.com/pr/1" || beh["pc_url"] != "feishu://open/pr/1" {
@@ -377,50 +453,49 @@ func TestCardSpecHandoffsCallbacksRecommendedAndResolvedLock(t *testing.T) {
 			continue
 		}
 		val := beh["value"].(map[string]any)
-		switch val["op"] {
-		case "decision.choose":
-			if val["v"] != float64(1) || val["card"] != "hc_test1234" || val["nonce"] != "nonce123" || val["task"] != "FAC-99" || val["key"] != "FAC-99" {
-				t.Fatalf("unexpected decision callback value: %+v", val)
+		if val["op"] != "decision.choose" || val["v"] != float64(1) || val["card"] != "hc_test1234" || val["nonce"] != "nonce123" || val["task"] != "FAC-99" {
+			t.Fatalf("unexpected callback value: %+v", val)
+		}
+		switch val["opt"] {
+		case "opt_canary_10":
+			sawRecommended = true
+			if label != "灰度 10% (推荐)" || btn["type"] != "primary_filled" {
+				t.Fatalf("unexpected recommended button: label=%q btn=%+v", label, btn)
 			}
-			if val["opt"] == "A" {
-				sawRecommended = true
-				if !strings.Contains(label, "(推荐)") || btn["type"] != "primary_filled" {
-					t.Fatalf("recommended option must include (推荐) and primary_filled style: %+v", btn)
-				}
-			} else if val["opt"] == "B" {
-				sawSecondaryOpt = true
-				if btn["type"] != "default" {
-					t.Fatalf("non-recommended option should use default style when another is recommended: %+v", btn)
-				}
-			}
-		case "card.snooze":
-			sawSnooze = true
-		case "status.task":
-			sawRefresh = true
-		case "task.relaunch":
-			if btn["confirm"] != nil {
-				sawRelaunchConfirm = true
+		case "opt_full_rollout":
+			sawSecondaryOpt = true
+			if label != "直接全量发布" || btn["type"] != "default" {
+				t.Fatalf("unexpected secondary button: label=%q btn=%+v", label, btn)
 			}
 		}
 	}
-	if !sawRecommended || !sawSecondaryOpt || !sawSnooze || !sawRefresh || !sawOpenURL || !sawRelaunchConfirm {
-		t.Fatalf("missing expected handoff buttons: rec=%v sec=%v snooze=%v refresh=%v url=%v confirm=%v",
-			sawRecommended, sawSecondaryOpt, sawSnooze, sawRefresh, sawOpenURL, sawRelaunchConfirm)
+	if !sawRecommended || !sawSecondaryOpt || !sawOpenURL {
+		t.Fatalf("missing expected handoff buttons: rec=%v sec=%v url=%v", sawRecommended, sawSecondaryOpt, sawOpenURL)
 	}
 
-	// Global resolved banner disables all callback buttons, strips confirm, keeps open_url clickable!
+	// 2. Single top resolved banner ONLY (no duplicate ☑️ inside handoff box), disables callbacks, strips confirm, keeps open_url clickable.
 	resolvedCard := mustCompileSpec(t, `{
-		"resolved": "已由 @user 选择方案 A",
+		"resolved": "已由 @user 重启处理",
 		"handoffs": [
 			{
 				"type": "error",
-				"id": "ERR-1",
+				"issue": "FAC-77",
 				"title": "构建进程退出",
+				"resolved": "旧的内部文案不应重复渲染",
 				"reason": "exit status 137",
 				"link": {"label": "查看日志", "url": "https://example.com/logs"}
 			}
 		]
 	}`)
+	resolvedBytes, _ := json.Marshal(resolvedCard)
+	resolvedRaw := string(resolvedBytes)
+	if count := strings.Count(resolvedRaw, "☑️"); count != 2 {
+		// Exactly 2 occurrences total: 1 in header.title ("☑️ 已处理 · FAC-77") + 1 in top banner ("☑️ 已由 @user 重启处理").
+		t.Fatalf("expected exactly 1 top resolved banner (plus header title), found %d ☑️ in %s", count, resolvedRaw)
+	}
+	if strings.Contains(resolvedRaw, "旧的内部文案不应重复渲染") {
+		t.Fatalf("handoff.resolved must not render a duplicate banner when spec.resolved is set: %s", resolvedRaw)
+	}
 	for _, btn := range collectButtons(resolvedCard) {
 		beh := btn["behaviors"].([]any)[0].(map[string]any)
 		if beh["type"] == "open_url" {
@@ -436,48 +511,12 @@ func TestCardSpecHandoffsCallbacksRecommendedAndResolvedLock(t *testing.T) {
 			}
 		}
 	}
-}
 
-func TestCardSpecTimelineMax20AndFiltering(t *testing.T) {
-	var events []map[string]any
-	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	for i := 0; i < 25; i++ {
-		events = append(events, map[string]any{
-			"at":    base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
-			"id":    "EV",
-			"type":  "done",
-			"title": "item",
-		})
-	}
-	rawSpec, _ := json.Marshal(map[string]any{"events": events})
-	card := mustCompileSpec(t, string(rawSpec))
-	rawBytes, _ := json.Marshal(card)
-	if !strings.Contains(string(rawBytes), "更早的 5 条已省略") {
-		t.Fatalf("expected timeline truncation notice for 25 events, got %s", string(rawBytes))
-	}
-
-	// Empty events on kind=report renders timeline empty state (parity with cards.ts).
-	emptyReport := mustCompileSpec(t, `{"kind":"report","events":[]}`)
-	emptyRaw, _ := json.Marshal(emptyReport)
-	if !strings.Contains(string(emptyRaw), "上次上报后没有新动态") {
-		t.Fatalf("expected empty report timeline notice, got %s", string(emptyRaw))
-	}
-
-	// Timeline text renders in grey when distinct from title, and is omitted when equal to title.
-	textEv := mustCompileSpec(t, `{
-		"events": [
-			{"at": "2026-12-01T14:00:00Z", "id": "EV-1", "type": "done", "title": "标题", "text": "补充说明"},
-			{"at": "2026-12-01T14:05:00Z", "id": "EV-2", "type": "done", "title": "重复", "text": "重复"}
-		]
-	}`)
-	evBodyElems := textEv["body"].(map[string]any)["elements"].([]any)
-	ev1Content := evBodyElems[1].(map[string]any)["columns"].([]any)[1].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string)
-	ev2Content := evBodyElems[2].(map[string]any)["columns"].([]any)[1].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string)
-	if !strings.Contains(ev1Content, "<font color='grey'>补充说明</font>") {
-		t.Fatalf("expected distinct event text in grey, got %q", ev1Content)
-	}
-	if strings.Contains(ev2Content, "<font color='grey'>重复</font>") {
-		t.Fatalf("expected duplicate event text equal to title to be omitted, got %q", ev2Content)
+	// 3. Revision already starting with "更新" does not double-prefix "更新于 ".
+	revCard := mustCompileSpec(t, `{"revision":"更新: 17:30","summary":"ok"}`)
+	revRaw, _ := json.Marshal(revCard)
+	if strings.Contains(string(revRaw), "更新于 更新") || !strings.Contains(string(revRaw), "更新: 17:30") {
+		t.Fatalf("revision already starting with 更新 must not double prefix, got %s", string(revRaw))
 	}
 }
 
@@ -488,20 +527,25 @@ func TestCardSpecShapeLintRejections(t *testing.T) {
 		want string
 	}{
 		{"empty body", `{"title":"只有标题"}`, "at least one body section"},
-		{"unknown kind", `{"kind":"unknown","summary":"x"}`, "unknown kind"},
-		{"unknown status", `{"summary":"x","status":"weird"}`, "unknown status"},
-		{"overview without tasks", `{"kind":"overview","summary":"x"}`, "overview card requires 'tasks'"},
-		{"event missing issue/id/title/text", `{"events":[{"at":"2026-12-01T14:00:00Z","type":"done"}]}`, "requires at least one of"},
-		{"too many tags", `{"summary":"x","tags":[{"text":"1"},{"text":"2"},{"text":"3"},{"text":"4"}]}`, "at most 3"},
-		{"decision fewer than 2 options", `{"handoffs":[{"type":"decision","id":"D-1","title":"T","question":"Q","options":[{"id":"A","label":"L","effect":"E"}]}]}`, "at least two options"},
-		{"action missing request", `{"handoffs":[{"type":"action","id":"A-1","title":"T"}]}`, "requires 'request'"},
-		{"error missing reason", `{"handoffs":[{"type":"error","id":"E-1","title":"T"}]}`, "requires 'reason'"},
+		{"legacy facts only rejected as empty body", `{"facts":[{"label":"CI","state":"pass"}]}`, "at least one body section"},
+		{"legacy events only rejected as empty body", `{"events":[{"at":"2026-12-01T14:00:00Z","type":"done","title":"x"}]}`, "at least one body section"},
+		{"unknown status ready", `{"summary":"x","status":"ready"}`, "unknown status"},
+		{"unknown template", `{"summary":"x","template":"neon"}`, "unknown template"},
+		{"handoff + epics rejected", `{"epics":[{"title":"A","summary":"ok"}],"handoff":{"type":"action","issue":"FAC-1","title":"T","request":"R"}}`, "handoff card must focus on the handoff only"},
+		{"handoff + other_tasks rejected", `{"other_tasks":"misc","handoff":{"type":"action","issue":"FAC-1","title":"T","request":"R"}}`, "handoff card must focus on the handoff only"},
+		{"more than 1 handoff rejected", `{"handoffs":[{"type":"action","issue":"FAC-1","title":"T1","request":"R1"},{"type":"action","issue":"FAC-2","title":"T2","request":"R2"}]}`, "at most 1 handoff"},
+		{"both handoff and handoffs rejected", `{"handoff":{"type":"action","issue":"FAC-1","title":"T1","request":"R1"},"handoffs":[{"type":"action","issue":"FAC-2","title":"T2","request":"R2"}]}`, "cannot combine 'handoff' and 'handoffs'"},
+		{"epic missing title", `{"epics":[{"summary":"进度"}]}`, "requires 'title'"},
+		{"epic missing summary", `{"epics":[{"title":"模块"}]}`, "requires 'summary'"},
+		{"epic unknown color", `{"epics":[{"title":"模块","color":"magenta","summary":"ok"}]}`, "unknown color"},
+		{"other_tasks unknown color", `{"other_tasks":{"color":"magenta","summary":"ok"}}`, "unknown color"},
+		{"decision fewer than 2 options", `{"handoff":{"type":"decision","id":"D-1","title":"T","question":"Q","options":[{"id":"A","label":"方案一","effect":"E"}]}}`, "at least two options"},
+		{"action missing request", `{"handoff":{"type":"action","id":"A-1","title":"T"}}`, "requires 'request'"},
+		{"error missing reason", `{"handoff":{"type":"error","id":"E-1","title":"T"}}`, "requires 'reason'"},
 		{"invalid task state", `{"tasks":[{"id":"T-1","state":"flying"}]}`, "unknown state"},
 		{"task missing id issue title", `{"tasks":[{"state":"running"}]}`, "requires at least one of"},
-		{"invalid fact state", `{"facts":[{"label":"CI","state":"broken"}]}`, "unknown state"},
-		{"detail missing content", `{"details":[{"title":"日志","content":""}]}`, "non-empty 'content'"},
 	}
-	fixedNow := time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC)
+	fixedNow := time.Date(2026, 12, 2, 17, 28, 0, 0, time.UTC)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := compileCardSpecJSON(tc.spec, fixedNow); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -524,5 +568,29 @@ func TestCardSpecShapeLintRejections(t *testing.T) {
 	bigPayloadSpec, _ := json.Marshal(map[string]any{"summary": strings.Repeat("测", 10000)})
 	if _, err := compileCardSpecJSON(string(bigPayloadSpec), fixedNow); err == nil || !strings.Contains(err.Error(), "24000 budget") {
 		t.Fatalf("expected payload byte budget error, got %v", err)
+	}
+}
+
+func TestLaneCardCompliesWithSchema2NoUpdateMulti(t *testing.T) {
+	raw, err := laneCard(channel.Lane{
+		ID:        "lane_1",
+		SessionID: "sess_1",
+		Channel:   "lark.thread.1",
+		ThreadID:  "omt_1",
+	}, channel.LaneStateOnline, nil, "测试会话")
+	if err != nil {
+		t.Fatalf("laneCard failed: %v", err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+		t.Fatalf("laneCard invalid JSON: %v", err)
+	}
+	if card["schema"] != "2.0" {
+		t.Fatalf("laneCard must declare schema 2.0, got %+v", card["schema"])
+	}
+	if cfg, ok := card["config"].(map[string]any); ok {
+		if _, has := cfg["update_multi"]; has {
+			t.Fatalf("laneCard must NOT emit config.update_multi: %+v", cfg)
+		}
 	}
 }

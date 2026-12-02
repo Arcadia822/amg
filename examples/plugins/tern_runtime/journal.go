@@ -65,6 +65,18 @@ func NewJournal(path string) (*Journal, error) {
 	return j, nil
 }
 
+// recordDeployKey returns the per-request deployment key for a record, falling
+// back to SessionName for legacy records created before DeployKey was split out.
+func recordDeployKey(rec *JournalRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.DeployKey != "" {
+		return rec.DeployKey
+	}
+	return rec.SessionName
+}
+
 // decodeLedger rejects anything that is not a well-formed ownership ledger.
 func decodeLedger(path string, data []byte) ([]*JournalRecord, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -80,7 +92,9 @@ func decodeLedger(path string, data []byte) ([]*JournalRecord, error) {
 	}
 
 	seen := make(map[string]bool, len(list))
-	names := make(map[string]string, len(list))
+	exclusiveNames := make(map[string]string, len(list))
+	sharedNames := make(map[string]string, len(list))
+	deployKeys := make(map[string]string, len(list))
 	for _, rec := range list {
 		if rec == nil || rec.RequestID == "" {
 			return nil, fmt.Errorf("journal %q contains a record without a request id", path)
@@ -90,25 +104,52 @@ func decodeLedger(path string, data []byte) ([]*JournalRecord, error) {
 		}
 		seen[rec.RequestID] = true
 
+		if dk := recordDeployKey(rec); dk != "" {
+			if other, ok := deployKeys[dk]; ok {
+				return nil, fmt.Errorf("journal %q maps deploy key %q to both %q and %q", path, dk, other, rec.RequestID)
+			}
+			deployKeys[dk] = rec.RequestID
+		}
+
 		if rec.SessionName == "" {
 			continue
 		}
-		if other, ok := names[rec.SessionName]; ok {
+		if rec.SharedSession {
+			if other, ok := exclusiveNames[rec.SessionName]; ok {
+				return nil, fmt.Errorf("journal %q maps native session %q to both %q and %q", path, rec.SessionName, other, rec.RequestID)
+			}
+			sharedNames[rec.SessionName] = rec.RequestID
+			continue
+		}
+		if other, ok := exclusiveNames[rec.SessionName]; ok {
 			return nil, fmt.Errorf("journal %q maps native session %q to both %q and %q", path, rec.SessionName, other, rec.RequestID)
 		}
-		names[rec.SessionName] = rec.RequestID
+		if other, ok := sharedNames[rec.SessionName]; ok {
+			return nil, fmt.Errorf("journal %q maps native session %q to both %q and %q", path, rec.SessionName, other, rec.RequestID)
+		}
+		exclusiveNames[rec.SessionName] = rec.RequestID
 	}
 	return list, nil
 }
 
-// RecordAttempt stores the write-ahead attempt for a request.
-//
-// It rejects a cross-runtime request_id collision and a native session-name
-// collision, so one native session can never be relabelled under a second
-// request.
+// RecordAttempt stores the write-ahead attempt for an exclusive per-request
+// session where deployKey equals sessionName.
 func (j *Journal) RecordAttempt(req RuntimeCreateRequest, sessionName string) (*JournalRecord, error) {
+	return j.RecordAttemptWithSession(req, sessionName, sessionName, false)
+}
+
+// RecordAttemptWithSession stores the write-ahead attempt for a request,
+// separating the per-request deployKey from the target native sessionName.
+//
+// RequestID and DeployKey are always strictly unique. SessionName uniqueness is
+// enforced whenever the session is exclusive (!sharedSession), while shared
+// sessions (such as <ABBR>-Tasks) intentionally host multiple request tabs.
+func (j *Journal) RecordAttemptWithSession(req RuntimeCreateRequest, sessionName, deployKey string, sharedSession bool) (*JournalRecord, error) {
 	if !ValidTernSessionName(sessionName) {
 		return nil, fmt.Errorf("derived native session name %q is not a valid Tern session name", sessionName)
+	}
+	if !ValidTernSessionName(deployKey) {
+		return nil, fmt.Errorf("derived deploy key %q is not a valid Tern deploy key", deployKey)
 	}
 
 	j.mu.Lock()
@@ -123,7 +164,10 @@ func (j *Journal) RecordAttempt(req RuntimeCreateRequest, sessionName string) (*
 		if other == nil || otherID == req.RequestID {
 			continue
 		}
-		if other.SessionName == sessionName {
+		if recordDeployKey(other) == deployKey {
+			return nil, fmt.Errorf("deploy key %q already belongs to request %q; refusing to reuse it for %q", deployKey, otherID, req.RequestID)
+		}
+		if (!sharedSession || !other.SharedSession) && other.SessionName == sessionName {
 			return nil, fmt.Errorf("native session name %q already belongs to request %q; refusing to reuse it for %q", sessionName, otherID, req.RequestID)
 		}
 	}
@@ -134,6 +178,8 @@ func (j *Journal) RecordAttempt(req RuntimeCreateRequest, sessionName string) (*
 		TriggerID:          req.TriggerID,
 		RuntimeID:          req.Runtime,
 		SessionName:        sessionName,
+		DeployKey:          deployKey,
+		SharedSession:      sharedSession,
 		Harness:            req.Harness,
 		Workspace:          req.Workspace,
 		State:              journalStateAttempt,
