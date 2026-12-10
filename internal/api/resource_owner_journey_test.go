@@ -252,3 +252,63 @@ func ownerHTTPPrivateDetail(t *testing.T, handler http.Handler, sessionID, path 
 		t.Fatalf("private detail must be indistinguishable from a missing event: %s, %v", response.Body.String(), err)
 	}
 }
+
+func TestResourceSelfClaimToolJourney(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogFixture()
+	catalog.apps[0].Capabilities = []model.AppCapability{{
+		Name:              model.BotChannelCapability,
+		Modes:             []string{model.BotChannelModeCore},
+		InboundEventTypes: []string{"message.received"},
+		ConversationField: "data.chat_id",
+		DirectField:       "data.chat_type",
+		DirectValues:      []string{"p2p"},
+	}}
+	catalog.apps[0].Resources = []model.AppResource{
+		{ID: "res_self_claim", Name: "Self Claim Bot", BindingMode: "explicit-owner", Status: "active"},
+	}
+	_, svc, owner := newToolEnvWith(t, catalog)
+	foreign, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_self_claim_foreign", Harness: "omp", Workspace: "/tmp/foreign-self-claim"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := plugin.New(ctx, plugin.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	server, err := New(svc, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Handler()
+
+	claimBody := `{"app_id":"github","resource_id":"res_self_claim"}`
+	bound := ownerHTTPResource(t, ownerHTTPDo(t, handler, http.MethodPost, "/api/v1/tools/amg_resource_bind", claimBody, owner.ID, http.StatusOK))
+	if bound.OwnerID != owner.OwnerID {
+		t.Fatalf("amg_resource_bind bound owner_id = %q, want %q", bound.OwnerID, owner.OwnerID)
+	}
+
+	// Idempotent repeat claim by the same owner succeeds.
+	repeat := ownerHTTPResource(t, ownerHTTPDo(t, handler, http.MethodPost, "/api/v1/tools/amg_resource_bind", claimBody, owner.ID, http.StatusOK))
+	if repeat.OwnerID != owner.OwnerID {
+		t.Fatalf("repeat amg_resource_bind owner_id = %q, want %q", repeat.OwnerID, owner.OwnerID)
+	}
+
+	// amg_channels reports bound=true and owner_id.
+	channelsResp := ownerHTTPDo(t, handler, http.MethodPost, "/api/v1/tools/amg_channels", `{}`, owner.ID, http.StatusOK)
+	var channels []model.BotChannel
+	if err := json.Unmarshal(channelsResp.Body.Bytes(), &channels); err != nil {
+		t.Fatalf("decode amg_channels: %v", err)
+	}
+	if len(channels) != 1 || len(channels[0].Resources) != 1 || !channels[0].Resources[0].Bound || channels[0].Resources[0].OwnerID != owner.OwnerID {
+		t.Fatalf("unexpected amg_channels output: %+v", channels)
+	}
+
+	// Foreign session cannot hijack an already-bound resource.
+	ownerHTTPDo(t, handler, http.MethodPost, "/api/v1/tools/amg_resource_bind", claimBody, foreign.ID, http.StatusForbidden)
+	managementCheck := ownerHTTPResource(t, ownerHTTPDo(t, handler, http.MethodGet, "/api/v1/apps/github/resources/res_self_claim/owner", "", "", http.StatusOK))
+	if managementCheck.OwnerID != owner.OwnerID {
+		t.Fatalf("foreign self-claim changed owner to %q", managementCheck.OwnerID)
+	}
+}

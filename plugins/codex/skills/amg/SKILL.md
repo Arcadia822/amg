@@ -22,6 +22,7 @@ Unread counts and reminders never read event bodies or mark anything seen.
 - `amg_delegate`: dispatch a remote task to `agent: "amg:<owner_id>"`.
 - `amg_reply`: reply to a task with `path: "agent://@amg/<task_id>"` and `content`.
 - `amg_agent_claim`: claim or take over a stable Agent `name`. By default (`migrate_subscriptions: true`), active `in-session` subscriptions from the replaced session are automatically migrated to the claiming session (pass `migrate_subscriptions: false` to cancel them instead).
+- `amg_resource_bind`: claim an unbound concrete App resource (`app_id`, `resource_id`, e.g. a Feishu bot `feishu_*`) for the current session's `owner_id` (idempotent if already bound to the same owner; refuses if bound to another owner). For CLI management, use `amg resource bind/unbind/owner`.
 - `amg_timer_list`: list timers owned by this session or its stable owner (`status: "active"` default or `"all"`).
 - `amg_inbox_list`: list named Inboxes owned by this session or its stable owner (`status: "active"` default or `"all"`) without exposing receiver tokens.
 - `amg_clear`: clear notifications or badges without marking seen.

@@ -541,7 +541,9 @@ func (r *larkSetupRun) emitConfigured(template string, credentials larksetup.Cre
 	fmt.Printf("  %s\n", next[0])
 	fmt.Println("  # 2. Check the owner binding used by lark_thread_open")
 	fmt.Printf("  %s\n", next[1])
-	fmt.Println("  # 3. Subscribe from a registered session (example: a new session for every @mention)")
+	fmt.Println("  # 3. Bind the Feishu resource to an Agent owner (from a session via amg_resource_bind, or via CLI)")
+	fmt.Printf("  amg resource bind lark <resource_id> --owner <owner_id> --url %s\n", r.gatewayURL)
+	fmt.Println("  # 4. Subscribe from a registered session (example: a new session for every @mention)")
 	fmt.Printf("  %s\n", next[2])
 	return nil
 }

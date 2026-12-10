@@ -694,6 +694,18 @@ func TestToolSchemasValidateArguments(t *testing.T) {
 				`{"name":"factory-io-mono.luna","extra":1}`,
 			},
 		},
+		{
+			tool: "amg_resource_bind",
+			accepts: []string{
+				`{"app_id":"lark","resource_id":"feishu_1"}`,
+			},
+			rejects: []string{
+				`{}`,
+				`{"app_id":"lark"}`,
+				`{"resource_id":"feishu_1"}`,
+				`{"app_id":"lark","resource_id":"feishu_1","owner_id":"luna"}`,
+			},
+		},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			schema := compileTool(t, definitions, tc.tool)

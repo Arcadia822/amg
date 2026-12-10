@@ -78,7 +78,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_apps", "列出当前会话应用与未看数，不改变状态。", map[string]any{}, nil, nil, nil},
 		{"amg_runtimes", "列出已声明的 Runtime 规格及其在线状态。", map[string]any{}, nil, nil, nil},
 		{"amg_session_facts", "只读读取当前会话自身的事实：状态、稳定 owner、endpoint 在线与租约到期时间、注册时间、活跃会话订阅数。只能读调用方自己的会话；不绑定、不订阅、不改变任何状态。", map[string]any{}, nil, nil, nil},
-		{"amg_channels", "只读读取 bot_channel 能力：分别给出提供方声明（supported）、显式 owner 绑定（bound）与已记录的双向收发验证（verified）；不绑定资源、不创建订阅、不选择 runtime。", map[string]any{}, nil, nil, nil},
+		{"amg_channels", "只读读取 bot_channel 能力：分别给出提供方声明（supported）、显式 owner 绑定（bound）与已记录的双向收发验证（verified）；不绑定资源、不创建订阅、不选择 runtime。未绑定资源可通过 amg_resource_bind 绑定到当前会话 owner。", map[string]any{}, nil, nil, nil},
 		{"amg_app", "分页读取应用事件概要，不标已看。", map[string]any{
 			"app_id":      str("应用标识"),
 			"cursor":      str("上一页 next_cursor"),
@@ -383,6 +383,10 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"name":                  str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
 			"migrate_subscriptions": map[string]any{"type": "boolean", "description": "顶替旧会话时是否迁移其活跃的 in-session 订阅到当前会话（默认 true；false 时取消旧订阅）"},
 		}, []string{"name"}, nil, nil},
+		{"amg_resource_bind", "将尚未绑定归属的具体应用资源（如未绑定的飞书机器人 feishu_*）绑定到当前会话的稳定 owner_id（已绑定给自己时幂等成功；若已属于其他 owner 则拒绝，不抢占）。如需使用具名身份，请先调用 amg_agent_claim。", map[string]any{
+			"app_id":      str("应用标识（例如 lark）"),
+			"resource_id": str("具体资源标识（例如 feishu_...，可从 amg_channels 或 amg_catalog 获取）"),
+		}, []string{"app_id", "resource_id"}, nil, nil},
 	}
 	if len(defs) > 0 {
 		for i := range specs {
@@ -1432,6 +1436,15 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		return t.Core.AttachSessionAgent(ctx, sessionID, p.Name, core.AttachSessionAgentOptions{
 			MigrateSubscriptions: p.MigrateSubscriptions,
 		})
+	case "amg_resource_bind":
+		var p struct {
+			AppID      string `json:"app_id"`
+			ResourceID string `json:"resource_id"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		return t.Core.ClaimAppResource(ctx, sessionID, p.AppID, p.ResourceID)
 	}
 	return nil, errors.New("unhandled tool")
 }

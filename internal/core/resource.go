@@ -135,6 +135,136 @@ func (s *Service) UnbindAppResource(ctx context.Context, appID, resourceID, expe
 	return s.setAppResourceOwner(ctx, appID, resourceID, expectedOwnerID, true)
 }
 
+func (s *Service) claimSessionOwnerLocked(ctx context.Context, sessionID string) (string, error) {
+	if s.closed {
+		return "", ErrClosed
+	}
+	var kind, status, ownerID string
+	err := s.db.QueryRowContext(ctx, `SELECT kind, status, COALESCE(owner_id, '') FROM subscribers WHERE id = ?`, sessionID).Scan(&kind, &status, &ownerID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", ErrSessionNotFound
+	case err != nil:
+		return "", fmt.Errorf("failed to read session %s: %w", sessionID, err)
+	}
+	if kind != "session" {
+		return "", fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, sessionID, kind)
+	}
+	if status == "ended" {
+		return "", ErrAlreadyEnded
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return "", fmt.Errorf("%w: session has no stable owner_id; claim an Agent name via amg_agent_claim first", ErrInvalid)
+	}
+	return ownerID, nil
+}
+
+// ClaimAppResource lets an active session claim an unbound concrete App
+// resource for its own stable owner_id. It is idempotent when the resource is
+// already bound to the same owner_id and refuses with ErrForbidden when bound
+// to a different owner.
+func (s *Service) ClaimAppResource(ctx context.Context, sessionID, appID, resourceID string) (model.AppResource, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	appID = strings.TrimSpace(appID)
+	resourceID = strings.TrimSpace(resourceID)
+	if sessionID == "" {
+		return model.AppResource{}, fmt.Errorf("%w: session_id is required", ErrInvalid)
+	}
+	if appID == "" {
+		return model.AppResource{}, fmt.Errorf("%w: app_id is required", ErrInvalid)
+	}
+	if resourceID == "" {
+		return model.AppResource{}, fmt.Errorf("%w: resource_id is required", ErrInvalid)
+	}
+
+	s.mu.Lock()
+	_, err := s.claimSessionOwnerLocked(ctx, sessionID)
+	s.mu.Unlock()
+	if err != nil {
+		return model.AppResource{}, err
+	}
+
+	if validator, ok := s.catalog.(model.AppResourceBindingValidator); ok {
+		if err := validator.ValidateResourceBinding(ctx, appID, resourceID); err != nil {
+			return model.AppResource{}, fmt.Errorf("%w: resource binding preflight: %v", ErrInvalid, err)
+		}
+	}
+
+	gate := s.resourceGate(appID, resourceID)
+	gate.Lock()
+	defer gate.Unlock()
+	s.pipelineMu.Lock()
+	defer s.pipelineMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ownerID, err := s.claimSessionOwnerLocked(ctx, sessionID)
+	if err != nil {
+		return model.AppResource{}, err
+	}
+	if _, ok := s.declaredResourceLocked(appID, resourceID); !ok {
+		return model.AppResource{}, fmt.Errorf("%w: resource is not declared by an enabled App", ErrNotFound)
+	}
+	if err := s.reconcileResourcesLocked(ctx, appID); err != nil {
+		return model.AppResource{}, err
+	}
+	resource, err := s.resourceLocked(ctx, appID, resourceID)
+	if err != nil {
+		return resource, err
+	}
+	if resource.OwnerID == ownerID {
+		return resource, nil
+	}
+	if resource.OwnerID != "" {
+		return resource, fmt.Errorf("%w: resource already belongs to another owner (%s)", ErrForbidden, resource.OwnerID)
+	}
+
+	var legacy int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM subscriptions WHERE app_id = ? AND created_by_app = ? AND resource_id = '' AND COALESCE(channel, '') != '' AND mode = ? AND status = ?`, appID, appID, model.SubscriptionModeInSession, model.SubscriptionStatusActive).Scan(&legacy); err != nil {
+		return resource, err
+	}
+	if legacy != 0 {
+		return resource, fmt.Errorf("%w: reconcile legacy App-created worker subscriptions before binding this concrete resource", ErrInvalid)
+	}
+
+	createAgent := false
+	owner, err := s.subscriberLocked(ctx, ownerID)
+	switch {
+	case err == nil:
+		if owner.Kind != "agent" {
+			return resource, fmt.Errorf("%w: owner_id must name an Agent identity", ErrInvalid)
+		}
+	case errors.Is(err, ErrNotFound):
+		createAgent = true
+	default:
+		return resource, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return resource, fmt.Errorf("failed to begin resource claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if createAgent {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO subscribers (id, kind, title, harness, workspace, status, connected, created_at, settings_json, trigger_id)
+			VALUES (?, 'agent', ?, '', '', 'active', 1, ?, '{}', '')
+		`, ownerID, ownerID, s.now().UTC()); err != nil {
+			return resource, fmt.Errorf("failed to create agent %q: %w", ownerID, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE app_resources SET owner_id = ? WHERE app_id = ? AND resource_id = ?`, ownerID, appID, resourceID); err != nil {
+		return resource, err
+	}
+	if err := tx.Commit(); err != nil {
+		return resource, fmt.Errorf("failed to commit resource claim: %w", err)
+	}
+	resource.OwnerID = ownerID
+	return resource, nil
+}
+
 func (s *Service) setAppResourceOwner(ctx context.Context, appID, resourceID, ownerID string, unbind bool) (model.AppResource, error) {
 	if err := resourceManagement(ctx); err != nil {
 		return model.AppResource{}, err

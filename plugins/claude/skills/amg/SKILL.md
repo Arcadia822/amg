@@ -27,6 +27,7 @@ Unread state is passive. The session start line and the throttled turn hints rep
 ## Session takeover & owner-scoped discovery
 
 - `amg_agent_claim` claims or takes over a stable Agent `name`. By default (`migrate_subscriptions: true`), active `in-session` subscriptions from the replaced session (`lark`, `inbox.*`, `timer.sub.*`, etc.) are automatically migrated to the claiming session with duplicate elimination; pass `migrate_subscriptions: false` to cancel them instead.
+- `amg_resource_bind` claims an unbound concrete App resource (`app_id`, `resource_id`, such as a newly configured Feishu bot `feishu_*`) for this session's `owner_id` (idempotent when already bound to the same owner; refuses with `403` if bound to another owner). For CLI management, use `amg resource bind/unbind/owner`.
 - `amg_timer_list` (`status`: `"active"` default or `"all"`) lists timers owned by this session or its stable owner across session rotations.
 - `amg_inbox_list` (`status`: `"active"` default or `"all"`) lists named Inboxes owned by this session or its stable owner without exposing receiver tokens.
 

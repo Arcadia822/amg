@@ -231,7 +231,7 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 **三个层级分开记录，永不合并**（`GET /api/v1/channels`、工具 `amg_channels`，输出含上述判定字段）：
 
 1. `supported`：提供方声明了能力（manifest 事实），`modes` 列出它实现的对话形态。
-2. `bound`：该具体资源以 `binding_mode="explicit-owner"` 绑定到 owner；绑定仍只经受信任的资源管理入口执行，不因订阅、读取或第一条消息产生。
+2. `bound`：该具体资源以 `binding_mode="explicit-owner"` 绑定到 owner；可通过受信任的资源管理入口（`amg resource bind/unbind`、`PUT`/`DELETE /api/v1/apps/{app}/resources/{id}/owner`）绑定或解绑，也可由已持有稳定 `owner_id` 的活跃会话通过 `amg_resource_bind` 认领**尚未绑定**的具体资源（已绑定给其他 owner 的资源一律拒绝抢占），不因订阅、读取或第一条消息隐式产生。
 3. `verified`：存在**已记录的双向收发**证据，且仅在声明包含 `core` 时可能为真——`thread` / `group` / `group_thread` 没有 Core 可证明的回复契约，历史证据行也不会让它们显示为已验证。只有同时满足以下条件，Core 才写入 `bot_channel_replies`：
    - 调用工具调用的 App 与具体资源，就是 Core 在派发该工具时绑定的一对；回执不能点名另一个 App 或另一个资源；
    - 回执的调用方是当前绑定的 owner 的未结束 Session；
@@ -252,7 +252,7 @@ Core 在事件准入时冻结稳定 owner 或原 Session 受众。历史、概�
 
 Core 记录的是「这一次观察到的交换」：单向通知、临时线程、手动补读、仅出站发送、群聊都不是通过证据。重新绑定到另一个 owner 后旧证据不计入新 owner 的 `verified`。
 
-读取 `amg_channels` 不绑定资源、不创建订阅、不选择 Runtime；下一步动作仍需各自显式授权。真实 IM 收发仍需在已授权的真实应用上验收：本地隔离夹具只能证明判定逻辑，不能宣称真实通道已通过。
+读取 `amg_channels` 本身不绑定资源、不创建订阅、不选择 Runtime；未绑定资源可由当前会话调用 `amg_resource_bind` 自助认领给自身 `owner_id`，或经管理 CLI `amg resource bind` 显式绑定，订阅与 Runtime 选择仍需各自调用。真实 IM 收发仍需在已授权的真实应用上验收：本地隔离夹具只能证明判定逻辑，不能宣称真实通道已通过。
 
 ### Inbox 契约（已批准，2026-10-16 已验收）
 

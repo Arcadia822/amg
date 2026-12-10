@@ -408,3 +408,74 @@ func TestResourceSelectorRestrictsAllReadsAndClearWithoutAppAuthorizer(t *testin
 		t.Fatalf("cursor must never continue another resource's history: %v", err)
 	}
 }
+
+func TestClaimAppResource(t *testing.T) {
+	ctx := context.Background()
+	svc := openResourceCore(t, t.TempDir(), resourceCatalog(true, "instance-a", "instance-b"), newRuntimeStub())
+	registerTestAgent(t, svc, "hornet")
+	owner := registerResourceSession(t, svc, "claim-owner", "hornet", "/owner")
+	foreign := registerResourceSession(t, svc, "claim-foreign", "foreign", "/foreign")
+	autoDerived, err := svc.RegisterSession(ctx, model.Subscriber{ID: "claim-auto", Harness: "omp", Workspace: "/auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if autoDerived.OwnerID == "" {
+		t.Fatal("expected RegisterSession to derive an owner_id")
+	}
+
+	claimed, err := svc.ClaimAppResource(ctx, owner.ID, "resource-source", "instance-a")
+	if err != nil {
+		t.Fatalf("claim unbound resource: %v", err)
+	}
+	if claimed.OwnerID != "hornet" {
+		t.Fatalf("claimed owner_id = %q, want hornet", claimed.OwnerID)
+	}
+	again, err := svc.ClaimAppResource(ctx, owner.ID, "resource-source", "instance-a")
+	if err != nil || again.OwnerID != "hornet" {
+		t.Fatalf("idempotent re-claim failed: %+v, %v", again, err)
+	}
+	if _, err := svc.ClaimAppResource(ctx, foreign.ID, "resource-source", "instance-a"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when claiming resource owned by another owner, got %v", err)
+	}
+
+	// Auto-derived owner_id with no prior kind='agent' row should auto-create the agent row and bind.
+	claimedAuto, err := svc.ClaimAppResource(ctx, autoDerived.ID, "resource-source", "instance-b")
+	if err != nil {
+		t.Fatalf("claim with auto-derived owner: %v", err)
+	}
+	if claimedAuto.OwnerID != autoDerived.OwnerID {
+		t.Fatalf("claimedAuto owner_id = %q, want %q", claimedAuto.OwnerID, autoDerived.OwnerID)
+	}
+	agentRow, err := svc.Subscriber(ctx, autoDerived.OwnerID)
+	if err != nil || agentRow.Kind != "agent" {
+		t.Fatalf("expected auto-created agent row, got %+v, %v", agentRow, err)
+	}
+
+	// Guard error cases.
+	if _, err := svc.ClaimAppResource(ctx, "missing-sess", "resource-source", "instance-a"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound, got %v", err)
+	}
+	if err := svc.EndSession(ctx, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ClaimAppResource(ctx, owner.ID, "resource-source", "instance-a"); !errors.Is(err, ErrAlreadyEnded) {
+		t.Fatalf("expected ErrAlreadyEnded, got %v", err)
+	}
+	if _, err := svc.ClaimAppResource(ctx, foreign.ID, "resource-source", "missing-resource"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Legacy App-created worker subscriptions present -> ErrInvalid.
+	legacySvc := openResourceCore(t, t.TempDir(), resourceCatalog(true, "instance-c"), newRuntimeStub())
+	legacyOwner := registerResourceSession(t, legacySvc, "legacy-owner", "hornet", "/legacy")
+	now := time.Now().UTC()
+	if _, err := legacySvc.db.ExecContext(ctx, `
+		INSERT INTO subscriptions (id, app_id, resource_id, mode, filters_json, behaviors_json, notify, once, enabled, status, created_by_session_id, created_by_app, owner_id, channel, session_scoped, created_at, enabled_at)
+		VALUES ('sub_legacy', 'resource-source', '', 'in-session', '[]', '{}', 1, 0, 1, 'active', ?, 'resource-source', ?, 'legacy.chan', 0, ?, ?)
+	`, legacyOwner.ID, legacyOwner.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacySvc.ClaimAppResource(ctx, legacyOwner.ID, "resource-source", "instance-c"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when legacy App-created worker subscriptions exist, got %v", err)
+	}
+}
