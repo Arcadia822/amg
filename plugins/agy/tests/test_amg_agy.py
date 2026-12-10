@@ -31,6 +31,7 @@ class MockState:
         self.tool_calls: list[dict] = []
         self.endpoint_auth: list[dict] = []
         self.unread = 2
+        self.notifications: list[dict] = []
         self.subscriptions: list[dict] = []
         self.inbox_token = "mock-token-a"
         self.schema_etag = '"etag-v1"'
@@ -165,6 +166,11 @@ def make_handler(state: MockState):
                     payload = gzip.compress(payload)
                     hdrs["Content-Encoding"] = "gzip"
                 self._send_bytes(200, payload, headers=hdrs)
+                return
+            if self.path.startswith("/api/v1/subscribers/") and self.path.endswith("/notifications"):
+                with state.lock:
+                    rows = list(state.notifications)
+                self._send_json(200, rows)
                 return
             if self.path.endswith("/endpoint"):
                 gen_sent = self.headers.get("X-AMG-Endpoint-Generation") or ""
@@ -1732,6 +1738,105 @@ class AmgAgyPluginTest(unittest.TestCase):
             if sleeper.poll() is None:
                 sleeper.kill()
                 sleeper.wait(timeout=5)
+
+    def test_sse_ready_reconciles_missed_notifications_for_wake_and_injection(self) -> None:
+        from datetime import datetime, timezone
+
+        old_ts = datetime.fromtimestamp(time.time() - 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.state.notifications = [
+            {
+                "id": "ntf_old",
+                "event_id": "evt_old_pre_session",
+                "app_id": "lark",
+                "summary": {"title": "old", "body": "before session start"},
+                "received_at": old_ts,
+            }
+        ]
+        self._run_hook("session-start", {"conversationId": "conv_reconcile", "cwd": "/tmp/ws"})
+
+        # Two Feishu notifications arrive while SSE is disconnected (newest first, as AMG returns).
+        t1 = datetime.fromtimestamp(time.time() + 1, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        t2 = datetime.fromtimestamp(time.time() + 2, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.state.notifications = [
+            {
+                "id": "ntf_2",
+                "event_id": "evt_cfc95cc9b8c62e2d35a1f245",
+                "app_id": "lark",
+                "summary": {"title": "[飞书] @你", "body": "second mention"},
+                "received_at": t2,
+            },
+            {
+                "id": "ntf_1",
+                "event_id": "evt_1b09a802ebddd4ecb47e69a8",
+                "app_id": "lark",
+                "summary": {"title": "[飞书] @你", "body": "first mention"},
+                "received_at": t1,
+            },
+            *self.state.notifications,
+        ]
+
+        g = runpy.run_path(str(SCRIPT))["_dispatch_frame"].__globals__
+        logs: list[str] = []
+        with patch.dict(os.environ, self.env):
+            # Reconnect ready frame reconciles missed notifications, skipping pre-session old_ts.
+            g["_dispatch_frame"]("conv_reconcile", "ready", "", logs.append)
+            # Duplicate SSE delivery of evt_1b09a802 is ignored, while newer task_message is appended.
+            g["_dispatch_frame"](
+                "conv_reconcile",
+                "notification",
+                json.dumps({"event_id": "evt_1b09a802ebddd4ecb47e69a8", "app_id": "lark", "summary": {"title": "dup", "body": "dup"}}),
+                logs.append,
+            )
+            g["_dispatch_frame"](
+                "conv_reconcile",
+                "task_message",
+                json.dumps({"event_id": "evt_3940a2c6", "task_id": "tsk_1", "from": "hornet", "content": "task done"}),
+                logs.append,
+            )
+
+            # Bug 1: idle wake sees pending events buffered by reconcile and wakes the idle session.
+            woken: list[str] = []
+            with patch.dict(g, {
+                "conversation_is_idle": lambda sid, host_pid=0: True,
+                "send_wake_marker": lambda sid, log_fn, host_pid=0: woken.append(sid) or True,
+            }):
+                g["wake_if_needed"]("conv_reconcile", lambda: True, logs.append)
+            self.assertEqual(woken, ["conv_reconcile"])
+
+            # Bug 2: <amg-live-events> contains both missed Feishu mentions (in chronological order) AND task_message.
+            live = g["take_live_context"]("conv_reconcile")
+
+        self.assertIn("<amg-live-events>", live)
+        self.assertNotIn("evt_old_pre_session", live)
+        idx1 = live.index("evt_1b09a802ebddd4ecb47e69a8")
+        idx2 = live.index("evt_cfc95cc9b8c62e2d35a1f245")
+        idx3 = live.index("evt_3940a2c6")
+        self.assertLess(idx1, idx2)
+        self.assertLess(idx2, idx3)
+        self.assertEqual(live.count("evt_1b09a802ebddd4ecb47e69a8"), 1)
+
+    def test_pre_invocation_turn_boundary_reconciles_missed_notifications(self) -> None:
+        from datetime import datetime, timezone
+
+        self._run_hook("session-start", {"conversationId": "conv_pre_reconcile", "cwd": "/tmp/ws"})
+        t1 = datetime.fromtimestamp(time.time() + 1, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.state.notifications = [
+            {
+                "id": "ntf_pre_1",
+                "event_id": "evt_missed_turn_1",
+                "app_id": "lark",
+                "summary": {"title": "[飞书] @你", "body": "arrived while disconnected"},
+                "received_at": t1,
+            }
+        ]
+        # Turn boundary (invocationNum=0, initialNumSteps=5) reconciles and injects missed notification.
+        pre = self._run_hook(
+            "pre-invocation",
+            {"conversationId": "conv_pre_reconcile", "cwd": "/tmp/ws", "invocationNum": 0, "initialNumSteps": 5},
+        )
+        msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<amg-live-events>", msg)
+        self.assertIn("evt_missed_turn_1", msg)
 
 
 if __name__ == "__main__":

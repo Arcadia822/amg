@@ -1252,6 +1252,115 @@ def wake_if_needed(
                 save_json(path, state)
 
 
+def _catchup_path(session_id: str) -> Path:
+    return session_dir(session_id) / "catchup.json"
+
+
+def _init_catchup_since(session_id: str, since: float) -> None:
+    path = _catchup_path(session_id)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not path.exists():
+            save_json(path, {"since": since})
+
+
+def _buffer_notification(session_id: str, notif: dict, *, log_fn=None) -> bool:
+    event_id = str(notif.get("event_id") or notif.get("id") or "")
+    key = f"notification:{event_id}" if event_id else ""
+    app_id = str(notif.get("app_id") or "")
+    resource_id = str(notif.get("resource_id") or "")
+    text = format_notification(notif)
+    if key and is_delivered(session_id, key):
+        return False
+    try:
+        if buffer_context(
+            session_id,
+            key,
+            "notification",
+            text,
+            event_id=event_id,
+            app_id=app_id,
+            resource_id=resource_id,
+        ):
+            if key:
+                record_delivered(session_id, key)
+                debug_log(f"buffered notification {key}")
+            return True
+        if log_fn:
+            log_fn("AMG live context buffer is full")
+    except (OSError, ValueError) as err:
+        if log_fn:
+            log_fn(f"could not buffer AMG live context: {type(err).__name__}")
+    return False
+
+
+def reconcile_missed_notifications(session_id: str, *, log_fn=None) -> int:
+    try:
+        rows = request(
+            "GET",
+            f"/api/v1/subscribers/{urllib.parse.quote(session_id, safe='')}/notifications",
+            session=session_id,
+        )
+    except (GatewayError, CredentialError, OSError, ValueError) as err:
+        debug_log(f"notification reconcile skipped: {type(err).__name__}")
+        return 0
+    if not isinstance(rows, list) or not rows:
+        return 0
+
+    path = _catchup_path(session_id)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_json(path)
+        raw_since = state.get("since")
+        if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool):
+            since = float(raw_since)
+        else:
+            host_init = load_json(session_dir(session_id) / "host-init.json")
+            started_at = host_init.get("started_at")
+            since = (
+                float(started_at)
+                if isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
+                else time.time()
+            )
+            save_json(path, {"since": since})
+
+        def _sort_key(item: object) -> float:
+            if not isinstance(item, dict):
+                return 0.0
+            raw_ts = item.get("received_at")
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    return _parse_rfc3339(raw_ts)
+                except ValueError:
+                    return 0.0
+            return 0.0
+
+        ordered = sorted((item for item in rows if isinstance(item, dict)), key=_sort_key)
+        added = 0
+        max_ts = since
+        for item in ordered:
+            raw_ts = item.get("received_at")
+            ts: float | None = None
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    ts = _parse_rfc3339(raw_ts)
+                except ValueError:
+                    ts = None
+            if ts is not None and ts < since:
+                continue
+            if _buffer_notification(session_id, item, log_fn=log_fn):
+                added += 1
+            if ts is not None and ts > max_ts:
+                max_ts = ts
+        if max_ts > since:
+            save_json(path, {"since": max_ts})
+    if added > 0:
+        debug_log(f"reconciled {added} missed notification(s) for {session_id[:8]}")
+        if log_fn:
+            log_fn(f"reconciled {added} missed notification(s)")
+    return added
+
+
 # ---------- SSE watcher ----------
 
 def _dispatch_frame(
@@ -1263,6 +1372,7 @@ def _dispatch_frame(
     if event_name == "ready":
         log_fn("endpoint attached")
         debug_log(f"endpoint attached for {session_id[:8]}")
+        reconcile_missed_notifications(session_id, log_fn=log_fn)
         return False
     if not data_str.strip():
         return False
@@ -1292,16 +1402,11 @@ def _dispatch_frame(
                 log_fn(f"heartbeat ack failed: {err}")
         return False
 
-    event_id = ""
-    app_id = ""
-    resource_id = ""
     if event_name == "notification":
-        event_id = str(parsed.get("event_id") or parsed.get("id") or "")
-        key = f"notification:{event_id}" if event_id else ""
-        app_id = str(parsed.get("app_id") or "")
-        resource_id = str(parsed.get("resource_id") or "")
-        text = format_notification(parsed)
-    elif event_name == "task_message":
+        _buffer_notification(session_id, parsed, log_fn=log_fn)
+        return False
+    event_id = ""
+    if event_name == "task_message":
         event_id = str(parsed.get("event_id") or parsed.get("id") or parsed.get("message_id") or "")
         key = f"taskmsg:{event_id}" if event_id else ""
         text = format_task_message(parsed)
@@ -1316,7 +1421,7 @@ def _dispatch_frame(
     if key and is_delivered(session_id, key):
         return False
     try:
-        if buffer_context(session_id, key, event_name, text, event_id=event_id, app_id=app_id, resource_id=resource_id):
+        if buffer_context(session_id, key, event_name, text, event_id=event_id):
             if key:
                 record_delivered(session_id, key)
                 debug_log(f"buffered {event_name} {key}")
@@ -1978,6 +2083,7 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
             "initial_turn_pending": not resumed,
         },
     )
+    _init_catchup_since(session_id, now)
     watcher_ok = ensure_watcher(session_id, host_pid)
 
     try:
@@ -2015,6 +2121,7 @@ def _startup_connect_and_context(session_id: str, workspace: str, host_pid: int,
     subs = active_subscriptions_context(session_id, refresh=True)
     if subs:
         lines.append(subs)
+    reconcile_missed_notifications(session_id)
     live = take_live_context(session_id)
     if live:
         lines.append(live)
@@ -2094,6 +2201,7 @@ def hook_pre_invocation() -> int:
             creds = resolve_ls_credentials(session_id, host_pid=host_pid)
             if not creds["wake_command"] and not (creds["ls_address"] and creds["csrf_token"]):
                 lines.append(_idle_wake_status_line(session_id, host_pid=host_pid))
+    reconcile_missed_notifications(session_id)
     live = take_live_context(session_id)
     if live:
         lines.append(live)
