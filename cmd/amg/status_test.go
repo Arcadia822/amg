@@ -152,10 +152,126 @@ func TestStatusRejectsUnreadableTokenFile(t *testing.T) {
 	}
 }
 
-func TestStatusRequiresJSONFlag(t *testing.T) {
-	err := runStatus([]string{"--url", "http://127.0.0.1:17890"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("runStatus without --json = %v, want a --json error", err)
+func TestStatusHumanDefaultOutput(t *testing.T) {
+	routes := map[string]fixtureResponse{
+		"/api/v1/hello": {body: helloBody(t, supportedProtocol(), "local")},
+		"/api/v1/subscribers": {body: `[
+			{"id":"sess-1","kind":"session","title":"s1","harness":"omp","workspace":"/work/repo","status":"active","connected":true,"owner_id":"repo.luna"},
+			{"id":"sess-2","kind":"session","title":"s2","harness":"codex","workspace":"/work/repo","status":"ended","connected":false},
+			{"id":"repo.luna","kind":"agent","title":"Luna","harness":"omp","workspace":"/work/repo","status":"active","connected":false}
+		]`},
+		"/api/v1/runtimes": {body: `[
+			{"id":"rt-mac","name":"Local Mac","enabled":true,"online":true,"harnesses":["omp","codex"]},
+			{"id":"rt-gpu","name":"GPU Box","enabled":true,"online":false,"harnesses":["omp"],"error":"connection refused"}
+		]`},
+		"/api/v1/channels": {body: `[
+			{"app_id":"lark","app_name":"Lark","supported":true,"modes":["core"],"resources":[
+				{"resource_id":"feishu_chat_1","name":"Team Chat","owner_id":"repo.luna","bound":true,"verified":true},
+				{"resource_id":"feishu_chat_2","name":"Ops Chat","bound":false,"verified":false}
+			]},
+			{"app_id":"notes","app_name":"Notes","supported":false,"modes":[]}
+		]`},
+		"/api/v1/groups": {body: `{"groups":[{"id":"grp-1","status":"active"},{"id":"grp-2","status":"active"}]}`},
+		"/api/v1/overview": {body: `{"available":true,"totals":{"needs_you":3}}`},
+		"/api/v1/diagnostics/summary": {body: `{
+			"vault":{"state":"ready"},
+			"mail_holds":{"held_total":4,"by_owner":{"repo.luna":2,"other":2}},
+			"tasks":{"active":5,"preparing":1,"orphaned_24h":0,"pending_effects":0,"unknown_effects":0},
+			"triggers_24h":{"failed":0,"unknown":0,"ids":[]},
+			"storage":{"sqlite_ok":true,"jetstream_ok":true,"stream_msgs":42,"stream_bytes":4096,"checkpoint_seq":42,"last_seq":42},
+			"unread":{"total":7}
+		}`},
+	}
+	ts := fixtureServer(t, routes)
+	t.Setenv("AMG_SESSION_ID", "sess-1")
+	t.Setenv("AMG_URL", ts.URL)
+
+	var runErr error
+	out := captureStdout(t, func() { runErr = runStatus(nil) })
+	if runErr != nil {
+		t.Fatalf("runStatus failed: %v", runErr)
+	}
+	for _, want := range []string{
+		"1. Connection & Identity",
+		"source: env",
+		"sess-1",
+		"owner: repo.luna",
+		"2. Agents & Sessions",
+		"1 active (1 live endpoint), 1 ended",
+		"1 registered",
+		"4 total (2 mine)",
+		"3. Online Runners / Runtimes",
+		"1/2 online",
+		"rt-mac",
+		"rt-gpu",
+		"connection refused",
+		"4. Channels",
+		"lark (Lark): supported=yes  bound=1  verified=1",
+		"feishu_chat_1 (Team Chat) -> repo.luna  [verified]",
+		"feishu_chat_2 (Ops Chat) -> unbound  [unbound]",
+		"5. Active Work & Attention",
+		"5 active (1 preparing)",
+		"2 active",
+		"Unread:    7",
+		"Needs You: 3",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("human status output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestStatusJSONIncludesNewSectionsAndGraceful404(t *testing.T) {
+	routes := map[string]fixtureResponse{
+		"/api/v1/hello":       {body: helloBody(t, supportedProtocol(), "local")},
+		"/api/v1/subscribers": {body: `[{"id":"sess-1","kind":"session","harness":"omp","workspace":"/w","status":"active","connected":true,"owner_id":"repo.luna"}]`},
+		"/api/v1/runtimes":    {body: `[{"id":"rt-1","enabled":true,"online":true,"harnesses":["omp"]}]`},
+		"/api/v1/channels":    {body: `[]`},
+		"/api/v1/groups":      {body: `{"groups":[{"id":"grp-1","status":"active"}]}`},
+		// /api/v1/diagnostics/summary and /api/v1/overview intentionally 404
+	}
+	ts := fixtureServer(t, routes)
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = runStatus([]string{"--json", "--url", ts.URL, "--session", "sess-1"})
+	})
+	if runErr != nil {
+		t.Fatalf("runStatus failed: %v", runErr)
+	}
+	var report StatusReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, out)
+	}
+	if report.ConfigSource != "flag" {
+		t.Errorf("config_source = %q, want flag", report.ConfigSource)
+	}
+	if report.Sessions == nil || report.Sessions.ActiveSessions != 1 || report.Sessions.ConnectedSessions != 1 {
+		t.Errorf("sessions = %+v, want 1 active connected", report.Sessions)
+	}
+	if report.Sessions.MailHoldsTotal != nil {
+		t.Errorf("mail_holds_total should be nil on 404, got %v", *report.Sessions.MailHoldsTotal)
+	}
+	if len(report.Runtime.Runtimes) != 1 || report.Runtime.Runtimes[0].ID != "rt-1" {
+		t.Errorf("runtimes = %+v, want [rt-1]", report.Runtime.Runtimes)
+	}
+	if report.Work == nil || report.Work.ActiveGroups == nil || *report.Work.ActiveGroups != 1 {
+		t.Errorf("work = %+v, want active_groups=1", report.Work)
+	}
+	if report.Work.ActiveTasks != nil || report.Work.NeedsYou != nil {
+		t.Errorf("work = %+v, expected nil tasks/needs_you when endpoints 404", report.Work)
+	}
+}
+
+func TestStatusHumanOutputGatewayDownExitsZero(t *testing.T) {
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = runStatus([]string{"--url", closedPort(t), "--timeout", "1s"})
+	})
+	if runErr != nil {
+		t.Fatalf("status must exit 0 even when gateway is down, got %v", runErr)
+	}
+	if !strings.Contains(out, "unreachable") || !strings.Contains(out, "3. Online Runners / Runtimes") {
+		t.Errorf("unexpected down-gateway human output:\n%s", out)
 	}
 }
 

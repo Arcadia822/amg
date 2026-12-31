@@ -667,7 +667,14 @@ func TestDoctorReportIsStableJSON(t *testing.T) {
 	if !ok {
 		t.Fatalf("checks is not an array")
 	}
-	wantOrder := []string{"client.binding", "client.credential", "gateway", "protocol", "mode", "config", "harness", "runtime", "triggers", "storage"}
+	wantOrder := []string{
+		"client.binding", "client.credential", "gateway", "protocol", "mode", "config",
+		"storage", "vault",
+		"harness",
+		"runtime",
+		"channels",
+		"triggers", "mail_holds", "tasks",
+	}
 	if len(checks) != len(wantOrder) {
 		t.Fatalf("checks length = %d, want %d", len(checks), len(wantOrder))
 	}
@@ -679,7 +686,7 @@ func TestDoctorReportIsStableJSON(t *testing.T) {
 		if entry["id"] != id {
 			t.Errorf("check %d id = %v, want %s", i, entry["id"], id)
 		}
-		for _, key := range []string{"status", "code", "detail", "suggestion"} {
+		for _, key := range []string{"layer", "status", "code", "summary", "detail", "suggestion"} {
 			if _, ok := entry[key]; !ok {
 				t.Errorf("check %q is missing %q", id, key)
 			}
@@ -757,11 +764,205 @@ func TestDoctorRejectsUnreadableTokenFile(t *testing.T) {
 	}
 }
 
-func TestDoctorRequiresJSONFlag(t *testing.T) {
-	err := runDoctor([]string{"--url", "http://127.0.0.1:17890"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("runDoctor without --json = %v, want a --json error", err)
+func TestDoctorHumanDefaultOutput(t *testing.T) {
+	ts := fixtureServer(t, map[string]fixtureResponse{
+		"/api/v1/hello":    {body: helloBody(t, supportedProtocol(), "local")},
+		"/api/v1/runtimes": {body: "[]"},
+		"/api/v1/channels": {body: `[{"app_id":"lark","supported":true,"resources":[{"resource_id":"c1","bound":false,"verified":false}]}]`},
+		"/api/v1/diagnostics/summary": {body: `{
+			"vault":{"state":"sealed","error":"missing key"},
+			"mail_holds":{"held_total":2,"by_owner":{"repo.luna":2}},
+			"tasks":{"active":1,"preparing":0,"orphaned_24h":0,"pending_effects":0,"unknown_effects":0},
+			"triggers_24h":{"failed":0,"unknown":0},
+			"storage":{"sqlite_ok":true,"jetstream_ok":true,"stream_msgs":1,"stream_bytes":100,"checkpoint_seq":1,"last_seq":1}
+		}`},
+	})
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = runDoctor([]string{"--url", ts.URL, "--timeout", "2s"})
+	})
+	var exit exitCodeError
+	if !errors.As(runErr, &exit) || exit.Code != doctorExitFail {
+		t.Fatalf("runDoctor error = %v, want exitCodeError{%d}", runErr, doctorExitFail)
 	}
+	for _, want := range []string{
+		"Config & Gateway (config)",
+		"Core Storage & Vault (storage)",
+		"Harness & Wake (harness)",
+		"Runners & Launches (runners)",
+		"Channels (channels)",
+		"Delivery & Task Health (delivery)",
+		"✓ gateway",
+		"✗ vault",
+		"! channels",
+		"! mail_holds",
+		"Next actions:",
+		"amg vault --help",
+		"amg resource owner lark c1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("human doctor output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDoctorOnlyLayers(t *testing.T) {
+	ts := fixtureServer(t, map[string]fixtureResponse{
+		"/api/v1/hello":    {body: helloBody(t, supportedProtocol(), "local")},
+		"/api/v1/channels": {body: `[{"app_id":"lark","supported":true,"resources":[{"resource_id":"c1","owner_id":"repo.luna","bound":true,"verified":true}]}]`},
+		"/api/v1/diagnostics/summary": {body: `{
+			"vault":{"state":"sealed"},
+			"storage":{"sqlite_ok":true,"jetstream_ok":true,"stream_msgs":1,"stream_bytes":100,"checkpoint_seq":1,"last_seq":1}
+		}`},
+	})
+	// --only channels should skip vault (sealed), so exit code must be 0.
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = runDoctor([]string{"--json", "--only", "channels", "--url", ts.URL, "--timeout", "2s"})
+	})
+	if runErr != nil {
+		t.Fatalf("runDoctor --only channels failed: %v", runErr)
+	}
+	var report DoctorReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(report.Checks) != 1 || report.Checks[0].ID != "channels" || report.Checks[0].Status != statusOK {
+		t.Fatalf("checks = %+v, want only verified channels", report.Checks)
+	}
+	if len(report.OnlyLayers) != 1 || report.OnlyLayers[0] != layerChannels {
+		t.Errorf("only_layers = %v, want [channels]", report.OnlyLayers)
+	}
+
+	// Comma-separated layers run in dependency order and report fail from vault.
+	out = captureStdout(t, func() {
+		runErr = runDoctor([]string{"--json", "--only", "channels,storage", "--url", ts.URL, "--timeout", "2s"})
+	})
+	var exit exitCodeError
+	if !errors.As(runErr, &exit) || exit.Code != doctorExitFail {
+		t.Fatalf("runDoctor --only channels,storage = %v, want exit %d", runErr, doctorExitFail)
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(report.Checks) != 3 || report.Checks[0].ID != "storage" || report.Checks[1].ID != "vault" || report.Checks[2].ID != "channels" {
+		t.Fatalf("unexpected filtered checks order: %+v", report.Checks)
+	}
+
+	// Unknown layer must return usage error (exit 1, NOT exitCodeError).
+	err := runDoctor([]string{"--only", "bogus", "--url", ts.URL})
+	if err == nil || !strings.Contains(err.Error(), "unknown --only layer") {
+		t.Fatalf("runDoctor --only bogus = %v, want unknown layer error", err)
+	}
+	if errors.As(err, &exit) {
+		t.Fatalf("unknown --only layer must exit 1, not %d", exit.Code)
+	}
+}
+
+func TestDoctorDiagnosticsSummaryAndChannelsChecks(t *testing.T) {
+	t.Run("healthy full diagnostics", func(t *testing.T) {
+		ts := fixtureServer(t, map[string]fixtureResponse{
+			"/api/v1/hello":    {body: helloBody(t, supportedProtocol(), "local")},
+			"/api/v1/runtimes": {body: `[{"id":"rt-1","enabled":true,"online":true,"harnesses":["omp"]}]`},
+			"/api/v1/channels": {body: `[{"app_id":"lark","supported":true,"resources":[{"resource_id":"c1","owner_id":"repo.luna","bound":true,"verified":true}]}]`},
+			"/api/v1/diagnostics/summary": {body: `{
+				"vault":{"state":"ready"},
+				"mail_holds":{"held_total":0},
+				"tasks":{"active":2,"preparing":1,"orphaned_24h":0,"pending_effects":0,"unknown_effects":0},
+				"triggers_24h":{"failed":0,"unknown":0,"ids":[]},
+				"storage":{"sqlite_ok":true,"jetstream_ok":true,"stream_msgs":10,"stream_bytes":2048,"checkpoint_seq":10,"last_seq":10}
+			}`},
+		})
+		report, code := doctor(context.Background(), doctorOptions{URL: ts.URL, Timeout: 2 * time.Second})
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (%+v)", code, report.Checks)
+		}
+		if c := findCheck(t, report.Checks, "storage"); c.Status != statusOK || c.Code != "storage.gateway_ok" {
+			t.Errorf("storage = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "vault"); c.Status != statusOK || c.Code != "vault.ready" {
+			t.Errorf("vault = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "channels"); c.Status != statusOK || c.Code != "channels.verified" {
+			t.Errorf("channels = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "triggers"); c.Status != statusOK || c.Code != "triggers.ok" {
+			t.Errorf("triggers = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "mail_holds"); c.Status != statusOK || c.Code != "mail_holds.clear" {
+			t.Errorf("mail_holds = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "tasks"); c.Status != statusOK || c.Code != "tasks.ok" {
+			t.Errorf("tasks = %s/%s", c.Status, c.Code)
+		}
+	})
+
+	t.Run("unhealthy storage, unknown vault, unknown launches, bound unverified, held mail, unknown task effects", func(t *testing.T) {
+		ts := fixtureServer(t, map[string]fixtureResponse{
+			"/api/v1/hello":    {body: helloBody(t, supportedProtocol(), "local")},
+			"/api/v1/runtimes": {body: `[{"id":"rt-1","enabled":true,"online":true}]`},
+			"/api/v1/channels": {body: `[{"app_id":"lark","supported":true,"resources":[{"resource_id":"c1","owner_id":"repo.luna","bound":true,"verified":false}]}]`},
+			"/api/v1/diagnostics/summary": {body: `{
+				"vault":{"state":"unknown","error":"corrupt envelope"},
+				"mail_holds":{"held_total":3,"by_owner":{"repo.luna":2,"b":1}},
+				"tasks":{"active":1,"preparing":0,"orphaned_24h":1,"pending_effects":1,"unknown_effects":2},
+				"triggers_24h":{"failed":1,"unknown":2,"ids":["trg-a","trg-b"]},
+				"storage":{"sqlite_ok":false,"jetstream_ok":true,"stream_msgs":10,"stream_bytes":2048,"checkpoint_seq":5,"last_seq":10}
+			}`},
+		})
+		report, code := doctor(context.Background(), doctorOptions{URL: ts.URL, Timeout: 2 * time.Second})
+		if code != doctorExitFail {
+			t.Fatalf("exit code = %d, want %d", code, doctorExitFail)
+		}
+		if c := findCheck(t, report.Checks, "storage"); c.Status != statusFail || c.Code != "storage.gateway_unhealthy" {
+			t.Errorf("storage = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "vault"); c.Status != statusFail || c.Code != "vault.unknown" || c.NextAction == "" {
+			t.Errorf("vault = %+v", c)
+		}
+		if c := findCheck(t, report.Checks, "runtime"); c.Status != statusWarn || c.Code != "runtime.unknown_launches" {
+			t.Errorf("runtime = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "channels"); c.Status != statusWarn || c.Code != "channels.bound_unverified" {
+			t.Errorf("channels = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "triggers"); c.Status != statusFail || c.Code != "triggers.failed" {
+			t.Errorf("triggers = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "mail_holds"); c.Status != statusWarn || c.Code != "mail_holds.held" {
+			t.Errorf("mail_holds = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "tasks"); c.Status != statusFail || c.Code != "tasks.unknown_effects" {
+			t.Errorf("tasks = %s/%s", c.Status, c.Code)
+		}
+	})
+
+	t.Run("checkpoint lag and task attention warn", func(t *testing.T) {
+		ts := fixtureServer(t, map[string]fixtureResponse{
+			"/api/v1/hello":    {body: helloBody(t, supportedProtocol(), "local")},
+			"/api/v1/runtimes": {body: "[]"},
+			"/api/v1/channels": {body: "[]"},
+			"/api/v1/diagnostics/summary": {body: `{
+				"vault":{"state":"ready"},
+				"mail_holds":{"held_total":0},
+				"tasks":{"active":1,"preparing":0,"orphaned_24h":0,"pending_effects":2,"unknown_effects":0},
+				"storage":{"sqlite_ok":true,"jetstream_ok":true,"stream_msgs":2000,"stream_bytes":102400,"checkpoint_seq":500,"last_seq":2000}
+			}`},
+		})
+		report, code := doctor(context.Background(), doctorOptions{URL: ts.URL, Timeout: 2 * time.Second})
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 for warnings", code)
+		}
+		if c := findCheck(t, report.Checks, "storage"); c.Status != statusWarn || c.Code != "storage.checkpoint_lag" {
+			t.Errorf("storage = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "channels"); c.Status != statusNotConfigured || c.Code != "channels.not_configured" {
+			t.Errorf("channels = %s/%s", c.Status, c.Code)
+		}
+		if c := findCheck(t, report.Checks, "tasks"); c.Status != statusWarn || c.Code != "tasks.attention" {
+			t.Errorf("tasks = %s/%s", c.Status, c.Code)
+		}
+	})
 }
 
 func TestDoctorExitCodeErrorCarriesFailureCode(t *testing.T) {
