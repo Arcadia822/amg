@@ -177,6 +177,17 @@ type traceGroupMsgRow struct {
 	CreatedAt       time.Time
 }
 
+type traceDMMsgRow struct {
+	ID              string
+	DMID            string
+	SenderKind      string
+	SenderID        string
+	SenderSessionID string
+	OperationID     string
+	DeliveryState   string
+	CreatedAt       time.Time
+}
+
 // Trace performs a read-only cross-table lookup for id. When callerSessionID is
 // non-empty, only records authorized for that session (or its stable owner_id)
 // are returned; matching private records fail closed with ErrForbidden.
@@ -201,9 +212,10 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 
 	scoped := callerSessionID != ""
 	callerOwnerID := ""
+	callerStatus := ""
 	if scoped {
 		var kind string
-		err := s.db.QueryRowContext(ctx, `SELECT kind, COALESCE(owner_id, '') FROM subscribers WHERE id = ?`, callerSessionID).Scan(&kind, &callerOwnerID)
+		err := s.db.QueryRowContext(ctx, `SELECT kind, status, COALESCE(owner_id, '') FROM subscribers WHERE id = ?`, callerSessionID).Scan(&kind, &callerStatus, &callerOwnerID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return TraceReport{}, ErrSessionNotFound
 		}
@@ -214,6 +226,16 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 			return TraceReport{}, fmt.Errorf("%w: subscriber %s is a %s, not a session", ErrInvalid, callerSessionID, kind)
 		}
 		callerOwnerID = strings.TrimSpace(callerOwnerID)
+	}
+	callerActiveOwnerID := ""
+	if callerStatus == "active" && callerOwnerID != "" && !strings.HasPrefix(strings.ToLower(callerOwnerID), "superseded:") {
+		callerActiveOwnerID = callerOwnerID
+	}
+	dmTraceCaller := dmCaller{
+		scoped:        scoped,
+		sessionID:     callerSessionID,
+		status:        callerStatus,
+		activeOwnerID: callerActiveOwnerID,
 	}
 
 	report := TraceReport{
@@ -234,6 +256,8 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 	replySet := map[string]traceReplyClaimRow{}
 	groupMsgSet := map[string]traceGroupMsgRow{}
 	groupSet := map[string]model.Group{}
+	dmMsgSet := map[string]traceDMMsgRow{}
+	dmSet := map[string]model.DM{}
 	taskIDs := map[string]struct{}{}
 	eventIDs := map[string]struct{}{}
 	seenAnyMatch := false
@@ -401,6 +425,42 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 			if _, ok := groupSet[m.GroupID]; !ok {
 				if g, gErr := s.getGroupLocked(ctx, m.GroupID, s.currentUTC()); gErr == nil {
 					groupSet[g.ID] = g
+				}
+			}
+		}
+	}
+
+	// DMs (id or pair_key) and dm_messages (id or operation_id).
+	if dmIDs, err := s.queryTraceDMIDsLocked(ctx, `SELECT id FROM dms WHERE id = ? OR pair_key = ? ORDER BY updated_at DESC, created_at DESC`, query, query); err != nil {
+		return TraceReport{}, err
+	} else if len(dmIDs) > 0 {
+		seenAnyMatch = true
+		if report.MatchedKind == "" {
+			report.MatchedKind = "dm"
+		}
+		for _, dmID := range dmIDs {
+			if dm, dErr := s.loadDMRowLocked(ctx, dmID); dErr == nil {
+				dmSet[dm.ID] = dm
+				if msgs, mErr := s.queryTraceDMMessagesLocked(ctx, `SELECT id, dm_id, sender_kind, sender_id, sender_session_id, operation_id, delivery_state, created_at FROM dm_messages WHERE dm_id = ? ORDER BY seq ASC`, dm.ID); mErr == nil {
+					for _, m := range msgs {
+						dmMsgSet[m.ID] = m
+					}
+				}
+			}
+		}
+	}
+	if msgs, err := s.queryTraceDMMessagesLocked(ctx, `SELECT id, dm_id, sender_kind, sender_id, sender_session_id, operation_id, delivery_state, created_at FROM dm_messages WHERE id = ? OR (operation_id != '' AND operation_id = ?)`, query, query); err != nil {
+		return TraceReport{}, err
+	} else if len(msgs) > 0 {
+		seenAnyMatch = true
+		if report.MatchedKind == "" {
+			report.MatchedKind = "dm_message"
+		}
+		for _, m := range msgs {
+			dmMsgSet[m.ID] = m
+			if _, ok := dmSet[m.DMID]; !ok {
+				if dm, dErr := s.loadDMRowLocked(ctx, m.DMID); dErr == nil {
+					dmSet[dm.ID] = dm
 				}
 			}
 		}
@@ -823,6 +883,45 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 			Detail: detail,
 		})
 	}
+	for _, dm := range dmSet {
+		if !callerAuthorizedForDM(dmTraceCaller, dm) {
+			seenForbiddenMatch = true
+			continue
+		}
+		addRelated("dm_ids", dm.ID)
+		report.Summary["dm_id"] = dm.ID
+		report.Summary["dm_status"] = string(dm.Status)
+		report.Summary["dm_pair_key"] = dm.PairKey
+	}
+	for _, m := range dmMsgSet {
+		dm, ok := dmSet[m.DMID]
+		if scoped && (!ok || !callerAuthorizedForDM(dmTraceCaller, dm)) {
+			seenForbiddenMatch = true
+			continue
+		}
+		addRelated("dm_ids", m.DMID)
+		addRelated("dm_message_ids", m.ID)
+		if m.OperationID != "" {
+			addRelated("operation_ids", m.OperationID)
+		}
+		status := m.DeliveryState
+		if status == "" {
+			status = "sent"
+		}
+		detail := ""
+		if m.OperationID != "" {
+			detail = "op=" + m.OperationID
+		}
+		report.Timeline = append(report.Timeline, TraceTimelineEntry{
+			At:     m.CreatedAt.UTC(),
+			Stage:  "dm_msg",
+			Status: status,
+			Actor:  m.SenderKind + ":" + m.SenderID,
+			Target: m.DMID,
+			RefID:  m.ID,
+			Detail: detail,
+		})
+	}
 	for _, snap := range taskSnapshots {
 		if !authorizedTask(snap.ID) {
 			seenForbiddenMatch = true
@@ -1062,6 +1161,40 @@ func (s *Service) queryTraceGroupMessagesLocked(ctx context.Context, query strin
 			return nil, err
 		}
 		r.Halted = halted != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) queryTraceDMIDsLocked(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) queryTraceDMMessagesLocked(ctx context.Context, query string, args ...any) ([]traceDMMsgRow, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []traceDMMsgRow
+	for rows.Next() {
+		var r traceDMMsgRow
+		if err := rows.Scan(&r.ID, &r.DMID, &r.SenderKind, &r.SenderID, &r.SenderSessionID, &r.OperationID, &r.DeliveryState, &r.CreatedAt); err != nil {
+			return nil, err
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()

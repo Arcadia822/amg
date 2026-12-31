@@ -380,6 +380,41 @@ const schemaTables = `
 		halt_reason TEXT NOT NULL DEFAULT '',
 		created_at TIMESTAMP NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS dms (
+		id TEXT PRIMARY KEY,
+		pair_key TEXT NOT NULL,
+		peer_a_kind TEXT NOT NULL,
+		peer_a_id TEXT NOT NULL,
+		peer_b_kind TEXT NOT NULL,
+		peer_b_id TEXT NOT NULL,
+		title TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'active',
+		stopped INTEGER NOT NULL DEFAULT 0,
+		stopped_by TEXT NOT NULL DEFAULT '',
+		stopped_at TIMESTAMP,
+		created_by_owner TEXT NOT NULL DEFAULT '',
+		created_by_session TEXT NOT NULL DEFAULT '',
+		closed_by TEXT NOT NULL DEFAULT '',
+		close_reason TEXT NOT NULL DEFAULT '',
+		closed_at TIMESTAMP,
+		metadata_json TEXT NOT NULL DEFAULT '{}',
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS dm_messages (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		id TEXT UNIQUE NOT NULL,
+		dm_id TEXT NOT NULL REFERENCES dms(id) ON DELETE CASCADE,
+		sender_kind TEXT NOT NULL,
+		sender_id TEXT NOT NULL,
+		sender_session_id TEXT NOT NULL DEFAULT '',
+		body TEXT NOT NULL,
+		metadata_json TEXT NOT NULL DEFAULT '{}',
+		operation_id TEXT NOT NULL DEFAULT '',
+		req_hash TEXT NOT NULL DEFAULT '',
+		delivery_state TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL
+	);
 `
 
 const schemaIndexes = `
@@ -415,6 +450,12 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_group_members_owner ON group_members(owner_id) WHERE owner_id != '';
 	CREATE INDEX IF NOT EXISTS idx_group_members_session ON group_members(session_id) WHERE session_id != '';
 	CREATE INDEX IF NOT EXISTS idx_group_messages_group_seq ON group_messages(group_id, seq);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_dms_active_pair ON dms(pair_key) WHERE status = 'active';
+	CREATE INDEX IF NOT EXISTS idx_dms_peer_a ON dms(peer_a_kind, peer_a_id);
+	CREATE INDEX IF NOT EXISTS idx_dms_peer_b ON dms(peer_b_kind, peer_b_id);
+	CREATE INDEX IF NOT EXISTS idx_dms_status_updated ON dms(status, updated_at);
+	CREATE INDEX IF NOT EXISTS idx_dm_messages_dm_seq ON dm_messages(dm_id, seq);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_messages_op ON dm_messages(dm_id, sender_session_id, operation_id) WHERE operation_id != '';
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the

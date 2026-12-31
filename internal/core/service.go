@@ -2980,6 +2980,15 @@ func (s *Service) AttachSessionAgent(ctx context.Context, sessionID, rawName str
 		s.publishSessionFact(model.SessionFactUpdate{Event: model.SessionEventRegistered, Fact: fact})
 	}
 
+	// If the claiming session already has a live endpoint attached, drain any
+	// holds waiting on the newly claimed owner immediately.
+	s.endpointsMu.Lock()
+	hasEndpoint := s.endpoints[sessionID] != nil
+	s.endpointsMu.Unlock()
+	if hasEndpoint {
+		_, _ = s.drainOwnerMailHoldsLocked(ctx, sessionID, true)
+	}
+
 	return model.SessionAgentAttachment{
 		ID:                     sessionID,
 		OwnerID:                name,

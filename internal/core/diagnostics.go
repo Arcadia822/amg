@@ -63,6 +63,7 @@ type DiagnosticsReport struct {
 	Triggers24h TriggerDiagnostics24h `json:"triggers_24h"`
 	Storage     StorageDiagnostics    `json:"storage"`
 	Unread      UnreadDiagnostics     `json:"unread"`
+	ActiveDMs   int                   `json:"active_dms,omitempty"`
 }
 
 // DiagnosticsOptions carries optional domain hooks for DiagnosticsSummaryWithOptions.
@@ -235,6 +236,11 @@ func (s *Service) DiagnosticsSummaryWithOptions(ctx context.Context, callerSessi
 			}
 			report.Unread.Total = total
 		}
+	}
+
+	// Active DM count scoped strictly to caller session when provided.
+	if dms, dmErr := s.ListDMs(ctx, callerSessionID, model.DMListFilter{Status: string(model.DMStatusActive)}); dmErr == nil {
+		report.ActiveDMs = len(dms)
 	}
 
 	return report, nil
