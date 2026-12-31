@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcadia/amg/internal/canonicaljson"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -180,7 +181,7 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 	var record *Record
 	if _, err := a.transact(ctx, func(doc *document) (bool, error) {
 		var err error
-		replay, record, err = existingOperation(doc, opKey, reqHash, caller.OperationID)
+		replay, record, err = existingOperation(doc, opKey, reqHash, args, caller.OperationID)
 		return false, err
 	}); err != nil {
 		return nil, err
@@ -200,7 +201,7 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 		// Another caller may have committed the same operation between the
 		// lookup and this transaction; converge on it instead of arming a
 		// second timer.
-		replay, record, err = existingOperation(doc, opKey, reqHash, caller.OperationID)
+		replay, record, err = existingOperation(doc, opKey, reqHash, args, caller.OperationID)
 		if err != nil || len(replay) > 0 || record != nil {
 			return false, err
 		}
@@ -247,7 +248,7 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 // committed result wins outright; otherwise the timer it created is returned so
 // its remaining preparation steps can run. A different request under the same
 // operation is a conflict, and a vanished timer is not silently recreated.
-func existingOperation(doc *document, opKey, reqHash, operationID string) (json.RawMessage, *Record, error) {
+func existingOperation(doc *document, opKey, reqHash string, args json.RawMessage, operationID string) (json.RawMessage, *Record, error) {
 	if opKey == "" {
 		return nil, nil, nil
 	}
@@ -255,7 +256,7 @@ func existingOperation(doc *document, opKey, reqHash, operationID string) (json.
 	if !ok {
 		return nil, nil, nil
 	}
-	if existing.ReqHash != reqHash {
+	if !matchCanonicalHash(existing.ReqHash, reqHash, args) {
 		return nil, nil, fmt.Errorf("%w: operation %s already registered a different timer request", ErrConflict, operationID)
 	}
 	if len(existing.Result) > 0 {
@@ -677,10 +678,29 @@ func operationIdentity(tool string, caller CallerRef, args json.RawMessage) (str
 	return operationKey(tool, caller), requestHash, nil
 }
 
-// canonicalHash hashes the request with object keys sorted and every opaque
-// value kept byte for byte, so a reordered retry converges and a changed value
+// canonicalHash returns the versioned recursive canonical hash ("c1:<hex>")
+// of the request object with object keys sorted at every depth and exact
+// number literals preserved, so a reordered retry converges and a changed value
 // does not.
 func canonicalHash(args json.RawMessage) (string, error) {
+	if len(bytes.TrimSpace(args)) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	hash, err := canonicaljson.Hash(args)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	return hash, nil
+}
+
+// legacyCanonicalHash preserves the pre-c1 hash calculation (top-level keys
+// sorted only) so in-flight retries against unprefixed OpRecord.ReqHash
+// entries never falsely conflict across upgrade.
+func legacyCanonicalHash(args json.RawMessage) (string, error) {
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage(`{}`)
 	}
@@ -694,6 +714,20 @@ func canonicalHash(args json.RawMessage) (string, error) {
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// matchCanonicalHash checks a stored OpRecord.ReqHash against the incoming
+// request using canonical comparison for c1:-prefixed hashes and legacy
+// comparison for unprefixed hashes.
+func matchCanonicalHash(stored, current string, args json.RawMessage) bool {
+	if canonicaljson.IsCanonical(stored) {
+		return stored == current
+	}
+	legacy, err := legacyCanonicalHash(args)
+	if err != nil {
+		return false
+	}
+	return stored == legacy
 }
 
 func subscriptionID(timerID string) string { return "timer.sub." + timerID }

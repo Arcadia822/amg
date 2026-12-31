@@ -25,6 +25,9 @@ func (a *App) Sweep(ctx context.Context) error {
 	}
 	var sweepErrs []error
 	for _, id := range sortedTaskIDs(s) {
+		if !taskNeedsSweep(s.Tasks[id]) {
+			continue
+		}
 		if err := a.sweepTaskGated(ctx, id); err != nil {
 			// One task's failure (for example a full effect list refusing the
 			// expiry event) is reported, never disguised as success, and the rest
@@ -312,6 +315,27 @@ func (a *App) compact(s *store, now time.Time) bool {
 		}
 	}
 	return changed
+}
+
+// taskNeedsSweep reports whether a task from the Sweep snapshot requires
+// per-task reconciliation. Already-terminal tasks with no open participant
+// grant and zero pending or unknown effects need only age-based compaction.
+func taskNeedsSweep(t *TaskRecord) bool {
+	if t == nil {
+		return false
+	}
+	if !isTerminal(t.Status) {
+		return true
+	}
+	if t.ParticipantGrantID != "" && !t.ParticipantGrantClosed {
+		return true
+	}
+	for _, eff := range t.Effects {
+		if eff.State == EffectPending || eff.State == EffectUnknown {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedTaskIDs(s *store) []string {

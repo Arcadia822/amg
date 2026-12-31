@@ -1112,3 +1112,57 @@ func TestListTimersOwnerScopedAndFiltered(t *testing.T) {
 		t.Fatalf("expected unknown arg error, got %v", err)
 	}
 }
+
+func TestCanonicalHashAndLegacyCompatibility(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_canon", OwnerID: "owner_canon", OperationID: "op-canon"})
+	args1 := `{"in":"10m","note":"nested","data":{"z":2,"a":{"d":9007199254740993,"c":1}}}`
+	args2 := "{\n  \"data\": { \"a\": { \"c\": 1, \"d\": 9007199254740993 }, \"z\": 2 },\n  \"note\": \"nested\",\n  \"in\": \"10m\"\n}"
+	argsDiffInt := `{"in":"10m","note":"nested","data":{"z":2,"a":{"d":9007199254740992,"c":1}}}`
+
+	first, err := h.set(args1)
+	if err != nil {
+		t.Fatalf("first set: %v", err)
+	}
+	opKey := operationKey(toolSet, CallerRef{SessionID: h.caller.SessionID, OwnerID: h.caller.OwnerID, OperationID: h.caller.OperationID})
+	stored := h.document().Ops[opKey].ReqHash
+	if !strings.HasPrefix(stored, "c1:") {
+		t.Fatalf("expected c1: prefixed req_hash, got %q", stored)
+	}
+
+	// Deeply nested key reordering + whitespace must replay cleanly.
+	replay, err := h.set(args2)
+	if err != nil {
+		t.Fatalf("reordered retry failed: %v", err)
+	}
+	if replay.TimerID != first.TimerID {
+		t.Fatalf("expected same timer id %s, got %s", first.TimerID, replay.TimerID)
+	}
+
+	// Distinct large integer must conflict (UseNumber preserves precision).
+	if _, err := h.set(argsDiffInt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict on different large int, got %v", err)
+	}
+
+	// Legacy unprefixed ReqHash must still match via legacyCanonicalHash.
+	legacyArgs := `{"data":{"z":2,"a":{"d":9007199254740993,"c":1}},"in":"10m","note":"nested"}`
+	legacyHash, err := legacyCanonicalHash(json.RawMessage(legacyArgs))
+	if err != nil {
+		t.Fatalf("legacy hash: %v", err)
+	}
+	if _, err := h.app.transact(context.Background(), func(doc *document) (bool, error) {
+		doc.Ops[opKey].ReqHash = legacyHash
+		return true, nil
+	}); err != nil {
+		t.Fatalf("seed legacy hash: %v", err)
+	}
+	legacyReplay, err := h.set(legacyArgs)
+	if err != nil {
+		t.Fatalf("legacy retry failed: %v", err)
+	}
+	if legacyReplay.TimerID != first.TimerID {
+		t.Fatalf("expected legacy retry to replay %s, got %s", first.TimerID, legacyReplay.TimerID)
+	}
+	if _, err := h.set(argsDiffInt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected legacy conflict on payload mismatch, got %v", err)
+	}
+}

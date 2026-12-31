@@ -20,11 +20,13 @@ type fakeDoc struct {
 	payload   json.RawMessage
 	conflicts int
 	commits   int
+	reads     int
 }
 
 func (d *fakeDoc) Read(context.Context, model.DocName) (model.DocRevision, json.RawMessage, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reads++
 	if len(d.payload) == 0 {
 		return model.RevisionAbsent, nil, nil
 	}
@@ -63,6 +65,18 @@ func (d *fakeDoc) Commit(_ context.Context, _ model.DocName, expected model.DocR
 	d.payload = out
 	d.rev++
 	return d.rev, nil
+}
+
+func (d *fakeDoc) resetReads() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reads = 0
+}
+
+func (d *fakeDoc) readCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reads
 }
 
 func (d *fakeDoc) setPayload(raw string) {

@@ -7,15 +7,17 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
-// Tool names. The pair is the entire model surface: initiating a task and
-// updating one. Reads go through the retained task events, not a third tool.
+// Tool names. These three tools form the entire model surface: creating a
+// task, updating one, and messaging the other participant of an accepted task.
+// Reads go through the retained task events.
 const (
 	ToolCreate  = "amg_task_create"
 	ToolUpdate  = "amg_task_update"
 	ToolMessage = "amg_task_message"
 )
 
-// ToolDefinitions returns the two task tools with their input schemas. No tool
+// ToolDefinitions returns the three task tools (amg_task_create,
+// amg_task_update, amg_task_message) with their input schemas. No tool
 // takes an operation id, a caller, an owner or an effect identity: those come
 // from the transport and Core's scope.
 func ToolDefinitions() []model.AppToolDefinition {

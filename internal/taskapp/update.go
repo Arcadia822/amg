@@ -95,7 +95,7 @@ func (a *App) updateUnlocked(ctx context.Context, scope model.ToolCallScope, arg
 	}
 	if opKey != "" {
 		if op, ok := s.Ops[opKey]; ok {
-			if op.ReqHash != reqHash {
+			if !matchRequestHash(op.ReqHash, args, reqHash) {
 				return nil, errf(CodeTaskConflict, "operation %q was already used with a different request", caller.OperationID)
 			}
 			return renderStoredResult(op.Result)
@@ -131,7 +131,7 @@ func (a *App) updateUnlocked(ctx context.Context, scope model.ToolCallScope, arg
 	err = a.mutate(ctx, scope, func(s *store) (bool, error) {
 		if opKey != "" {
 			if op, ok := s.Ops[opKey]; ok {
-				if op.ReqHash != reqHash {
+				if !matchRequestHash(op.ReqHash, args, reqHash) {
 					return false, errf(CodeTaskConflict, "operation %q was already used with a different request", caller.OperationID)
 				}
 				return false, nil

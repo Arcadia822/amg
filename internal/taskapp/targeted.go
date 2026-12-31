@@ -154,7 +154,7 @@ func (a *App) SendTaskMessage(ctx context.Context, scope model.ToolCallScope, ar
 		// never append a second Event or attempt a second live frame.
 		if opKey != "" {
 			if op, ok := s.Ops[opKey]; ok {
-				if op.ReqHash != reqHash {
+				if !matchRequestHash(op.ReqHash, args, reqHash) {
 					return errf(CodeTaskConflict, "operation %q was already used with a different request", caller.OperationID)
 				}
 				return renderStoredResultInto(op.Result, &out)

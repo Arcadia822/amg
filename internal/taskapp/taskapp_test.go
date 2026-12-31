@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -789,48 +790,321 @@ func TestSessionTargetOrphanedBeforeAccept(t *testing.T) {
 	}
 }
 
-// TestEffectCapReportsStoreFullOnExpiry proves the sweep never reports success
-// while the expiry transition is blocked by the effect ceiling: the error is
-// the readable task_store_full, and the task is not falsely expired.
-func TestEffectCapReportsStoreFullOnExpiry(t *testing.T) {
+// TestEffectCapReservesTerminalSlotOnFreshTask proves that sustained progress
+// updates stop at MaxEffectsPerTask-terminalEffectReserve without blocking any
+// of the five terminal transitions (completed, failed, cancelled, expired,
+// orphaned).
+func TestEffectCapReservesTerminalSlotOnFreshTask(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, app *App, scope, codex *fakeScope, clk *clock, taskID string)
+		want string
+		ev   string
+	}{
+		{
+			name: "completed",
+			run: func(t *testing.T, app *App, _, codex *fakeScope, _ *clock, taskID string) {
+				codex.caller.OperationID = "op-terminal"
+				mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"completed","result":{"summary":"done"}}`)
+			},
+			want: StatusCompleted,
+			ev:   EventCompleted,
+		},
+		{
+			name: "failed",
+			run: func(t *testing.T, app *App, _, codex *fakeScope, _ *clock, taskID string) {
+				codex.caller.OperationID = "op-terminal"
+				mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"failed","error":{"code":"boom","message":"nope"}}`)
+			},
+			want: StatusFailed,
+			ev:   EventFailed,
+		},
+		{
+			name: "cancelled",
+			run: func(t *testing.T, app *App, scope, _ *fakeScope, _ *clock, taskID string) {
+				caller := scope.as(model.CallerRef{SessionID: "sess_caller", OwnerID: "owner_caller", OperationID: "op-cancel"})
+				mustUpdate(t, app, caller, `{"task_id":"`+taskID+`","status":"cancelled"}`)
+			},
+			want: StatusCancelled,
+			ev:   EventCancelled,
+		},
+		{
+			name: "expired",
+			run: func(t *testing.T, app *App, _ *fakeScope, _ *fakeScope, clk *clock, _ string) {
+				clk.advance(31 * time.Minute)
+				if err := app.Sweep(context.Background()); err != nil {
+					t.Fatalf("sweep failed: %v", err)
+				}
+			},
+			want: StatusExpired,
+			ev:   EventExpired,
+		},
+		{
+			name: "orphaned",
+			run: func(t *testing.T, app *App, scope, _ *fakeScope, _ *clock, _ string) {
+				scope.endSession("sess_codex")
+				if err := app.Sweep(context.Background()); err != nil {
+					t.Fatalf("sweep failed: %v", err)
+				}
+			},
+			want: StatusOrphaned,
+			ev:   EventOrphaned,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newClock()
+			scope := armedScope("agent:codex")
+			app := newTestApp(scope, clk, Options{})
+			deadline := testStart.Add(30 * time.Minute)
+			created := mustCreate(t, app, scope, `{"receiver":"agent:codex","instruction":"chatty","deadline":"`+deadline.Format(time.RFC3339)+`"}`)
+			taskID := created["task_id"].(string)
+			facts := dispatchFacts(t, scope, taskID)
+			facts.Launches = []model.DeliveryLaunch{{SessionID: "sess_codex"}}
+			scope.delivered(readStore(t, scope).Tasks[taskID].dispatchEffect().EffectID, facts)
+			codex := scope.as(model.CallerRef{SessionID: "sess_codex", OwnerID: "owner_codex", OperationID: "op-accept"})
+			mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"accepted"}`)
+
+			// assigned (1) + accepted (1) + progress updates fill up to the non-terminal cap.
+			maxProgress := MaxEffectsPerTask - terminalEffectReserve - 2
+			for i := 1; i <= maxProgress; i++ {
+				codex.caller.OperationID = fmt.Sprintf("op-prog-%d", i)
+				mustUpdate(t, app, codex, fmt.Sprintf(`{"task_id":"%s","status":"progress","note":"step %d"}`, taskID, i))
+			}
+			// Additional progress updates (30th+) must fail with task_store_full
+			// while keeping the terminal slot reserved.
+			codex.caller.OperationID = "op-prog-overflow"
+			_, err := app.Update(context.Background(), codex, json.RawMessage(`{"task_id":"`+taskID+`","status":"progress","note":"overflow"}`))
+			requireErrorCode(t, err, CodeStoreFull)
+
+			if got := len(readStore(t, scope).Tasks[taskID].Effects); got != MaxEffectsPerTask-terminalEffectReserve {
+				t.Fatalf("expected %d effects at non-terminal cap, got %d", MaxEffectsPerTask-terminalEffectReserve, got)
+			}
+
+			tc.run(t, app, scope, codex, clk, taskID)
+
+			task := readStore(t, scope).Tasks[taskID]
+			if task.Status != tc.want || task.TerminalAt == nil {
+				t.Fatalf("expected terminal status %q, got %q (terminalAt=%v)", tc.want, task.Status, task.TerminalAt)
+			}
+			if len(task.Effects) != MaxEffectsPerTask {
+				t.Fatalf("expected %d total effects after terminal transition, got %d", MaxEffectsPerTask, len(task.Effects))
+			}
+			if countPublished(scope.publishedEvents(), tc.ev) != 1 {
+				t.Fatalf("expected exactly one %s event: %v", tc.ev, scope.publishedTypes())
+			}
+		})
+	}
+}
+
+// TestLegacyFullEffectTaskRecoversToTerminal proves a legacy task already at
+// MaxEffectsPerTask with confirmed progress effects can still transition to a
+// terminal state by compacting the oldest confirmed progress effect while
+// keeping dispatch and acceptance intact. Unconfirmed effects still fail closed.
+func TestLegacyFullEffectTaskRecoversToTerminal(t *testing.T) {
+	t.Run("confirmed_progress_compacted_on_expiry", func(t *testing.T) {
+		clk := newClock()
+		scope := armedScope("agent:codex")
+		app := newTestApp(scope, clk, Options{})
+		deadline := testStart.Add(30 * time.Minute)
+		created := mustCreate(t, app, scope, `{"receiver":"agent:codex","instruction":"chatty","deadline":"`+deadline.Format(time.RFC3339)+`"}`)
+		taskID := created["task_id"].(string)
+		facts := dispatchFacts(t, scope, taskID)
+		facts.Launches = []model.DeliveryLaunch{{SessionID: "sess_codex"}}
+		scope.delivered(readStore(t, scope).Tasks[taskID].dispatchEffect().EffectID, facts)
+		codex := scope.as(model.CallerRef{SessionID: "sess_codex", OwnerID: "owner_codex", OperationID: "op-accept"})
+		mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"accepted"}`)
+
+		if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
+			task := s.Tasks[taskID]
+			for i := 0; len(task.Effects) < MaxEffectsPerTask; i++ {
+				task.Effects = append(task.Effects, &Effect{
+					EffectID: fmt.Sprintf("legacy-prog-%d", i),
+					Type:     EventProgress,
+					State:    EffectConfirmed,
+				})
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatalf("failed to fill legacy effect list: %v", err)
+		}
+
+		clk.advance(31 * time.Minute)
+		if err := app.Sweep(context.Background()); err != nil {
+			t.Fatalf("legacy full task expiry must succeed by compacting confirmed progress: %v", err)
+		}
+		task := readStore(t, scope).Tasks[taskID]
+		if task.Status != StatusExpired {
+			t.Fatalf("expected expired, got %q", task.Status)
+		}
+		if len(task.Effects) != MaxEffectsPerTask {
+			t.Fatalf("expected bounded %d effects, got %d", MaxEffectsPerTask, len(task.Effects))
+		}
+		if task.dispatchEffect() == nil {
+			t.Fatalf("dispatch effect must never be compacted")
+		}
+		if task.effectByID("legacy-prog-0") != nil {
+			t.Fatalf("oldest confirmed progress effect should have been compacted")
+		}
+		if countPublished(scope.publishedEvents(), EventExpired) != 1 {
+			t.Fatalf("expected exactly one task.expired event: %v", scope.publishedTypes())
+		}
+	})
+
+	t.Run("unconfirmed_effects_fail_closed", func(t *testing.T) {
+		clk := newClock()
+		scope := armedScope("agent:codex")
+		app := newTestApp(scope, clk, Options{})
+		deadline := testStart.Add(30 * time.Minute)
+		created := mustCreate(t, app, scope, `{"receiver":"agent:codex","instruction":"chatty","deadline":"`+deadline.Format(time.RFC3339)+`"}`)
+		taskID := created["task_id"].(string)
+		facts := dispatchFacts(t, scope, taskID)
+		facts.Launches = []model.DeliveryLaunch{{SessionID: "sess_codex"}}
+		scope.delivered(readStore(t, scope).Tasks[taskID].dispatchEffect().EffectID, facts)
+		codex := scope.as(model.CallerRef{SessionID: "sess_codex", OwnerID: "owner_codex", OperationID: "op-accept"})
+		mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"accepted"}`)
+
+		if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
+			task := s.Tasks[taskID]
+			for i := 0; len(task.Effects) < MaxEffectsPerTask; i++ {
+				task.Effects = append(task.Effects, &Effect{
+					EffectID: fmt.Sprintf("unknown-prog-%d", i),
+					Type:     EventProgress,
+					State:    EffectUnknown,
+				})
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatalf("failed to fill effect list: %v", err)
+		}
+
+		clk.advance(31 * time.Minute)
+		err := app.Sweep(context.Background())
+		if code := codeOf(err); code != CodeStoreFull {
+			t.Fatalf("expected task_store_full when no confirmed progress can be compacted, got %q (%v)", code, err)
+		}
+		if task := readStore(t, scope).Tasks[taskID]; task.Status != StatusAccepted {
+			t.Fatalf("task must remain accepted when unverified effects cannot be dropped: %q", task.Status)
+		}
+	})
+}
+
+// TestRequestHashCanonicalAndLegacyCompat verifies recursive canonical hashing
+// (key order, nesting, whitespace, large integers) and backward compatibility
+// with legacy unprefixed OpRecord.ReqHash values.
+func TestRequestHashCanonicalAndLegacyCompat(t *testing.T) {
 	clk := newClock()
 	scope := armedScope("agent:codex")
 	app := newTestApp(scope, clk, Options{})
-	deadline := testStart.Add(30 * time.Minute)
-	created := mustCreate(t, app, scope, `{"receiver":"agent:codex","instruction":"chatty","deadline":"`+deadline.Format(time.RFC3339)+`"}`)
-	taskID := created["task_id"].(string)
-	facts := dispatchFacts(t, scope, taskID)
-	facts.Launches = []model.DeliveryLaunch{{SessionID: "sess_codex"}}
-	scope.delivered(readStore(t, scope).Tasks[taskID].dispatchEffect().EffectID, facts)
-	codex := scope.as(model.CallerRef{SessionID: "sess_codex", OwnerID: "owner_codex", OperationID: "op-accept"})
-	mustUpdate(t, app, codex, `{"task_id":"`+taskID+`","status":"accepted"}`)
 
+	args1 := `{"receiver":"agent:codex","instruction":"hash test","data":{"b":2,"a":{"y":9007199254740993,"x":1}}}`
+	args2 := "{\n  \"data\": { \"a\": { \"x\": 1, \"y\": 9007199254740993 }, \"b\": 2 },\n  \"instruction\": \"hash test\",\n  \"receiver\": \"agent:codex\"\n}"
+	argsDiffInt := `{"receiver":"agent:codex","instruction":"hash test","data":{"b":2,"a":{"y":9007199254740992,"x":1}}}`
+
+	created := mustCreate(t, app, scope, args1)
+	taskID := created["task_id"].(string)
+
+	opKey := operationKey(ToolCreate, scope.Caller())
+	storedHash := readStore(t, scope).Ops[opKey].ReqHash
+	if !strings.HasPrefix(storedHash, "c1:") {
+		t.Fatalf("expected canonical c1: prefix, got %q", storedHash)
+	}
+
+	// Reordered + whitespace retry replays the same task.
+	replayed := mustCreate(t, app, scope, args2)
+	if replayed["task_id"] != taskID {
+		t.Fatalf("expected reordered retry to replay %s, got %v", taskID, replayed["task_id"])
+	}
+
+	// Distinct large integer (collides in float64) must conflict.
+	_, err := app.Create(context.Background(), scope, json.RawMessage(argsDiffInt))
+	requireErrorCode(t, err, CodeTaskConflict)
+
+	// Simulate an in-flight legacy unprefixed OpRecord.ReqHash.
+	legacyArgs := `{"data":{"b":2,"a":{"y":9007199254740993,"x":1}},"instruction":"hash test","receiver":"agent:codex"}`
+	legacyHash := legacyRequestHash(json.RawMessage(legacyArgs))
 	if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
-		task := s.Tasks[taskID]
-		for len(task.Effects) < MaxEffectsPerTask {
-			task.Effects = append(task.Effects, &Effect{EffectID: "filled", Type: EventProgress, State: EffectConfirmed})
+		s.Ops[opKey].ReqHash = legacyHash
+		return true, nil
+	}); err != nil {
+		t.Fatalf("failed to seed legacy hash: %v", err)
+	}
+	replayedLegacy := mustCreate(t, app, scope, legacyArgs)
+	if replayedLegacy["task_id"] != taskID {
+		t.Fatalf("legacy unprefixed hash retry must replay %s, got %v", taskID, replayedLegacy["task_id"])
+	}
+	// Legacy hash still rejects a genuinely different payload.
+	_, err = app.Create(context.Background(), scope, json.RawMessage(argsDiffInt))
+	requireErrorCode(t, err, CodeTaskConflict)
+}
+
+// TestSweepIdleTerminalTasksReadCount proves Sweep performs O(1) document reads
+// when tasks are already terminal with no open grant and no pending/unknown
+// effects, while still reconciling tasks that do need work.
+func TestSweepIdleTerminalTasksReadCount(t *testing.T) {
+	clk := newClock()
+	scope := armedScope("agent:codex")
+	app := newTestApp(scope, clk, Options{})
+
+	const idleCount = 20
+	if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
+		for i := 0; i < idleCount; i++ {
+			id := fmt.Sprintf("tsk_idle_%02d", i)
+			term := testStart.Add(-time.Minute)
+			s.Tasks[id] = &TaskRecord{
+				ID:                     id,
+				Rev:                    3,
+				Status:                 StatusCompleted,
+				ParticipantGrantID:     "grant_" + id,
+				ParticipantGrantClosed: true,
+				CreatedAt:              testStart.Add(-time.Hour),
+				UpdatedAt:              term,
+				TerminalAt:             &term,
+				Effects: []*Effect{
+					{EffectID: "e1", Type: EventAssigned, State: EffectConfirmed, OccurredAt: term},
+					{EffectID: "e2", Type: EventCompleted, State: EffectConfirmed, OccurredAt: term},
+				},
+			}
 		}
 		return true, nil
 	}); err != nil {
-		t.Fatalf("failed to fill the effect list: %v", err)
+		t.Fatalf("seed idle tasks: %v", err)
 	}
 
-	clk.advance(31 * time.Minute)
-	err := app.Sweep(context.Background())
-	if err == nil {
-		t.Fatalf("a blocked expiry must not report a successful sweep")
+	scope.doc.resetReads()
+	if err := app.Sweep(context.Background()); err != nil {
+		t.Fatalf("sweep failed: %v", err)
 	}
-	if code := codeOf(err); code != CodeStoreFull {
-		t.Fatalf("expected task_store_full, got %q (%v)", code, err)
+	if reads := scope.doc.readCount(); reads > 2 {
+		t.Fatalf("expected O(1) sweep reads (<=2) for %d idle terminal tasks, got %d", idleCount, reads)
 	}
-	if !strings.Contains(err.Error(), "effects") {
-		t.Fatalf("the error must say what refused the event, got %v", err)
+
+	// Add a terminal task with an open participant grant and verify Sweep still
+	// closes it (does not skip work that is still pending).
+	if err := app.mutate(context.Background(), scope, func(s *store) (bool, error) {
+		term := testStart.Add(-time.Minute)
+		s.Tasks["tsk_open_grant"] = &TaskRecord{
+			ID:                     "tsk_open_grant",
+			Rev:                    3,
+			Status:                 StatusCompleted,
+			ParticipantGrantID:     "grant_open",
+			ParticipantGrantClosed: false,
+			CreatedAt:              testStart.Add(-time.Hour),
+			UpdatedAt:              term,
+			TerminalAt:             &term,
+			Effects: []*Effect{
+				{EffectID: "e3", Type: EventCompleted, State: EffectConfirmed, OccurredAt: term},
+			},
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("seed open grant task: %v", err)
 	}
-	task := readStore(t, scope).Tasks[taskID]
-	if task.Status != StatusAccepted {
-		t.Fatalf("the task must not be reported expired when the terminal event was refused: %q", task.Status)
+	if err := app.Sweep(context.Background()); err != nil {
+		t.Fatalf("sweep with open grant failed: %v", err)
 	}
-	if countPublished(scope.publishedEvents(), EventExpired) != 0 {
-		t.Fatalf("no task.expired event may exist: %v", scope.publishedTypes())
+	if !readStore(t, scope).Tasks["tsk_open_grant"].ParticipantGrantClosed {
+		t.Fatalf("expected open participant grant on terminal task to be closed by Sweep")
 	}
 }

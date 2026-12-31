@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arcadia/amg/internal/canonicaljson"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -83,9 +84,10 @@ func DefaultOptions() Options {
 }
 
 // App is the Task domain: its records, state machine, preparation recovery,
-// effect publication and the two tool handlers. It talks to Core only through
-// the App contexts Core binds, so it never sees SQL, a path or a caller it did
-// not receive.
+// effect publication and the three tool handlers (amg_task_create,
+// amg_task_update, amg_task_message). It talks to Core only through the App
+// contexts Core binds, so it never sees SQL, a path or a caller it did not
+// receive.
 type App struct {
 	bg   model.AppContext
 	opts Options
@@ -295,9 +297,20 @@ func operationKey(tool string, caller model.CallerRef) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// requestHash canonicalizes one tool request so an identical retry is
-// recognized and a changed payload under one identity is a conflict.
+// requestHash returns the versioned recursive canonical hash ("c1:<sha256hex>")
+// of one tool request so an identical retry is recognized regardless of object
+// key order or whitespace, and a changed payload under one identity conflicts.
 func requestHash(args json.RawMessage) string {
+	if hash, err := canonicaljson.Hash(args); err == nil {
+		return hash
+	}
+	return canonicaljson.Prefix + legacyRequestHash(args)
+}
+
+// legacyRequestHash preserves the pre-c1 hash calculation (json.Compact only)
+// so in-flight retries against unprefixed OpRecord.ReqHash entries never
+// falsely conflict across upgrade.
+func legacyRequestHash(args json.RawMessage) string {
 	var compact bytes.Buffer
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -308,6 +321,16 @@ func requestHash(args json.RawMessage) string {
 	}
 	sum := sha256.Sum256(compact.Bytes())
 	return hex.EncodeToString(sum[:])
+}
+
+// matchRequestHash checks a stored OpRecord.ReqHash against the incoming
+// request using canonical comparison for c1:-prefixed hashes and legacy
+// comparison for unprefixed hashes.
+func matchRequestHash(stored string, args json.RawMessage, currentHash string) bool {
+	if canonicaljson.IsCanonical(stored) {
+		return stored == currentHash
+	}
+	return stored == legacyRequestHash(args)
 }
 
 // parseDeadline accepts only an absolute RFC3339 timestamp; relative forms stay

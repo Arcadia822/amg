@@ -139,7 +139,7 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 	}
 	if opKey != "" {
 		if op, ok := s.Ops[opKey]; ok {
-			if op.ReqHash != reqHash {
+			if !matchRequestHash(op.ReqHash, args, reqHash) {
 				return nil, errf(CodeTaskConflict, "operation %q was already used with a different request", caller.OperationID)
 			}
 			taskID = op.TaskID
@@ -177,7 +177,7 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 		err = a.mutate(ctx, scope, func(s *store) (bool, error) {
 			if opKey != "" {
 				if op, ok := s.Ops[opKey]; ok {
-					if op.ReqHash != reqHash {
+					if !matchRequestHash(op.ReqHash, args, reqHash) {
 						return false, errf(CodeTaskConflict, "operation %q was already used with a different request", caller.OperationID)
 					}
 					taskID = op.TaskID

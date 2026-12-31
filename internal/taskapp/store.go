@@ -9,8 +9,9 @@ import (
 	"github.com/arcadia/amg/pkg/model"
 )
 
-// AppID is the Task App's own identity. It owns its event catalog, its tool
-// pair and one aggregate document; nothing else writes them.
+// AppID is the Task App's own identity. It owns its event catalog, its three
+// tools (amg_task_create, amg_task_update, amg_task_message) and one aggregate
+// document; nothing else writes them.
 const AppID = "task"
 
 // DocName is the single aggregate document. One known root holds every task,
@@ -81,14 +82,15 @@ const (
 // Hard limits. A full store refuses new work explicitly instead of silently
 // dropping active, pending or unknown bytes to make room.
 const (
-	MaxTasks           = 512
-	MaxEffectsPerTask  = 32
-	MaxOps             = 1024
-	MaxInstruction     = 64 * 1024
-	MaxData            = 256 * 1024
-	MaxResultSummary   = 8 * 1024
-	maxTitleRunes      = 120
-	maxSummaryBodySize = 400
+	MaxTasks              = 512
+	MaxEffectsPerTask     = 32
+	terminalEffectReserve = 1
+	MaxOps                = 1024
+	MaxInstruction        = 64 * 1024
+	MaxData               = 256 * 1024
+	MaxResultSummary      = 8 * 1024
+	maxTitleRunes         = 120
+	maxSummaryBodySize    = 400
 )
 
 // CallerFacts is the transport-registered identity a task was created by. A
@@ -315,12 +317,44 @@ func effectID(t *TaskRecord, eventType string) string {
 	return eventType + "." + t.ID + "." + strconv.FormatUint(t.Rev, 10)
 }
 
+// isTerminalEvent reports whether the event type is one of the five terminal
+// task transition events.
+func isTerminalEvent(eventType string) bool {
+	switch eventType {
+	case EventCompleted, EventFailed, EventCancelled, EventExpired, EventOrphaned:
+		return true
+	default:
+		return false
+	}
+}
+
 // registerEffect appends one pending effect for a transition that has already
-// advanced the task revision. A task's effect list is bounded: a full task
-// refuses the new event instead of dropping verified history.
+// advanced the task revision. Non-terminal effects are capped below
+// MaxEffectsPerTask so terminal transitions always have reserved capacity; for
+// legacy tasks already at the cap, a terminal transition compacts the oldest
+// confirmed progress effect without dropping unverified history or dispatch.
 func registerEffect(t *TaskRecord, id, eventType string, occurredAt time.Time, envelope json.RawMessage) error {
-	if len(t.Effects) >= MaxEffectsPerTask {
-		return errf(CodeStoreFull, "task %s already holds %d effects", t.ID, MaxEffectsPerTask)
+	if !isTerminalEvent(eventType) {
+		limit := MaxEffectsPerTask - terminalEffectReserve
+		if len(t.Effects) >= limit {
+			return errf(CodeStoreFull, "task %s already holds %d effects (non-terminal limit %d reserves %d slot for terminal transition)", t.ID, len(t.Effects), limit, terminalEffectReserve)
+		}
+	} else {
+		for len(t.Effects) >= MaxEffectsPerTask {
+			idx := -1
+			for i, eff := range t.Effects {
+				if eff.Type == EventProgress && eff.State == EffectConfirmed {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return errf(CodeStoreFull, "task %s already holds %d effects with no confirmed progress effect to compact", t.ID, MaxEffectsPerTask)
+			}
+			copy(t.Effects[idx:], t.Effects[idx+1:])
+			t.Effects[len(t.Effects)-1] = nil
+			t.Effects = t.Effects[:len(t.Effects)-1]
+		}
 	}
 	t.Effects = append(t.Effects, &Effect{
 		EffectID:      id,
