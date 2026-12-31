@@ -419,6 +419,33 @@ func TestTraceCrossTableAndSessionScoping(t *testing.T) {
 	if err != nil || taskRep.MatchedKind != "task" || taskRep.Summary["task_status"] != "accepted" {
 		t.Fatalf("unexpected task trace report: %+v (%v)", taskRep, err)
 	}
+
+	// Sibling session sharing owner_t1 must NOT be allowed to trace s1's private task (FAC-52).
+	sibling, err := svc.RegisterSession(ctx, model.Subscriber{ID: "sess_trace_sibling", OwnerID: "owner_t1", Title: "Sibling"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.TraceWithOptions(ctx, sibling.ID, "release-check", TraceOptions{
+		LookupTask: func(_ context.Context, taskID string) (*TaskTraceSnapshot, bool, error) {
+			if taskID != "release-check" {
+				return nil, false, nil
+			}
+			return &TaskTraceSnapshot{
+				ID:              "release-check",
+				Key:             "release-check",
+				Status:          "accepted",
+				CallerSessionID: s1.ID,
+				CallerOwnerID:   "owner_t1",
+				AssigneeKind:    "agent",
+				AssigneeID:      "owner_t1",
+				Title:           "Release check",
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}, true, nil
+		},
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for sibling session sharing owner_id, got %v", err)
+	}
 }
 
 func TestDiagnosticsSummary(t *testing.T) {

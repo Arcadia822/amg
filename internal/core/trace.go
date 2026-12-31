@@ -508,9 +508,6 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 			if snap.CallerSessionID == callerSessionID || snap.AcceptSessionID == callerSessionID {
 				return true
 			}
-			if callerOwnerID != "" && (snap.CallerOwnerID == callerOwnerID || (snap.AssigneeKind == "agent" && snap.AssigneeID == callerOwnerID)) {
-				return true
-			}
 		}
 		for _, g := range grantSet {
 			if g.TaskID == taskID && (g.ParentSessionID == callerSessionID || g.ChildSessionID == callerSessionID) {
@@ -802,7 +799,7 @@ func (s *Service) TraceWithOptions(ctx context.Context, callerSessionID, id stri
 	}
 	for _, m := range groupMsgSet {
 		g, ok := groupSet[m.GroupID]
-		if ok && !authorizedGroup(g) {
+		if scoped && (!ok || !authorizedGroup(g)) {
 			seenForbiddenMatch = true
 			continue
 		}
