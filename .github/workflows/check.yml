@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: [self-hosted, macOS, ARM64, box-c1]
+    runs-on: ubuntu-latest
     env:
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
@@ -26,10 +26,26 @@ jobs:
           cache-dependency-path: |
             go.sum
             examples/plugins/channels/go.sum
-      - run: make check
+      - run: go build -o bin/amg ./cmd/amg
+      - run: go vet ./...
+      - run: go test -race -timeout 240s ./...
+      - run: cd examples/plugins/channels && go vet ./... && go test -race -timeout 300s ./...
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.2
       - run: bun test extensions
       - run: python3 -B -m unittest discover -s plugins/codex/tests -v
       - run: python3 -B -m unittest discover -s plugins/agy/tests -v
+
+  mac-build:
+    runs-on: macos-latest
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go build -o bin/amg-mac ./cmd/amg-mac

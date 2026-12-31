@@ -13,23 +13,24 @@ import (
 	"github.com/arcadia/amg/internal/plugin"
 )
 
-// runHost starts one outbound Runtime host: it owns the local plugin processes
-// and the transport to one Hub, and nothing else. It never serves an inbound
-// connection and never runs a Harness itself.
-func runHost(args []string) error {
-	f := flag.NewFlagSet("host", flag.ContinueOnError)
+// runRunner starts one outbound Runtime runner: it owns the local plugin
+// processes and the outbound transport to one Hub, and nothing else. It never
+// serves an inbound connection, never runs a Harness itself, and exposes no
+// list/management subcommands (use `amg status` to inspect online runners).
+func runRunner(args []string) error {
+	f := flag.NewFlagSet("runner", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
-	hubURL := f.String("url", "", "Hub URL this host can reach (overrides hub_url in --config)")
-	configPath := f.String("config", "", "Private host configuration file (0600)")
-	dataDir := f.String("data-dir", ".amg/host", "Host state directory (one writer per directory)")
+	hubURL := f.String("url", "", "Hub URL this runner can reach (overrides hub_url in --config)")
+	configPath := f.String("config", "", "Private runner configuration file (0600)")
+	dataDir := f.String("data-dir", ".amg/host", "Runner state directory (one writer per directory)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return errors.New("unexpected host arguments")
+		return errors.New("unexpected runner arguments: amg runner only starts a local runner (use 'amg status' to inspect online runners/runtimes)")
 	}
 	if *configPath == "" {
-		return errors.New("host requires --config pointing at its 0600 host configuration")
+		return errors.New("runner requires --config pointing at its 0600 configuration")
 	}
 
 	cfg, err := host.LoadConfig(*configPath)
@@ -45,7 +46,7 @@ func runHost(args []string) error {
 		return err
 	}
 	if host.IsLoopbackHub(address) {
-		fmt.Fprintf(os.Stderr, "WARNING: Hub URL %s is loopback. Only a host on the same machine can reach it; a host on another machine needs the Hub's tailnet or private address.\n", address)
+		fmt.Fprintf(os.Stderr, "WARNING: Hub URL %s is loopback. Only a runner on the same machine can reach it; a runner on another machine needs the Hub's tailnet or private address.\n", address)
 	}
 
 	release, err := host.LockDataDir(*dataDir)
@@ -62,7 +63,7 @@ func runHost(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// The host owns its plugin processes and their journals; the Hub owns
+	// The runner owns its plugin processes and their journals; the Hub owns
 	// triggers, budgets, subscriptions and sessions.
 	registry, err := plugin.New(ctx, plugin.Options{DataDir: *dataDir})
 	if err != nil {
@@ -96,6 +97,6 @@ func runHost(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "amg host %s starting: exporting %d runtime(s) to %s\n", state.HostID, len(bindings), address)
+	fmt.Fprintf(os.Stderr, "amg runner %s starting: exporting %d runtime(s) to %s\n", state.HostID, len(bindings), address)
 	return client.Run(ctx)
 }

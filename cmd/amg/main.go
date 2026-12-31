@@ -58,15 +58,75 @@ func (e exitError) Error() string {
 }
 
 func run(args []string) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("AMG Agent Message Gateway\n\nCommands:\n  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]\n  host --url URL --config FILE --data-dir PATH\n  integrations [--json] [--no-probe] [--harness ID]\n  doctor --json [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]\n  status --json [--url URL] [--session ID]\n  connect URL [--token-file PATH] [--json]\n  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]\n  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]\n  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]\n  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]\n  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]\n  demo status --state-dir PATH [--json]\n  demo cleanup --state-dir PATH [--json]\n  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]\n  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]\n  session register --json OBJECT | session end ID\n  agent set ID --json '{\"title\":\"...\",\"settings\":{...}}'\n  subscription put ID --json OBJECT | subscription delete ID\n  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID\n  resource owner APP RESOURCE_ID [--url URL] | resource bind APP RESOURCE_ID --owner OWNER_ID [--url URL] | resource unbind APP RESOURCE_ID --owner OWNER_ID [--url URL]\n  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N\n  lark setup [--template NAME] [--no-wait] [--device-code CODE] [--json] [--replace] [--owner-open-id OU_ID] [--url URL]\n\nAMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. When no flag or environment value is set, connect/setup/doctor/tool/status use ~/.amg/client.json (AMG_CLIENT_CONFIG). Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.")
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(`AMG Agent Message Gateway
+
+Core Daily Commands:
+  up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [-d|--detach]
+  down
+  status | whoami [--json] [--url URL] [--session ID]
+  doctor [--only LAYER] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]
+  trace <id> [--json] [--session ID] [--url URL] [--token-file PATH]
+  agent ls|create <id>|set <id>|claim <name> [--title T] [--harness H] [--workspace W] [--runtime R] [--session ID] [--json]
+  send <target> <content> [--title T] [--data JSON] [--operation-id ID] [--mode send|reply|update] [--reply-to EVENT_ID] [--session ID] [--json]
+  task create|update|message [--id SLUG] [--key SLUG] [--to RECEIVER] [--instruction TEXT] [--status STATUS] [--session ID] [--operation-id ID] [--json]
+  channels [--json] [--url URL] [--token-file PATH]
+  inbox create <name> [--id SLUG] [--save-token PATH]|ls [--status active|all]|close <id> [--session ID] [--json]
+
+Setup, Operations & Low-Level Commands:
+  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]
+  runner --config FILE [--url URL] [--data-dir PATH]
+  integrations [--json] [--no-probe] [--harness ID]
+  connect URL [--token-file PATH] [--json]
+  connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [--token-file PATH]
+  setup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH] [--url URL] [--token-file PATH]
+  unsetup <harness> [--dry-run] [--json] [--config-root PATH] [--state-dir PATH]
+  config mcp show --host <harness> [--json] [--url URL] [--config-root PATH]
+  demo run --session ID --state-dir PATH [--json] [--timeout DURATION]
+  demo status --state-dir PATH [--json]
+  demo cleanup --state-dir PATH [--json]
+  tool NAME --session ID --json OBJECT [--url URL] [--token-file PATH] [--operation-id ID]
+  mcp --session ID [--url URL] [--token-file PATH] [--harness HARNESS] [--workspace PATH]
+  session register --json OBJECT | session end ID
+  subscription put ID --json OBJECT | subscription delete ID
+  plugin install PATH | plugin enable ID | plugin disable ID | plugin uninstall ID
+  resource owner APP RESOURCE_ID [--url URL] | resource bind APP RESOURCE_ID --owner OWNER_ID [--url URL] | resource unbind APP RESOURCE_ID --owner OWNER_ID [--url URL]
+  vault list APP | vault put APP NAME [--value-file PATH] [--rev N] | vault reveal APP NAME | vault revoke APP NAME --rev N
+  lark setup [--template NAME] [--no-wait] [--device-code CODE] [--json] [--replace] [--owner-open-id OU_ID] [--url URL]
+
+AMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL without a scheme is treated as http. When no flag or environment value is set, connect/setup/doctor/tool/status use ~/.amg/client.json (AMG_CLIENT_CONFIG). Point AMG_URL (or --url) at a Hub address to attach an already registered remote session. A vault value is read only from stdin or --value-file, never from an argument. AMG_DEMO_STATE_DIR supplies the demo's state directory when --state-dir is omitted. Subscriptions are configured in files/CLI and shown read-only in the UI.`)
 		return nil
+	}
+	if args[0] == "up" {
+		return runUp(args[1:])
+	}
+	if args[0] == "down" {
+		return runDown(args[1:])
 	}
 	if args[0] == "serve" {
 		return serve(args[1:])
 	}
-	if args[0] == "host" {
-		return runHost(args[1:])
+	if args[0] == "runner" || args[0] == "host" {
+		// "host" stays as a hidden compatibility alias for "runner".
+		return runRunner(args[1:])
+	}
+	if args[0] == "trace" {
+		return runTrace(args[1:])
+	}
+	if args[0] == "agent" {
+		return runAgent(args[1:])
+	}
+	if args[0] == "send" {
+		return runSend(args[1:])
+	}
+	if args[0] == "task" {
+		return runTask(args[1:])
+	}
+	if args[0] == "channels" {
+		return runChannels(args[1:])
+	}
+	if args[0] == "inbox" {
+		return runInbox(args[1:])
 	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])
@@ -80,7 +140,7 @@ func run(args []string) error {
 	if args[0] == "doctor" {
 		return runDoctor(args[1:])
 	}
-	if args[0] == "status" {
+	if args[0] == "status" || args[0] == "whoami" {
 		return runStatus(args[1:])
 	}
 	if args[0] == "setup" || args[0] == "unsetup" {
@@ -213,7 +273,7 @@ func run(args []string) error {
 			return nil, err
 		}
 		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
+			return nil, formatCLIHTTPError(resp.StatusCode, b)
 		}
 		return b, nil
 	}
@@ -353,11 +413,6 @@ func run(args []string) error {
 		} else {
 			return errors.New("session register --json OBJECT or session end ID")
 		}
-	case "agent":
-		if len(pos) != 2 || pos[0] != "set" {
-			return errors.New("agent set ID --json OBJECT")
-		}
-		result, err = call("PUT", "/api/v1/agents/"+pos[1], []byte(*raw))
 	case "subscription":
 		if len(pos) != 2 {
 			return errors.New("subscription put/delete ID")
