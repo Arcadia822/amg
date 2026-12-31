@@ -91,6 +91,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_clear", "分别清除通知或红点，不删除事件，不标已看。", map[string]any{"target": map[string]any{"type": "string", "enum": []string{"notifications", "badges"}}, "app_id": str("可选应用范围"), "event_id": str("可选单条事件范围")}, []string{"target"}, nil, nil},
 		{"amg_wait", "有界等待下一条新通知，不标已看。", map[string]any{"timeout_ms": integer("等待毫秒，1至300000，默认30000")}, nil, nil, nil},
 		{"amg_subscribe", "创建当前会话订阅。mode 省略时取 App 声明的默认模式（未声明则 in-session，随创建会话结束失效），new-session 在匹配时按创建时快照启动新会话，可选模式受 App 交付声明约束；filters 支持严格 eq/in/exists/gte/lte/prefix 且全条件 AND，每个字段可用的操作符见 schema；enable-notify 省略或为 null 时取 App 声明的默认通知，显式 false 保持关闭；once 在首个匹配事件落地后终止，deadline 到期即终止，两者都只停止未来动作；delivery-policy 只影响唤醒，不改变事件原文与已读状态。", map[string]any{
+			"id":                str("可选可读订阅 slug 标识（^[a-z0-9][a-z0-9_-]{0,63}$），省略时自动生成；与已存在或终态记录冲突时返回 409 conflict"),
 			"app":               str("应用稳定标识"),
 			"resource_id":       str("Exact concrete App resource identifier"),
 			"mode":              map[string]any{"type": "string", "enum": []string{model.SubscriptionModeInSession, model.SubscriptionModeNewSession}, "description": "订阅模式，省略时取 App 声明的默认模式；实际可选值按 App 交付声明收窄"},
@@ -337,6 +338,7 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 		{"amg_catalog", "发现应用事件类型、严格过滤字段与参数化订阅模板。", map[string]any{"app_id": str("可选应用标识")}, nil, nil, nil},
 		{"amg_validate", "按应用Schema校验过滤条件（eq/in/exists/gte/lte/prefix），或展开参数化模板；不创建订阅。conditions 与 template_id/parameters 二选一。", map[string]any{"app_id": str("应用标识"), "conditions": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "template_id": str("目录中的模板标识"), "parameters": map[string]any{"type": "object", "additionalProperties": true}}, []string{"app_id"}, nil, nil},
 		{"amg_group_create", "创建通用持久讨论群（persistent）或临时讨论群（temporary），自由指定群成员与群内 @handle（不限制角色名称或 Agent 类型），可选 ttl_seconds / expires_at / close_policy 与 max_hops。", map[string]any{
+			"id":           str("可选可读群 slug 标识（^[a-z0-9][a-z0-9_-]{0,63}$），省略时自动生成；重复时返回 409 conflict"),
 			"key":          str("可选群自定义 key（同一时刻活跃群中唯一）"),
 			"kind":         map[string]any{"type": "string", "enum": []string{model.GroupKindPersistent, model.GroupKindTemporary}, "description": "群类型：persistent（持久群，默认）或 temporary（临时群）"},
 			"title":        str("可选群标题"),
@@ -1046,6 +1048,9 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		}
 		return t.Core.Wait(ctx, sessionID, time.Duration(p.TimeoutMS)*time.Millisecond)
 	case "amg_subscribe":
+		if rawID, ok := fields["id"]; ok && bytes.Equal(bytes.TrimSpace(rawID), []byte("null")) {
+			return nil, errors.New("id must be a string")
+		}
 		var p model.Subscription
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, fmt.Errorf("invalid amg_subscribe arguments: %w", err)
@@ -1228,6 +1233,18 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 
 		outcome, err := t.Core.SendWithOutcome(ctx, sessionID, p)
 		if err != nil {
+			if errors.Is(err, core.ErrInvalid) && strings.Contains(err.Error(), "does not resolve to an App") {
+				if resolver, ok := t.Catalog.(interface {
+					ResolveInbox(string, string, string) (model.AppResource, error)
+				}); ok {
+					if _, rErr := resolver.ResolveInbox(p.Target, sessionID, strings.TrimSpace(subscriber.OwnerID)); errors.Is(rErr, model.ErrAmbiguous) {
+						return nil, rErr
+					}
+				}
+				if _, rErr := t.Core.ResolveResource(ctx, "", p.Target); errors.Is(rErr, model.ErrAmbiguous) {
+					return nil, rErr
+				}
+			}
 			return nil, err
 		}
 		if outcome.Receipt != nil {
@@ -1298,7 +1315,6 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		p.ID = ""
 		p.CreatedBySession = sessionID
 		p.CreatedByOwner = strings.TrimSpace(subscriber.OwnerID)
 		return t.Core.CreateGroup(ctx, p)

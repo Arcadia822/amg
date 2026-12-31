@@ -185,24 +185,7 @@ func reply(w http.ResponseWriter, r *http.Request, value any, err error) {
 	status := http.StatusOK
 	payload := value
 	if err != nil {
-		status = http.StatusBadRequest
-		switch {
-		case errors.Is(err, model.ErrUnauthorized):
-			status = http.StatusUnauthorized
-		case errors.Is(err, model.ErrForbidden), errors.Is(err, model.ErrVaultForbidden):
-			status = http.StatusForbidden
-		case errors.Is(err, model.ErrHistoryGap):
-			status = http.StatusGone
-		case errors.Is(err, model.ErrVaultConflict), errors.Is(err, core.ErrConflict):
-			status = http.StatusConflict
-		case errors.Is(err, model.ErrVaultUnknown):
-			status = http.StatusNotFound
-		case errors.Is(err, model.ErrVaultSealed), errors.Is(err, model.ErrVaultCorrupt):
-			// A sealed or corrupt vault is the gateway's state to report, not a bad
-			// request: the caller's input was fine and retrying it changes nothing.
-			status = http.StatusServiceUnavailable
-		}
-		payload = map[string]any{"error": err.Error()}
+		status, payload = classifyAPIError(err)
 	}
 
 	var raw bytes.Buffer
@@ -641,6 +624,8 @@ func (s *Server) routes() error {
 		reply(w, r, group, err)
 	})
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
+	s.mux.HandleFunc("GET /api/v1/trace/{id}", s.handleTrace)
+	s.mux.HandleFunc("GET /api/v1/diagnostics/summary", s.handleDiagnosticsSummary)
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Title    string              `json:"title"`

@@ -229,5 +229,5 @@ type readCloser struct {
 func writeCSRFError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
+	_ = json.NewEncoder(w).Encode(newCSRFErrorEnvelope(status, msg))
 }
