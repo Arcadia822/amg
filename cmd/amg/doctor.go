@@ -1354,7 +1354,7 @@ func channelsCheck(ctx context.Context, probe *gatewayProbe) DoctorCheck {
 		check.Status = statusWarn
 		check.Code = "channels.no_resources"
 		check.Detail = fmt.Sprintf("%d app(s) support bot channels, but no channel resources are registered", facts.AppsSupported)
-		check.Suggestion = "configure a channel resource for the app, then bind its owner with 'amg resource owner <app> <resource-id> <owner-id>'"
+		check.Suggestion = "configure a channel resource for the app, then bind its owner with 'amg resource bind <app> <resource-id> --owner <owner-id>'"
 	case len(facts.BoundUnverified) > 0:
 		check.Status = statusWarn
 		check.Code = "channels.bound_unverified"
@@ -1368,14 +1368,14 @@ func channelsCheck(ctx context.Context, probe *gatewayProbe) DoctorCheck {
 		check.TargetResource = firstUnboundApp + ":" + firstUnboundRes
 		check.Detail = fmt.Sprintf("%d channel resource(s) discovered but none are bound to an owner: %s",
 			facts.Resources, strings.Join(facts.Unbound, ", "))
-		check.Suggestion = fmt.Sprintf("bind an owner with 'amg resource owner %s %s <owner-id>'", firstUnboundApp, firstUnboundRes)
+		check.Suggestion = fmt.Sprintf("bind an owner with 'amg resource bind %s %s --owner <owner-id>'", firstUnboundApp, firstUnboundRes)
 	case len(facts.Unbound) > 0:
 		check.Status = statusWarn
 		check.Code = "channels.partially_bound"
 		check.TargetResource = firstUnboundApp + ":" + firstUnboundRes
 		check.Detail = fmt.Sprintf("%d/%d channel resource(s) bound and verified, %d unbound: %s",
 			facts.Verified, facts.Resources, len(facts.Unbound), strings.Join(facts.Unbound, ", "))
-		check.Suggestion = fmt.Sprintf("bind remaining resource with 'amg resource owner %s %s <owner-id>'", firstUnboundApp, firstUnboundRes)
+		check.Suggestion = fmt.Sprintf("bind remaining resource with 'amg resource bind %s %s --owner <owner-id>'", firstUnboundApp, firstUnboundRes)
 	default:
 		check.Status = statusOK
 		check.Code = "channels.verified"

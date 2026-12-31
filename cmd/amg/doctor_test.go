@@ -798,7 +798,7 @@ func TestDoctorHumanDefaultOutput(t *testing.T) {
 		"! mail_holds",
 		"Next actions:",
 		"amg vault --help",
-		"amg resource owner lark c1",
+		"amg resource bind lark c1 --owner <owner-id>",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("human doctor output missing %q:\n%s", want, out)

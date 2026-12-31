@@ -100,7 +100,7 @@ amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s
 | `runtime.unknown_launches` | warn | 有在线 Runtime，但 24h 内存在 `unknown` 启动结果，可用 `amg trace <id>` 排查 |
 | `channels.not_configured` | not_configured | 无 App 声明 bot-channel 支持 |
 | `channels.no_resources` | warn | 支持 bot-channel 但没有注册任何渠道资源 |
-| `channels.unbound` | warn | 有资源但均未绑定 owner，建议 `amg resource owner <app> <resource-id> <owner-id>` |
+| `channels.unbound` | warn | 有资源但均未绑定 owner，建议 `amg resource bind <app> <resource-id> --owner <owner-id>` |
 | `channels.partially_bound` | warn | 部分已绑定验证、部分未绑定 |
 | `channels.bound_unverified` | warn | 已绑定但尚未完成双向收发验证 |
 | `channels.verified` | ok | 所有已声明资源已绑定并验证 |
