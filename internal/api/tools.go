@@ -381,6 +381,33 @@ func ToolSpecs(catalog model.Catalog) []ToolSpec {
 			"group_id": str("群 ID 或群 key"),
 			"reason":   str("可选关闭原因"),
 		}, []string{"group_id"}, nil, nil},
+		{"amg_dm_open", "打开或复用与目标 peer 的 1v1 伴随私聊 DM（pair_key 单例幂等）。可选指定可读 slug id 与标题。", map[string]any{
+			"peer":     str("目标对端（如 luna、agent:luna、owner:luna 或 session:<id>）"),
+			"id":       str("可选可读 DM slug 标识（^[a-z0-9][a-z0-9_-]{0,63}$），省略时自动生成"),
+			"title":    str("可选 DM 标题"),
+			"metadata": map[string]any{"type": "object", "additionalProperties": true, "description": "可选自定义元数据"},
+		}, []string{"peer"}, nil, nil},
+		{"amg_dm_list", "列出当前会话可见的 1v1 伴随私聊 DM（严格按双方隔离）。", map[string]any{
+			"status": map[string]any{"type": "string", "enum": []string{string(model.DMStatusActive), string(model.DMStatusClosed)}, "description": "可选按状态筛选（active/closed）"},
+			"peer":   str("可选按对端 peer 筛选（如 luna、agent:luna、session:<id>）"),
+		}, nil, nil, nil},
+		{"amg_dm_send", "在 1v1 伴随私聊 DM 中发送消息（免 @提及 与 max_hops）。传入 peer 时若不存在活跃 DM 将自动创建；幂等键取自 Idempotency-Key 或 _meta[\"amg/operation-id\"]。", map[string]any{
+			"dm_id":    str("精确 DM ID（与 peer 二选一）"),
+			"peer":     str("目标对端 peer（与 dm_id 二选一；无活跃 DM 时自动打开）"),
+			"body":     map[string]any{"type": "string", "minLength": 1, "description": "消息正文（必填非空）"},
+			"metadata": map[string]any{"type": "object", "additionalProperties": true, "description": "可选自定义消息元数据"},
+		}, []string{"body"}, nil, nil},
+		{"amg_dm_messages", "按顺序读取 1v1 伴随私聊 DM 消息（DM 关闭后仍只读可读）。", map[string]any{
+			"dm_id":     str("精确 DM ID（与 peer 二选一）"),
+			"peer":      str("目标对端 peer（与 dm_id 二选一）"),
+			"after_seq": map[string]any{"type": "integer", "minimum": 0, "description": "可选起始 seq 游标"},
+			"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "最多返回条数，默认 50，上限 200"},
+		}, nil, nil, nil},
+		{"amg_dm_close", "关闭活跃 1v1 伴随私聊 DM（保留全部消息历史只读可读，并清理挂起的 Mail Hold）。", map[string]any{
+			"dm_id":  str("精确 DM ID（与 peer 二选一）"),
+			"peer":   str("目标对端 peer（与 dm_id 二选一）"),
+			"reason": str("可选关闭原因"),
+		}, nil, nil, nil},
 		{"amg_agent_claim", "认领或顶替稳定 Agent 名称（如 factory-io-mono.luna）。名称不存在时自动登记。当前持有者为 agy 会话时可立即顶替。其他活跃会话须心跳失联超过 2 分钟才可顶替。默认将旧会话活跃的 in-session 订阅迁移到当前会话（去重）；显式传 migrate_subscriptions=false 时改为取消旧订阅。", map[string]any{
 			"name":                  str("要认领或顶替的稳定名称（例如 factory-io-mono.luna）"),
 			"migrate_subscriptions": map[string]any{"type": "boolean", "description": "顶替旧会话时是否迁移其活跃的 in-session 订阅到当前会话（默认 true；false 时取消旧订阅）"},
@@ -1441,6 +1468,111 @@ func (t *Tools) Call(ctx context.Context, sessionID, name string, args json.RawM
 		}
 		by := callerGroupAttribution("", primaryMember, subscriber.OwnerID, sessionID)
 		return t.Core.CloseGroup(ctx, grp.ID, by, p.Reason)
+	case "amg_dm_open":
+		var p struct {
+			Peer     string         `json:"peer"`
+			ID       string         `json:"id"`
+			Title    string         `json:"title"`
+			Metadata map[string]any `json:"metadata"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		peerA := callerDMPeer(sessionID, subscriber)
+		peerB, err := t.Core.ResolveDMPeer(ctx, p.Peer)
+		if err != nil {
+			return nil, err
+		}
+		return t.Core.OpenDM(ctx, sessionID, model.DMOpenRequest{
+			ID:       p.ID,
+			PeerA:    peerA,
+			PeerB:    peerB,
+			Title:    p.Title,
+			Metadata: p.Metadata,
+		})
+	case "amg_dm_list":
+		var p struct {
+			Status string `json:"status"`
+			Peer   string `json:"peer"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		dms, err := t.Core.ListDMs(ctx, sessionID, model.DMListFilter{
+			Status: p.Status,
+			Peer:   p.Peer,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if dms == nil {
+			dms = []model.DM{}
+		}
+		return map[string]any{"dms": dms}, nil
+	case "amg_dm_send":
+		var p struct {
+			DMID     string         `json:"dm_id"`
+			Peer     string         `json:"peer"`
+			Body     string         `json:"body"`
+			Metadata map[string]any `json:"metadata"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		dmID, peer, err := dmTargetFromArgs(p.DMID, p.Peer)
+		if err != nil {
+			return nil, err
+		}
+		return t.Core.SendDMMessage(ctx, sessionID, model.DMSendRequest{
+			DMID:        dmID,
+			Peer:        peer,
+			Body:        p.Body,
+			Metadata:    p.Metadata,
+			OperationID: strings.TrimSpace(model.AccessContextFrom(ctx).OperationID),
+		})
+	case "amg_dm_messages":
+		var p struct {
+			DMID     string `json:"dm_id"`
+			Peer     string `json:"peer"`
+			AfterSeq int64  `json:"after_seq"`
+			Limit    int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		dmID, peer, err := dmTargetFromArgs(p.DMID, p.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if p.AfterSeq < 0 {
+			return nil, fmt.Errorf("%w: after_seq must be >= 0", core.ErrInvalid)
+		}
+		if _, hasLimit := fields["limit"]; hasLimit && (p.Limit < 1 || p.Limit > 200) {
+			return nil, fmt.Errorf("%w: limit must be between 1 and 200", core.ErrInvalid)
+		}
+		idOrPeer := dmID
+		if idOrPeer == "" {
+			idOrPeer = peer
+		}
+		return t.Core.ListDMMessages(ctx, sessionID, idOrPeer, p.AfterSeq, p.Limit)
+	case "amg_dm_close":
+		var p struct {
+			DMID   string `json:"dm_id"`
+			Peer   string `json:"peer"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		dmID, peer, err := dmTargetFromArgs(p.DMID, p.Peer)
+		if err != nil {
+			return nil, err
+		}
+		idOrPeer := dmID
+		if idOrPeer == "" {
+			idOrPeer = peer
+		}
+		return t.Core.CloseDM(ctx, sessionID, idOrPeer, "", p.Reason)
 	case "amg_agent_claim":
 		var p struct {
 			Name                 string `json:"name"`
@@ -1495,6 +1627,18 @@ func (t *Tools) authorizeGroupAccess(ctx context.Context, groupID, sessionID str
 		primary = ownerFallback
 	}
 	return grp, primary, owned, isCreator, nil
+}
+
+func dmTargetFromArgs(dmID, peer string) (string, string, error) {
+	dmID = strings.TrimSpace(dmID)
+	peer = strings.TrimSpace(peer)
+	if dmID != "" && peer != "" {
+		return "", "", fmt.Errorf("%w: specify either dm_id or peer, not both", core.ErrInvalid)
+	}
+	if dmID == "" && peer == "" {
+		return "", "", fmt.Errorf("%w: dm_id or peer is required", core.ErrInvalid)
+	}
+	return dmID, peer, nil
 }
 
 func callerGroupAttribution(rawBy string, member *model.GroupMember, ownerID, sessionID string) string {

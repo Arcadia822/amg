@@ -623,6 +623,7 @@ func (s *Server) routes() error {
 		group, err := s.Core.CloseGroup(r.Context(), r.PathValue("id"), p.By, p.Reason)
 		reply(w, r, group, err)
 	})
+	s.registerDMRoutes()
 	s.mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/v1/trace/{id}", s.handleTrace)
 	s.mux.HandleFunc("GET /api/v1/diagnostics/summary", s.handleDiagnosticsSummary)
