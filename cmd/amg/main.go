@@ -72,6 +72,7 @@ Core Daily Commands:
   task create|update|message [--id SLUG] [--key SLUG] [--to RECEIVER] [--instruction TEXT] [--status STATUS] [--session ID] [--operation-id ID] [--json]
   channels [--json] [--url URL] [--token-file PATH]
   inbox create <name> [--id SLUG] [--save-token PATH]|ls [--status active|all]|close <id> [--session ID] [--json]
+  dm ls|open <peer>|send <dm_id_or_peer> <message>|read <dm_id_or_peer>|close <dm_id_or_peer> [--session ID] [--json]
 
 Setup, Operations & Low-Level Commands:
   serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]
@@ -127,6 +128,9 @@ AMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL withou
 	}
 	if args[0] == "inbox" {
 		return runInbox(args[1:])
+	}
+	if args[0] == "dm" {
+		return runDM(args[1:])
 	}
 	if args[0] == "connect" {
 		return runConnect(args[1:])

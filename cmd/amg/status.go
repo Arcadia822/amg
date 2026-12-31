@@ -103,6 +103,7 @@ type StatusWork struct {
 	ActiveTasks    *int `json:"active_tasks,omitempty"`
 	PreparingTasks *int `json:"preparing_tasks,omitempty"`
 	ActiveGroups   *int `json:"active_groups,omitempty"`
+	ActiveDMs      *int `json:"active_dms,omitempty"`
 	Unread         *int `json:"unread,omitempty"`
 	NeedsYou       *int `json:"needs_you,omitempty"`
 }
@@ -297,8 +298,9 @@ func status(ctx context.Context, opts statusOptions) (StatusReport, error) {
 
 	work := &StatusWork{}
 	hasWork := false
+	diagHadActiveDMs := false
 
-	if diag, diagErr := probeDiagnosticsSummary(ctx, probe); diagErr == nil {
+	if diag, diagErr := probeStatusDiagnosticsSummary(ctx, probe); diagErr == nil {
 		if diag.MailHolds != nil {
 			if report.Sessions == nil {
 				report.Sessions = &StatusSessions{}
@@ -329,11 +331,26 @@ func status(ctx context.Context, opts statusOptions) (StatusReport, error) {
 			work.Unread = &unread
 			hasWork = true
 		}
+		if diag.ActiveDMs != nil {
+			diagHadActiveDMs = true
+			if *diag.ActiveDMs > 0 {
+				activeDMs := *diag.ActiveDMs
+				work.ActiveDMs = &activeDMs
+				hasWork = true
+			}
+		}
 	}
 
 	if groupsCount, grpErr := probeActiveGroupCount(ctx, probe); grpErr == nil {
 		work.ActiveGroups = &groupsCount
 		hasWork = true
+	}
+
+	if !diagHadActiveDMs {
+		if dmCount, dmErr := probeActiveDMCount(ctx, probe); dmErr == nil && dmCount > 0 {
+			work.ActiveDMs = &dmCount
+			hasWork = true
+		}
 	}
 
 	if needsYou, ovErr := probeOverviewNeedsYou(ctx, probe); ovErr == nil && needsYou != nil {
@@ -418,6 +435,23 @@ func summarizeStatusChannels(channels []model.BotChannel) *StatusChannels {
 	return &StatusChannels{Apps: apps}
 }
 
+type statusDiagnosticsSummary struct {
+	diagnosticsSummary
+	ActiveDMs *int `json:"active_dms,omitempty"`
+}
+
+func probeStatusDiagnosticsSummary(ctx context.Context, probe *gatewayProbe) (statusDiagnosticsSummary, *probeError) {
+	body, err := probe.get(ctx, "/api/v1/diagnostics/summary")
+	if err != nil {
+		return statusDiagnosticsSummary{}, err
+	}
+	var summary statusDiagnosticsSummary
+	if err := json.Unmarshal(body, &summary); err != nil {
+		return statusDiagnosticsSummary{}, &probeError{kind: probeInvalid, err: err}
+	}
+	return summary, nil
+}
+
 func probeActiveGroupCount(ctx context.Context, probe *gatewayProbe) (int, *probeError) {
 	body, err := probe.get(ctx, "/api/v1/groups?status=active")
 	if err != nil {
@@ -430,6 +464,18 @@ func probeActiveGroupCount(ctx context.Context, probe *gatewayProbe) (int, *prob
 		return 0, &probeError{kind: probeInvalid, err: err}
 	}
 	return len(payload.Groups), nil
+}
+
+func probeActiveDMCount(ctx context.Context, probe *gatewayProbe) (int, *probeError) {
+	body, err := probe.get(ctx, "/api/v1/dms?status=active")
+	if err != nil {
+		return 0, err
+	}
+	var payload dmListResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0, &probeError{kind: probeInvalid, err: err}
+	}
+	return len(payload.DMs), nil
 }
 
 func probeOverviewNeedsYou(ctx context.Context, probe *gatewayProbe) (*int, *probeError) {
@@ -609,6 +655,9 @@ func formatStatusHuman(report StatusReport) string {
 		}
 		if report.Work.ActiveGroups != nil {
 			fmt.Fprintf(&b, "   Groups:    %d active\n", *report.Work.ActiveGroups)
+		}
+		if report.Work.ActiveDMs != nil && *report.Work.ActiveDMs > 0 {
+			fmt.Fprintf(&b, "   DMs:       %d active\n", *report.Work.ActiveDMs)
 		}
 		if report.Work.Unread != nil {
 			fmt.Fprintf(&b, "   Unread:    %d\n", *report.Work.Unread)
