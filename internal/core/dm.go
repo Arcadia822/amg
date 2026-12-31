@@ -450,6 +450,9 @@ func (s *Service) OpenDM(ctx context.Context, callerSessionID string, req model.
 	if err != nil {
 		return model.DM{}, err
 	}
+	if caller.scoped && caller.status != "active" {
+		return model.DM{}, fmt.Errorf("%w: session %q has ended", ErrAlreadyEnded, caller.sessionID)
+	}
 	return s.openDMWithCanonicalLocked(ctx, caller, req, pairKey, peerA, peerB, s.currentUTC())
 }
 
@@ -676,6 +679,9 @@ func (s *Service) SendDMMessage(ctx context.Context, callerSessionID string, req
 	caller, err := s.resolveDMCallerLocked(ctx, callerSessionID)
 	if err != nil {
 		return model.DMMessage{}, err
+	}
+	if caller.scoped && caller.status != "active" {
+		return model.DMMessage{}, fmt.Errorf("%w: session %q has ended", ErrAlreadyEnded, caller.sessionID)
 	}
 	now := s.currentUTC()
 

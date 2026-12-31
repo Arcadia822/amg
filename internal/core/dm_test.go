@@ -310,6 +310,24 @@ func TestDMFAC52StrictIsolation(t *testing.T) {
 	if _, err := svc.GetDM(ctx, sAliceNew.ID, sessDM.ID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("replacement holder must NOT access old session-typed DM, got %v", err)
 	}
+
+	// 4. Ended session MUST get ErrAlreadyEnded on OpenDM and SendDMMessage,
+	// while retaining read-only history access on its own session-typed DM.
+	if err := svc.EndSession(ctx, sAlice1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.OpenDM(ctx, sAlice1.ID, model.DMOpenRequest{
+		PeerA: model.DMPeer{Kind: model.DMPeerKindSession, ID: sAlice1.ID},
+		PeerB: model.DMPeer{Kind: model.DMPeerKindOwner, ID: "bob"},
+	}); !errors.Is(err, ErrAlreadyEnded) {
+		t.Fatalf("ended session OpenDM err = %v, want ErrAlreadyEnded", err)
+	}
+	if _, err := svc.SendDMMessage(ctx, sAlice1.ID, model.DMSendRequest{DMID: sessDM.ID, Body: "after end"}); !errors.Is(err, ErrAlreadyEnded) {
+		t.Fatalf("ended session SendDMMessage err = %v, want ErrAlreadyEnded", err)
+	}
+	if hist, err := svc.ListDMMessages(ctx, sAlice1.ID, sessDM.ID, 0, 50); err != nil || len(hist.Messages) != 1 {
+		t.Fatalf("ended session should retain read-only history on session-typed DM, got %+v (%v)", hist, err)
+	}
 }
 
 func TestDMOwnerLiveDeliveryMailHoldDrainAndEviction(t *testing.T) {
