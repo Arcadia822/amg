@@ -29,6 +29,16 @@
 - **Runtime**：独立的 stdio JSON-RPC 插件，向 Core 注册一个或多个执行目标及其支持的 Harness 列表。`new-session` 订阅命中后，Core 仅向快照固定的 Runtime 交付创建请求；网关自身无 runner 兜底。
 - **App / Channel**：内置应用（Webhook、Inbox、Task、Timer、Group）与外部插件应用（GitHub、Linear、Sentry、Vercel、Lark 等）。提供事件 Schema、订阅过滤字段、概要模板与可选的 `bot_channel` 双向消息能力。
 
+### 客户端 `amg runner`、`Runtime` 与 `Harness` 的边界
+
+这三者经常同时出现在多机部署中，但职责严格分离：
+
+| 概念 | 形态与位置 | 职责边界 |
+| --- | --- | --- |
+| **`amg runner`** | 客户端启动命令（`amg runner --config FILE [--url URL] [--data-dir PATH]`），运行在执行机上 | 托管本机配置的 Runtime 插件进程，并向目标 Hub/网关发起**出站连接**导出执行目标；不开放入站监听端口，也不直接运行 Harness。它纯粹是启动命令，不提供列表/管理子命令；在线 Runner 与健康状态通过 `amg status` 或 `amg doctor --only runners` 查看。 |
+| **`Runtime`** | 插件进程（如 `tern_runtime`、`herdr_runtime`），经 stdio JSON-RPC 注册执行目标 | 声明 `runtime` ID 与支持的 Harness 列表，按冻结快照启动新会话、托管执行并响应状态对账查询。 |
+| **`Harness`** | 宿主 Agent 环境（OMP / Pi / Claude Code / Codex / Antigravity） | 运行模型与工具调用，主动登记/结束 `session_id`，并在合适的时机将网关帧注入会话上下文。 |
+
 ## 关键不变量
 
 1. **内嵌 Broker + 分离元数据**：进程内嵌 NATS JetStream（`DontListen`，in-process 连接）是事件正文的唯一权威存储，默认有限保留（30 天）；SQLite 仅存信封索引、订阅修订、会话事件状态、调度与检查点，不复制事件正文。
@@ -38,6 +48,31 @@
 5. **明确生命周期与不恢复**：断线、空闲、Runtime 离线或网关重启都不视为会话结束。只有 Harness 显式 `ended` 或 Runtime 确认退出才落盘 `ended`；已结束的 `session_id` 拒绝再登记，旧会话不复活。
 6. **事实字段与验签边界**：入站边界当前不执行平台签名门禁。`source.verified` 仅为事实字段，`/webhook` 与 `AppContext.Publish` 事件一律为 `false`，且不是 `new-session` 触发的前置条件。
 7. **受限清理与存储隔离**：每个 App 通过 `AppContext.Store()` 读写按 App 隔离的文档存储（CAS `Commit`），不接触 Core SQL 或物理路径；准备步骤创建的资源通过四元绑定的 `CleanupRef` 受限清理。
+
+## 可读资源 ID 优先（Readable Resource ID First）
+
+为了让人类、CLI 和 Agent 都能直接引用稳定、可读的资源标识，AMG 在主要可命名资源上支持**调用方可选传入可读 slug**；省略时继续回退为带类型前缀的随机 ID，保持完全向后兼容。
+
+### Slug 语法与保留前缀
+
+校验规则正本位于 `pkg/model/slug.go`：
+
+- **通用严格 slug（`ValidateSlug`）**：`^[a-z0-9][a-z0-9_-]{0,63}$`（仅小写字母、数字、`_`、`-`，不允许点号，拒绝首尾空白或控制字符）。适用于 `inbox`、`group`、`task`、`timer`、`subscription`。
+- **Agent slug（`ValidateAgentSlug`）**：`^[a-z0-9][a-z0-9._-]{0,63}$`（在通用规则上额外允许点号，如 `repo.luna`）。适用于 `agent`。
+- **保留前缀禁止占用**（不区分大小写）：`superseded:`、`session.`、`agent.`、`inbox.`、`channel:`。这些前缀由网关与路由命名空间保留，不允许作为用户自定义资源 ID 开头。
+
+| 资源 | 校验函数 | 省略时的默认生成前缀 |
+| --- | --- | --- |
+| `agent` | `ValidateAgentSlug`（允许 `.`） | `agent_<hex>` |
+| `inbox` | `ValidateSlug` | `inb_<hex>` |
+| `group` | `ValidateSlug` | `grp_<hex>` |
+| `task` | `ValidateSlug` | `tsk_<hex>` |
+| `timer` | `ValidateSlug` | `tmr_<hex>` |
+| `subscription` | `ValidateSlug` | `sub_<hex>` |
+
+### 歧义显式失败（Fail-Closed）
+
+当调用方通过可读名称、key 或简称查找目标资源而命中**多个候选**时，AMG 不会自行猜测或默认选取其中之一，而是返回 `model.ErrAmbiguous`（`*model.AmbiguousError`，携带 `Candidates` 候选列表）。CLI 会优先解析并展示结构化错误信封中的 `error_detail`（包含 `code`、`candidates` 与 `hint`），调用方据此改用精确 ID 重试。
 
 ## 统一 ID 参考表
 

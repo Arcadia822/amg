@@ -59,25 +59,43 @@ title: Project AMG 总览
 # 1. 构建 CLI
 make build
 
-# 2. 启动本机网关（内嵌 NATS JetStream + SQLite + 三页 Web 管理界面）
-./bin/amg serve --data-dir ~/.amg/data --listen 127.0.0.1:17890
+# 2. 启动本机网关（默认 --data-dir ~/.amg/data、--listen 127.0.0.1:17890）
+#    加上 -d / --detach 可后台托管运行（PID 写入 ~/.amg/gateway.pid，日志写入 ~/.amg/gateway.log），
+#    启动后自动保存 ~/.amg/client.json 绑定；停止后台网关使用 ./bin/amg down
+./bin/amg up -d
 
-# 3. 检查与接入当前 Harness（也可让 Agent 按 amg-install Skill 自动完成）
-./bin/amg integrations
-./bin/amg setup <harness> --dry-run
-./bin/amg connect http://127.0.0.1:17890
+# 3. 6 层依赖顺序诊断与实时状态快照（status 别名 whoami）
+./bin/amg doctor
+./bin/amg status
 
-# 4. 只读诊断与自我状态快照
-./bin/amg doctor --json
-./bin/amg status --json
+# 4. 创建可读 slug 的 Agent 与具名 Inbox，发送消息并用 trace 追踪链路
+#    （send / inbox create 需通过 --session 或 AMG_SESSION_ID 指定已登记会话）
+./bin/amg agent create repo.luna --title "Luna" --harness codex --workspace /path/to/repo
+./bin/amg inbox create alerts --id ops-alerts --save-token ~/.amg/ops-alerts.token --session <session_id>
+./bin/amg send inbox.ops-alerts "deploy finished" --session <session_id>
+./bin/amg trace <event_id_or_task_id>
 ```
 
-常用 CLI 子命令（以当前实现为准）：
+（如需前台启动可直接运行 `./bin/amg up`；如需接入宿主 Harness，也可执行 `./bin/amg integrations`、`./bin/amg setup <harness> --dry-run` 或按 `.agents/skills/amg-install/SKILL.md` 自动完成。）
 
-- **服务与宿主机**：`amg serve`、`amg host`（按配置连接 Hub 承载远端 Runtime/托管能力）、`amg demo run|status|cleanup`
-- **接入与诊断**：`amg integrations`、`amg connect`、`amg setup` / `unsetup`、`amg config mcp show`、`amg doctor`、`amg status`
-- **工具与 MCP 桥接**：`amg tool NAME --session ID --json OBJECT`、`amg mcp --session ID`
-- **持久配置与资源**：`amg session register|end`、`amg agent set`、`amg subscription put|delete`、`amg plugin install|enable|disable|uninstall`、`amg resource owner|bind|unbind`、`amg vault list|put|reveal|revoke`、`amg lark setup`
+### 核心 CLI 界面（以当前实现为准）
+
+- **日常高频命令**：
+  - `amg up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [--retention DURATION] [-d|--detach]` / `amg down`：启动/停止本机网关（`serve` 用于直接前台托管）。
+  - `amg status` / `amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]`：查看连接与身份、Agent/Session 与 Mail Hold、在线 Runner/Runtime、Channels 及活跃 Task/Group 快照。
+  - `amg doctor [--only LAYER[,LAYER...]] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH] [--token-file PATH] [--timeout 5s]`：按 `config`、`storage`、`harness`、`runners`、`channels`、`delivery` 六层只读诊断；有 `fail` 项时返回退出码 `2`。
+  - `amg trace <id> [--json] [--session ID] [--url URL] [--token-file PATH]`：按 ID 输出 `amg.trace.v1` 时间线与关联 ID。
+  - `amg agent ls|create <id>|set <id>|claim <name>`：管理持久 Agent 档案与会话认领（支持 `--title`、`--harness`、`--workspace`、`--runtime`）。
+  - `amg send <target> <content>`：向 `inbox.<id>` 或注册 App 资源发送消息（支持 `--title`、`--data`、`--operation-id`、`--mode send|reply|update`、`--reply-to`、`--message-id`、`--render-mode`、`--reply-in-thread`）。
+  - `amg task create|update|message`：跨 Agent 派活、状态流转与参与者消息（`create` 支持 `--id` / `--key` 可读 slug）。
+  - `amg channels [--json]`：查看渠道 `supported` / `bound` / `verified` 三层事实。
+  - `amg inbox create <name> [--id SLUG] [--save-token PATH] | ls [--status active|all] | close <id>`：创建、列出与关闭具名 Inbox（`--save-token` 以 `0600` 写入文件且不在标准输出回显 token）。
+- **远端 Runner 启动**：
+  - `amg runner --config FILE [--url URL] [--data-dir PATH]`：在执行机上启动本机 Runner，托管 Runtime 插件并出站连接目标 Hub。`amg runner` 仅作为启动命令使用，在线 Runner / Runtime 状态通过 `amg status` 或 `amg doctor --only runners` 查看。
+- **接入、运维与底层命令**：
+  - `amg integrations`、`amg connect`、`amg setup` / `unsetup`、`amg config mcp show`、`amg demo run|status|cleanup`
+  - `amg tool NAME --session ID --json OBJECT`、`amg mcp --session ID`
+  - `amg session register|end`、`amg subscription put|delete`、`amg plugin install|enable|disable|uninstall`、`amg resource owner|bind|unbind`、`amg vault list|put|reveal|revoke`、`amg lark setup`
 
 更多配置细节见 [Agent 接入](docs/development/agent-connect.md)、[诊断与状态](docs/development/doctor.md) 与 [安装收尾演示](docs/development/install-roundtrip-demo.md)。
 
@@ -112,6 +130,7 @@ make build
 
 - **事件正文唯一权威**：内嵌 NATS JetStream 存储原事件（默认 30 天有限保留）；SQLite 只存索引与状态。
 - **核心不依赖具体 Runtime**：`tern_runtime` 与 `herdr_runtime` 均为独立可选插件。
+- **可读资源 ID 优先与歧义显式失败**：`agent`、`inbox`、`group`、`task`、`timer`、`subscription` 均支持调用方指定可读 slug（详见 [核心概念与 ID 参考](docs/concepts.md)）；命中多个候选时 fail-closed 返回歧义错误，绝不猜测。CLI 会识别并展示网关返回的结构化 `error_detail`（`code`、`candidates`、`hint`），未携带时回退为纯文本 `error`。
 - **不自动重发未知副作用**：写后断连或响应丢失的外部调用记录为 `unknown`，等待查询对账，绝不盲重发。
 - **不验签但严格脱敏**：入站边界当前不执行平台签名校验；`source.verified` 为事实字段（`/webhook` 与 `AppContext.Publish` 一律为 `false`），普通凭据头脱敏与 Vault 保留。
 
@@ -124,13 +143,15 @@ make mac            # 构建并 ad-hoc 签名 dist/AMG.app（macOS）
 make package-server # 打包服务端发行产物
 ```
 
+GitHub Actions CI（[`.github/workflows/check.yml`](.github/workflows/check.yml)）在 `ubuntu-latest` 上执行主模块与 `examples/plugins/channels` 嵌套模块的 `go vet` 与 `go test -race`，并运行扩展与原生插件测试；`macos-latest` 任务单独验证 `cmd/amg-mac` 构建。
+
 ## 文档索引
 
 ### 核心与设计
 
 | 文档 | 内容 |
 | --- | --- |
-| [核心概念与 ID 参考](docs/concepts.md) | 四层职责模型、核心不变量、14 个统一 ID 定义表 |
+| [核心概念与 ID 参考](docs/concepts.md) | 四层职责模型、`amg runner`/Runtime/Harness 区分、可读资源 ID 优先约定与 14 个统一 ID 定义表 |
 | [整体架构](docs/Architecture.md) | 组件职责、内嵌 Broker、Runtime 与部署边界、选型状态 |
 | [架构与产品决策记录](docs/decisions.md) | 经过脱敏整理的长期有效决策与演进结论 |
 | [历史里程碑与验收记录](docs/history.md) | 从 M1–M4 到 M5–M10 及后续重要变更的历史记录与实测事实 |
