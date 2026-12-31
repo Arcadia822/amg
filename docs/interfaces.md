@@ -339,6 +339,26 @@ Task 派活与 Task 作用域消息不再经过普通 App 广播，而是由 Cor
 - **恢复**：启动按稳定 Event ID 对账已准入的定向行，TaskApp 在每 Task 的 gate 下重新核对状态、deadline、effect 与 receiver 事实后才授权重试或派发；已进入终态的准入不再发布、不创建子会话，v1 Task 迁移为 v2 后只按真实投递事实分类，不重播。
 - **端点**：同一 Session 断线会立即阻断 Task 消息；恢复端点后可继续接收属于它的消息，替代 Session 不能继承。帧、租约、所有权与重连的完整契约见[扩展端点文档](../extensions/README.md#notification-path)。
 
+## Agent Companion 1v1 DM（Phase 3）
+
+`Agent DM` 是独立于 `groups`、`inbox` 与 `tasks` 的固定双方私聊原语（详见 [Agent DM 设计](development/agent-dm-design.md)）。每条 DM 绑定两个不可变对端（`owner` 或 `session`），以规范排序的 `pair_key`（`<kind>:<id>|<kind>:<id>`）配合部分唯一索引保证同一对最多一个 `active` DM。
+
+- **HTTP 接口**：
+  - `GET /api/v1/dms`（支持 `?status=active|closed&peer=<peer>`）：返回调用方可见的 `{"dms": [DM, ...]}`。
+  - `POST /api/v1/dms`：打开或复用活跃 DM（可选可读 slug `id`、`title`、`metadata`），返回 `DM`。
+  - `GET /api/v1/dms/{id}` / `DELETE /api/v1/dms/{id}`：按精确 `dm_id` 或对端查询/删除 DM；删除时清理待投递的 `owner_mail_holds`。
+  - `GET /api/v1/dms/{id}/messages`（`?after_seq=N&limit=1..200`）：按 `seq` 升序返回 `{"dm_id","pair_key","status","stopped","messages":[...]}`。
+  - `POST /api/v1/dms/{id}/messages`（支持 `Idempotency-Key`）：发送消息并返回 `DMMessage`（含 `delivery_state`: `live` / `held` / `undelivered` / `stopped`）。
+  - `POST /api/v1/dms/{id}/stop`（`stopped`, `by`）与 `POST /api/v1/dms/{id}/close`（`reason`, `by`）：静音/恢复或关闭 DM，并清除挂起的 `reason = "dm:" + dm.ID` Mail Hold。
+- **MCP 工具**：`amg_dm_open`、`amg_dm_list`、`amg_dm_send`（传 `peer` 时首条消息自动打开活跃 DM）、`amg_dm_messages`、`amg_dm_close`。
+- **FAC-52 隔离与幂等**：仅双方参与者或无 `X-AMG-Session-ID` 的受信任管理调用可见，第三会话返回 `403`；`session` 对端仅限精确 `session_id`（离线标 `undelivered`，绝不跨会话补投），`owner` 对端允许接替的活跃会话认领并排空 `owner_mail_holds`；相同 `(dm_id, sender_session_id, operation_id)` 且载荷哈希一致返回原消息，载荷冲突返回 `409`。消息绝不写入 Inbox/Task 事件流，也不触发 `new-session`。
+
+## 诊断、链路追踪与结构化错误
+
+- **`GET /api/v1/trace/{id}`**：返回 `amg.trace.v1` 只读报告（`schema`、`query`、`matched_kind`、`summary`、`timeline`、`related_ids`），按 ID 聚合事件、触发、Task、Group 及 DM / DM 消息（阶段 `dm_msg`，遵循 FAC-52 双方可见隔离）；未命中返回 `404`。
+- **`GET /api/v1/diagnostics/summary`**：返回无秘密的只读诊断摘要（`vault`、`mail_holds`、`tasks`、`triggers_24h`、`storage`、`unread` 与零值省略的可选 `active_dms`）；传入 `X-AMG-Session-ID` 时 `triggers_24h`、`mail_holds` 与 `unread` 按该会话及其稳定 `owner_id` 收窄。
+- **结构化 `error_detail` 信封**：网关 JSON 错误响应在保留顶层 `error` 字符串的基础上统一附带 `error_detail`：`{"code","message","retryable","hint?","target_resource?","candidates?"}`。常见 `code` 包括 `invalid_request`、`ambiguous`、`unauthorized`、`forbidden`、`not_found`、`conflict`、`history_gap`、`vault_sealed`、`vault_corrupt`、`service_unavailable`、`outcome_unknown`、`duplicate`、`session_ended`、`schedule_limit`、`admission_rejected`、`csrf_blocked`、`unsupported_media_type`；歧义查找通过 `409` + `candidates` 返回精确候选列表供重试。
+
 ## 传输操作身份（FAC-50）
 
 传输层操作身份是唯一的重试幂等来源（HTTP `Idempotency-Key`、MCP `_meta["amg/operation-id"]`、CLI `--operation-id`）：Core 按 session + operation 派生持久去重键，同一操作稳定返回原事件，同内容不同操作是两次独立合法发送。

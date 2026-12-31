@@ -22,18 +22,19 @@ title: Project AMG 总览
 
 ## 核心能力地图
 
-### 对内协作能力
+### 对内三大协作原语
 
-- **Task 跨 Agent 派活与定向会话（`internal/taskapp`）**：通过 `amg_task_create`、`amg_task_update` 与 `amg_task_message` 完成派活、显式接受（`accepted`）、进度上报、终态回执（`completed` / `failed` / `cancelled` / `expired` / `orphaned`）及 `agent://@amg/<task_id>` 参与者消息。遵循 **FAC-52 私有会话隔离**：Task 事件与消息仅面向固定 receiver 与精确回执订阅/不可变参与者行，不自动改投到 Inbox，也不会自动向同 `owner_id` 的新会话推送。
-- **Group 通用讨论群**：通过 `amg_group_create` / `amg_group_list` / `amg_group_members` / `amg_group_post` / `amg_group_messages` / `amg_group_stop` / `amg_group_close` 管理持久群（`persistent`）或临时群（`temporary`），支持 Markdown 遮罩 `@handle` / `@all` 门铃提醒、`max_hops` 截断与紧急 Stop 熔断。
-- **Named Inbox 具名收件箱**：内置 Inbox App 通过 `amg_inbox_create` 创建并返回 token（不代写宿主配置），通过 `amg_inbox_list` 查看 owner 级列表；接收方持 token 经 `amg_subscribe` 接入 `inbox.<id>`，投递方使用 `amg_send` 或 `POST /api/v1/events` 单向投递（无需 token，也不授予读取权限）。
+- **`Task`（跨机持久 subagent 委派，`internal/taskapp`）**：通过 `amg_task_create`、`amg_task_update` 与 `amg_task_message` 完成派活、显式接受（`accepted`）、进度上报、终态回执（`completed` / `failed` / `cancelled` / `expired` / `orphaned`）及 `agent://@amg/<task_id>` 参与者消息。遵循 **FAC-52 私有会话隔离**：Task 事件与消息仅面向固定 receiver 与精确回执订阅/不可变参与者行，不自动改投到 Inbox，也不会自动向同 `owner_id` 的新会话推送。
+- **`Group`（跨 Harness 讨论板）**：通过 `amg_group_create` / `amg_group_list` / `amg_group_members` / `amg_group_post` / `amg_group_messages` / `amg_group_stop` / `amg_group_close` 管理持久群（`persistent`）或临时群（`temporary`），支持可变多人成员表、Markdown 遮罩 `@handle` / `@all` 门铃提醒、`max_hops` 截断与紧急 Stop 熔断。
+- **`Agent DM`（1v1 伴随私聊，[设计规范](docs/development/agent-dm-design.md)）**：面向固定双方的零摩擦私聊，按 `agent`/`owner` 或精确 `session` 寻址（同一对 `pair_key` 最多一个活跃 DM，无需 `@mention` 或 `max_hops`）。在线时实时推送（`EndpointFrameNotification`，`app_id="dm"` + NATS `amg.dm.<dm_id>`）；离线时 `owner` 对端经 `Mail Hold`（`owner_mail_holds`）在接管会话时补投，`session` 对端仅标记 `undelivered`、绝不跨会话重放。严格执行 **FAC-52 双方可见隔离**，绝不污染 Inbox/Task 事件流，也不会自动拉起 `new-session`。配套 MCP 工具：`amg_dm_open`、`amg_dm_list`、`amg_dm_send`、`amg_dm_messages`、`amg_dm_close`。
 
-### 对外网关能力
+> **中立单向收集箱（`Inbox`，`inbox.<id>`）**：`Inbox` 不属于上述三大对等协作原语，而是**中立单向收集箱（Feedback / 脚本投递口）**。内置 Inbox App 通过 `amg_inbox_create` 创建并返回 token（不代写宿主配置），通过 `amg_inbox_list` 查看 owner 级列表；接收方持 token 经 `amg_subscribe` 接入 `inbox.<id>`，投递方使用 `amg_send` 或 `POST /api/v1/events` 单向投递（无需 token，也不授予读取权限）。
 
-- **外部渠道（`bot_channel` / 飞书 `lark`）**：通过 `amg_channels` 查看提供方声明（`supported`）、显式 owner 绑定（`bound`）与双向收发验证（`verified`）三层事实，通过 `amg_resource_bind` 绑定未归属资源。飞书插件支持长连接入站、`lark_thread_open` 建线程、消息回执（入站 ⏳ / `amg_open` 已读 ✅）、主动外发/回复/原地更新 Schema 2.0 交互卡片（`card_spec`）。（注：集中提问工具 `amg_ask` 与渠道 Ask 能力已于 FAC-390 移除，见 [决策记录](docs/decisions.md)。）
-- **事件源与渐进式披露**：内置 Webhook 与插件 App（GitHub、Linear、Sentry、Vercel 等）将原始事件统一写入**进程内嵌 NATS JetStream**（`DontListen`），SQLite 仅保存索引、订阅修订与状态。保存事件与生成概要不调用模型；Agent 按 `amg_apps` → `amg_app` → `amg_open` 逐级按需读取并标记已看。
-- **Timer 定时触发（`internal/timerapp`）**：基于 Core 持久调度器提供 `amg_timer_set` / `amg_timer_list` / `amg_timer_cancel`，支持单次（`at` / `in`）、周期与 cron 触发。
-- **多机 Runtime 拉起**：统一 `amg_subscribe` 支持 `in-session`（归属当前会话，默认静默红点）与 `new-session`（归属稳定 `owner_id`，匹配新事件时按创建时冻结的 `runtime` / `harness` / `workspace` / `instruction` 快照交付 Runtime 插件创建新会话）。AMG Core 不直接运行 Harness，也不依赖任一具体 Runtime。
+### 对外三类网关能力
+
+- **人机渠道（`BotChannel` / 飞书 `lark`）**：通过 `amg_channels` 查看提供方声明（`supported`）、显式 owner 绑定（`bound`）与双向收发验证（`verified`）三层事实，通过 `amg_resource_bind` 绑定未归属资源。飞书插件支持长连接入站、`lark_thread_open` 建线程、消息回执（入站 ⏳ / `amg_open` 已读 ✅）、主动外发/回复/原地更新 Schema 2.0 交互卡片（`card_spec`）。（注：集中提问工具 `amg_ask` 与渠道 Ask 能力已于 FAC-390 移除，见 [决策记录](docs/decisions.md)。）
+- **外部事件源与订阅（渐进式披露 + `new-session` 拉起）**：内置 Webhook 与插件 App（GitHub、Linear、Sentry、Vercel 等）将原始事件统一写入**进程内嵌 NATS JetStream**（`DontListen`），SQLite 仅保存索引、订阅修订与状态。保存事件与生成概要不调用模型；Agent 按 `amg_apps` → `amg_app` → `amg_open` 逐级按需读取并标记已看。统一 `amg_subscribe` 同时支持 `in-session`（归属当前会话，默认静默红点）与 `new-session`（归属稳定 `owner_id`，匹配新事件时按创建时冻结的 `runtime` / `harness` / `workspace` / `instruction` 快照交付 Runtime 插件创建新会话）；AMG Core 不直接运行 Harness，也不依赖任一具体 Runtime。
+- **时间触发（`Timer`，`internal/timerapp`）**：基于 Core 持久调度器提供 `amg_timer_set` / `amg_timer_list` / `amg_timer_cancel`，支持单次（`at` / `in`）、周期与 cron 触发。
 
 ### `amg_send` 当前参数约定
 
@@ -82,10 +83,11 @@ make build
 
 - **日常高频命令**：
   - `amg up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [--retention DURATION] [-d|--detach]` / `amg down`：启动/停止本机网关（`serve` 用于直接前台托管）。
-  - `amg status` / `amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]`：查看连接与身份、Agent/Session 与 Mail Hold、在线 Runner/Runtime、Channels 及活跃 Task/Group 快照。
+  - `amg status` / `amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]`：查看连接与身份、Agent/Session 与 Mail Hold、在线 Runner/Runtime、Channels 及活跃 Task/Group/DM（`active_dms`）快照。
   - `amg doctor [--only LAYER[,LAYER...]] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH] [--token-file PATH] [--timeout 5s]`：按 `config`、`storage`、`harness`、`runners`、`channels`、`delivery` 六层只读诊断；有 `fail` 项时返回退出码 `2`。
   - `amg trace <id> [--json] [--session ID] [--url URL] [--token-file PATH]`：按 ID 输出 `amg.trace.v1` 时间线与关联 ID。
   - `amg agent ls|create <id>|set <id>|claim <name>`：管理持久 Agent 档案与会话认领（支持 `--title`、`--harness`、`--workspace`、`--runtime`）。
+  - `amg dm open <peer> [--id SLUG] [--title T] | send <dm_id_or_peer> <message> [--operation-id ID] | read <dm_id_or_peer> [--after-seq N] [--limit N] | ls [--status active|closed] [--peer PEER] | close <dm_id_or_peer> [--reason R]`：Agent 1v1 伴随私聊 CLI（均支持 `--session`、`--url`、`--token-file`、`--json`）；对应 MCP 工具为 `amg_dm_open`、`amg_dm_list`、`amg_dm_send`、`amg_dm_messages`、`amg_dm_close`。
   - `amg send <target> <content>`：向 `inbox.<id>` 或注册 App 资源发送消息（支持 `--title`、`--data`、`--operation-id`、`--mode send|reply|update`、`--reply-to`、`--message-id`、`--render-mode`、`--reply-in-thread`）。
   - `amg task create|update|message`：跨 Agent 派活、状态流转与参与者消息（`create` 支持 `--id` / `--key` 可读 slug）。
   - `amg channels [--json]`：查看渠道 `supported` / `bound` / `verified` 三层事实。
@@ -130,7 +132,7 @@ make build
 
 - **事件正文唯一权威**：内嵌 NATS JetStream 存储原事件（默认 30 天有限保留）；SQLite 只存索引与状态。
 - **核心不依赖具体 Runtime**：`tern_runtime` 与 `herdr_runtime` 均为独立可选插件。
-- **可读资源 ID 优先与歧义显式失败**：`agent`、`inbox`、`group`、`task`、`timer`、`subscription` 均支持调用方指定可读 slug（详见 [核心概念与 ID 参考](docs/concepts.md)）；命中多个候选时 fail-closed 返回歧义错误，绝不猜测。CLI 会识别并展示网关返回的结构化 `error_detail`（`code`、`candidates`、`hint`），未携带时回退为纯文本 `error`。
+- **可读资源 ID 优先与歧义显式失败**：`agent`、`inbox`、`group`、`dm`、`task`、`timer`、`subscription` 均支持调用方指定可读 slug（详见 [核心概念与 ID 参考](docs/concepts.md)）；命中多个候选时 fail-closed 返回歧义错误，绝不猜测。CLI 会识别并展示网关返回的结构化 `error_detail`（`code`、`candidates`、`hint`），未携带时回退为纯文本 `error`。
 - **不自动重发未知副作用**：写后断连或响应丢失的外部调用记录为 `unknown`，等待查询对账，绝不盲重发。
 - **不验签但严格脱敏**：入站边界当前不执行平台签名校验；`source.verified` 为事实字段（`/webhook` 与 `AppContext.Publish` 一律为 `false`），普通凭据头脱敏与 Vault 保留。
 
@@ -151,7 +153,7 @@ GitHub Actions CI（[`.github/workflows/check.yml`](.github/workflows/check.yml)
 
 | 文档 | 内容 |
 | --- | --- |
-| [核心概念与 ID 参考](docs/concepts.md) | 四层职责模型、`amg runner`/Runtime/Harness 区分、可读资源 ID 优先约定与 14 个统一 ID 定义表 |
+| [核心概念与 ID 参考](docs/concepts.md) | 四层职责模型、对内三大原语与中立 Inbox 边界、`amg runner`/Runtime/Harness 区分、可读资源 ID 优先约定与 17 个统一 ID 定义表 |
 | [整体架构](docs/Architecture.md) | 组件职责、内嵌 Broker、Runtime 与部署边界、选型状态 |
 | [架构与产品决策记录](docs/decisions.md) | 经过脱敏整理的长期有效决策与演进结论 |
 | [历史里程碑与验收记录](docs/history.md) | 从 M1–M4 到 M5–M10 及后续重要变更的历史记录与实测事实 |
@@ -165,6 +167,7 @@ GitHub Actions CI（[`.github/workflows/check.yml`](.github/workflows/check.yml)
 | 文档 | 内容 |
 | --- | --- |
 | [Task 契约](docs/development/task-contract.md) | 派活、状态机、回执恢复与 FAC-52 私有会话隔离 |
+| [Agent DM 设计](docs/development/agent-dm-design.md) | 1v1 伴随私聊模型、`pair_key` 单例约束、FAC-52 双方隔离、Mail Hold 接管与 HTTP/MCP/CLI 契约 |
 | [App Context 契约](docs/development/app-context-contract.md) | App scope、能力分期与双向 Plugin SDK 实施设计 |
 | [App 存储契约](docs/development/app-storage-contract.md) | Core 存储抽象、`DocumentStore` 与原子快照后端 |
 | [Plugin SDK](docs/development/plugin-sdk.md) | stdio JSON-RPC 2.0 协议、生命周期、权限与故障边界 |

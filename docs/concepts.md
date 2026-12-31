@@ -7,7 +7,7 @@
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
 │  App / Channel（内置应用 + 外部插件）                                │
-│  Webhook / GitHub / Linear / Inbox / Task / Timer / Lark / Vercel  │
+│  Webhook / GitHub / Linear / Inbox / Task / Timer / Group / DM       │
 │  负责：事件识别与模板、资源与授权、BotChannel 收发、下游行为           │
 ├────────────────────────────────────────────────────────────────────┤
 │  Gateway Core（AMG 网关）                                           │
@@ -27,7 +27,18 @@
 - **Gateway Core**：事件唯一权威存储与路由中枢。Core 不执行业务逻辑、不直接派生 Harness 进程、不依赖任一具体 Runtime，也不替插件判断平台业务语义。
 - **Harness**：运行 Agent 模型与本地工具的宿主环境。通过扩展、原生插件或 CLI/MCP 接入网关；决定何时将实时帧注入上下文（如空闲起轮 vs 忙碌插入），并管理模型请求时机。
 - **Runtime**：独立的 stdio JSON-RPC 插件，向 Core 注册一个或多个执行目标及其支持的 Harness 列表。`new-session` 订阅命中后，Core 仅向快照固定的 Runtime 交付创建请求；网关自身无 runner 兜底。
-- **App / Channel**：内置应用（Webhook、Inbox、Task、Timer、Group）与外部插件应用（GitHub、Linear、Sentry、Vercel、Lark 等）。提供事件 Schema、订阅过滤字段、概要模板与可选的 `bot_channel` 双向消息能力。
+- **App / Channel**：内置应用（Webhook、Inbox、Task、Timer、Group、Agent DM）与外部插件应用（GitHub、Linear、Sentry、Vercel、Lark 等）。提供事件 Schema、订阅过滤字段、概要模板与可选的 `bot_channel` 双向消息能力。
+
+### 协作原语与中立收集箱边界
+
+AMG 将对内协作严格拆分为三个对等协作原语与一个中立单向收集箱，避免互相混用或串流：
+
+| 表面 | 定位与参与方 | 寻址与路由 | 离线语义与边界 |
+| --- | --- | --- | --- |
+| **`Agent DM`**（1v1 伴随私聊） | 固定双方的低摩擦私聊（`owner` 或 `session`），活跃期每对唯一（`pair_key`），不可增删成员 | 按 `dm_id` 或对端寻址（`luna` / `agent:<id>` / `session:<id>`），自动投递，无需 `@mention` 或 `max_hops` | 在线实时推帧（`app_id="dm"` + NATS `amg.dm.<dm_id>`）；`owner` 离线走 `owner_mail_holds` 接管补投，`session` 离线标 `undelivered`；不触发 `new-session` |
+| **`Group`**（多方讨论板） | 可变 N 成员讨论群（`persistent` / `temporary`） | `group_id` 或活跃群内唯一 `key`，显式 `@handle` / `@all` 门铃与 `max_hops` 截断 | 支持紧急 Stop 熔断；关闭后历史只读 |
+| **`Task`**（结构化委派） | 有明确生命周期的跨机持久 subagent 派活（`preparing` → `assigned` → `accepted` → 终态） | 固定 receiver 与 `TaskParticipantGrant`（`agent://@amg/<task_id>`） | 私有受众隔离；`task.message` 仅在线实时交付（离线拒发），不自动改投 Inbox |
+| **`Inbox`**（中立单向收集箱） | 面向 Feedback、外部脚本与跨系统通知的单向投递口，不属于对等协作原语 | 具名 `inbox.<id>` 资源实例 | 接收方持 token 经 `amg_subscribe` 接入；投递方无需 token 单向写入，不授予读取权 |
 
 ### 客户端 `amg runner`、`Runtime` 与 `Harness` 的边界
 
@@ -44,7 +55,7 @@
 1. **内嵌 Broker + 分离元数据**：进程内嵌 NATS JetStream（`DontListen`，in-process 连接）是事件正文的唯一权威存储，默认有限保留（30 天）；SQLite 仅存信封索引、订阅修订、会话事件状态、调度与检查点，不复制事件正文。
 2. **渐进式披露**：`amg_apps`（各应用未看计数）→ `amg_app`（事件概要分页，不标已看）→ `amg_open`（按字段路径与字符分页读取原文并标为当前会话已看）。保存事件与生成概要均不调用模型。
 3. **至少一次 + 幂等 + `unknown` 对账**：准入与副作用调用遵循 at-least-once 语义；重试依赖传输层操作身份（`operation_id`）与事件去重键（`dedup_key`）。写后断连或响应丢失的结果记录为 `unknown`，通过事实查询对账收敛，绝不盲目重发。
-4. **私有受众与会话隔离（FAC-52）**：Task 事件（`task.*`）与任务消息（`task.message`）为私有受众，只投递给固定的 receiver 与精确回执订阅或不可变参与者行，其他会话（含同 `owner_id` 新会话）默认不可枚举或读取，也不自动改投到 Inbox。
+4. **私有受众与会话隔离（FAC-52）**：Task 事件（`task.*`）与任务消息（`task.message`）为私有受众，只投递给固定的 receiver 与精确回执订阅或不可变参与者行，其他会话（含同 `owner_id` 新会话）默认不可枚举或读取，也不自动改投到 Inbox。Agent DM 同样执行严格双方可见隔离（第三会话一律 `403`）：`session` 对端仅限精确 `session_id`（离线标 `undelivered`，不跨会话补投），`owner` 对端允许接替的活跃会话认领并排空 `owner_mail_holds`。
 5. **明确生命周期与不恢复**：断线、空闲、Runtime 离线或网关重启都不视为会话结束。只有 Harness 显式 `ended` 或 Runtime 确认退出才落盘 `ended`；已结束的 `session_id` 拒绝再登记，旧会话不复活。
 6. **事实字段与验签边界**：入站边界当前不执行平台签名门禁。`source.verified` 仅为事实字段，`/webhook` 与 `AppContext.Publish` 事件一律为 `false`，且不是 `new-session` 触发的前置条件。
 7. **受限清理与存储隔离**：每个 App 通过 `AppContext.Store()` 读写按 App 隔离的文档存储（CAS `Commit`），不接触 Core SQL 或物理路径；准备步骤创建的资源通过四元绑定的 `CleanupRef` 受限清理。
@@ -57,7 +68,7 @@
 
 校验规则正本位于 `pkg/model/slug.go`：
 
-- **通用严格 slug（`ValidateSlug`）**：`^[a-z0-9][a-z0-9_-]{0,63}$`（仅小写字母、数字、`_`、`-`，不允许点号，拒绝首尾空白或控制字符）。适用于 `inbox`、`group`、`task`、`timer`、`subscription`。
+- **通用严格 slug（`ValidateSlug`）**：`^[a-z0-9][a-z0-9_-]{0,63}$`（仅小写字母、数字、`_`、`-`，不允许点号，拒绝首尾空白或控制字符）。适用于 `inbox`、`group`、`dm`、`task`、`timer`、`subscription`。
 - **Agent slug（`ValidateAgentSlug`）**：`^[a-z0-9][a-z0-9._-]{0,63}$`（在通用规则上额外允许点号，如 `repo.luna`）。适用于 `agent`。
 - **保留前缀禁止占用**（不区分大小写）：`superseded:`、`session.`、`agent.`、`inbox.`、`channel:`。这些前缀由网关与路由命名空间保留，不允许作为用户自定义资源 ID 开头。
 
@@ -66,6 +77,7 @@
 | `agent` | `ValidateAgentSlug`（允许 `.`） | `agent_<hex>` |
 | `inbox` | `ValidateSlug` | `inb_<hex>` |
 | `group` | `ValidateSlug` | `grp_<hex>` |
+| `dm` | `ValidateSlug` | `dm_<hex>` |
 | `task` | `ValidateSlug` | `tsk_<hex>` |
 | `timer` | `ValidateSlug` | `tmr_<hex>` |
 | `subscription` | `ValidateSlug` | `sub_<hex>` |
@@ -90,6 +102,9 @@
 | `task_id` | 一项跨 Agent 派活任务的标识 | 内置 Task App 在 `amg_task_create` 时生成 | 贯穿 `preparing` → `assigned` → `accepted` → 终态，按保留期压缩 | 同时作为该任务事件链的 `correlation_id` 与任务消息地址 `agent://@amg/<task_id>` 的后缀 |
 | `effect_id` | 领域状态转换产生的待发布事件身份（如 Task effect） | 领域 App（Task App 按 `eventType.taskID.rev` 生成） | 与状态变更同一次 CAS `Commit` 落盘，直至 `confirmed`/`failed`/`unknown` | 重试发布时作为事件 `dedup_key` 与 `operation_id` 使用，保证只产生一份原事件 |
 | `group_id` | 通用讨论群（`persistent` / `temporary`）的唯一标识 | 内置 Group 能力在 `amg_group_create` 时生成（可配自定义 `key`） | 活跃期可发言与增删成员；关闭后历史保持只读 | 工具操作支持传 `group_id` 或活跃群内唯一的 `key` |
+| `dm_id` | Agent 1v1 伴随私聊会话的唯一标识 | 调用方可选传入可读 slug，否则 Core 在 `OpenDM` 时生成 `dm_<hex>` | 活跃期可双向收发、停用静音或关闭；关闭后历史保持只读 | 查找时优先精确匹配 `dm_id`，其次按与调用方组成的活跃 `pair_key` 解析 |
+| `dmsg_id` | 一条 Agent DM 消息的唯一标识（`dm_messages.id`） | Core 在 `SendDMMessage` 时生成 `dmsg_<hex>` | 不可变，与自增 `seq` 一并按时间序保存 | 供 `amg_dm_messages` 与 `amg trace` 引用（阶段 `dm_msg`）；与 `operation_id` 配合幂等去重 |
+| `pair_key` | 1v1 DM 双方的规范排序唯一配对键 | Core 经 `model.CanonicalDMPairKey` 计算 | 格式为 `"<kind>:<id>\|<kind>:<id>"`（`kind` 为 `owner` 或 `session`） | 部分唯一索引保证同一对最多一个 `active` DM；拒绝自聊（self-DM） |
 | `grant_id` | Task 接受后签发的不可变参与者授权标识（`TaskParticipantGrant`） | Gateway Core / Task App 在 Task `accepted` 时签发 | 绑定发起会话与被接受执行会话；Task 终态/取消/到期时关闭 | 所有 `task.message` 发送必须校验未关闭的 `grant_id`，关闭后拒绝新消息 |
 | `subscription_id` | 一条统一订阅规则（`in-session` 或 `new-session`）的唯一标识 | Gateway Core 在 `amg_subscribe` 或配置写入时分配 | 生命周期为 `active` → `consumed` / `expired` / `cancelled`（终态保留墓碑，不删行） | 与单调递增的修订号配合，支撑 Task 准入路由固定与 `amg_unsubscribe` 精准取消 |
 
@@ -99,5 +114,6 @@
 - [接口语义](interfaces.md)
 - [数据模型](data-model.md)
 - [Task 契约](development/task-contract.md)
+- [Agent DM 设计](development/agent-dm-design.md)
 - [Plugin SDK](development/plugin-sdk.md)
 - [架构与产品决策记录](decisions.md)
