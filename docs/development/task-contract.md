@@ -13,7 +13,7 @@
 3. **Core 触发启动**：Core 匹配接收方既有订阅，检查 FAC-54 启动限额，再经该订阅冻结的 Runtime 创建 Codex 会话。发往已运行 Session 的任务须匹配该 Session 自有的 `in-session` Task 订阅。
 4. **接收方显式接受**：Codex 启动后读取初始事件，调用 `amg_task_update(status="accepted")` 绑定当前会话。
 5. **显式回执**：Codex 完成工作后调用 `amg_task_update(status="completed", result=...)`。Task App 提交终态并发布 `task.completed`。
-6. **发起方获取结果**：存活发起会话通过代建订阅收到 Task 回执提示，并用 `amg_open` 读取原事件。发起会话已结束或错过通知时，同身份新会话经 Task retained 主动补取；公开入口已按第 6 节确认采用 Task retained（T3），不自动改投或复制为 Inbox 事件。
+6. **发起方获取结果**：存活发起会话通过精确回执订阅收到 Task 回执提示，并用 `amg_open` 读取原事件。发起会话已结束或错过通知时，按 §10（FAC-52）私有受众隔离约定处理：所有 Task 事件仅面向该任务的固定 receiver 与精确回执订阅，其他会话（含同 `owner_id` 新会话）默认不可枚举或自动补读，也不自动改投或复制为 Inbox 事件。
 
 ### 未配置订阅接收方的处理方案（T1 已确认：采用推荐准入拒绝）
 
@@ -29,7 +29,7 @@ Task 拥有领域内容，Core 拥有持久引擎。Task 通过 ctx 的 `Documen
 
 - **单 document 原子提交**：每个任务的任务记录、准备步骤、操作记录与待发 effects 放在同一 document，一次 CAS `Commit` 全量替换。`Read` 取 revision，改后以期望 revision 提交；冲突返回类型化 conflict，重读合并后重试，属并发正常状态。其余组件只通过领域接口读取，不共享任何存储句柄。
 - 每个任务保留 `revision`、发起 Session 与稳定 owner、类型化接收目标、原始回复地址、可选 deadline、已交付的执行 Session 事实、接受后的 Session 绑定、结果引用与时间事实。业务 KV 沿用 `json.RawMessage`，不得经浮点转换丢失精度。
-- 每个 effect 保存稳定 `effect_id`、task ID、transition revision、完整待发布信封、发生时间、发布结果与失败原因。状态转换同时登记 effect，先提交再通过 App 后台 scope 发布。不复制已经由 Core 保存的原事件正文作为第二份已发布历史正本。
+- 每个 effect 保存稳定 `effect_id`、task ID、transition revision、完整待发布信封、发生时间、发布结果与失败原因。状态转换同时登记 effect，先提交再通过 App 后台 scope 发布。不复制已经由 Core 保存的原事件正文作为第二份已发布历史正本。**容量预留**：单任务 effect 列表设有上限（`MaxEffectsPerTask`），其中为终态转换（`completed` / `failed` / `cancelled` / `expired` / `orphaned`）预留专属槽位，确保高频 `progress` 更新不会饿死终态回执 effect；达到非终态上限时仅拒绝新增 `progress`，保留终态落盘能力。
 - 真实操作身份来自 HTTP `Idempotency-Key`、MCP 内部元信息或宿主 toolCallId，任务工具参数不新增 `operation_id`。操作记录保存身份范围、请求摘要、Task ID 和已提交结果，恢复后同身份同载荷返回原结果，不同载荷报冲突。无真实身份不保证 create 重试去重。存储协议不携带操作身份。
 - **旧备选已撤回**：Task 私有 SQLite 与 Core 数据库内私有表都不再采用。单写与原子边界由 Core 持久引擎提供，Task 不拥有物理存储，也不能靠“共享同一个库”假设跨模块操作自动原子。
 - **发布恢复**：状态提交但 Core 发布前崩溃，或 Core 已保存而发布响应丢失，都用同一 `effect_id`、事件 ID 和发生时间重新核对或提交。Core 在约定保存范围内按持久准入身份去重，不能只依赖内存缓存或 JetStream 的短期重复窗口。若已超出可核对保存范围，保留缺口和未知，不盲目生成第二个事件或新会话。
@@ -125,7 +125,7 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 
 - **推荐方案（Task retained）**：`task.*` 原事件仍由 Core 的 JetStream 与索引保存，Task 开启 App 历史能力，使用现有 `amg_app {app_id:"task", scope:"retained"}` 和 `amg_open`。Task 仓储仅保存领域状态、结果引用、操作记录与未确认 effect，不建第二套原事件历史，不新增 `amg_task_get`。
 - **替代方案（Inbox 引用入口）**：由 Inbox 以自己的身份创建指向原 Task 事件的引用条目，Task 不直接越权发布 Inbox 事件。保留用户按 agent 地址查看回执的入口，但需要跨 App 引用与生命周期契约。实施前必须选择，不能把两案混用成两份业务回执。
-- **跨会话补读**：新 Session 根据登记的稳定 owner 查 Task 历史，不回放旧通知、不批量生成历史红点。`seen` 仍属于读取 Session，Task 状态不替代已读。保留窗口和历史缺口沿用 Core，不能承诺超过保存期仍能完整补取。
+- **私有受众与跨会话读取（FAC-52 对齐）**：T3 确立了 `task.*` 事件仅保留在 Task 命名空间、不复制为 Inbox 事件的单一正本原则。在 FAC-52 下进一步收紧为私有受众隔离：即使 Task 开启保留历史，所有 Task 事件仍只对发起会话（精确回执订阅）、被选中接收会话或不可变参与者行可见；其他 Session（包括同 `owner_id` 的新会话）无法通过普通 `retained` 查询枚举或读取他人/旧会话的私有任务事件。`seen` 仍属于读取 Session，Task 状态不替代已读，保留窗口与历史缺口沿用 Core。
 
 ## 7. 运行边界与前置适配
 
@@ -138,7 +138,7 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 ### Runtime 适配依赖（规划依赖与当前事实）
 
 - **规划时的依赖**：撰写本契约时 Tern 与 Herdr 都只声明 `Harnesses: ["omp"]`，因此把「为至少一个已注册 Runtime 增加真实 Codex 启动、权威 AMG Session 登记与用户可交互入口」列为 FAC-33 的前置，并要求可扩展现有提供方、不强制新增第二套提供方或固定 Runtime ID。
-- **当前事实**：该前置已由 FAC-55 交付（`ed3693f`，Linear Done），`tern-local` 在 `examples/plugins/tern_runtime/plugin.json` 中声明 `["omp", "codex"]`，具备真实 Codex 启动、权威登记与交互入口。远端 `tern-host-c1` 与 `tern-box-c1` 仍只声明 `["omp"]`，Herdr 的三个目标也仍是 `["omp"]`；FAC-33 的实机旅程只在 Tern + OMP 边界取得 13/13，Codex 接收方的端到端结论以 FAC-55 的验收记录为准，不用该次旅程代替。
+- **当前事实**：该前置已由 FAC-55 交付（`ed3693f`，Linear Done），`examples/plugins/tern_runtime/plugin.json` 中本地目标（`tern-local`、`tmux-local`）声明 `["omp", "codex", "agy"]`，具备真实 Codex 启动、权威登记与交互入口；其余远端目标与 Herdr 目标仍只声明 `["omp"]`。FAC-33 的实机旅程只在 Tern + OMP 边界取得 13/13，Codex 接收方的端到端结论以 FAC-55 的验收记录为准，不用该次旅程代替。
 - **发起端接入**：Claude Code 作为发起方时，仅作为标准客户端调用 AMG 工具接口（in-session 模式），不依赖 Claude Code Runtime 提供方。禁止强行引入不必要的 Claude Runtime 启动实现。
 
 ## 8. 已确认决策与 Issue 分工
@@ -149,7 +149,7 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 |---|---|---|---|---|
 | 接收方无订阅 | 精确准入查询后拒绝，无规则不建单 | 接受任务并明确显示无接收规则 | 采用推荐方案；检查不消除发布前取消竞态，不保证未来规则回放 | 已确认 T1 |
 | Task 存储 | Core 经 ctx 提供按 App 隔离的 document 读写，初始原子文件快照 | App 私有 SQLite 或直接写文件 | 用户明确要求 Core 抽象与引擎可替换；Task 状态、effect 与操作结果同 document CAS 提交 | 已确认 T2 |
-| 回执正本入口 | 复用 Core Task retained，无独立历史库或新查询工具 | Inbox 自己创建原事件引用入口 | 采用 Task retained；保留一个原事件，跨会话从 Task 主动补读，不自动改投 Inbox | 已确认 T3 |
+| 回执正本入口 | 复用 Core Task retained（单一正本，不复制为 Inbox 事件），无独立历史库或新查询工具；FAC-52 下收紧为私有受众隔离 | Inbox 自己创建原事件引用入口 | 采用 Task 作为单一正本，不自动改投 Inbox；跨会话可见性严格服从 §10 私有受众规则 | 已确认 T3（并由 §10 FAC-52 收紧可见性） |
 | deadline 与并发终态 | 任意终态先提交胜出，调度迟到时允许此前提交的完成 | 每次更新核对绝对 deadline，过期后优先写 expired | 采用提交顺序裁决；恢复和读取未终结任务时核对持久 deadline，补齐漏掉的到期处理，不靠 callback claim 假设业务已完成 | 已确认 T4 |
 | 接受前的执行绑定 | ctx 查询本 App 派活的交付事实，new-session 返回 trigger 登记，in-session 返回目标接收事实 | 仅接受时绑定，未接受退出等待 deadline | 采用窄查询，完整覆盖接受前退出；不改变订阅和 Runtime 状态所有权 | 已确认 T5 |
 | 多个匹配接收规则 | Task 配置和准入拒绝明确歧义，接受时单 document 提交绑定一会话 | 广播创建多会话，首次接受胜出 | 采用歧义拒绝；发布竞态下仍如实记录实际创建事实，不承诺恰好创建一次，不新增 claim 或 lease | 已确认 T6 |
@@ -176,7 +176,7 @@ Task 的 `orphaned` 推导必须建立在 Core 持久化的 Session 事实之上
 | 终态竞争 | 并发完成、取消、到期与结束对账 | 按评审确认的 T4 规则只有一个业务终态，同操作重试可读原结果，其余返回冲突 |
 | 接收规则与额度 | 无规则、检查后取消规则、额度耗尽、取消后延迟 Runtime 登记 | 不绕过订阅或限额、不丢原事件、不伪报完成；不承诺撤回已创建请求 |
 | 多接收规则 | 为同一接收 Agent 配置两条匹配派活规则，并在准入后修改规则 | 按 T6 已确认策略拒绝歧义或报告真实多次创建事实；接受只绑定一个 Session，不伪称只创建一次 |
-| 跨会话回执补读 | S1 发起并结束，Task 完成，S2 以同 owner 登记 | 按 T3 确认入口主动读回原 Task 结果，不复活 S1、不回放通知、不迁移其他 Session 已读 |
+| 私有受众与回执隔离（FAC-52） | S1 发起并结束，Task 完成，S2 以同 owner 登记 | 按 T3 与 §10 私有受众规则，不复活 S1、不回放通知、不迁移其他 Session 已读；S2 默认不可枚举或读取 S1 的私有 Task 事件，也不自动改投 Inbox |
 | 真实 Codex 旅程 | Claude Code 发起，真实 Codex Runtime 接收；核对返回入口并继续输入 | `created`、权威 `started`、显式 accepted 与 completed 分别观察，AMG Session ID、Runtime 引用和交互入口对应同一实例 |
 | 存储崩溃与冲突 | 在 document 提交点注入崩溃，并发更新同一任务 | 一次 `Commit` 保住 task、effects、operations；按[存储契约](app-storage-contract.md)故障矩阵核 revision，无丢失更新 |
 
@@ -190,6 +190,7 @@ FAC-52 在既有 Task App 上收敛了一条 trial 路径，不新增 Task 存�
 - **单接收者**：准入用目标自己的启用规则选出唯一 receiver，并把 `subscription_id`、修订与 profile 代际固定在任务记录；零匹配报 `target_not_subscribed`，多匹配报歧义。派发前在同一事务里重核规则、`task.assigned` 过滤与 profile 代际，任一变化都显式失败，Core 不回退为广播或另选接收者。规则修订号在每次有效编辑后单调递增，在线状态与心跳变化不会使待发派活失效。
 - **受众**：`task.assigned` 只给被选中 receiver 与发起方精确回执订阅；后续生命周期事件只给回执订阅；`task.message` 用不可变参与者行。所有 Task 事件即使开启保留历史也是私有受众，其他 Session 无法枚举或读取。
 - **端点租约**：租约与重连遵循[扩展端点契约](../../extensions/README.md#notification-path)。租约过期或干净断开只阻断 Task 消息，不把 Task 变成终态；同一 Session 恢复端点后可在 Task 仍 `accepted` 时继续收发，替代 Session 不能继承。
+- **终态 effect 预留容量**：每任务 effect 存储为终态转换保留专属容量，高频 `progress` 事件在达到非终态上限后被显式拒绝，不会饿死 `completed`、`failed`、`cancelled`、`expired` 或 `orphaned` 终态回执的落盘与发布。
 - **取消**：在每 Task 的 gate 下先提交终态与待发父回执 effect，再关闭 `TaskParticipantGrant`，之后才尝试一次 `task_cancelled` 控制帧；提交失败不发帧，发帧失败不回滚终态也不重放。Runtime 没有硬取消能力，因此只承诺协作式取消。
 - **恢复与迁移**：TaskStore v2 持久化 receiver route、grant 与 `legacy_fanout` 分类，且在 `TaskApp.Recover` 或任何待发发布之前完成 CAS 迁移。v1 effect 只在能证明“一个被接受子会话 + 精确父回执”时才补发 grant；多执行 receiver、未决额外启动或无法分类的任务标记 fanout/unknown 并拒绝消息，绝不重新发布已准入 effect。
 - **Harness 映射**：OMP 扩展把 `task_message` 帧以全文注入（空闲会话用裸 `triggerTurn` 起轮，忙碌会话用 `aside` 在下一 step 边界注入），把 `control` 帧作为协作取消提示；`write agent://@amg/<task_id>` 映射到 `amg_task_message`，其余 `agent://` 与文件写入仍走原生工具。其他 Harness 直接调用 `amg_task_message`，或显式报告不支持 Task 帧。

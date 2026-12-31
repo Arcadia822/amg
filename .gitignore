@@ -1,12 +1,9 @@
 .DS_Store
 .worktrees/
-.amg/run/
-.amg/sessions/
-.amg/logs/
+.amg/
 bin/
 dist/
 node_modules/
-.amg/data/
 __pycache__/
 *.pyc
 /amg
