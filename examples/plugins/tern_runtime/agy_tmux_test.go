@@ -421,12 +421,15 @@ func TestTmuxLocalRealSmoke(t *testing.T) {
 	}
 
 	argvFile := filepath.Join(home, "agy.argv")
+	argvTmp := argvFile + ".tmp"
 	envFile := filepath.Join(home, "agy.env")
+	envTmp := envFile + ".tmp"
 	fakeAgy := writeScript(t, home, "fake-agy", fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$@" > %s
-env > %s
+printf '%%s\n' "$@" > %s && mv %s %s
+env > %s && mv %s %s
 sleep 15
-`, shellQuote(argvFile), shellQuote(envFile)))
+`, shellQuote(argvTmp), shellQuote(argvTmp), shellQuote(argvFile),
+		shellQuote(envTmp), shellQuote(envTmp), shellQuote(envFile)))
 
 	// Simulate an outer agy session in the runtime process environment so we prove
 	// launch.sh unsets it before exec'ing the spawned agy.

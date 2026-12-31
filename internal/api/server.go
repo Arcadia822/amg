@@ -152,10 +152,10 @@ func (s *Server) Hello() HelloResponse {
 }
 
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return csrfMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := model.WithAccessContext(r.Context(), s.accessContext(r))
 		s.mux.ServeHTTP(w, r.WithContext(ctx))
-	})
+	}))
 }
 
 // publishMCP republishes the live catalog's tool definitions to the MCP server after
