@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcadia/amg/internal/canonicaljson"
 	"github.com/arcadia/amg/pkg/model"
 	nats "github.com/nats-io/nats.go"
 )
@@ -1591,6 +1592,9 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 			existing.Data = fullEvt.Data
 			existing.CorrelationID = fullEvt.CorrelationID
 			existing.ReplyTo = fullEvt.ReplyTo
+			if conflictErr := dedupEventPayloadConflict(existing, event, model.AccessContextFrom(ctx).OperationID); conflictErr != nil {
+				return event, nil, conflictErr
+			}
 			return existing, nil, nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return event, nil, fmt.Errorf("failed to query dedup: %w", err)
@@ -1645,6 +1649,9 @@ func (s *Service) admitLocked(ctx context.Context, event model.Event, afterNorma
 		}
 		if _, catchUpErr := s.catchUpToSeq(ctx, pubAck.Sequence, cutoff, modeRecovery); catchUpErr != nil {
 			return origEvt, nil, fmt.Errorf("failed to complete duplicate admission at seq %d: %w", pubAck.Sequence, catchUpErr)
+		}
+		if conflictErr := dedupEventPayloadConflict(origEvt, event, model.AccessContextFrom(ctx).OperationID); conflictErr != nil {
+			return event, nil, conflictErr
 		}
 		return origEvt, nil, nil
 	}
@@ -2481,6 +2488,12 @@ func (s *Service) PutAgent(ctx context.Context, sub model.Subscriber, settings m
 
 	if sub.ID == "" {
 		sub.ID = generateID("agent")
+	} else {
+		validatedID, err := model.ValidateAgentSlug(sub.ID)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		sub.ID = validatedID
 	}
 	sub.Kind = "agent"
 	if sub.CreatedAt.IsZero() {
@@ -3029,12 +3042,20 @@ func (s *Service) createSubscription(ctx context.Context, sub model.Subscription
 }
 
 func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscription, accept func() (func(), error)) (model.Subscription, error) {
+	sessionCaller := model.AccessContextFrom(ctx).SessionID != ""
 	if access := model.AccessContextFrom(ctx); access.SessionID != "" {
 		if sub.CreatedBySessionID != "" && sub.CreatedBySessionID != access.SessionID {
 			return sub, fmt.Errorf("%w: subscription caller cannot be replaced", ErrForbidden)
 		}
 		sub.CreatedBySessionID = access.SessionID
 		sub.OwnerID = ""
+	}
+	if accept == nil && sub.ID != "" {
+		validatedID, err := model.ValidateSlug(sub.ID)
+		if err != nil {
+			return sub, fmt.Errorf("%w: subscription %v", ErrInvalid, err)
+		}
+		sub.ID = validatedID
 	}
 	sub.App = strings.TrimSpace(sub.App)
 	if sub.App == "" {
@@ -3152,14 +3173,14 @@ func (s *Service) createSubscriptionLocked(ctx context.Context, sub model.Subscr
 	// interleave between the check and the committed record.
 	write := func(ownerWrites func(context.Context, *sql.Tx) error) (model.Subscription, error) {
 		if accept == nil {
-			return s.putSubscriptionLocked(ctx, sub, ownerWrites)
+			return s.putSubscriptionLocked(ctx, sub, ownerWrites, sessionCaller)
 		}
 		done, err := accept()
 		if err != nil {
 			return sub, err
 		}
 		defer done()
-		return s.putSubscriptionLocked(ctx, sub, ownerWrites)
+		return s.putSubscriptionLocked(ctx, sub, ownerWrites, sessionCaller)
 	}
 	switch sub.Mode {
 	case model.SubscriptionModeInSession:
@@ -3484,7 +3505,7 @@ func ensureOwnerTx(ctx context.Context, tx *sql.Tx, sub model.Subscription) erro
 // creating session and creating the identity it named - inside the same transaction
 // as the record itself, so a failed write cannot leave an owner binding or an owner
 // row behind, and it is nil when the caller owes none.
-func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscription, ownerWrites func(context.Context, *sql.Tx) error) (model.Subscription, error) {
+func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscription, ownerWrites func(context.Context, *sql.Tx) error, sessionCaller bool) (model.Subscription, error) {
 	if sub.ID == "" {
 		sub.ID = generateID("sub")
 	}
@@ -3547,15 +3568,15 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 	}
 
 	var prevRev, prevEnabled, prevNotify, prevOnce int
-	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction string
+	var prevMode, prevOwner, prevApp, prevFilters, prevBehaviors, prevInstruction, prevStatus string
 	var prevChannel, prevSetup, prevCreatedByApp, prevDeadline, prevBudget, prevDelivery sql.NullString
 	var prevCreatedAt time.Time
 	var prevResourceID string
 	var prevScoped bool
 	err = s.db.QueryRowContext(ctx, `
-		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json, resource_id, session_scoped
+		SELECT mode, owner_id, created_by_app, app_id, channel, filters_json, notify, behaviors_json, enabled, created_at, revision, setup_json, instruction, once, deadline, budget_json, delivery_json, resource_id, session_scoped, status
 		FROM subscriptions WHERE id = ?
-	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget, &prevDelivery, &prevResourceID, &prevScoped)
+	`, sub.ID).Scan(&prevMode, &prevOwner, &prevCreatedByApp, &prevApp, &prevChannel, &prevFilters, &prevNotify, &prevBehaviors, &prevEnabled, &prevCreatedAt, &prevRev, &prevSetup, &prevInstruction, &prevOnce, &prevDeadline, &prevBudget, &prevDelivery, &prevResourceID, &prevScoped, &prevStatus)
 	exists := false
 	if err == nil {
 		exists = true
@@ -3567,10 +3588,13 @@ func (s *Service) putSubscriptionLocked(ctx context.Context, sub model.Subscript
 			return sub, fmt.Errorf("%w: resource and session scope identity cannot change", ErrForbidden)
 		}
 		if prevMode != sub.Mode {
-			return sub, fmt.Errorf("%w: subscription %s already exists with mode %s", ErrInvalid, sub.ID, prevMode)
+			return sub, fmt.Errorf("%w: subscription %s already exists with mode %s", ErrConflict, sub.ID, prevMode)
 		}
 		if prevOwner != sub.OwnerID {
-			return sub, fmt.Errorf("%w: subscription %s already belongs to owner %s", ErrInvalid, sub.ID, prevOwner)
+			return sub, fmt.Errorf("%w: subscription %s already belongs to owner %s", ErrForbidden, sub.ID, prevOwner)
+		}
+		if sessionCaller && prevStatus != "" && prevStatus != model.SubscriptionStatusActive {
+			return sub, fmt.Errorf("%w: subscription %s already exists with terminal status %s", ErrConflict, sub.ID, prevStatus)
 		}
 		// The creating App is provenance, not configuration: a later revision can
 		// neither transfer it nor claim a different creator.
@@ -5220,4 +5244,52 @@ func operationDedupKey(sessionID, operationID string) string {
 	tuple, _ := json.Marshal([]string{sessionID, operationID})
 	hash := sha256.Sum256(tuple)
 	return fmt.Sprintf("op_%x", hash)
+}
+
+func isOpHashToken(s string) bool {
+	if len(s) != 3+64 || !strings.HasPrefix(s, "op_") {
+		return false
+	}
+	for i := 3; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isOperationDedupKey(key string) bool {
+	if strings.HasPrefix(key, "op_") {
+		return true
+	}
+	if _, rest, ok := strings.Cut(key, ":"); ok && isOpHashToken(rest) {
+		return true
+	}
+	return false
+}
+
+func dedupEventPayloadConflict(existing, incoming model.Event, opID string) error {
+	if !isOperationDedupKey(incoming.DedupKey) {
+		return nil
+	}
+	label := strings.TrimSpace(opID)
+	if label == "" {
+		label = incoming.DedupKey
+	}
+	if existing.Channel != incoming.Channel || existing.Type != incoming.Type || existing.ResourceID != incoming.ResourceID {
+		return fmt.Errorf("%w: operation %q was already used with a different message target or type", ErrConflict, label)
+	}
+	existingCanon, err := canonicaljson.Marshal(existing.Data)
+	if err != nil {
+		return fmt.Errorf("%w: operation %q existing payload cannot be canonicalized: %v", ErrConflict, label, err)
+	}
+	incomingCanon, err := canonicaljson.Marshal(incoming.Data)
+	if err != nil {
+		return fmt.Errorf("%w: operation %q incoming payload cannot be canonicalized: %v", ErrConflict, label, err)
+	}
+	if !bytes.Equal(existingCanon, incomingCanon) {
+		return fmt.Errorf("%w: operation %q was already used with a different message payload", ErrConflict, label)
+	}
+	return nil
 }

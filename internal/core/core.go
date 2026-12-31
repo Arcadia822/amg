@@ -49,8 +49,15 @@ var (
 	ErrScheduleConflict = errors.New("schedule operation conflict")
 	// ErrConflict reports an ownership or liveness conflict (such as trying to
 	// claim an agent name held by a session whose heartbeat is still active).
-	ErrConflict = errors.New("conflict")
+	ErrConflict = model.ErrConflict
+	// ErrAmbiguous reports a readable lookup key or name that matched more than
+	// one candidate. Inspect AmbiguousError.Candidates or pass an exact ID.
+	ErrAmbiguous = model.ErrAmbiguous
 )
+
+// AmbiguousError carries the query, resource kind, and matching candidate IDs
+// when a readable identifier resolves to multiple resources.
+type AmbiguousError = model.AmbiguousError
 
 // AgentTakeoverStaleHeartbeat is the quiet period required to take over an agent
 // name from an active non-agy session.

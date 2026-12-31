@@ -433,16 +433,32 @@ func (s *InboxStore) ResolveBindings(resolve func(context.Context, string) (mode
 	return nil
 }
 
-// CreateInbox issues a new named Inbox and its receiver token. The name is a
-// display label and is deliberately not globally unique.
+// CreateInbox issues a new named Inbox with a generated inb_<hex> id and its
+// receiver token. The name is a display label and is deliberately not globally unique.
 func (s *InboxStore) CreateInbox(name string, profile model.SessionProfile, creatorSessionID string) (model.AppResource, string, error) {
+	return s.CreateInboxWithID("", name, profile, creatorSessionID)
+}
+
+// CreateInboxWithID issues a new named Inbox using caller-supplied readable slug
+// id when non-empty (rejecting reserved prefixes and duplicate IDs with
+// model.ErrConflict), or generates an inb_<hex> id when id is empty.
+func (s *InboxStore) CreateInboxWithID(id, name string, profile model.SessionProfile, creatorSessionID string) (model.AppResource, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.AppResource{}, "", fmt.Errorf("inbox name is required")
 	}
-	id, err := generateInboxID()
-	if err != nil {
-		return model.AppResource{}, "", err
+	if id != "" {
+		validatedID, err := model.ValidateSlug(id)
+		if err != nil {
+			return model.AppResource{}, "", fmt.Errorf("invalid inbox %w", err)
+		}
+		id = validatedID
+	} else {
+		var err error
+		id, err = generateInboxID()
+		if err != nil {
+			return model.AppResource{}, "", err
+		}
 	}
 	token, err := generateInboxToken()
 	if err != nil {
@@ -466,6 +482,11 @@ func (s *InboxStore) CreateInbox(name string, profile model.SessionProfile, crea
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, existing := range s.instances {
+		if existing.Inbox.ID == id {
+			return model.AppResource{}, "", fmt.Errorf("%w: inbox %q already exists", model.ErrConflict, id)
+		}
+	}
 	record := inboxRecord{
 		Inbox:            instance,
 		Token:            token,
@@ -481,6 +502,47 @@ func (s *InboxStore) CreateInbox(name string, profile model.SessionProfile, crea
 		return model.AppResource{}, "", err
 	}
 	return instance, token, nil
+}
+
+// ResolveInbox resolves an Inbox by exact id (or inbox.<id>) first, then by
+// exact unique display name among owned/visible Inboxes (all Inboxes when both
+// sessionID and ownerID are empty). Multiple matching names return *model.AmbiguousError.
+func (s *InboxStore) ResolveInbox(idOrName, sessionID, ownerID string) (model.AppResource, error) {
+	query := strings.TrimSpace(idOrName)
+	if query == "" {
+		return model.AppResource{}, fmt.Errorf("inbox identifier is required")
+	}
+	exactID := strings.TrimPrefix(query, InboxChannelPrefix)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, record := range s.instances {
+		if record.Inbox.ID == query || record.Inbox.ID == exactID {
+			return record.Inbox, nil
+		}
+	}
+	filterOwned := strings.TrimSpace(sessionID) != "" || strings.TrimSpace(ownerID) != ""
+	var matched []model.AppResource
+	for _, record := range s.instances {
+		if filterOwned && !inboxOwnedBy(record, sessionID, ownerID) {
+			continue
+		}
+		if record.Inbox.Name == query {
+			matched = append(matched, record.Inbox)
+		}
+	}
+	switch len(matched) {
+	case 0:
+		return model.AppResource{}, fmt.Errorf("inbox %q not found", query)
+	case 1:
+		return matched[0], nil
+	default:
+		candidates := make([]string, len(matched))
+		for i, res := range matched {
+			candidates[i] = res.ID
+		}
+		sort.Strings(candidates)
+		return model.AppResource{}, &model.AmbiguousError{Query: query, Kind: "inbox", Candidates: candidates}
+	}
 }
 
 // InboxCredential reveals one instance's receiver token. It is only reachable

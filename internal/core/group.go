@@ -330,9 +330,15 @@ func (s *Service) CreateGroup(ctx context.Context, req model.GroupCreateRequest)
 		}
 	}
 
-	groupID := strings.TrimSpace(req.ID)
+	groupID := req.ID
 	if groupID == "" {
 		groupID = generateID("grp")
+	} else {
+		validatedID, err := model.ValidateSlug(groupID)
+		if err != nil {
+			return model.Group{}, fmt.Errorf("%w: group %v", ErrInvalid, err)
+		}
+		groupID = validatedID
 	}
 	groupKey := strings.TrimSpace(req.Key)
 
@@ -354,7 +360,7 @@ func (s *Service) CreateGroup(ctx context.Context, req model.GroupCreateRequest)
 
 	var dupID string
 	if err := s.db.QueryRowContext(ctx, `SELECT id FROM groups WHERE id = ? LIMIT 1`, groupID).Scan(&dupID); err == nil {
-		return model.Group{}, fmt.Errorf("%w: group %q already exists", ErrInvalid, groupID)
+		return model.Group{}, fmt.Errorf("%w: group %q already exists", ErrConflict, groupID)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return model.Group{}, err
 	}
@@ -407,15 +413,35 @@ func (s *Service) resolveGroupIDLocked(ctx context.Context, idOrKey string) (str
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	if err := s.db.QueryRowContext(ctx, `
-		SELECT id FROM groups WHERE group_key = ?
-		ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC LIMIT 1
-	`, idOrKey).Scan(&id); err == nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM groups WHERE group_key = ? AND status = 'active' LIMIT 1`, idOrKey).Scan(&id); err == nil {
 		return id, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	return "", ErrNotFound
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM groups WHERE group_key = ? ORDER BY updated_at DESC, created_at DESC`, idOrKey)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var candidates []string
+	for rows.Next() {
+		var cand string
+		if scanErr := rows.Scan(&cand); scanErr != nil {
+			return "", scanErr
+		}
+		candidates = append(candidates, cand)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	switch len(candidates) {
+	case 0:
+		return "", ErrNotFound
+	case 1:
+		return candidates[0], nil
+	default:
+		return "", &AmbiguousError{Query: idOrKey, Kind: "group", Candidates: candidates}
+	}
 }
 
 func (s *Service) loadGroupRowLocked(ctx context.Context, groupID string) (model.Group, error) {

@@ -918,6 +918,10 @@ func (r *Registry) AppTools() []model.AppToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "Optional readable slug identifier (^[a-z0-9][a-z0-9_-]{0,63}$). Reserved prefixes (superseded:, session., agent., inbox., channel:) are rejected; omitted generates inb_<hex>.",
+					},
 					"name": map[string]any{
 						"type":        "string",
 						"description": "Display name of the new Inbox",
@@ -1055,6 +1059,7 @@ func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, 
 		return nil, fmt.Errorf("inbox app is unavailable")
 	}
 	var input struct {
+		ID   string `json:"id"`
 		Name string `json:"name"`
 	}
 	if len(args) > 0 {
@@ -1071,7 +1076,7 @@ func (r *Registry) callInboxCreate(ctx context.Context, caller model.CallerRef, 
 			profile = resolved
 		}
 	}
-	inst, token, err := r.inbox.CreateInbox(input.Name, profile, caller.SessionID)
+	inst, token, err := r.inbox.CreateInboxWithID(input.ID, input.Name, profile, caller.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1232,6 +1237,14 @@ func (r *Registry) ResolveTarget(target string) (string, string) {
 	}
 	r.mu.RUnlock()
 	return "", ""
+}
+
+// ResolveInbox resolves a named Inbox by exact id/inbox.<id> or unique name.
+func (r *Registry) ResolveInbox(idOrName, sessionID, ownerID string) (model.AppResource, error) {
+	if r.inbox == nil {
+		return model.AppResource{}, fmt.Errorf("inbox app is unavailable")
+	}
+	return r.inbox.ResolveInbox(idOrName, sessionID, ownerID)
 }
 
 // ResolveTargetApp resolves a target address to its destination App.

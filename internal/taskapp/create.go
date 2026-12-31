@@ -27,6 +27,8 @@ func receiptSubscriptionID(taskID string) string { return "task.rcpt." + taskID 
 func deadlineOperationID(taskID string) string { return "task.dl." + taskID }
 
 type createInput struct {
+	ID          string          `json:"id"`
+	Key         string          `json:"key"`
 	Receiver    string          `json:"receiver"`
 	Instruction string          `json:"instruction"`
 	Title       string          `json:"title"`
@@ -64,6 +66,21 @@ func parseCreateInput(args json.RawMessage) (createInput, model.ReceiverTarget, 
 		if err := json.Unmarshal(args, &in); err != nil {
 			return in, model.ReceiverTarget{}, nil, errf(CodeInvalidArgument, "invalid arguments: %v", err)
 		}
+	}
+	if in.ID != "" && in.Key != "" && in.ID != in.Key {
+		return in, model.ReceiverTarget{}, nil, errf(CodeInvalidArgument, "id and key conflict; supply only one")
+	}
+	slug := in.ID
+	if slug == "" {
+		slug = in.Key
+	}
+	if slug != "" {
+		validatedID, err := model.ValidateSlug(slug)
+		if err != nil {
+			return in, model.ReceiverTarget{}, nil, errf(CodeInvalidArgument, "task %v", err)
+		}
+		in.ID = validatedID
+		in.Key = validatedID
 	}
 	target, err := parseReceiver(in.Receiver)
 	if err != nil {
@@ -172,7 +189,11 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 			ProfileGeneration: rules[0].ProfileGeneration,
 			TargetSessionID:   rules[0].TargetSessionID,
 		}
-		taskID = newID("tsk")
+		if in.ID != "" {
+			taskID = in.ID
+		} else {
+			taskID = newID("tsk")
+		}
 		createdAt := a.now()
 		err = a.mutate(ctx, scope, func(s *store) (bool, error) {
 			if opKey != "" {
@@ -184,6 +205,9 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 					return false, nil
 				}
 			}
+			if _, exists := s.Tasks[taskID]; exists {
+				return false, errf(CodeTaskConflict, "task %q already exists", taskID)
+			}
 			if len(s.Tasks) >= MaxTasks {
 				return false, errf(CodeStoreFull, "the task store already holds %d tasks", MaxTasks)
 			}
@@ -192,6 +216,7 @@ func (a *App) Create(ctx context.Context, scope model.ToolCallScope, args json.R
 			}
 			task := &TaskRecord{
 				ID:          taskID,
+				Key:         in.Key,
 				Rev:         1,
 				Status:      StatusPreparing,
 				CreatedAt:   createdAt,

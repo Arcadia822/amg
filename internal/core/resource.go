@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -125,6 +126,127 @@ func (s *Service) AppResourceOwner(ctx context.Context, appID, resourceID string
 		return model.AppResource{}, err
 	}
 	return s.resourceLocked(ctx, appID, resourceID)
+}
+
+// ResolveResource resolves an App resource by exact resource_id first, then by
+// exact case-insensitive Name or Channel. When multiple resources match the
+// readable name/channel (or resource_id across apps when appID is empty), it
+// returns an *AmbiguousError listing the candidate IDs.
+func (s *Service) ResolveResource(ctx context.Context, appID, idOrName string) (model.AppResource, error) {
+	appID = strings.TrimSpace(appID)
+	query := strings.TrimSpace(idOrName)
+	if query == "" {
+		return model.AppResource{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return model.AppResource{}, ErrClosed
+	}
+
+	type candidate struct {
+		appID    string
+		resource model.AppResource
+	}
+	seen := make(map[resourceGateKey]struct{})
+	var all []candidate
+	add := func(aid string, res model.AppResource) {
+		key := resourceGateKey{appID: aid, resourceID: res.ID}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		all = append(all, candidate{appID: aid, resource: res})
+	}
+
+	if appID != "" {
+		if err := s.reconcileResourcesLocked(ctx, appID); err != nil {
+			return model.AppResource{}, err
+		}
+	}
+	querySQL := `SELECT app_id, resource_json, owner_id FROM app_resources`
+	var args []any
+	if appID != "" {
+		querySQL += ` WHERE app_id = ?`
+		args = append(args, appID)
+	}
+	rows, err := s.db.QueryContext(ctx, querySQL, args...)
+	if err != nil {
+		return model.AppResource{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rowAppID, raw, owner string
+		if scanErr := rows.Scan(&rowAppID, &raw, &owner); scanErr != nil {
+			return model.AppResource{}, scanErr
+		}
+		var res model.AppResource
+		if unmarshalErr := json.Unmarshal([]byte(raw), &res); unmarshalErr != nil {
+			return model.AppResource{}, unmarshalErr
+		}
+		res.OwnerID = owner
+		add(rowAppID, res)
+	}
+	if err := rows.Err(); err != nil {
+		return model.AppResource{}, err
+	}
+
+	if s.catalog != nil {
+		for _, app := range s.catalog.Apps() {
+			if appID != "" && app.ID != appID {
+				continue
+			}
+			for _, res := range app.Resources {
+				add(app.ID, res)
+			}
+		}
+	}
+
+	formatCandidate := func(c candidate) string {
+		if appID != "" {
+			return c.resource.ID
+		}
+		return c.appID + ":" + c.resource.ID
+	}
+
+	var exact []candidate
+	for _, c := range all {
+		if c.resource.ID == query {
+			exact = append(exact, c)
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0].resource, nil
+	}
+	if len(exact) > 1 {
+		ids := make([]string, len(exact))
+		for i, c := range exact {
+			ids[i] = formatCandidate(c)
+		}
+		sort.Strings(ids)
+		return model.AppResource{}, &AmbiguousError{Query: query, Kind: "resource", Candidates: ids}
+	}
+
+	var matched []candidate
+	for _, c := range all {
+		if strings.EqualFold(c.resource.Name, query) || (c.resource.Channel != "" && strings.EqualFold(c.resource.Channel, query)) {
+			matched = append(matched, c)
+		}
+	}
+	switch len(matched) {
+	case 0:
+		return model.AppResource{}, fmt.Errorf("%w: resource %q", ErrNotFound, query)
+	case 1:
+		return matched[0].resource, nil
+	default:
+		ids := make([]string, len(matched))
+		for i, c := range matched {
+			ids[i] = formatCandidate(c)
+		}
+		sort.Strings(ids)
+		return model.AppResource{}, &AmbiguousError{Query: query, Kind: "resource", Candidates: ids}
+	}
 }
 
 func (s *Service) BindAppResource(ctx context.Context, appID, resourceID, ownerID string) (model.AppResource, error) {

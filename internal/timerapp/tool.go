@@ -34,6 +34,10 @@ func ToolDefinitions() []model.AppToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "Optional readable timer slug identifier (^[a-z0-9][a-z0-9_-]{0,63}$). Must be unique; omitted generates tmr_<hex>.",
+					},
 					"at": map[string]any{
 						"type":        "string",
 						"description": "Absolute RFC 3339 time of a one-shot occurrence",
@@ -113,6 +117,7 @@ func ToolDefinitions() []model.AppToolDefinition {
 // setArgs is the typed form of amg_timer_set. Pointer fields make an omitted
 // schedule field distinguishable from an empty one.
 type setArgs struct {
+	ID     string          `json:"id"`
 	At     *string         `json:"at"`
 	In     *string         `json:"in"`
 	Every  *string         `json:"every"`
@@ -205,9 +210,18 @@ func (a *App) set(ctx context.Context, call model.AppToolCall, args json.RawMess
 		if err != nil || len(replay) > 0 || record != nil {
 			return false, err
 		}
-		id, err := newTimerID()
-		if err != nil {
-			return false, err
+		var id string
+		if request.ID != "" {
+			if _, exists := doc.Timers[request.ID]; exists {
+				return false, fmt.Errorf("%w: %w: timer %q already exists", ErrConflict, model.ErrConflict, request.ID)
+			}
+			id = request.ID
+		} else {
+			var err error
+			id, err = newTimerID()
+			if err != nil {
+				return false, err
+			}
 		}
 		if err := checkCapacity(doc, now, true, opKey != ""); err != nil {
 			return false, err
@@ -293,6 +307,7 @@ func (a *App) finishPreparation(ctx context.Context, call model.AppToolCall, rec
 }
 
 type setRequest struct {
+	ID   string
 	Mode string
 	Kind model.ScheduleKind
 	Spec ScheduleSpec
@@ -305,6 +320,13 @@ func parseSetArgs(args json.RawMessage) (setRequest, error) {
 	if err := decodeArgs(args, &in); err != nil {
 		return setRequest{}, err
 	}
+	if in.ID != "" {
+		validatedID, err := model.ValidateSlug(in.ID)
+		if err != nil {
+			return setRequest{}, fmt.Errorf("%w: timer %v", ErrInvalidSchedule, err)
+		}
+		in.ID = validatedID
+	}
 	present := 0
 	for _, field := range []*string{in.At, in.In, in.Every, in.Cron} {
 		if field != nil {
@@ -314,7 +336,7 @@ func parseSetArgs(args json.RawMessage) (setRequest, error) {
 	if present != 1 {
 		return setRequest{}, fmt.Errorf("%w: exactly one of at, in, every or cron is required", ErrInvalidSchedule)
 	}
-	request := setRequest{Note: strings.TrimSpace(in.Note), Mode: modeSession}
+	request := setRequest{ID: in.ID, Note: strings.TrimSpace(in.Note), Mode: modeSession}
 	switch strings.TrimSpace(in.Target) {
 	case "", "session":
 		request.Mode = modeSession

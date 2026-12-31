@@ -29,6 +29,14 @@ func ToolDefinitions() []model.AppToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "Optional readable task slug identifier (^[a-z0-9][a-z0-9_-]{0,63}$). Must be unique; omitted generates tsk_<hex>.",
+					},
+					"key": map[string]any{
+						"type":        "string",
+						"description": "Alias for id: optional readable task slug identifier (^[a-z0-9][a-z0-9_-]{0,63}$).",
+					},
 					"receiver": map[string]any{
 						"type":        "string",
 						"description": "Typed dispatch target: session:<AMG Session ID> or agent:<registered Agent identity>.",

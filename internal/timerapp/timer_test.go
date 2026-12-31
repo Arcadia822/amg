@@ -1166,3 +1166,34 @@ func TestCanonicalHashAndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("expected legacy conflict on payload mismatch, got %v", err)
 	}
 }
+
+func TestTimerReadableID(t *testing.T) {
+	h := newHarness(t, model.CallerRef{SessionID: "sess_tid", OwnerID: "owner_tid", OperationID: "op-tid-1"})
+
+	// Invalid slug rejected.
+	if _, err := h.set(`{"id":"Bad.Timer","in":"5m"}`); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("expected ErrInvalidSchedule for bad timer id, got %v", err)
+	}
+	// Readable slug accepted.
+	first, err := h.set(`{"id":"daily-standup","in":"5m","note":"standup"}`)
+	if err != nil {
+		t.Fatalf("set readable id failed: %v", err)
+	}
+	if first.TimerID != "daily-standup" {
+		t.Fatalf("timer_id = %q, want daily-standup", first.TimerID)
+	}
+	// Non-replay duplicate id fails with ErrConflict wrapping model.ErrConflict.
+	h2 := newHarnessFor(h, model.CallerRef{SessionID: "sess_tid", OwnerID: "owner_tid", OperationID: "op-tid-2"})
+	_, err = h2.set(`{"id":"daily-standup","in":"10m"}`)
+	if !errors.Is(err, ErrConflict) || !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("expected ErrConflict/model.ErrConflict on duplicate timer id, got %v", err)
+	}
+	// Omitted id still falls back to tmr_<hex>.
+	gen, err := h2.set(`{"in":"10m"}`)
+	if err != nil {
+		t.Fatalf("set generated id failed: %v", err)
+	}
+	if !strings.HasPrefix(gen.TimerID, "tmr_") {
+		t.Fatalf("expected tmr_ prefix, got %q", gen.TimerID)
+	}
+}

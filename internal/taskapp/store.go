@@ -1,6 +1,7 @@
 package taskapp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -196,6 +197,7 @@ type OpRecord struct {
 // TaskRecord is one task's complete domain record.
 type TaskRecord struct {
 	ID     string `json:"id"`
+	Key    string `json:"key,omitempty"`
 	Rev    uint64 `json:"rev"`
 	Status string `json:"status"`
 	// Receiver pins the one new-session rule this Task dispatches to, and
@@ -365,4 +367,99 @@ func registerEffect(t *TaskRecord, id, eventType string, occurredAt time.Time, e
 		State:         EffectPending,
 	})
 	return nil
+}
+
+// Unwrap maps conflict and ambiguity codes onto the shared model sentinels so
+// outer layers can classify HTTP status codes uniformly.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.Code {
+	case CodeTaskConflict:
+		return model.ErrConflict
+	case CodeAmbiguousReceiver:
+		return model.ErrAmbiguous
+	case CodeTaskNotFound:
+		return nil
+	default:
+		return nil
+	}
+}
+
+// DiagnosticsSnapshot is the read-only task health view exposed to outer
+// diagnostic endpoints without leaking internal store structures.
+type DiagnosticsSnapshot struct {
+	Active         int `json:"active"`
+	Preparing      int `json:"preparing"`
+	Orphaned24h    int `json:"orphaned_24h"`
+	PendingEffects int `json:"pending_effects"`
+	UnknownEffects int `json:"unknown_effects"`
+}
+
+// LookupTask returns a cloned read-only TaskRecord matching taskID, or
+// (nil, false, nil) when no task with that ID exists.
+func (a *App) LookupTask(ctx context.Context, taskID string) (*TaskRecord, bool, error) {
+	if a == nil || a.bg == nil || taskID == "" {
+		return nil, false, nil
+	}
+	s, err := a.read(ctx, a.bg)
+	if err != nil {
+		return nil, false, err
+	}
+	t := s.Tasks[taskID]
+	if t == nil {
+		return nil, false, nil
+	}
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return nil, false, err
+	}
+	var cloned TaskRecord
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		return nil, false, err
+	}
+	return &cloned, true, nil
+}
+
+// DiagnosticsCounts returns read-only counts of active, preparing, recently
+// orphaned tasks, and pending/unknown effects.
+func (a *App) DiagnosticsCounts(ctx context.Context) (DiagnosticsSnapshot, error) {
+	var snap DiagnosticsSnapshot
+	if a == nil || a.bg == nil {
+		return snap, nil
+	}
+	s, err := a.read(ctx, a.bg)
+	if err != nil {
+		return snap, err
+	}
+	cutoff := a.now().Add(-24 * time.Hour)
+	for _, t := range s.Tasks {
+		if t == nil {
+			continue
+		}
+		switch t.Status {
+		case StatusPreparing:
+			snap.Preparing++
+			snap.Active++
+		case StatusAssigned, StatusAccepted:
+			snap.Active++
+		case StatusOrphaned:
+			if (t.TerminalAt != nil && !t.TerminalAt.Before(cutoff)) || !t.UpdatedAt.Before(cutoff) {
+				snap.Orphaned24h++
+			}
+		}
+		for _, eff := range t.Effects {
+			if eff == nil {
+				continue
+			}
+			switch eff.State {
+			case EffectPending:
+				snap.PendingEffects++
+			case EffectUnknown:
+				snap.UnknownEffects++
+			}
+		}
+	}
+	return snap, nil
 }
