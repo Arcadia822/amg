@@ -23,15 +23,16 @@ type traceStage struct {
 	ID        string `json:"id,omitempty"`
 	RefID     string `json:"ref_id,omitempty"`
 	Actor     string `json:"actor,omitempty"`
+	Target    string `json:"target,omitempty"`
 }
 
 type traceDocument struct {
-	Schema      string         `json:"schema"`
-	Query       string         `json:"query"`
-	MatchedKind string         `json:"matched_kind"`
-	Summary     string         `json:"summary"`
-	Timeline    []traceStage   `json:"timeline"`
-	RelatedIDs  map[string]any `json:"related_ids,omitempty"`
+	Schema      string          `json:"schema"`
+	Query       string          `json:"query"`
+	MatchedKind string          `json:"matched_kind"`
+	Summary     json.RawMessage `json:"summary,omitempty"`
+	Timeline    []traceStage    `json:"timeline"`
+	RelatedIDs  map[string]any  `json:"related_ids,omitempty"`
 }
 
 func runTrace(args []string) error {
@@ -92,9 +93,7 @@ func printTraceHuman(w *os.File, doc traceDocument) {
 		kind = "unknown"
 	}
 	fmt.Fprintf(w, "Trace: %s (%s)\n", query, kind)
-	if doc.Summary != "" {
-		fmt.Fprintf(w, "Summary: %s\n", doc.Summary)
-	}
+	printTraceSummary(w, doc.Summary)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Timeline:")
 	if len(doc.Timeline) == 0 {
@@ -133,43 +132,95 @@ func printTraceHuman(w *os.File, doc traceDocument) {
 			if ref != "" {
 				line += fmt.Sprintf(" (%s)", ref)
 			}
-			if strings.TrimSpace(stage.Actor) != "" {
-				line += fmt.Sprintf(" [by %s]", stage.Actor)
+			actor := strings.TrimSpace(stage.Actor)
+			target := strings.TrimSpace(stage.Target)
+			switch {
+			case actor != "" && target != "":
+				line += fmt.Sprintf(" [%s -> %s]", actor, target)
+			case actor != "":
+				line += fmt.Sprintf(" [by %s]", actor)
+			case target != "":
+				line += fmt.Sprintf(" [-> %s]", target)
 			}
 			fmt.Fprintln(w, strings.TrimRight(line, " "))
 		}
 	}
-	if len(doc.RelatedIDs) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Related IDs:")
-		keys := make([]string, 0, len(doc.RelatedIDs))
-		for k := range doc.RelatedIDs {
+	printTraceRelatedIDs(w, doc.RelatedIDs)
+}
+
+func printTraceSummary(w *os.File, raw json.RawMessage) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return
+	}
+	var str string
+	if json.Unmarshal([]byte(trimmed), &str) == nil {
+		if strings.TrimSpace(str) != "" {
+			fmt.Fprintf(w, "Summary: %s\n", str)
+		}
+		return
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) == nil {
+		if len(obj) == 0 {
+			return
+		}
+		fmt.Fprintln(w, "Summary:")
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			v := doc.RelatedIDs[k]
-			switch typed := v.(type) {
-			case string:
-				if strings.TrimSpace(typed) != "" {
-					fmt.Fprintf(w, "  %s: %s\n", k, typed)
-				}
-			case []any:
-				items := make([]string, 0, len(typed))
-				for _, item := range typed {
-					s := strings.TrimSpace(fmt.Sprint(item))
-					if s != "" {
-						items = append(items, s)
-					}
-				}
-				if len(items) > 0 {
-					fmt.Fprintf(w, "  %s: %s\n", k, strings.Join(items, ", "))
-				}
-			default:
-				if v != nil {
-					fmt.Fprintf(w, "  %s: %v\n", k, v)
-				}
+			fmt.Fprintf(w, "  %s: %s\n", k, formatTraceValue(obj[k]))
+		}
+		return
+	}
+	fmt.Fprintf(w, "Summary: %s\n", trimmed)
+}
+
+func formatTraceValue(v any) string {
+	switch typed := v.(type) {
+	case string:
+		return typed
+	case []any:
+		items := make([]string, 0, len(typed))
+		for _, item := range typed {
+			s := strings.TrimSpace(formatTraceValue(item))
+			if s != "" {
+				items = append(items, s)
 			}
+		}
+		return strings.Join(items, ", ")
+	case map[string]any:
+		b, err := json.Marshal(typed)
+		if err == nil {
+			return string(b)
+		}
+		return fmt.Sprint(typed)
+	default:
+		if v == nil {
+			return ""
+		}
+		return fmt.Sprint(v)
+	}
+}
+
+func printTraceRelatedIDs(w *os.File, related map[string]any) {
+	if len(related) == 0 {
+		return
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Related IDs:")
+	keys := make([]string, 0, len(related))
+	for k := range related {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		formatted := strings.TrimSpace(formatTraceValue(related[k]))
+		if formatted != "" {
+			fmt.Fprintf(w, "  %s: %s\n", k, formatted)
 		}
 	}
 }

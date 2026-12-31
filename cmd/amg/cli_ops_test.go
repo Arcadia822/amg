@@ -149,6 +149,77 @@ func TestTraceHumanAndJSON(t *testing.T) {
 	}
 }
 
+func TestTraceCoreWireSchemaObjectSummary(t *testing.T) {
+	useIsolatedClientConfig(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/trace/evt_wire" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"schema": "amg.trace.v1",
+			"query": "evt_wire",
+			"matched_kind": "event",
+			"summary": {
+				"channel": "inbox.ops",
+				"status": "delivered",
+				"event_type": "message.created"
+			},
+			"timeline": [
+				{
+					"at": "2026-12-31T10:05:00Z",
+					"stage": "event",
+					"status": "ingested",
+					"actor": "sess_sender",
+					"target": "inbox.ops",
+					"ref_id": "evt_wire",
+					"detail": "accepted into stream"
+				},
+				{
+					"at": "2026-12-31T10:05:01Z",
+					"stage": "trigger",
+					"status": "completed",
+					"target": "sess_worker",
+					"ref_id": "trg_99",
+					"detail": "notified session"
+				}
+			],
+			"related_ids": {
+				"events": ["evt_wire"],
+				"triggers": ["trg_99"],
+				"sessions": ["sess_sender", "sess_worker"]
+			}
+		}`)
+	}))
+	defer srv.Close()
+
+	human := captureStdout(t, func() {
+		if err := run([]string{"trace", "evt_wire", "--url", srv.URL}); err != nil {
+			t.Fatalf("trace wire schema failed: %v", err)
+		}
+	})
+	for _, want := range []string{
+		"Trace: evt_wire (event)",
+		"Summary:",
+		"channel: inbox.ops",
+		"event_type: message.created",
+		"status: delivered",
+		"2026-12-31T10:05:00Z",
+		"event:ingested",
+		"accepted into stream (evt_wire) [sess_sender -> inbox.ops]",
+		"trigger:completed",
+		"notified session (trg_99) [-> sess_worker]",
+		"events: evt_wire",
+		"sessions: sess_sender, sess_worker",
+		"triggers: trg_99",
+	} {
+		if !strings.Contains(human, want) {
+			t.Errorf("trace wire human output missing %q:\n%s", want, human)
+		}
+	}
+}
+
 func TestAgentCreateSetListClaim(t *testing.T) {
 	useIsolatedClientConfig(t)
 	var lastMethod, lastPath string
