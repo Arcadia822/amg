@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/api"
+	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/harness/setup"
 	"github.com/arcadia/amg/pkg/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -871,5 +873,85 @@ func TestMCPExplicitSessionEnvEmptyFailsWithoutFallback(t *testing.T) {
 	}
 	if requests != 0 {
 		t.Errorf("the gateway was contacted %d times despite a missing authoritative session id", requests)
+	}
+}
+
+func TestConnectBindingSyncHarnessesAndTip(t *testing.T) {
+	dir := t.TempDir()
+	clientPath := filepath.Join(dir, "client.json")
+	stateDir := filepath.Join(dir, "setup")
+	configRoot := filepath.Join(dir, "home")
+	t.Setenv("AMG_CLIENT_CONFIG", clientPath)
+	t.Setenv("AMG_SETUP_STATE_DIR", stateDir)
+	t.Setenv("AMG_TOKEN_FILE", "")
+
+	newGW := func() *httptest.Server {
+		return httptest.NewServer(withGatewayHello(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/tool-schemas" {
+				writeAmgToolCatalog(w)
+				return
+			}
+			http.NotFound(w, r)
+		})))
+	}
+	serverA := newGW()
+	defer serverA.Close()
+	serverB := newGW()
+	defer serverB.Close()
+
+	integ, ok := harness.Get("claude-code")
+	if !ok {
+		t.Fatal("claude-code missing")
+	}
+	if _, err := setup.Setup(integ, setup.Options{
+		Harness:    integ.ID,
+		ConfigRoot: configRoot,
+		StateDir:   stateDir,
+		GatewayURL: serverA.URL,
+		AMGBinary:  "/usr/local/bin/amg",
+		NoPrompt:   true,
+	}); err != nil {
+		t.Fatalf("initial setup failed: %v", err)
+	}
+	claudeFile := filepath.Join(configRoot, ".claude.json")
+
+	// Human connect without --sync-harnesses prints a 1-line tip and leaves .claude.json alone.
+	humanOut := captureStdout(t, func() {
+		if err := run([]string{"connect", serverB.URL}); err != nil {
+			t.Fatalf("connect human failed: %v", err)
+		}
+	})
+	if !strings.Contains(humanOut, "amg setup --all --upgrade") {
+		t.Errorf("expected sync tip in human output:\n%s", humanOut)
+	}
+	if got := readText(t, claudeFile); !strings.Contains(got, serverA.URL) {
+		t.Errorf("connect without --sync-harnesses modified .claude.json:\n%s", got)
+	}
+
+	// --json without --sync-harnesses stays clean with no synced_harnesses field.
+	jsonOut := captureStdout(t, func() {
+		if err := run([]string{"connect", serverB.URL, "--json"}); err != nil {
+			t.Fatalf("connect json failed: %v", err)
+		}
+	})
+	if strings.Contains(jsonOut, "synced_harnesses") || strings.Contains(jsonOut, "tip:") {
+		t.Errorf("unexpected extra output in json mode:\n%s", jsonOut)
+	}
+
+	// --sync-harnesses updates installed harness to serverB.
+	syncOut := captureStdout(t, func() {
+		if err := run([]string{"connect", serverB.URL, "--sync-harnesses", "--json"}); err != nil {
+			t.Fatalf("connect --sync-harnesses failed: %v", err)
+		}
+	})
+	var report ConnectBindingReport
+	if err := json.Unmarshal([]byte(syncOut), &report); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, syncOut)
+	}
+	if len(report.SyncedHarnesses) != 1 || report.SyncedHarnesses[0] != "claude-code" {
+		t.Fatalf("synced_harnesses = %v, want [claude-code]", report.SyncedHarnesses)
+	}
+	if got := readText(t, claudeFile); !strings.Contains(got, serverB.URL) {
+		t.Errorf(".claude.json was not updated to serverB:\n%s", got)
 	}
 }

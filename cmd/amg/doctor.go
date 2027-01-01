@@ -23,6 +23,7 @@ import (
 	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/harness/setup"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/pkg/model"
 )
@@ -193,9 +194,10 @@ type doctorOptions struct {
 	URL     string
 	Session string
 	Harness string
-	Config  string
-	DataDir string
-	Only    []string
+	Config   string
+	DataDir  string
+	StateDir string
+	Only     []string
 	// Token is the credential the caller supplied, already read from its file by
 	// the CLI wrapper: a named but unreadable token file is an invocation error,
 	// never a silent unauthenticated probe.
@@ -357,6 +359,9 @@ func doctor(ctx context.Context, opts doctorOptions) (DoctorReport, int) {
 	}
 	if selected[layerHarness] {
 		add(harnessCheck(ctx, opts, subscribers, subscribersErr))
+		if pluginCheck, emit := harnessPluginsCheck(opts); emit {
+			add(pluginCheck)
+		}
 	}
 	if selected[layerRunners] {
 		add(runtimeCheckWithDiag(ctx, probe, diag, diagErr))
@@ -412,7 +417,7 @@ func layerForCheckID(id string) string {
 		return layerConfig
 	case "storage", "vault":
 		return layerStorage
-	case "harness":
+	case "harness", "harness.plugins":
 		return layerHarness
 	case "runtime":
 		return layerRunners
@@ -531,6 +536,12 @@ func checkSummaryText(c DoctorCheck) string {
 		return "harness installed and wired"
 	case "harness.wiring_unverified":
 		return "harness wiring unverified"
+	case "harness.plugins_ok":
+		return "installed harness plugin(s) up to date"
+	case "harness.plugin_drift":
+		return "installed harness plugin(s) drifted"
+	case "harness.plugins_unverified":
+		return "harness plugin drift unverified"
 	case "runtime.not_configured":
 		return "no runtimes registered"
 	case "runtime.online":
@@ -1156,6 +1167,93 @@ func harnessCheck(ctx context.Context, opts doctorOptions, subscribers []model.S
 			integration.ID, detected.BinaryPath, version, len(facts.ActiveSessions), endpointNote)
 	}
 	return check
+}
+
+type harnessPluginDriftFact struct {
+	Harness          string `json:"harness"`
+	InstalledVersion string `json:"installed_version,omitempty"`
+	CurrentVersion   string `json:"current_version"`
+	NeedsUpgrade     bool   `json:"needs_upgrade"`
+	Reason           string `json:"reason,omitempty"`
+}
+
+func harnessPluginsCheck(opts doctorOptions) (DoctorCheck, bool) {
+	stateDir := setupStateDir(opts.StateDir)
+	installed, err := setup.ListInstalledRecords(stateDir)
+	if err != nil {
+		return DoctorCheck{
+			ID:     "harness.plugins",
+			Layer:  layerHarness,
+			Status: statusUnknown,
+			Code:   "harness.plugins_unverified",
+			Detail: fmt.Sprintf("could not inspect setup records in %s: %v", stateDir, err),
+		}, true
+	}
+	if len(installed) == 0 {
+		return DoctorCheck{}, false
+	}
+
+	var drifted []string
+	var reasons []string
+	facts := make([]harnessPluginDriftFact, 0, len(installed))
+	for _, id := range installed {
+		integ, ok := harness.Get(id)
+		if !ok {
+			continue
+		}
+		drift, derr := setup.InspectDrift(integ, setup.Options{StateDir: stateDir})
+		if derr != nil {
+			return DoctorCheck{
+				ID:             "harness.plugins",
+				Layer:          layerHarness,
+				Status:         statusUnknown,
+				Code:           "harness.plugins_unverified",
+				TargetResource: id,
+				Detail:         fmt.Sprintf("could not inspect drift for %s: %v", id, derr),
+			}, true
+		}
+		facts = append(facts, harnessPluginDriftFact{
+			Harness:          id,
+			InstalledVersion: drift.InstalledVersion,
+			CurrentVersion:   drift.CurrentVersion,
+			NeedsUpgrade:     drift.NeedsUpgrade,
+			Reason:           drift.Reason,
+		})
+		if drift.NeedsUpgrade {
+			drifted = append(drifted, id)
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", id, drift.Reason))
+		}
+	}
+	if len(facts) == 0 {
+		return DoctorCheck{}, false
+	}
+	if len(drifted) > 0 {
+		next := fmt.Sprintf("amg setup %s --upgrade", drifted[0])
+		target := drifted[0]
+		if len(drifted) > 1 {
+			next = "amg setup --all --upgrade"
+			target = strings.Join(drifted, ",")
+		}
+		return DoctorCheck{
+			ID:             "harness.plugins",
+			Layer:          layerHarness,
+			Status:         statusWarn,
+			Code:           "harness.plugin_drift",
+			TargetResource: target,
+			Detail:         fmt.Sprintf("%d/%d installed harness plugin(s) have drift: %s", len(drifted), len(facts), strings.Join(reasons, ", ")),
+			NextAction:     next,
+			Suggestion:     next,
+			Facts:          facts,
+		}, true
+	}
+	return DoctorCheck{
+		ID:     "harness.plugins",
+		Layer:  layerHarness,
+		Status: statusOK,
+		Code:   "harness.plugins_ok",
+		Detail: fmt.Sprintf("all %d installed harness plugin(s) match the current version and artifact digest", len(facts)),
+		Facts:  facts,
+	}, true
 }
 
 func capabilityStatuses(c harness.Capabilities) map[string]string {

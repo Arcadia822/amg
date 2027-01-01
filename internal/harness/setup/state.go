@@ -146,12 +146,14 @@ type Record struct {
 	// RootIdentity is the config root as it resolved when the record was
 	// created; every later run must still resolve to it.
 	RootIdentity *RootIdentity `json:"root_identity,omitempty"`
-	GatewayURL   string        `json:"gateway_url"`
-	TokenFile    string        `json:"token_file,omitempty"`
-	AMGBinary    string        `json:"amg_binary"`
-	CreatedAt    string        `json:"created_at"`
-	UpdatedAt    string        `json:"updated_at"`
-	Files        []FileRecord  `json:"files"`
+	GatewayURL       string        `json:"gateway_url"`
+	TokenFile        string        `json:"token_file,omitempty"`
+	AMGBinary        string        `json:"amg_binary"`
+	InstalledVersion string        `json:"installed_version,omitempty"`
+	ArtifactDigest   string        `json:"artifact_digest,omitempty"`
+	CreatedAt        string        `json:"created_at"`
+	UpdatedAt        string        `json:"updated_at"`
+	Files            []FileRecord  `json:"files"`
 }
 
 func digest(data []byte) string {

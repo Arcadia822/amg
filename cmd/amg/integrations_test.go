@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/harness/setup"
 )
 
 // runIntegrationsCapture runs runIntegrations with stdout captured by the shared
@@ -66,13 +69,86 @@ func TestIntegrationsUnknownHarnessFails(t *testing.T) {
 	}
 }
 
-func TestIntegrationsRequiresJSONFlag(t *testing.T) {
-	_, err := runIntegrationsCapture(t, "--no-probe")
-	if err == nil {
-		t.Fatal("expected error when --json is omitted")
+func TestIntegrationsDefaultPrintsHumanTable(t *testing.T) {
+	out, err := runIntegrationsCapture(t, "--no-probe")
+	if err != nil {
+		t.Fatalf("expected human table without --json, got error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "--json") {
-		t.Errorf("expected --json requirement error, got: %v", err)
+	for _, want := range []string{"HARNESS", "DETECTED", "SETUP", "VERSION", "DRIFT", "omp", "codex", "claude-code", "pi"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("human table missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestIntegrationsShowsDriftInTableAndJSON(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	integ, ok := harness.Get("claude-code")
+	if !ok {
+		t.Fatal("claude-code missing from registry")
+	}
+	if _, err := setup.Setup(integ, setup.Options{
+		Harness:    integ.ID,
+		ConfigRoot: root,
+		StateDir:   state,
+		GatewayURL: "http://127.0.0.1:19999",
+		AMGBinary:  "/usr/local/bin/amg",
+		NoPrompt:   true,
+	}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	recPath := filepath.Join(state, "records", "claude-code.json")
+	raw, err := os.ReadFile(recPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	delete(rec, "installed_version")
+	delete(rec, "artifact_digest")
+	updated, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(recPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	humanOut, err := runIntegrationsCapture(t, "--harness", "claude-code", "--state-dir", state)
+	if err != nil {
+		t.Fatalf("human integrations failed: %v", err)
+	}
+	for _, want := range []string{"claude-code", "installed", "legacy", "missing_version_metadata"} {
+		if !strings.Contains(humanOut, want) {
+			t.Errorf("human output missing %q:\n%s", want, humanOut)
+		}
+	}
+
+	jsonOut, err := runIntegrationsCapture(t, "--json", "--harness", "claude-code", "--state-dir", state)
+	if err != nil {
+		t.Fatalf("json integrations failed: %v", err)
+	}
+	var payload struct {
+		Schema       string `json:"schema"`
+		Integrations []struct {
+			harness.Integration
+			CurrentVersion string `json:"current_version"`
+			NeedsUpgrade   bool   `json:"needs_upgrade"`
+			DriftReason    string `json:"drift_reason"`
+		} `json:"integrations"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, jsonOut)
+	}
+	if len(payload.Integrations) != 1 {
+		t.Fatalf("expected 1 integration, got %d", len(payload.Integrations))
+	}
+	item := payload.Integrations[0]
+	if item.ID != "claude-code" || !item.NeedsUpgrade || item.DriftReason != "missing_version_metadata" || item.CurrentVersion == "" {
+		t.Fatalf("unexpected drift json: %+v", item)
 	}
 }
 

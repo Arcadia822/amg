@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/arcadia/amg/internal/clientconfig"
+	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/harness/setup"
 	"github.com/arcadia/amg/pkg/model"
 )
 
@@ -70,10 +72,11 @@ type ConnectBindingReport struct {
 	ClientConfig string          `json:"client_config"`
 	GatewayURL   string          `json:"gateway_url"`
 	Gateway      GatewayIdentity `json:"gateway"`
-	TokenFile    string          `json:"token_file,omitempty"`
-	Warnings     []string        `json:"warnings"`
-	Missing      []string        `json:"missing,omitempty"`
-	NextSteps    []string        `json:"next_steps,omitempty"`
+	TokenFile       string          `json:"token_file,omitempty"`
+	SyncedHarnesses []string        `json:"synced_harnesses,omitempty"`
+	Warnings        []string        `json:"warnings"`
+	Missing         []string        `json:"missing,omitempty"`
+	NextSteps       []string        `json:"next_steps,omitempty"`
 }
 
 func runConnect(args []string) error {
@@ -178,12 +181,13 @@ func runConnectBinding(args []string) error {
 	f.SetOutput(os.Stderr)
 	urlFlag := f.String("url", "", "Gateway URL (alternative to the positional URL)")
 	tokenFile := f.String("token-file", "", "Path to private bearer token file (default: AMG_TOKEN_FILE, or the binding for this gateway)")
+	syncHarnesses := f.Bool("sync-harnesses", false, "Re-run setup for locally installed harness integrations against the new gateway URL")
 	jsonOut := f.Bool("json", false, "Emit the binding report as JSON on stdout")
 	f.Usage = func() {
-		fmt.Fprintln(f.Output(), "Usage: amg connect URL [--token-file PATH] [--json]")
+		fmt.Fprintln(f.Output(), "Usage: amg connect URL [--token-file PATH] [--sync-harnesses] [--json]")
 		fmt.Fprintln(f.Output(), "       amg connect --harness HARNESS --session ID --workspace PATH --url URL --output PATH [options]")
 		f.PrintDefaults()
-		fmt.Fprintln(f.Output(), "\nExamples:\n  amg connect http://127.0.0.1:17890\n  amg connect http://hub:17890 --token-file ~/.amg/token --json")
+		fmt.Fprintln(f.Output(), "\nExamples:\n  amg connect http://127.0.0.1:17890\n  amg connect http://hub:17890 --token-file ~/.amg/token --sync-harnesses --json")
 	}
 	flagArgs, positional := splitConnectBindingArgs(args)
 	if err := f.Parse(flagArgs); err != nil {
@@ -338,7 +342,45 @@ func runConnectBinding(args []string) error {
 	report.Status = "connected"
 	report.TokenFile = tokenPath
 	report.NextSteps = append(report.NextSteps, "run 'amg setup <harness>' to write the harness entry")
+
+	stateDir := setupStateDir("")
+	installed, _ := setup.ListInstalledRecords(stateDir)
+	if *syncHarnesses && len(installed) > 0 {
+		binary, binErr := os.Executable()
+		if binErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("could not sync harnesses: failed to resolve amg executable: %v", binErr))
+		} else {
+			for _, id := range installed {
+				integ, ok := harness.Get(id)
+				if !ok {
+					continue
+				}
+				opts, found, oerr := setup.SyncOptionsForInstalled(integ, stateDir, baseURL, tokenPath, filepath.Clean(binary), "")
+				if oerr != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("could not sync harness %s: %v", id, oerr))
+					continue
+				}
+				if !found {
+					continue
+				}
+				srep, serr := setup.Setup(integ, opts)
+				if serr != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("failed to sync harness %s: %v", id, serr))
+					continue
+				}
+				if srep != nil && len(srep.Conflicts) > 0 {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("syncing harness %s hit conflict(s); run 'amg setup %s --upgrade'", id, id))
+					continue
+				}
+				report.SyncedHarnesses = append(report.SyncedHarnesses, id)
+			}
+		}
+	}
+
 	emitConnectBinding(report, *jsonOut)
+	if !*syncHarnesses && !*jsonOut && len(installed) > 0 {
+		fmt.Printf("tip: %d harness integration(s) installed (%s); run 'amg setup --all --upgrade' to sync them\n", len(installed), strings.Join(installed, ", "))
+	}
 	return nil
 }
 
@@ -354,6 +396,9 @@ func emitConnectBinding(report ConnectBindingReport, asJSON bool) {
 		fmt.Printf("AMG connected %s\nclient config: %s\n", report.GatewayURL, report.ClientConfig)
 		if report.TokenFile != "" {
 			fmt.Printf("token file: %s\n", report.TokenFile)
+		}
+		if len(report.SyncedHarnesses) > 0 {
+			fmt.Printf("synced harnesses: %s\n", strings.Join(report.SyncedHarnesses, ", "))
 		}
 		return
 	}

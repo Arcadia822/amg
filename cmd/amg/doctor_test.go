@@ -17,6 +17,7 @@ import (
 	"github.com/arcadia/amg/internal/api"
 	"github.com/arcadia/amg/internal/core"
 	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/harness/setup"
 	"github.com/arcadia/amg/internal/plugin"
 	"github.com/arcadia/amg/internal/runtime"
 	"github.com/arcadia/amg/pkg/model"
@@ -646,7 +647,7 @@ func TestDoctorConfigCheckIsReadOnly(t *testing.T) {
 
 func TestDoctorReportIsStableJSON(t *testing.T) {
 	ts, dataDir := testGateway(t)
-	report, _ := doctor(context.Background(), doctorOptions{URL: ts.URL, DataDir: dataDir, Timeout: 5 * time.Second})
+	report, _ := doctor(context.Background(), doctorOptions{URL: ts.URL, DataDir: dataDir, StateDir: t.TempDir(), Timeout: 5 * time.Second})
 	raw, err := json.Marshal(report)
 	if err != nil {
 		t.Fatalf("failed to encode report: %v", err)
@@ -1024,5 +1025,89 @@ func TestDoctorRedactsWholeURLUserinfo(t *testing.T) {
 				t.Errorf("gateway.url = %q, want the endpoint without userinfo %q", report.Gateway.URL, ts.URL)
 			}
 		})
+	}
+}
+
+func TestDoctorHarnessPluginDrift(t *testing.T) {
+	ts, _ := testGateway(t)
+	state := t.TempDir()
+	root := t.TempDir()
+
+	// Empty state dir emits no harness.plugins check.
+	report, code := doctor(context.Background(), doctorOptions{URL: ts.URL, StateDir: state, Only: []string{layerHarness}, Timeout: 2 * time.Second})
+	if code != 0 {
+		t.Fatalf("clean doctor exit = %d, want 0", code)
+	}
+	for _, c := range report.Checks {
+		if c.ID == "harness.plugins" {
+			t.Fatalf("unexpected harness.plugins check with empty state dir: %+v", c)
+		}
+	}
+
+	installLegacy := func(harnessID string) {
+		integ, ok := harness.Get(harnessID)
+		if !ok {
+			t.Fatalf("missing harness %s", harnessID)
+		}
+		if _, err := setup.Setup(integ, setup.Options{
+			Harness:    integ.ID,
+			ConfigRoot: root,
+			StateDir:   state,
+			GatewayURL: ts.URL,
+			AMGBinary:  "/usr/local/bin/amg",
+			NoPrompt:   true,
+		}); err != nil {
+			t.Fatalf("setup %s failed: %v", harnessID, err)
+		}
+	}
+	stripMeta := func(harnessID string) {
+		recPath := filepath.Join(state, "records", harnessID+".json")
+		raw, err := os.ReadFile(recPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec map[string]any
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		delete(rec, "installed_version")
+		delete(rec, "artifact_digest")
+		b, _ := json.MarshalIndent(rec, "", "  ")
+		if err := os.WriteFile(recPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installLegacy("claude-code")
+	report, code = doctor(context.Background(), doctorOptions{URL: ts.URL, StateDir: state, Only: []string{layerHarness}, Timeout: 2 * time.Second})
+	if code != 0 {
+		t.Fatalf("up-to-date exit = %d, want 0", code)
+	}
+	c := findCheck(t, report.Checks, "harness.plugins")
+	if c.Layer != layerHarness || c.Status != statusOK || c.Code != "harness.plugins_ok" {
+		t.Fatalf("unexpected ok check: %+v", c)
+	}
+
+	// Single drifted plugin suggests targeted upgrade.
+	stripMeta("claude-code")
+	report, code = doctor(context.Background(), doctorOptions{URL: ts.URL, StateDir: state, Only: []string{layerHarness}, Timeout: 2 * time.Second})
+	if code != 0 {
+		t.Fatalf("warn-only exit = %d, want 0", code)
+	}
+	c = findCheck(t, report.Checks, "harness.plugins")
+	if c.Status != statusWarn || c.Code != "harness.plugin_drift" || c.TargetResource != "claude-code" || c.NextAction != "amg setup claude-code --upgrade" {
+		t.Fatalf("unexpected single drift check: %+v", c)
+	}
+
+	// Multiple drifted plugins suggest --all --upgrade.
+	installLegacy("omp")
+	stripMeta("omp")
+	report, code = doctor(context.Background(), doctorOptions{URL: ts.URL, StateDir: state, Only: []string{layerHarness}, Timeout: 2 * time.Second})
+	if code != 0 {
+		t.Fatalf("multi warn exit = %d, want 0", code)
+	}
+	c = findCheck(t, report.Checks, "harness.plugins")
+	if c.Status != statusWarn || c.Code != "harness.plugin_drift" || c.NextAction != "amg setup --all --upgrade" {
+		t.Fatalf("unexpected multi drift check: %+v", c)
 	}
 }

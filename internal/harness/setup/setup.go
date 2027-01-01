@@ -117,16 +117,26 @@ func newReport(command string, integ harness.Integration, opts Options) *Report 
 // Setup installs AMG into the harness's own configuration extension point.
 func Setup(integ harness.Integration, opts Options) (*Report, error) {
 	report := newReport("setup", integ, opts)
+	var err error
 	switch integ.ID {
 	case "claude-code":
-		return setupClaudeCode(integ, opts, report)
+		report, err = setupClaudeCode(integ, opts, report)
 	case "omp", "pi":
-		return setupExtensionHost(integ, opts, report)
+		report, err = setupExtensionHost(integ, opts, report)
 	case "codex":
-		return setupCodex(integ, opts, report)
+		report, err = setupCodex(integ, opts, report)
 	default:
 		return manualReport(integ, opts, report)
 	}
+	if err != nil {
+		return report, err
+	}
+	if len(report.Conflicts) == 0 && !opts.DryRun {
+		if stampErr := stampRecordMetadata(integ.ID, opts, report); stampErr != nil {
+			return report, stampErr
+		}
+	}
+	return report, nil
 }
 
 // Unsetup removes exactly the entries AMG recorded as its own and still

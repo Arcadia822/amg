@@ -15,6 +15,7 @@ import (
 
 	extensionassets "github.com/arcadia/amg/extensions"
 	"github.com/arcadia/amg/internal/harness"
+	"github.com/arcadia/amg/internal/version"
 )
 
 // newOptions defaults to --no-prompt so a test that is about config ownership
@@ -2080,5 +2081,138 @@ func TestSetupRefusesToOverwriteUnverifiableIntent(t *testing.T) {
 				t.Errorf("setup recorded ownership despite the unverifiable intent, stat err=%v", err)
 			}
 		})
+	}
+}
+
+func TestInspectDriftTracksVersionDigestAndDiskChanges(t *testing.T) {
+	integ := mustIntegration(t, "claude-code")
+	opts, root, state := newOptions(t, "claude-code")
+
+	// Uninstalled harness reports no drift.
+	drift, err := InspectDrift(integ, opts)
+	if err != nil {
+		t.Fatalf("InspectDrift on uninstalled failed: %v", err)
+	}
+	if drift.Installed || drift.NeedsUpgrade || drift.CurrentVersion != version.Get() {
+		t.Fatalf("unexpected uninstalled drift: %+v", drift)
+	}
+
+	// Fresh --no-prompt install stamps version + digest and reports no drift.
+	report, err := Setup(integ, opts)
+	if err != nil || report.Status != "installed" {
+		t.Fatalf("setup failed: status=%q err=%v", report.Status, err)
+	}
+	rec, err := loadRecord(state, "claude-code")
+	if err != nil || rec == nil {
+		t.Fatalf("loadRecord failed: %v", err)
+	}
+	if rec.InstalledVersion != version.Get() || rec.ArtifactDigest == "" {
+		t.Fatalf("record missing version/digest metadata: %+v", rec)
+	}
+	drift, err = InspectDrift(integ, Options{StateDir: state})
+	if err != nil {
+		t.Fatalf("InspectDrift after install failed: %v", err)
+	}
+	if !drift.Installed || drift.NeedsUpgrade || drift.Reason != "" || drift.CurrentDigest != rec.ArtifactDigest {
+		t.Fatalf("unexpected clean drift: %+v", drift)
+	}
+
+	// Gateway URL change is flagged cleanly.
+	drift, err = InspectDrift(integ, Options{StateDir: state, GatewayURL: "http://127.0.0.1:29999"})
+	if err != nil {
+		t.Fatalf("InspectDrift gateway mismatch failed: %v", err)
+	}
+	if !drift.NeedsUpgrade || drift.Reason != "gateway_url_mismatch" {
+		t.Fatalf("want gateway_url_mismatch, got %+v", drift)
+	}
+
+	// Legacy record missing metadata reports missing_version_metadata without mutating disk.
+	rec.InstalledVersion = ""
+	rec.ArtifactDigest = ""
+	if err := saveRecord(state, rec); err != nil {
+		t.Fatal(err)
+	}
+	beforeLegacy := readFile(t, recordPath(state, "claude-code"))
+	drift, err = InspectDrift(integ, Options{StateDir: state})
+	if err != nil {
+		t.Fatalf("InspectDrift legacy failed: %v", err)
+	}
+	if !drift.Installed || !drift.NeedsUpgrade || drift.Reason != "missing_version_metadata" {
+		t.Fatalf("want missing_version_metadata, got %+v", drift)
+	}
+	if got := readFile(t, recordPath(state, "claude-code")); got != beforeLegacy {
+		t.Errorf("InspectDrift mutated record on disk")
+	}
+
+	// Re-running Setup upgrades legacy record metadata and clears drift.
+	report, err = Setup(integ, opts)
+	if err != nil || report.Status != "unchanged" {
+		t.Fatalf("upgrade setup failed: status=%q err=%v", report.Status, err)
+	}
+	rec, err = loadRecord(state, "claude-code")
+	if err != nil || rec == nil {
+		t.Fatalf("loadRecord after upgrade failed: %v", err)
+	}
+	if rec.InstalledVersion != version.Get() || rec.ArtifactDigest == "" {
+		t.Fatalf("record missing upgraded metadata: %+v", rec)
+	}
+
+	// Version mismatch is detected.
+	rec.InstalledVersion = "0.0.1-old"
+	if err := saveRecord(state, rec); err != nil {
+		t.Fatal(err)
+	}
+	drift, err = InspectDrift(integ, Options{StateDir: state})
+	if err != nil {
+		t.Fatalf("InspectDrift version mismatch failed: %v", err)
+	}
+	if !drift.NeedsUpgrade || drift.Reason != "version_mismatch" {
+		t.Fatalf("want version_mismatch, got %+v", drift)
+	}
+
+	// Artifact digest mismatch is detected.
+	rec.InstalledVersion = version.Get()
+	rec.ArtifactDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := saveRecord(state, rec); err != nil {
+		t.Fatal(err)
+	}
+	drift, err = InspectDrift(integ, Options{StateDir: state})
+	if err != nil {
+		t.Fatalf("InspectDrift digest mismatch failed: %v", err)
+	}
+	if !drift.NeedsUpgrade || drift.Reason != "artifact_digest_mismatch" {
+		t.Fatalf("want artifact_digest_mismatch, got %+v", drift)
+	}
+
+	// On-disk modification of managed file is detected.
+	rec.ArtifactDigest = computeRecordArtifactDigest(rec)
+	if err := saveRecord(state, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".claude.json"), []byte(`{"mcpServers":{"amg":{"type":"stdio","command":"/other"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drift, err = InspectDrift(integ, Options{StateDir: state})
+	if err != nil {
+		t.Fatalf("InspectDrift disk edit failed: %v", err)
+	}
+	if !drift.NeedsUpgrade || drift.Reason != "managed_file_modified" {
+		t.Fatalf("want managed_file_modified, got %+v", drift)
+	}
+
+	// ListInstalledRecords & SyncOptionsForInstalled helpers.
+	installed, err := ListInstalledRecords(state)
+	if err != nil {
+		t.Fatalf("ListInstalledRecords failed: %v", err)
+	}
+	if len(installed) != 1 || installed[0] != "claude-code" {
+		t.Fatalf("installed = %v, want [claude-code]", installed)
+	}
+	syncOpts, found, err := SyncOptionsForInstalled(integ, state, "http://127.0.0.1:28888", "", opts.AMGBinary, "")
+	if err != nil || !found {
+		t.Fatalf("SyncOptionsForInstalled failed: found=%v err=%v", found, err)
+	}
+	if syncOpts.ConfigRoot != root || syncOpts.GatewayURL != "http://127.0.0.1:28888" || !syncOpts.NoPrompt || syncOpts.TokenFile != "" {
+		t.Fatalf("unexpected syncOpts: %+v", syncOpts)
 	}
 }
