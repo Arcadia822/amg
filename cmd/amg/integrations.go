@@ -9,6 +9,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/harness"
 	"github.com/arcadia/amg/internal/harness/setup"
 )
@@ -69,11 +70,20 @@ func runIntegrations(args []string) error {
 	}
 
 	stateDir := setupStateDir(*stateDirFlag)
+	var activeGatewayURL string
+	if !*noProbe {
+		if cfg, err := clientconfig.Load(clientconfig.Path("")); err == nil && cfg != nil {
+			activeGatewayURL = cfg.GatewayURL
+		}
+	}
 	views := make([]integrationView, 0, len(items))
 	for _, item := range items {
 		view := integrationView{Integration: item}
 		if !*noProbe {
-			drift, err := setup.InspectDrift(item, setup.Options{StateDir: stateDir})
+			drift, err := setup.InspectDrift(item, setup.Options{
+				StateDir:   stateDir,
+				GatewayURL: activeGatewayURL,
+			})
 			if err == nil && drift.Installed {
 				view.setupInstalled = true
 				view.InstalledVersion = drift.InstalledVersion

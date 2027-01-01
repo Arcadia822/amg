@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/harness"
 	"github.com/arcadia/amg/internal/harness/setup"
 )
@@ -149,6 +150,53 @@ func TestIntegrationsShowsDriftInTableAndJSON(t *testing.T) {
 	item := payload.Integrations[0]
 	if item.ID != "claude-code" || !item.NeedsUpgrade || item.DriftReason != "missing_version_metadata" || item.CurrentVersion == "" {
 		t.Fatalf("unexpected drift json: %+v", item)
+	}
+}
+
+func TestIntegrationsSurfacesGatewayURLMismatchFromClientConfig(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	clientPath := filepath.Join(t.TempDir(), "client.json")
+	t.Setenv("AMG_CLIENT_CONFIG", clientPath)
+
+	integ, ok := harness.Get("claude-code")
+	if !ok {
+		t.Fatal("claude-code missing from registry")
+	}
+	if _, err := setup.Setup(integ, setup.Options{
+		Harness:    integ.ID,
+		ConfigRoot: root,
+		StateDir:   state,
+		GatewayURL: "http://127.0.0.1:19999",
+		AMGBinary:  "/usr/local/bin/amg",
+		NoPrompt:   true,
+	}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if err := clientconfig.Save(clientPath, &clientconfig.Config{
+		Schema:     clientconfig.Schema,
+		GatewayURL: "http://127.0.0.1:29999",
+		Gateway:    clientconfig.Gateway{Name: "amg"},
+	}); err != nil {
+		t.Fatalf("clientconfig.Save failed: %v", err)
+	}
+
+	jsonOut, err := runIntegrationsCapture(t, "--json", "--harness", "claude-code", "--state-dir", state)
+	if err != nil {
+		t.Fatalf("json integrations failed: %v", err)
+	}
+	var payload struct {
+		Integrations []struct {
+			ID           string `json:"id"`
+			NeedsUpgrade bool   `json:"needs_upgrade"`
+			DriftReason  string `json:"drift_reason"`
+		} `json:"integrations"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, jsonOut)
+	}
+	if len(payload.Integrations) != 1 || !payload.Integrations[0].NeedsUpgrade || payload.Integrations[0].DriftReason != "gateway_url_mismatch" {
+		t.Fatalf("expected gateway_url_mismatch, got %+v", payload.Integrations)
 	}
 }
 

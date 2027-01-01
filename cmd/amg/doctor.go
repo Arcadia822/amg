@@ -1201,7 +1201,10 @@ func harnessPluginsCheck(opts doctorOptions) (DoctorCheck, bool) {
 		if !ok {
 			continue
 		}
-		drift, derr := setup.InspectDrift(integ, setup.Options{StateDir: stateDir})
+		drift, derr := setup.InspectDrift(integ, setup.Options{
+			StateDir:   stateDir,
+			GatewayURL: opts.URL,
+		})
 		if derr != nil {
 			return DoctorCheck{
 				ID:             "harness.plugins",
