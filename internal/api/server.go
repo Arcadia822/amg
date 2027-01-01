@@ -31,6 +31,7 @@ type Server struct {
 	Tools    *Tools
 	Mode     string
 	Loopback bool
+	AuthMode string
 	Version  string
 	Protocol string
 	// Hosts is the reverse-runtime directory. The host endpoints exist only
@@ -38,6 +39,13 @@ type Server struct {
 	// transport it cannot serve.
 	Hosts *runtime.Directory
 	mux   *http.ServeMux
+	// staticAuthTokenHash stores only the SHA-256 hex digest of an optional
+	// static admin bearer token.
+	staticAuthTokenHash string
+	oauthLimiter        *oauthDeviceRateLimiter
+	oauthTouchMu        sync.Mutex
+	oauthLastTouch      map[string]time.Time
+	oauthClock          func() time.Time
 	// publisher owns the MCP tool list, so a catalog change is republished to
 	// connected clients instead of leaving the startup definitions in place.
 	publisher *ToolPublisher
@@ -132,7 +140,7 @@ func shouldNotifyChange(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if strings.HasSuffix(path, "/heartbeat") {
+	if strings.HasSuffix(path, "/heartbeat") || path == "/api/v1/auth/device/token" || path == "/api/v1/auth/device/code" {
 		return false
 	}
 	if strings.HasPrefix(path, "/api/v1/tools/") {
@@ -176,20 +184,29 @@ func WithHostDirectory(dir *runtime.Directory) ServerOption {
 // tool list, so a malformed definition can never leave a host with missing tools.
 func New(service *core.Service, registry *plugin.Registry, opts ...ServerOption) (*Server, error) {
 	s := &Server{
-		Core:     service,
-		Plugins:  registry,
-		Tools:    &Tools{Core: service, Catalog: registry},
-		Mode:     "local",
-		Loopback: true,
-		Version:  version.Get(),
-		Protocol: fmt.Sprintf("%d", plugin.SupportedProtocolVersion),
-		mux:      http.NewServeMux(),
+		Core:           service,
+		Plugins:        registry,
+		Tools:          &Tools{Core: service, Catalog: registry},
+		Mode:           "local",
+		Loopback:       true,
+		AuthMode:       model.AuthModeNone,
+		Version:        version.Get(),
+		Protocol:       fmt.Sprintf("%d", plugin.SupportedProtocolVersion),
+		mux:            http.NewServeMux(),
+		oauthLimiter:   newOAuthDeviceRateLimiter(oauthDeviceRateLimitPerIP, oauthDeviceRateLimitGlobal, oauthDeviceRateLimitWindow),
+		oauthLastTouch: make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	if s.Mode == "" {
 		s.Mode = "local"
+	}
+	if s.AuthMode == "" {
+		s.AuthMode = model.AuthModeNone
+	}
+	if s.AuthMode != model.AuthModeNone && s.AuthMode != model.AuthModeDeviceOAuth {
+		return nil, fmt.Errorf("invalid auth mode %q: must be %q or %q", s.AuthMode, model.AuthModeNone, model.AuthModeDeviceOAuth)
 	}
 	if s.Version == "" {
 		s.Version = version.Get()
@@ -205,16 +222,27 @@ func New(service *core.Service, registry *plugin.Registry, opts ...ServerOption)
 
 // accessContext derives one request's authorization from the headers it presented:
 // the calling Harness Session ID, the bearer credential, and operation ID.
-// The management surface relies on a trusted network boundary without a global key.
+// In device_oauth mode, Hub OAuth tokens stay strictly separated from App receiver
+// tokens (read from X-AMG-App-Token) and Management reflects loopback or admin scope.
 func (s *Server) accessContext(r *http.Request) model.AccessContext {
+	resourceID := ""
+	if r.URL != nil {
+		resourceID = strings.TrimSpace(r.URL.Query().Get("resource_id"))
+	}
+	if s.authMode() == model.AuthModeDeviceOAuth {
+		principal := oauthPrincipalFrom(r.Context())
+		return model.AccessContext{
+			SessionID:   r.Header.Get("X-AMG-Session-ID"),
+			Token:       strings.TrimSpace(r.Header.Get("X-AMG-App-Token")),
+			Management:  principal.IsManagement(),
+			OperationID: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+			ResourceID:  resourceID,
+		}
+	}
 	auth := r.Header.Get("Authorization")
 	token := ""
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		token = strings.TrimSpace(auth[7:])
-	}
-	resourceID := ""
-	if r.URL != nil {
-		resourceID = strings.TrimSpace(r.URL.Query().Get("resource_id"))
 	}
 	return model.AccessContext{
 		SessionID:   r.Header.Get("X-AMG-Session-ID"),
@@ -230,12 +258,16 @@ type HelloResponse struct {
 	Version        string `json:"version"`
 	Protocol       string `json:"protocol"`
 	Mode           string `json:"mode"`
+	AuthMode       string `json:"auth_mode,omitempty"`
 	TrustedNetwork string `json:"trusted_network"`
 }
 
 func (s *Server) Hello() HelloResponse {
+	authMode := s.authMode()
 	trusted := "AMG operates without authentication on a trusted loopback boundary."
-	if !s.Loopback {
+	if authMode == model.AuthModeDeviceOAuth {
+		trusted = "OAuth 2.0 device flow authentication is active on this gateway."
+	} else if !s.Loopback {
 		trusted = "WARNING: AMG is running without authentication on a non-loopback interface. It must only be accessible over a trusted network boundary (e.g. Tailscale or private LAN)."
 	}
 	return HelloResponse{
@@ -243,12 +275,13 @@ func (s *Server) Hello() HelloResponse {
 		Version:        s.Version,
 		Protocol:       s.Protocol,
 		Mode:           s.Mode,
+		AuthMode:       authMode,
 		TrustedNetwork: trusted,
 	}
 }
 
 func (s *Server) Handler() http.Handler {
-	return csrfMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return csrfMiddleware(s.oauthAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := model.WithAccessContext(r.Context(), s.accessContext(r))
 		if !shouldNotifyChange(r) {
 			s.mux.ServeHTTP(w, r.WithContext(ctx))
@@ -259,7 +292,7 @@ func (s *Server) Handler() http.Handler {
 		if rec.status < http.StatusBadRequest {
 			s.NotifyChange()
 		}
-	}))
+	})))
 }
 
 // publishMCP republishes the live catalog's tool definitions to the MCP server after
@@ -473,6 +506,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 func (s *Server) routes() error {
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { reply(w, r, map[string]any{"ok": true}, nil) })
 	s.mux.HandleFunc("GET /api/v1/hello", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Hello(), nil) })
+	s.registerOAuthRoutes()
 	s.mux.HandleFunc("GET /api/v1/tool-schemas", s.toolSchemas)
 	s.mux.HandleFunc("GET /api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) { reply(w, r, s.Core.Runtimes(), nil) })
 	if s.Hosts != nil {
@@ -1027,7 +1061,8 @@ func (s *Server) routes() error {
 		var headerOpID string
 		var sessID string
 		if req.Extra != nil && len(req.Extra.Header) > 0 {
-			ctx = model.WithAccessContext(ctx, s.accessContext(&http.Request{Header: req.Extra.Header}))
+			httpReq := (&http.Request{Header: req.Extra.Header}).WithContext(ctx)
+			ctx = model.WithAccessContext(ctx, s.accessContext(httpReq))
 			headerOpID = strings.TrimSpace(req.Extra.Header.Get("Idempotency-Key"))
 			sessID = strings.TrimSpace(req.Extra.Header.Get("X-AMG-Session-ID"))
 		}
