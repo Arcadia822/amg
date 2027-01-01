@@ -18,7 +18,7 @@ func sourceHeaderCredential(name string) bool {
 	switch normalized {
 	case "authorization", "proxy-authorization", "proxy_authorization",
 		"cookie", "set-cookie", "set_cookie",
-		"x-amg-session-id", "x-amg-session", "x-amg-token", "x-amg-management-key":
+		"x-amg-session-id", "x-amg-session", "x-amg-token", "x-amg-app-token", "x-amg-management-key":
 		return true
 	}
 	for _, marker := range []string{

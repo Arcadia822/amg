@@ -415,6 +415,34 @@ const schemaTables = `
 		delivery_state TEXT NOT NULL DEFAULT '',
 		created_at TIMESTAMP NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS oauth_device_codes (
+		id TEXT PRIMARY KEY,
+		device_code_hash TEXT NOT NULL UNIQUE,
+		user_code TEXT NOT NULL,
+		device_name TEXT NOT NULL DEFAULT '',
+		client_name TEXT NOT NULL DEFAULT '',
+		scopes_json TEXT NOT NULL DEFAULT '["client"]',
+		status TEXT NOT NULL DEFAULT 'pending',
+		requested_token_id TEXT NOT NULL DEFAULT '',
+		issued_token_id TEXT NOT NULL DEFAULT '',
+		interval_sec INTEGER NOT NULL DEFAULT 5,
+		last_polled_at TIMESTAMP,
+		approved_at TIMESTAMP,
+		denied_at TIMESTAMP,
+		consumed_at TIMESTAMP,
+		expires_at TIMESTAMP NOT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS oauth_client_tokens (
+		id TEXT PRIMARY KEY,
+		device_name TEXT NOT NULL DEFAULT '',
+		client_name TEXT NOT NULL DEFAULT '',
+		token_hash TEXT NOT NULL UNIQUE,
+		scopes_json TEXT NOT NULL DEFAULT '["client"]',
+		created_at TIMESTAMP NOT NULL,
+		last_used_at TIMESTAMP,
+		revoked_at TIMESTAMP
+	);
 `
 
 const schemaIndexes = `
@@ -456,6 +484,9 @@ const schemaIndexes = `
 	CREATE INDEX IF NOT EXISTS idx_dms_status_updated ON dms(status, updated_at);
 	CREATE INDEX IF NOT EXISTS idx_dm_messages_dm_seq ON dm_messages(dm_id, seq);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_messages_op ON dm_messages(dm_id, sender_session_id, operation_id) WHERE operation_id != '';
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_device_codes_active_user_code ON oauth_device_codes(user_code) WHERE status IN ('pending', 'approved');
+	CREATE INDEX IF NOT EXISTS idx_oauth_device_codes_status_expires ON oauth_device_codes(status, expires_at);
+	CREATE INDEX IF NOT EXISTS idx_oauth_client_tokens_active ON oauth_client_tokens(revoked_at, created_at);
 `
 
 // initSchema prepares a database written by an earlier schema: tables, then the
