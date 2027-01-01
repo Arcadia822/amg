@@ -183,7 +183,7 @@ func TestDMOpenReuseReadableSlugAndConflicts(t *testing.T) {
 
 func TestDMFAC52StrictIsolation(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	svc := ownerInboxCore(t)
 	svc.now = func() time.Time { return now }
 	svc.agentTakeoverTTL = time.Minute
@@ -332,7 +332,7 @@ func TestDMFAC52StrictIsolation(t *testing.T) {
 
 func TestDMOwnerLiveDeliveryMailHoldDrainAndEviction(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 31, 13, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	svc := ownerInboxCore(t)
 	svc.now = func() time.Time { return now }
 	svc.agentTakeoverTTL = time.Minute
@@ -562,7 +562,7 @@ func TestDMSendIdempotencyAndConflict(t *testing.T) {
 
 func TestDMTraceAndDiagnosticsIntegration(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	svc := ownerInboxCore(t)
 	svc.now = func() time.Time { return now }
 	svc.agentTakeoverTTL = time.Minute
