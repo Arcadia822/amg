@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arcadia/amg/scripts/smokelib"
 )
 
 // nativeTransportTestBudget is the budget this fixture grants one native
@@ -71,11 +73,11 @@ exec /bin/cat "$AMG_TEST_REMOTE_FILE"
 			return "", false
 		}
 	}
-	trigger := wireTrigger{
+	trigger := smokelib.WireTrigger{
 		RuntimeSessionRef: "tern://tern-host-c1/session/amg-test1/block/274877906947",
 		Entry:             json.RawMessage(`{"kind":"command","command":["/Applications/Tern.app/Contents/MacOS/tern","ctl","session","switch","amg-test1"]}`),
 	}
-	_, _, _, _, transport, err := nativeSessionRefs(trigger, lookup)
+	_, _, _, _, transport, err := smokelib.NativeSessionRefs(trigger, lookup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +92,7 @@ exec /bin/cat "$AMG_TEST_REMOTE_FILE"
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := runNativeCapture(killCmd, nativeTransportTestBudget)
+	out, err := smokelib.RunNativeCapture(killCmd, nativeTransportTestBudget)
 	if err != nil || out != "{\"killed\":\"amg-test1\"}\n" {
 		t.Fatalf("remote binary or arguments were not executed correctly: output=%q err=%v", out, err)
 	}
@@ -98,7 +100,7 @@ exec /bin/cat "$AMG_TEST_REMOTE_FILE"
 
 func TestNativeTransportUnknownRefused(t *testing.T) {
 	// Unknown or unconfigured transport must fail closed, never fall back to local read.
-	unknown := nativeTransport{
+	unknown := smokelib.NativeTransport{
 		Kind:   "bogus-transport",
 		Target: "unknown-target",
 	}
@@ -114,7 +116,7 @@ func TestNativeTransportUnknownRefused(t *testing.T) {
 	}
 
 	// Unknown remote host mapping must fail
-	_, err = nativeTernRemoteHost("tern-unknown-nonexistent", nil)
+	_, err = smokelib.NativeTernRemoteHost("tern-unknown-nonexistent", nil)
 	if err == nil || !strings.Contains(err.Error(), "no native host mapping is declared") {
 		t.Fatalf("expected undeclared target error, got: %v", err)
 	}
@@ -126,15 +128,11 @@ func TestNativeTernManifestEnvPrecedence(t *testing.T) {
 	t.Setenv("AMG_TERN_SSH_HOST_C1", "ambient-host")
 
 	// Case 1: Manifest explicitly defines a key -> manifest wins over ambient
-	eWithManifest := &env{
-		runtime: runtimeTarget{
-			manifestEnv: map[string]string{
-				"AMG_TERN_BIN_HOST_C1": "/manifest/tern-bin",
-				"AMG_TERN_SSH_HOST_C1": "manifest-host",
-			},
-		},
-	}
-	reach, err := nativeTernRemoteHost("tern-host-c1", eWithManifest.providerEnv)
+	eWithManifest := smokelib.NewEnvWithManifestEnv(map[string]string{
+		"AMG_TERN_BIN_HOST_C1": "/manifest/tern-bin",
+		"AMG_TERN_SSH_HOST_C1": "manifest-host",
+	})
+	reach, err := smokelib.NativeTernRemoteHost("tern-host-c1", eWithManifest.ProviderEnv)
 	if err != nil {
 		t.Fatalf("nativeTernRemoteHost failed: %v", err)
 	}
@@ -146,12 +144,8 @@ func TestNativeTernManifestEnvPrecedence(t *testing.T) {
 	}
 
 	// Case 2: Manifest has key unset -> falls back to ambient environment
-	eUnsetManifest := &env{
-		runtime: runtimeTarget{
-			manifestEnv: map[string]string{},
-		},
-	}
-	reach2, err := nativeTernRemoteHost("tern-host-c1", eUnsetManifest.providerEnv)
+	eUnsetManifest := smokelib.NewEnvWithManifestEnv(map[string]string{})
+	reach2, err := smokelib.NativeTernRemoteHost("tern-host-c1", eUnsetManifest.ProviderEnv)
 	if err != nil {
 		t.Fatalf("nativeTernRemoteHost failed: %v", err)
 	}
@@ -164,14 +158,10 @@ func TestNativeTernManifestEnvPrecedence(t *testing.T) {
 
 	// Case 3: Manifest explicitly defines key as empty string -> overrides ambient with empty,
 	// so the target falls back to its baseline default rather than ambient!
-	eEmptyManifest := &env{
-		runtime: runtimeTarget{
-			manifestEnv: map[string]string{
-				"AMG_TERN_BIN_HOST_C1": "",
-			},
-		},
-	}
-	reach3, err := nativeTernRemoteHost("tern-host-c1", eEmptyManifest.providerEnv)
+	eEmptyManifest := smokelib.NewEnvWithManifestEnv(map[string]string{
+		"AMG_TERN_BIN_HOST_C1": "",
+	})
+	reach3, err := smokelib.NativeTernRemoteHost("tern-host-c1", eEmptyManifest.ProviderEnv)
 	if err != nil {
 		t.Fatalf("nativeTernRemoteHost failed: %v", err)
 	}
@@ -189,8 +179,8 @@ func TestNativeTransportLocalFileRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	localTransport := nativeTransport{
-		Kind:   nativeTransportLocal,
+	localTransport := smokelib.NativeTransport{
+		Kind:   smokelib.NativeTransportLocal,
 		Target: "tern-local",
 		Binary: "/Applications/Tern.app/Contents/MacOS/tern",
 	}
@@ -207,21 +197,21 @@ func TestNativeTransportLocalFileRead(t *testing.T) {
 func TestNativeTransportHerdrRemoteAndLocal(t *testing.T) {
 	// Local Herdr entry produces nativeTransportLocal
 	localEntry := []string{"herdr", "--session", "amg", "agent", "attach", "ag1"}
-	_, _, agent, localTrans, ok := nativeHerdrCommands(localEntry, "herdr://local/amg/agent/ag1")
+	_, _, agent, localTrans, ok := smokelib.NativeHerdrCommands(localEntry, "herdr://local/amg/agent/ag1")
 	if !ok || agent != "ag1" {
 		t.Fatalf("expected local herdr command ok, got ok=%v agent=%s", ok, agent)
 	}
-	if localTrans.Kind != nativeTransportLocal {
+	if localTrans.Kind != smokelib.NativeTransportLocal {
 		t.Errorf("expected local transport for local herdr, got %s", localTrans.Kind)
 	}
 
 	// Remote Herdr entry with ssh produces nativeTransportSSH
 	remoteEntry := []string{"ssh", "-t", "--", "host-c1", "herdr", "--session", "amg", "agent", "attach", "ag2"}
-	_, _, agent2, remoteTrans, ok2 := nativeHerdrCommands(remoteEntry, "herdr://host-c1/amg/agent/ag2")
+	_, _, agent2, remoteTrans, ok2 := smokelib.NativeHerdrCommands(remoteEntry, "herdr://host-c1/amg/agent/ag2")
 	if !ok2 || agent2 != "ag2" {
 		t.Fatalf("expected remote herdr command ok, got ok=%v agent=%s", ok2, agent2)
 	}
-	if remoteTrans.Kind != nativeTransportSSH {
+	if remoteTrans.Kind != smokelib.NativeTransportSSH {
 		t.Errorf("expected ssh transport for remote herdr, got %s", remoteTrans.Kind)
 	}
 	if !strings.Contains(strings.Join(remoteTrans.SSHPrefix, " "), "host-c1") {
@@ -232,7 +222,7 @@ func TestNativeTransportHerdrRemoteAndLocal(t *testing.T) {
 func TestOpenEnvelopeFormat(t *testing.T) {
 	raw := `{"format":"amg.message.v1","inbox_id":"inb_1","from":"","message":{"title":"","content":"hello open","data":{"message_id":"1","from":"sender1"}}}`
 	envelopeJSON := `{"data":` + raw + `}`
-	data, err := openEnvelope(envelopeJSON)
+	data, err := smokelib.OpenEnvelope(envelopeJSON)
 	if err != nil {
 		t.Fatalf("openEnvelope failed: %v", err)
 	}
@@ -278,7 +268,7 @@ func TestScenarioMatches(t *testing.T) {
 		{"  dedup  ,  inbox  ", "dedup.stability", true},
 	}
 	for _, c := range cases {
-		got := scenarioMatches(c.list, c.name)
+		got := smokelib.ScenarioMatches(c.list, c.name)
 		if got != c.want {
 			t.Errorf("scenarioMatches(%q, %q) = %v; want %v", c.list, c.name, got, c.want)
 		}
@@ -286,14 +276,14 @@ func TestScenarioMatches(t *testing.T) {
 }
 
 func TestParseConfigScenario(t *testing.T) {
-	cfg, err := parseConfig([]string{"--scenario", "message.transport,inbox"})
+	cfg, err := smokelib.ParseConfig([]string{"--scenario", "message.transport,inbox"})
 	if err != nil {
 		t.Fatalf("parseConfig failed: %v", err)
 	}
-	if cfg.scenario != "message.transport,inbox" {
-		t.Errorf("expected scenario message.transport,inbox, got %q", cfg.scenario)
+	if cfg.Scenario() != "message.transport,inbox" {
+		t.Errorf("expected scenario message.transport,inbox, got %q", cfg.Scenario())
 	}
-	if _, err := parseConfig([]string{"--scenario", "unknown_scenario"}); err == nil {
+	if _, err := smokelib.ParseConfig([]string{"--scenario", "unknown_scenario"}); err == nil {
 		t.Errorf("expected error for unknown scenario, got nil")
 	}
 }
@@ -303,15 +293,15 @@ func TestParseConfigScenario(t *testing.T) {
 // it, so a published smoke report can be shared as-is.
 func TestNamedInboxEvidenceIsRedacted(t *testing.T) {
 	const token = "amg_inb_secret_value"
-	inbox := namedInbox{ID: "inb_1", Channel: "inbox.inb_1", Name: "Smoke", Token: token}
-	raw, err := json.Marshal(inbox.evidence())
+	inbox := smokelib.NamedInbox{ID: "inb_1", Channel: "inbox.inb_1", Name: "Smoke", Token: token}
+	raw, err := json.Marshal(inbox.Evidence())
 	if err != nil {
 		t.Fatalf("marshal evidence: %v", err)
 	}
 	if strings.Contains(string(raw), token) {
 		t.Fatalf("evidence disclosed the receiver token: %s", raw)
 	}
-	if !strings.Contains(string(raw), tokenFingerprint(token)) {
+	if !strings.Contains(string(raw), smokelib.TokenFingerprint(token)) {
 		t.Fatalf("evidence does not carry the token fingerprint: %s", raw)
 	}
 	if !strings.Contains(string(raw), inbox.Channel) {
@@ -334,7 +324,7 @@ func TestIsRetiredInboxAddress(t *testing.T) {
 		{"", false},
 	}
 	for _, c := range cases {
-		if got := isRetiredInboxAddress(c.channel); got != c.want {
+		if got := smokelib.IsRetiredInboxAddress(c.channel); got != c.want {
 			t.Errorf("isRetiredInboxAddress(%q) = %v; want %v", c.channel, got, c.want)
 		}
 	}
