@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/arcadia/amg/internal/core"
@@ -46,6 +47,101 @@ type Server struct {
 	schemasMu   sync.Mutex
 	schemasBody []byte
 	schemasETag string
+	// changeMu/changeCh/changeSeq drive the event-driven /api/v1/stream SSE feed.
+	changeMu        sync.Mutex
+	changeCh        chan struct{}
+	changeSeq       atomic.Uint64
+	streamDebounce  time.Duration
+	streamKeepalive time.Duration
+}
+
+const (
+	defaultStreamDebounce  = 120 * time.Millisecond
+	defaultStreamKeepalive = 25 * time.Second
+)
+
+// changeSnapshot returns the current monotonic change sequence and the channel
+// that closes on the next mutation notification.
+func (s *Server) changeSnapshot() (uint64, <-chan struct{}) {
+	s.changeMu.Lock()
+	if s.changeCh == nil {
+		s.changeCh = make(chan struct{})
+	}
+	ch := s.changeCh
+	seq := s.changeSeq.Load()
+	s.changeMu.Unlock()
+	return seq, ch
+}
+
+// NotifyChange bumps the stream change version and wakes all connected SSE
+// subscribers. Multiple rapid notifications coalesce inside each subscriber's
+// debounce window before a single `event: change` frame is emitted.
+func (s *Server) NotifyChange() {
+	s.changeMu.Lock()
+	s.changeSeq.Add(1)
+	if s.changeCh != nil {
+		close(s.changeCh)
+	}
+	s.changeCh = make(chan struct{})
+	s.changeMu.Unlock()
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (r *statusRecorder) Flush() {
+	if flusher, ok := r.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+var readOnlyToolNames = map[string]bool{
+	"amg_apps":          true,
+	"amg_runtimes":      true,
+	"amg_session_facts": true,
+	"amg_channels":      true,
+	"amg_app":           true,
+	"amg_notifications": true,
+	"amg_wait":          true,
+	"amg_subscriptions": true,
+	"amg_catalog":       true,
+	"amg_validate":      true,
+	"amg_group_list":    true,
+	"amg_group_messages": true,
+	"amg_dm_list":       true,
+	"amg_dm_messages":   true,
+	"amg_inbox_list":    true,
+	"amg_timer_list":    true,
+}
+
+func shouldNotifyChange(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return false
+	}
+	path := r.URL.Path
+	if strings.HasSuffix(path, "/heartbeat") {
+		return false
+	}
+	if strings.HasPrefix(path, "/api/v1/tools/") {
+		toolName := strings.TrimPrefix(path, "/api/v1/tools/")
+		if readOnlyToolNames[toolName] {
+			return false
+		}
+	}
+	return true
 }
 
 type ServerOption func(*Server)
@@ -154,7 +250,15 @@ func (s *Server) Hello() HelloResponse {
 func (s *Server) Handler() http.Handler {
 	return csrfMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := model.WithAccessContext(r.Context(), s.accessContext(r))
-		s.mux.ServeHTTP(w, r.WithContext(ctx))
+		if !shouldNotifyChange(r) {
+			s.mux.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		s.mux.ServeHTTP(rec, r.WithContext(ctx))
+		if rec.status < http.StatusBadRequest {
+			s.NotifyChange()
+		}
 	}))
 }
 
@@ -787,17 +891,66 @@ func (s *Server) routes() error {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			if _, err := fmt.Fprint(w, "data: {}\n\n"); err != nil {
-				return
+		w.Header().Set("X-Accel-Buffering", "no")
+		// Flush headers immediately with an SSE comment so clients mark the
+		// stream connected without triggering a spurious message/refresh event.
+		if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+			return
+		}
+		flusher.Flush()
+
+		debounceDur := s.streamDebounce
+		if debounceDur <= 0 {
+			debounceDur = defaultStreamDebounce
+		}
+		keepaliveDur := s.streamKeepalive
+		if keepaliveDur <= 0 {
+			keepaliveDur = defaultStreamKeepalive
+		}
+
+		lastSeq, ch := s.changeSnapshot()
+		keepalive := time.NewTimer(keepaliveDur)
+		defer keepalive.Stop()
+		resetKeepalive := func() {
+			if !keepalive.Stop() {
+				select {
+				case <-keepalive.C:
+				default:
+				}
 			}
-			flusher.Flush()
+			keepalive.Reset(keepaliveDur)
+		}
+
+		for {
 			select {
 			case <-r.Context().Done():
 				return
-			case <-ticker.C:
+			case <-keepalive.C:
+				if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+				keepalive.Reset(keepaliveDur)
+			case <-ch:
+				// Coalesce rapid mutations into a single event: change frame.
+				timer := time.NewTimer(debounceDur)
+				select {
+				case <-r.Context().Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				seq, nextCh := s.changeSnapshot()
+				ch = nextCh
+				if seq == lastSeq {
+					continue
+				}
+				lastSeq = seq
+				if _, err := fmt.Fprintf(w, "event: change\ndata: {\"seq\":%d}\n\n", seq); err != nil {
+					return
+				}
+				flusher.Flush()
+				resetKeepalive()
 			}
 		}
 	})

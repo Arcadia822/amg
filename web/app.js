@@ -860,8 +860,8 @@ async function handleRefreshSignal() {
     await refreshAllData();
     S.isStale = false;
     S.lastError = null;
-    // 流每秒推送失效通知；仅当真实数据或视图状态发生变化时才重建 DOM，
-    // 否则每秒整页重绘会导致点击目标被替换（click 目标脱离 DOM）。
+    // 流按变更推送失效通知；仅当真实数据或视图状态发生变化时才重建 DOM，
+    // 避免无意义整页重绘导致点击目标被替换（click 目标脱离 DOM）。
     if (dataSnapshot() !== S.lastSnapshot) render();
     else updateStatusBadge();
   } catch (err) {
@@ -880,10 +880,16 @@ function initSSE() {
       S.streamStatus = 'connected';
       updateStatusBadge();
     };
-    // 服务端默认 message 数据帧
-    sseSource.onmessage = () => { handleRefreshSignal(); };
-    // 服务端命名事件帧 (event: refresh)
+    // 服务端命名事件帧 (event: change / event: refresh)
+    sseSource.addEventListener('change', () => { handleRefreshSignal(); });
     sseSource.addEventListener('refresh', () => { handleRefreshSignal(); });
+    // 兼容默认 message 数据帧：仅当载荷非空且非占位 {} 时触发刷新
+    sseSource.onmessage = (evt) => {
+      const payload = evt && typeof evt.data === 'string' ? evt.data.trim() : '';
+      if (payload !== '' && payload !== '{}') {
+        handleRefreshSignal();
+      }
+    };
     sseSource.onerror = () => {
       S.streamStatus = 'disconnected';
       S.isStale = true;
@@ -2705,6 +2711,18 @@ document.addEventListener('click', (e) => {
   if (S.nc && !e.target.closest('.nc') && !e.target.closest('[data-pull]')) {
     S.nc = false;
     render();
+  }
+});
+
+let wasTabHidden = document.visibilityState === 'hidden';
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    wasTabHidden = true;
+    return;
+  }
+  if (document.visibilityState === 'visible' && wasTabHidden) {
+    wasTabHidden = false;
+    handleRefreshSignal();
   }
 });
 

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,6 +57,96 @@ func buildArgs(sessionName string, rest ...string) []string {
 // guarantees it even if a descendant escaped the group it was started in.
 const commandWaitDelay = 250 * time.Millisecond
 
+// slowCommandLogThreshold gates phased shutdown/latency diagnostics on stderr so
+// healthy fast invocations stay quiet while slow or timed-out commands report
+// where time went (without changing any timeout budget or signal semantics).
+const slowCommandLogThreshold = time.Second
+
+type commandOutputTracker struct {
+	buf       bytes.Buffer
+	lastWrite *atomic.Int64
+}
+
+func (w *commandOutputTracker) Write(p []byte) (int, error) {
+	if w.lastWrite != nil {
+		w.lastWrite.Store(time.Now().UnixNano())
+	}
+	return w.buf.Write(p)
+}
+
+type commandPhaseTracker struct {
+	start       time.Time
+	cancelStart atomic.Int64
+	cancelEnd   atomic.Int64
+	canceled    atomic.Bool
+	lastOutput  atomic.Int64
+}
+
+func newCommandPhaseTracker(cmd *exec.Cmd) *commandPhaseTracker {
+	tracker := &commandPhaseTracker{start: time.Now()}
+	origCancel := cmd.Cancel
+	if origCancel != nil {
+		cmd.Cancel = func() error {
+			tracker.canceled.Store(true)
+			tracker.cancelStart.CompareAndSwap(0, time.Now().UnixNano())
+			err := origCancel()
+			tracker.cancelEnd.CompareAndSwap(0, time.Now().UnixNano())
+			return err
+		}
+	}
+	return tracker
+}
+
+func (t *commandPhaseTracker) reportIfSlow(label string, target TargetConfig, ctxErr, runErr error) {
+	done := time.Now()
+	total := done.Sub(t.start)
+	waitDelayHit := errors.Is(runErr, exec.ErrWaitDelay)
+	canceled := t.canceled.Load() || ctxErr != nil
+	if total < slowCommandLogThreshold && !waitDelayHit && !canceled {
+		return
+	}
+
+	termSentMs := int64(-1)
+	waitExitMs := total.Milliseconds()
+	if ns := t.cancelStart.Load(); ns > 0 {
+		termSentMs = time.Unix(0, ns).Sub(t.start).Milliseconds()
+		if endNS := t.cancelEnd.Load(); endNS > 0 {
+			waitExitMs = done.Sub(time.Unix(0, endNS)).Milliseconds()
+		} else {
+			waitExitMs = done.Sub(time.Unix(0, ns)).Milliseconds()
+		}
+	}
+	pipeDrainMs := int64(-1)
+	if waitDelayHit {
+		pipeDrainMs = commandWaitDelay.Milliseconds()
+	} else if endNS := t.cancelEnd.Load(); endNS > 0 {
+		if outNS := t.lastOutput.Load(); outNS >= endNS {
+			pipeDrainMs = time.Unix(0, outNS).Sub(time.Unix(0, endNS)).Milliseconds()
+		} else {
+			pipeDrainMs = 0
+		}
+	}
+
+	targetDesc := "local"
+	if target.SSHHost != "" {
+		targetDesc = "ssh:" + target.SSHHost
+	}
+	fmt.Fprintf(
+		os.Stderr,
+		"herdr_runtime: command_timing op=%s target=%s total_ms=%d term_sent_ms=%d wait_exit_ms=%d pipe_drain_ms=%d wait_delay_hit=%t canceled=%t wait_delay_budget_ms=%d err=%v\n",
+		label,
+		targetDesc,
+		total.Milliseconds(),
+		termSentMs,
+		waitExitMs,
+		pipeDrainMs,
+		waitDelayHit,
+		canceled,
+		commandWaitDelay.Milliseconds(),
+		runErr,
+	)
+}
+
 // newOwnedCommand prepares one ephemeral native CLI invocation.
 //
 // Every command this client runs is a short-lived caller of the Herdr server:
@@ -92,33 +183,42 @@ func (c *HerdrClient) runCommand(ctx context.Context, target TargetConfig, args 
 		cmd = newOwnedCommand(ctx, "ssh", sshArgs...)
 	}
 
-	var stdout, stderr bytes.Buffer
+	stdout := commandOutputTracker{}
+	stderr := commandOutputTracker{}
+	tracker := newCommandPhaseTracker(cmd)
+	stdout.lastWrite = &tracker.lastOutput
+	stderr.lastWrite = &tracker.lastOutput
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
+	op := "herdr"
+	if len(args) > 0 {
+		op = strings.Join(args[:min(len(args), 3)], "_")
+	}
+	tracker.reportIfSlow(op, target, ctx.Err(), err)
 	if err != nil {
-		errOutput := strings.TrimSpace(stderr.String())
+		errOutput := strings.TrimSpace(stderr.buf.String())
 		if errOutput == "" {
-			errOutput = strings.TrimSpace(stdout.String())
+			errOutput = strings.TrimSpace(stdout.buf.String())
 		}
 		// When the context ended, that is the cause worth reporting: the process
 		// was stopped by this call, not by anything the target said. Otherwise the
 		// caller only sees the signal that ended the cancellation.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if errOutput == "" {
-				return stdout.Bytes(), fmt.Errorf("%w (%v)", ctxErr, err)
+				return stdout.buf.Bytes(), fmt.Errorf("%w (%v)", ctxErr, err)
 			}
-			return stdout.Bytes(), fmt.Errorf("%w (%v): %s", ctxErr, err, errOutput)
+			return stdout.buf.Bytes(), fmt.Errorf("%w (%v): %s", ctxErr, err, errOutput)
 		}
 		if errOutput == "" {
 			// A failed exec carries no target output, so the cause alone stays
 			// readable.
-			return stdout.Bytes(), fmt.Errorf("command failed: %w", err)
+			return stdout.buf.Bytes(), fmt.Errorf("command failed: %w", err)
 		}
-		return stdout.Bytes(), fmt.Errorf("command failed (%w): %s", err, errOutput)
+		return stdout.buf.Bytes(), fmt.Errorf("command failed (%w): %s", err, errOutput)
 	}
-	return stdout.Bytes(), nil
+	return stdout.buf.Bytes(), nil
 }
 
 // runRemoteShell executes one complete, pre-quoted shell command on a remote host.
@@ -133,17 +233,21 @@ func (c *HerdrClient) runRemoteShell(ctx context.Context, target TargetConfig, c
 		command,
 	}
 	cmd := newOwnedCommand(ctx, "ssh", sshArgs...)
-	var stdout, stderr bytes.Buffer
+	tracker := newCommandPhaseTracker(cmd)
+	stdout := commandOutputTracker{lastWrite: &tracker.lastOutput}
+	stderr := commandOutputTracker{lastWrite: &tracker.lastOutput}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		trimmed := strings.TrimSpace(stderr.String())
+		tracker.reportIfSlow("remote_shell", target, ctx.Err(), err)
+		trimmed := strings.TrimSpace(stderr.buf.String())
 		if trimmed == "" {
-			return stdout.Bytes(), fmt.Errorf("remote command failed: %w", err)
+			return stdout.buf.Bytes(), fmt.Errorf("remote command failed: %w", err)
 		}
-		return stdout.Bytes(), fmt.Errorf("remote command failed (%w): %s", err, trimmed)
+		return stdout.buf.Bytes(), fmt.Errorf("remote command failed (%w): %s", err, trimmed)
 	}
-	return stdout.Bytes(), nil
+	tracker.reportIfSlow("remote_shell", target, ctx.Err(), nil)
+	return stdout.buf.Bytes(), nil
 }
 
 // remoteHomeDir resolves and caches the absolute home directory of a remote target,
