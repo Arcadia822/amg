@@ -14,11 +14,11 @@ amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s
 
 ## 一、`amg doctor` 六层诊断
 
-`amg doctor` 按依赖顺序固定组织为 6 层、14 项检查：
+`amg doctor` 按依赖顺序固定组织为 6 层、14–15 项检查（仅在本机存在已安装的 `setup` 记录时输出 `harness.plugins`）：
 
 1. `config` — Config & Gateway：`client.binding`、`client.credential`、`gateway`、`protocol`、`mode`、`config`
 2. `storage` — Core Storage & Vault：`storage`、`vault`
-3. `harness` — Harness & Wake：`harness`
+3. `harness` — Harness & Wake：`harness`、`harness.plugins`（存在已安装 setup 记录时）
 4. `runners` — Runners & Launches：`runtime`
 5. `channels` — Channels：`channels`
 6. `delivery` — Delivery & Task Health：`triggers`、`mail_holds`、`tasks`
@@ -36,6 +36,7 @@ amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s
 | `storage` | `storage` | 本机 `--data-dir` 占用与网关 SQLite/JetStream 状态及 checkpoint lag | 本机文件系统 + `GET /api/v1/diagnostics/summary` |
 | `storage` | `vault` | Vault 状态（`ready` / `sealed` / `unknown` / `closed`） | `GET /api/v1/diagnostics/summary` |
 | `harness` | `harness` | 注册表声明的接入方式、能力、本机检测结果、网关活跃会话与当前会话 endpoint 在线状态 | `internal/harness` + 本机只读探测 + `GET /api/v1/subscribers` |
+| `harness` | `harness.plugins` | 已安装 Harness 插件的版本、产物内容摘要、目标网关 URL 与受管文件是否漂移（无安装记录时省略） | 本机 setup 状态目录 + `setup.InspectDrift` |
 | `runners` | `runtime` | Runtime 目录声明的执行目标、在线状态以及最近 24h `unknown` 启动数 | `GET /api/v1/runtimes` + `GET /api/v1/diagnostics/summary` |
 | `channels` | `channels` | 机器人渠道 `supported / bound / verified` 闭环状态 | `GET /api/v1/channels` |
 | `delivery` | `triggers` | 最近 24 小时的 `failed` / `unknown` 触发（有 `--session` 查会话级；否则查全局摘要） | `GET /api/v1/subscribers/{id}/triggers` 或 `GET /api/v1/diagnostics/summary` |
@@ -97,6 +98,9 @@ amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s
 | `vault.unknown` | fail | Vault 状态未知或损坏，需恢复密钥或冷备 |
 | `vault.closed` | warn | Vault 已关闭 |
 | `vault.unverified` | unknown | 诊断摘要不可达或缺少 vault 字段 |
+| `harness.plugins_ok` | ok | 所有已安装 Harness 插件的版本、产物摘要与当前网关地址一致 |
+| `harness.plugin_drift` | warn | 已安装插件存在漂移（`missing_version_metadata`、`version_mismatch`、`gateway_url_mismatch`、`artifact_digest_mismatch` 或 `managed_file_modified`）；单个插件建议 `amg setup <harness> --upgrade`，多个插件建议 `amg setup --all --upgrade` |
+| `harness.plugins_unverified` | unknown | 无法读取 setup 记录或无法完成漂移检查 |
 | `runtime.unknown_launches` | warn | 有在线 Runtime，但 24h 内存在 `unknown` 启动结果，可用 `amg trace <id>` 排查 |
 | `channels.not_configured` | not_configured | 无 App 声明 bot-channel 支持 |
 | `channels.no_resources` | warn | 支持 bot-channel 但没有注册任何渠道资源 |

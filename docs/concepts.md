@@ -46,9 +46,14 @@ AMG 将对内协作严格拆分为三个对等协作原语与一个中立单向�
 
 | 概念 | 形态与位置 | 职责边界 |
 | --- | --- | --- |
-| **`amg runner`** | 客户端启动命令（`amg runner --config FILE [--url URL] [--data-dir PATH]`），运行在执行机上 | 托管本机配置的 Runtime 插件进程，并向目标 Hub/网关发起**出站连接**导出执行目标；不开放入站监听端口，也不直接运行 Harness。它纯粹是启动命令，不提供列表/管理子命令；在线 Runner 与健康状态通过 `amg status` 或 `amg doctor --only runners` 查看。 |
+| **`amg runner`** | 客户端启动命令（`amg runner --config FILE [--url URL] [--token-file PATH] [--data-dir PATH]`），运行在执行机上 | 托管本机配置的 Runtime 插件进程，并向目标 Hub/网关发起**出站连接**导出执行目标；不开放入站监听端口，也不直接运行 Harness。它纯粹是启动命令，不提供列表/管理子命令；在线 Runner 与健康状态通过 `amg status` 或 `amg doctor --only runners` 查看。 |
 | **`Runtime`** | 插件进程（如 `tern_runtime`、`herdr_runtime`），经 stdio JSON-RPC 注册执行目标 | 声明 `runtime` ID 与支持的 Harness 列表，按冻结快照启动新会话、托管执行并响应状态对账查询。 |
 | **`Harness`** | 宿主 Agent 环境（OMP / Pi / Claude Code / Codex / Antigravity） | 运行模型与工具调用，主动登记/结束 `session_id`，并在合适的时机将网关帧注入会话上下文。 |
+
+### Hub 鉴权（Device Flow OAuth）与 Harness 插件漂移管理
+
+- **Device Flow OAuth（`auth_mode`）**：网关默认 `auth_mode="none"`，本机 loopback 保持零鉴权。远端 Hub 开启 `auth_mode="device_oauth"` 后，非 loopback 请求需携带 Bearer 令牌（设备令牌或可选的静态管理令牌）；`amg connect <url>` 会自动完成 RFC 8628 设备授权并持久化 `0600` 令牌，供本机 Harness 与 `amg runner` 复用。审批时若未显式指定 `--id`，网关按设备名自动派生可读令牌 ID **`dev-<slug>`**（冲突时追加 `-2`、`-3` 后缀，无法派生时回退 `tok_<hex>`）。Hub OAuth 令牌与 App 接收方凭据严格隔离（`device_oauth` 模式下 App 令牌改走 `X-AMG-App-Token`）。
+- **Harness 插件版本与摘要漂移**：`amg setup` 在本机记录已安装插件的版本、产物内容摘要与目标网关 URL。`amg integrations` 与 `amg doctor`（Layer 3 `harness.plugins`）只读比对 `missing_version_metadata`、`version_mismatch`、`gateway_url_mismatch`、`artifact_digest_mismatch` 与 `managed_file_modified` 五类漂移；发现漂移后通过 `amg setup <harness> --upgrade` 或 `amg setup --all --upgrade` 增量刷新。
 
 ## 关键不变量
 

@@ -39,13 +39,40 @@ Runtime 提供方是独立可选插件，互不依赖，Core 不依赖任一具�
 
 ## 部署模式与远端接入
 
-`amg serve --mode local|hub`（或 `AMG_MODE`）只声明部署语义，不引入鉴权：`local` 为默认，`hub` 表示一台常开 Hub。两种模式共用同一管理面与工具面；`hub` 只体现在 `GET /api/v1/hello` 的 `mode` 与运维告警上，本阶段不代表反向执行能力。
+`amg serve --mode local|hub`（或 `AMG_MODE`）声明部署语义：`local` 为默认，`hub` 表示一台常开 Hub。鉴权由独立选项 `--auth-mode none|device_oauth`（或 `AMG_AUTH_MODE`、配置文件 `auth_mode`）控制，默认 `none`，本机 loopback 始终保持零鉴权。两种部署模式共用同一管理面与工具面；`hub` 体现在 `GET /api/v1/hello` 的 `mode` 与运维告警上，不代表反向执行能力。
 
-- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `trusted_network`。`amg connect` 在登记会话前先做兼容性探测（`name = "amg"` 且协议一致），否则以 stage `connection` 失败；该探测不是身份认证，不能证明服务身份可信。`trusted_network` 在非 loopback 监听时为无鉴权告警，客户端必须原样报告。
+- `GET /api/v1/hello` 返回 `name` / `version` / `protocol` / `mode` / `auth_mode` / `trusted_network`。`auth_mode` 为 `"none"` 或 `"device_oauth"`；`amg connect` 在登记会话前先做兼容性探测（`name = "amg"` 且协议一致），否则以 stage `connection` 失败。`trusted_network` 在 `auth_mode=none` 且非 loopback 监听时输出无鉴权告警；开启 `device_oauth` 时明确回报 OAuth 2.0 Device Flow 已启用。
 - 监听地址只由 `amg serve --listen` 决定，CLI 是唯一写入入口。管理 API 不提供配置导入/恢复入口，也不能改变监听地址，因此不存在经 API 远程开启对外监听的路径；需要对外监听必须在本机重启进程。
-- 非 loopback 监听时 `serve` 在 stderr 与 `hello` 同时给出无鉴权告警。`--mode hub` 却绑定 loopback、或绑定 `0.0.0.0` / `::` 通配地址时另有明确告警：远端客户端必须使用该主机的具体可达地址，而不是 loopback 或通配地址。
-- 远端客户端以同一 `AMG_URL`（或 `--url`）指向 Hub，CLI、stdio MCP、OMP/Pi 扩展与 `amg setup` / `amg doctor` 共用该地址；省略 scheme 时按 `http://` 补全，URL 不接受 userinfo 凭据（凭据只走 `AMG_TOKEN_FILE`）。
+- 非 loopback 监听且 `auth_mode=none` 时 `serve` 在 stderr 与 `hello` 同时给出无鉴权告警。`--mode hub` 却绑定 loopback、或绑定 `0.0.0.0` / `::` 通配地址时另有明确告警：远端客户端必须使用该主机的具体可达地址，而不是 loopback 或通配地址。
+- 远端客户端以同一 `AMG_URL`（或 `--url`）指向 Hub，CLI、stdio MCP、OMP/Pi 扩展与 `amg setup` / `amg doctor` 共用该地址；省略 scheme 时按 `http://` 补全，URL 不接受 userinfo 凭据（凭据只走 `AMG_TOKEN_FILE` 或 `amg connect` 保存的 `0600` 设备令牌）。
 - 本阶段验收只覆盖已有远端会话的消息收发与未读红点：`amg_send` 写入事件，接收方 `amg_apps` 的红点增加，`amg_open` 才标已读；Hub 不在远端机器上执行命令，也没有反向执行通道。只读查询不改变目标会话的已读状态。
+
+### 远端 Hub OAuth 2.0 Device Flow（RFC 8628）
+
+当网关以 `--auth-mode device_oauth` 启动时（可选 `--auth-static-token-file` 或 `AMG_AUTH_STATIC_TOKEN_FILE` 指定 `0600` 静态 `admin` Bearer 令牌），非免鉴权路由要求来自可信 loopback（校验 `RemoteAddr`、拒绝代理转发头、校验 `Host`）或携带有效 Bearer 令牌。免鉴权路径仅包括 `GET /health`、`GET /api/v1/hello`、`GET /auth/device`、`POST /webhook`、`POST /api/v1/auth/device/code`、`POST /api/v1/auth/device/token`。
+
+- **设备授权与令牌管理接口**：
+  - `POST /api/v1/auth/device/code`（限流，默认每 IP 10/min、全局 60/min；仅允许 `client` scope）：申请设备码，返回 `device_code`、`user_code`、`verification_uri`、`verification_uri_complete`、`expires_in`、`interval`。
+  - `POST /api/v1/auth/device/token`（`grant_type = urn:ietf:params:oauth:grant-type:device_code`）：轮询兑换一次性 `access_token`，同时返回 `token_type`、`token_id`、`device_name`、`scope`；错误码遵循 RFC 8628（`authorization_pending`、`slow_down`、`access_denied`、`expired_token`、`invalid_grant`）。
+  - `GET /api/v1/auth/device/pending`（管理权限）：列出待审批设备码元数据。
+  - `POST /api/v1/auth/device/approve`（管理权限，支持可选可读 `token_id`；缺省派生 `dev-<slug>`）：审批设备码。
+  - `POST /api/v1/auth/device/deny`（管理权限）：拒绝设备码。
+  - `GET /api/v1/auth/tokens`（支持 `?include_revoked=1`，管理权限）：列出已签发设备令牌元数据（永不返回原文或哈希）。
+  - `DELETE /api/v1/auth/tokens/{id}`（管理权限）：吊销指定设备令牌。
+  - `GET /auth/device`（CSP nonce 加固、无外部资源依赖）：本机浏览器审批页，支持预填 `?user_code=...`。
+- **`X-AMG-App-Token` 凭据隔离**：`device_oauth` 模式下，HTTP `Authorization: Bearer <token>` 专用于 Hub OAuth 身份认证，不再流入 `AccessContext.Token`；受保护 App 接收方凭据（如具名 Inbox token）必须通过独立的 **`X-AMG-App-Token`** 请求头传递，避免两类凭据混用或泄露。`AccessContext.Management` 仅在可信 loopback 或持有 `admin` scope 的静态令牌时为 `true`。
+
+### 事件驱动 SSE（`GET /api/v1/stream`）
+
+`GET /api/v1/stream` 用于 Web UI 等订阅端感知网关状态变化，采用**事件驱动**而非周期轮询：
+
+- 连接建立后立即刷新 `: connected\n\n` SSE 注释行（不触发刷新事件）。
+- 网关对产生状态变更的 `POST`/`PUT`/`PATCH`/`DELETE`（状态码 `< 400`；跳过 `/heartbeat`、`/api/v1/auth/device/{code,token}` 及只读工具调用）触发内部变更通知，经默认 `120ms` 防抖窗口合并后向所有订阅端推送：
+  ```text
+  event: change
+  data: {"seq":<uint64>}
+  ```
+- 空闲期间每 `25s` 发送 `: keepalive\n\n` 保持连接活跃。
 
 ## 红点与通知
 
@@ -306,7 +333,7 @@ HTTP 请求通过 `Authorization: Bearer …` 授权；OMP、CLI 和 stdio MCP �
 
 入站边界不验签：`POST /webhook` 读取一次原始正文后直接按请求头与正文识别、脱敏入库，`source.verified` 恒为 `false`（记录事实，而非待补齐的校验结果）。签名、token、secret 一类凭据请求头在识别前被剥掉，既不进插件也不落库；App 不能自行把来源标为已验证——插件在识别结果里自报 `verified=true` 也会被网关覆盖。**`source.verified` 只是事实字段，是否拉起新会话由订阅规则决定**（若日后需要接入层策略另立，不在此处隐式承担）。原事件中的 owner、触发者和 installation 按实际字段提取，缺失保持未知。这些身份不等于 AMG 授权账户，不自动绑定凭据。查询来源系统或执行操作时，另行连接账户，或由 Agent 使用该系统自己的 MCP。
 
-OAuth 与 Webhook 公网入口是两条独立链路，**平台完整 OAuth 尚未实现**（仓库内无相关代码），因此当前不提供账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
+OAuth 与 Webhook 公网入口是两条独立链路，**三方平台账户完整 OAuth（如 GitHub/Linear 账号连接）尚未实现**（仓库内无对应代码；前述 `--auth-mode device_oauth` 仅用于客户端到 Hub 的 RFC 8628 设备授权鉴权），因此当前不提供三方平台账户连接能力，来源统一标记为未验证；后续接入前不得声明已支持。Hookdeck 是可替换传输工具。按提案引用的 Hookdeck CLI 文档，没有在线监听时请求虽被保存，重连不会自动补发，需要 retry/replay，因此网关不承诺第三方转发离线期间自动补收。参考：[Hookdeck 转发契约](https://hookdeck.com/docs/destinations)、[CLI 离线行为](https://hookdeck.com/docs/cli/listen.md#events-received-while-you-are-not-listening)。
 
 ## 管理界面
 

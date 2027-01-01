@@ -82,9 +82,13 @@ make build
 ### 核心 CLI 界面（以当前实现为准）
 
 - **日常高频命令**：
-  - `amg up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [--retention DURATION] [-d|--detach]` / `amg down`：启动/停止本机网关（`serve` 用于直接前台托管）。
+  - `amg up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [--auth-mode none|device_oauth] [--auth-static-token-file PATH] [--retention DURATION] [-d|--detach]` / `amg down`：启动/停止本机网关（`serve` 用于直接前台托管；本机 loopback 默认零鉴权，远端 Hub 可开启 `--auth-mode device_oauth`）。
+  - `amg connect <url> [--token-file PATH] [--sync-harnesses] [--json]`：探测并持久化网关绑定；远端 Hub 开启 `device_oauth` 时自动发起 RFC 8628 设备授权并保存 `0600` 令牌（`~/.amg/tokens/<host-port>.token`）供本机所有 Harness 与 `amg runner` 复用；`--sync-harnesses` 同步更新已安装 Harness 插件指向。
+  - `amg auth login|pending|approve <user_code> [--id SLUG]|deny <user_code>|tokens [--all]|revoke <id>`：远端 Hub OAuth 2.0 Device Flow（RFC 8628）客户端登录与 Hub 侧设备审批/令牌吊销（亦可在本机浏览器打开 `GET /auth/device` 审批）。
+  - `amg integrations [--json] [--no-probe] [--harness ID] [--state-dir PATH]`、`amg setup <harness>|--all [--upgrade] [--dry-run] [--json]` / `amg unsetup <harness>`：一键发现本机 Harness、追踪插件版本/内容摘要/网关地址漂移并执行批量安装或增量升级。
+  - `amg tools list [--json] | describe <name> [--json] | docgen [--write PATH] [--check PATH]`：基于单源内置 Tool Schema 查询与校验生成文档（见 [内置工具参考](docs/reference/tools.md)）。
   - `amg status` / `amg whoami [--json] [--url URL] [--session ID] [--token-file PATH] [--timeout 5s]`：查看连接与身份、Agent/Session 与 Mail Hold、在线 Runner/Runtime、Channels 及活跃 Task/Group/DM（`active_dms`）快照。
-  - `amg doctor [--only LAYER[,LAYER...]] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH] [--token-file PATH] [--timeout 5s]`：按 `config`、`storage`、`harness`、`runners`、`channels`、`delivery` 六层只读诊断；有 `fail` 项时返回退出码 `2`。
+  - `amg doctor [--only LAYER[,LAYER...]] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH] [--token-file PATH] [--timeout 5s]`：按 `config`、`storage`、`harness`、`runners`、`channels`、`delivery` 六层只读诊断（含 Layer 3 `harness.plugins` 版本与摘要漂移检查）；有 `fail` 项时返回退出码 `2`。
   - `amg trace <id> [--json] [--session ID] [--url URL] [--token-file PATH]`：按 ID 输出 `amg.trace.v1` 时间线与关联 ID。
   - `amg agent ls|create <id>|set <id>|claim <name>`：管理持久 Agent 档案与会话认领（支持 `--title`、`--harness`、`--workspace`、`--runtime`）。
   - `amg dm open <peer> [--id SLUG] [--title T] | send <dm_id_or_peer> <message> [--operation-id ID] | read <dm_id_or_peer> [--after-seq N] [--limit N] | ls [--status active|closed] [--peer PEER] | close <dm_id_or_peer> [--reason R]`：Agent 1v1 伴随私聊 CLI（均支持 `--session`、`--url`、`--token-file`、`--json`）；对应 MCP 工具为 `amg_dm_open`、`amg_dm_list`、`amg_dm_send`、`amg_dm_messages`、`amg_dm_close`。
@@ -93,15 +97,22 @@ make build
   - `amg channels [--json]`：查看渠道 `supported` / `bound` / `verified` 三层事实。
   - `amg inbox create <name> [--id SLUG] [--save-token PATH] | ls [--status active|all] | close <id>`：创建、列出与关闭具名 Inbox（`--save-token` 以 `0600` 写入文件且不在标准输出回显 token）。
 - **远端 Runner 启动**：
-  - `amg runner --config FILE [--url URL] [--data-dir PATH]`：在执行机上启动本机 Runner，托管 Runtime 插件并出站连接目标 Hub。`amg runner` 仅作为启动命令使用，在线 Runner / Runtime 状态通过 `amg status` 或 `amg doctor --only runners` 查看。
-- **接入、运维与底层命令**：
-  - `amg integrations`、`amg connect`、`amg setup` / `unsetup`、`amg config mcp show`、`amg demo run|status|cleanup`
+  - `amg runner --config FILE [--url URL] [--token-file PATH] [--data-dir PATH]`：在执行机上启动本机 Runner，托管 Runtime 插件并出站连接目标 Hub；未显式指定 `--token-file` 或配置 `token_file` 时自动复用 `amg connect` 持久化的该 Hub 设备令牌。`amg runner` 仅作为启动命令使用，在线 Runner / Runtime 状态通过 `amg status` 或 `amg doctor --only runners` 查看。
+- **运维与底层命令**：
+  - `amg config mcp show`、`amg demo run|status|cleanup`
   - `amg tool NAME --session ID --json OBJECT`、`amg mcp --session ID`
   - `amg session register|end`、`amg subscription put|delete`、`amg plugin install|enable|disable|uninstall`、`amg resource owner|bind|unbind`、`amg vault list|put|reveal|revoke`、`amg lark setup`
 
 更多配置细节见 [Agent 接入](docs/development/agent-connect.md)、[诊断与状态](docs/development/doctor.md) 与 [安装收尾演示](docs/development/install-roundtrip-demo.md)。
 
-管理界面固定为**订阅、来源、接入引导**三页（`web/`，由网关直接提供）：订阅页左侧列出订阅者，右侧 Pad 只读展示应用桌面、事件详情、订阅规则，仅 Agent 级订阅者显示「Agent 设定」（`runtime`、`harness`、`workspace`、`args`）。订阅与持久配置由 Agent 工具、JSON 配置文件（`amg serve --config`）或 CLI 维护。
+管理界面固定为**订阅、来源、接入引导**三页（`web/`，由网关直接提供），并通过事件驱动的 `GET /api/v1/stream`（`event: change` 合并防抖推送）实时刷新。订阅页左侧列出订阅者，右侧 Pad 只读展示应用桌面、事件详情、订阅规则，仅 Agent 级订阅者显示「Agent 设定」（`runtime`、`harness`、`workspace`、`args`）。订阅与持久配置由 Agent 工具、JSON 配置文件（`amg serve --config`）或 CLI 维护。
+
+### `v0.4.0` 运维与安全能力亮点
+
+- **Harness 插件一键发现与升级**：`amg integrations` 探测本机 Harness 并展示已安装版本与漂移状态；`amg setup --all` 批量接入已检测宿主，`amg setup --upgrade`（或 `--all --upgrade`）按版本、内容摘要与网关 URL 漂移增量刷新；`amg connect <url> --sync-harnesses` 切换网关后同步更新已安装插件指向。
+- **远端 Hub OAuth 2.0 Device Flow（RFC 8628）**：本机 loopback 默认 `auth_mode=none` 保持零鉴权不变；远端 Hub 开启 `--auth-mode device_oauth` 后，非 loopback 客户端必须持有 Bearer 令牌。`amg connect <url>` 自动发起设备授权并在审批通过后将 `0600` 设备令牌持久化到 `~/.amg/tokens/<host-port>.token`，供本机所有 Harness 与 `amg runner` 复用；Hub 侧支持 `amg auth pending|approve|deny|tokens|revoke` 及本机浏览器审批页 `GET /auth/device`（客户端亦可主动调用 `amg auth login`）。
+- **Tool Schema 单源参考与漂移门禁**：`amg tools list|describe|docgen --check` 直接从网关 `api.BuiltinToolDefinitions()` 生成并校验 [内置工具参考](docs/reference/tools.md)，避免文档与运行期 Schema 分叉。
+- **事件驱动 SSE（`GET /api/v1/stream`）**：网关写操作成功后触发防抖合并（`120ms`）并推送 `event: change`，配合 `: keepalive` 保活（`25s`），替代空转轮询。
 
 ## Harness 与插件生态
 
@@ -159,7 +170,8 @@ GitHub Actions CI（[`.github/workflows/check.yml`](.github/workflows/check.yml)
 | [历史里程碑与验收记录](docs/history.md) | 从 M1–M4 到 M5–M10 及后续重要变更的历史记录与实测事实 |
 | [产品定义](docs/Product.md) | 用户、场景、首版范围与分发接入方式 |
 | [Roadmap](docs/Roadmap.md) | 阶段推进顺序、产出与验收依据 |
-| [接口语义](docs/interfaces.md) | 统一订阅、工具语义、Inbox/渠道/飞书与传输操作身份契约 |
+| [接口语义](docs/interfaces.md) | 统一订阅、工具语义、Inbox/渠道/飞书、Device Flow OAuth、事件驱动 SSE 与传输操作身份契约 |
+| [内置工具参考](docs/reference/tools.md) | 由 `amg tools docgen` 从单源 Schema 自动生成的全部内置工具清单与参数表 |
 | [数据模型](docs/data-model.md) | 应用、Event、Agent 设定、统一订阅与 Session 生命周期 |
 
 ### 开发、契约与插件

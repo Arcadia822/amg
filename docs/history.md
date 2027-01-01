@@ -4,6 +4,14 @@
 
 > 注：以下各条记录均只反映对应日期与提交快照下的实测事实，不自动等同于后续改动后的最新状态。
 
+## 2027-01-02：`v0.4.0` 发布里程碑
+
+- **可读资源 ID、`error_detail`、`trace` 与 6 层诊断**：`agent`/`inbox`/`group`/`dm`/`task`/`timer`/`subscription` 支持调用方传入可读 slug 与歧义 fail-closed（`ErrAmbiguous` + `error_detail.candidates`）；新增 `GET /api/v1/trace/{id}`（`amg trace`）、`GET /api/v1/diagnostics/summary`、6 层 `amg doctor`、实时快照 `amg status`（`whoami`）及 `amg up/down/runner/agent/send/task/channels/inbox` CLI。
+- **Agent Companion 1v1 DM**：新增固定双方 `pair_key` 单例的 1v1 私聊原语（`HTTP /api/v1/dms*`、`amg_dm_*` MCP 工具、`amg dm` CLI），严格遵循 FAC-52 双方可见隔离与 `Mail Hold` 接管语义，设计见 [Agent DM 设计](development/agent-dm-design.md)。
+- **Harness 插件全生命周期管理**：`amg setup` 记录安装版本、产物摘要与目标网关 URL；新增 `amg setup --all`、`--upgrade`、`amg connect --sync-harnesses`、`amg integrations` 漂移展示以及 `amg doctor` Layer 3 `harness.plugins`（`harness.plugin_drift`）检查。
+- **单源 Tool Docgen 与事件驱动 SSE**：新增 `amg tools list|describe|docgen --check` 及自动生成的 [内置工具参考](reference/tools.md)；`GET /api/v1/stream` 切换为防抖合并的事件驱动 `event: change` 推送；同步完成 `internal/core/service.go` 与 `scripts/smoke.go` 结构化拆分及安全 CSRF 边界加固。
+- **远端 Hub OAuth 2.0 Device Flow（RFC 8628）**：本机 loopback 默认 `auth_mode=none` 保持零鉴权；远端 Hub 支持 `--auth-mode device_oauth`（可选 `--auth-static-token-file`），提供 `/api/v1/auth/device/*`、`/api/v1/auth/tokens*`、`GET /auth/device` 浏览器审批页、`X-AMG-App-Token` 凭据隔离、`amg auth login|pending|approve|deny|tokens|revoke` 及 `amg connect <url>` 自动设备授权与 `0600` 令牌复用（CLI、`amg runner`、所有 Harness 共用）。
+
 ## 2026-10-13：M1–M4 首轮基线
 
 - **已定稿选型**：Go 1.27 单模块；进程内嵌 NATS JetStream（`DontListen` + in-process 连接）作为事件正文唯一权威存储，默认有限保留；SQLite 只存索引、订阅修订、事件状态与流检查点；HTTP 基于标准库 `net/http`；Mac 桌面采用 cgo AppKit/WebKit 原生壳（`cmd/amg-mac`）。
