@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	upUsage = `amg up [--data-dir PATH] [--listen ADDR] [--config FILE] [--web-dir PATH] [--mode local|hub] [--retention DURATION] [-d|--detach]
+	upUsage = `amg up [--data-dir PATH] [--listen ADDR] [--config FILE] [--web-dir PATH] [--mode local|hub] [--auth-mode none|device_oauth] [--auth-static-token-file PATH] [--retention DURATION] [-d|--detach]
 amg down`
 	upProbeTimeout   = 2 * time.Second
 	upStartupTimeout = 15 * time.Second
@@ -64,6 +64,7 @@ func saveClientBindingFromHello(gatewayURL string, id GatewayIdentity) error {
 			Version:        id.Version,
 			Protocol:       id.Protocol,
 			Mode:           id.Mode,
+			AuthMode:       id.AuthMode,
 			TrustedNetwork: id.TrustedNetwork,
 		},
 	})
@@ -97,6 +98,8 @@ func runUp(args []string) error {
 	config := f.String("config", "", "JSON App/agent/subscription configuration file")
 	webDir := f.String("web-dir", "web", "Shared UI assets directory")
 	mode := f.String("mode", "", "Deployment mode (local or hub); defaults to AMG_MODE or 'local'")
+	authMode := f.String("auth-mode", "", "Hub authentication mode (none or device_oauth); defaults to AMG_AUTH_MODE, config, or 'none'")
+	authStaticTokenFile := f.String("auth-static-token-file", "", "Path to 0600 static admin bearer token file")
 	var detach bool
 	f.BoolVar(&detach, "detach", false, "Run gateway detached in the background")
 	f.BoolVar(&detach, "d", false, "Run gateway detached in the background (shorthand)")
@@ -143,6 +146,12 @@ func runUp(args []string) error {
 	}
 	if strings.TrimSpace(*mode) != "" {
 		serveArgs = append(serveArgs, "--mode", *mode)
+	}
+	if strings.TrimSpace(*authMode) != "" {
+		serveArgs = append(serveArgs, "--auth-mode", *authMode)
+	}
+	if strings.TrimSpace(*authStaticTokenFile) != "" {
+		serveArgs = append(serveArgs, "--auth-static-token-file", *authStaticTokenFile)
 	}
 
 	if detach {

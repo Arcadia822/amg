@@ -229,12 +229,13 @@ func runConnectBinding(args []string) error {
 
 	// A token saved for another gateway is never offered here: only an explicit
 	// --token-file, AMG_TOKEN_FILE, or the binding for this exact URL counts.
-	tokenPath, _, err := clientconfig.ResolveTokenFor(baseURL, *tokenFile)
+	tokenPath, tokenSource, err := clientconfig.ResolveTokenFor(baseURL, *tokenFile)
 	if err != nil {
 		report.Missing = append(report.Missing, "readable client binding carrying the token-file path")
 		emitConnectBinding(report, *jsonOut)
 		return err
 	}
+	var currentToken string
 	if tokenPath != "" {
 		abs, absErr := filepath.Abs(tokenPath)
 		if absErr != nil {
@@ -244,17 +245,26 @@ func runConnectBinding(args []string) error {
 		}
 		body, readErr := os.ReadFile(abs)
 		if readErr != nil {
-			report.Missing = append(report.Missing, fmt.Sprintf("readable token file at %s", abs))
-			report.NextSteps = append(report.NextSteps, "verify the token file path and permissions")
-			emitConnectBinding(report, *jsonOut)
-			return fmt.Errorf("failed to read token file %s: %w", abs, readErr)
+			if tokenSource != "client" {
+				report.Missing = append(report.Missing, fmt.Sprintf("readable token file at %s", abs))
+				report.NextSteps = append(report.NextSteps, "verify the token file path and permissions")
+				emitConnectBinding(report, *jsonOut)
+				return fmt.Errorf("failed to read token file %s: %w", abs, readErr)
+			}
+			// A previously saved binding token may have been removed locally;
+			// in device_oauth mode we can fall through and acquire a fresh one.
+			tokenPath = ""
+		} else if trimmed := strings.TrimSpace(string(body)); trimmed == "" {
+			if tokenSource != "client" {
+				report.Missing = append(report.Missing, fmt.Sprintf("non-empty token file at %s", abs))
+				emitConnectBinding(report, *jsonOut)
+				return fmt.Errorf("token file %s is empty", abs)
+			}
+			tokenPath = ""
+		} else {
+			tokenPath = abs
+			currentToken = trimmed
 		}
-		if strings.TrimSpace(string(body)) == "" {
-			report.Missing = append(report.Missing, fmt.Sprintf("non-empty token file at %s", abs))
-			emitConnectBinding(report, *jsonOut)
-			return fmt.Errorf("token file %s is empty", abs)
-		}
-		tokenPath = abs
 	}
 
 	client := &http.Client{Timeout: helloProbeTimeout}
@@ -268,39 +278,60 @@ func runConnectBinding(args []string) error {
 	report.Gateway = identity
 	report.Warnings = gatewayWarnings(baseURL, identity)
 
+	fetchToolSchemas := func(tok string) (int, []byte, error) {
+		req, rerr := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/tool-schemas", nil)
+		if rerr != nil {
+			return 0, nil, rerr
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return 0, nil, derr
+		}
+		defer resp.Body.Close()
+		body, rerr := io.ReadAll(resp.Body)
+		return resp.StatusCode, body, rerr
+	}
+
 	// A hello alone does not prove the management surface works. Read the
 	// authoritative tool catalog once; it is the same source the MCP bridge and
 	// extensions consume.
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/tool-schemas", nil)
-	if err != nil {
-		emitConnectBinding(report, *jsonOut)
-		return err
-	}
-	if tokenPath != "" {
-		body, readErr := os.ReadFile(tokenPath)
-		if readErr != nil {
-			emitConnectBinding(report, *jsonOut)
-			return readErr
-		}
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(body)))
-	}
-	resp, err := client.Do(req)
+	statusCode, schemaBody, err := fetchToolSchemas(currentToken)
 	if err != nil {
 		report.Missing = append(report.Missing, "reachable gateway tool-schemas endpoint")
 		report.NextSteps = append(report.NextSteps, "verify the gateway answered /api/v1/hello and retry")
 		emitConnectBinding(report, *jsonOut)
 		return err
 	}
-	defer resp.Body.Close()
-	schemaBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		emitConnectBinding(report, *jsonOut)
-		return err
+	if statusCode == http.StatusUnauthorized && identity.AuthMode == model.AuthModeDeviceOAuth && tokenSource != "flag" {
+		loginPath := clientconfig.TokenPathForGateway(baseURL)
+		loginRes, loginErr := runDeviceFlowLogin(context.Background(), baseURL, "", loginPath, os.Stderr)
+		if loginErr != nil {
+			report.Missing = append(report.Missing, "completed OAuth device authorization")
+			report.NextSteps = append(report.NextSteps, "approve the device code on the Hub with 'amg auth approve <code>' and retry")
+			emitConnectBinding(report, *jsonOut)
+			return loginErr
+		}
+		newBytes, readErr := os.ReadFile(loginRes.TokenFile)
+		if readErr != nil {
+			emitConnectBinding(report, *jsonOut)
+			return fmt.Errorf("failed to read newly saved token file %s: %w", loginRes.TokenFile, readErr)
+		}
+		tokenPath = loginRes.TokenFile
+		currentToken = strings.TrimSpace(string(newBytes))
+		statusCode, schemaBody, err = fetchToolSchemas(currentToken)
+		if err != nil {
+			report.Missing = append(report.Missing, "reachable gateway tool-schemas endpoint after device login")
+			emitConnectBinding(report, *jsonOut)
+			return err
+		}
 	}
-	if resp.StatusCode >= 300 {
-		report.Missing = append(report.Missing, fmt.Sprintf("tool-schemas HTTP 2xx (got %d)", resp.StatusCode))
+	if statusCode >= 300 {
+		report.Missing = append(report.Missing, fmt.Sprintf("tool-schemas HTTP 2xx (got %d)", statusCode))
 		emitConnectBinding(report, *jsonOut)
-		return fmt.Errorf("gateway tool-schemas returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(schemaBody)))
+		return fmt.Errorf("gateway tool-schemas returned HTTP %d: %s", statusCode, strings.TrimSpace(string(schemaBody)))
 	}
 	var definitions []map[string]any
 	if err := json.Unmarshal(schemaBody, &definitions); err != nil {
@@ -331,6 +362,7 @@ func runConnectBinding(args []string) error {
 			Version:        identity.Version,
 			Protocol:       identity.Protocol,
 			Mode:           identity.Mode,
+			AuthMode:       identity.AuthMode,
 			TrustedNetwork: identity.TrustedNetwork,
 		},
 	}

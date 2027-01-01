@@ -45,6 +45,7 @@ type Config struct {
 	// own bind address: a 127.0.0.1 or 0.0.0.0 here would make every created
 	// session register against itself.
 	HubURL         string                   `json:"hub_url"`
+	TokenFile      string                   `json:"token_file,omitempty"`
 	Plugins        []PluginEntry            `json:"plugins"`
 	ExportRuntimes []string                 `json:"export_runtimes"`
 	Entries        map[string]EntryTemplate `json:"entries,omitempty"`

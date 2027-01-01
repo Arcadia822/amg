@@ -63,6 +63,7 @@ func SelectBindings(export []string, declared map[string]Binding) (map[string]Bi
 type ClientOptions struct {
 	HubURL   string
 	HostID   string
+	Token    string
 	Bindings map[string]Binding
 	Entries  map[string]EntryTemplate
 }
@@ -73,6 +74,7 @@ type ClientOptions struct {
 type Client struct {
 	hubURL      string
 	hostID      string
+	token       string
 	bindings    map[string]Binding
 	entries     map[string]EntryTemplate
 	http        *http.Client
@@ -101,12 +103,19 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	return &Client{
 		hubURL:      hubURL,
 		hostID:      opts.HostID,
+		token:       strings.TrimSpace(opts.Token),
 		bindings:    opts.Bindings,
 		entries:     opts.Entries,
 		http:        &http.Client{},
 		createSlots: make(chan struct{}, maxHostCreates),
 		querySlots:  make(chan struct{}, maxHostQueries),
 	}, nil
+}
+
+func (c *Client) setAuthHeader(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 }
 
 // Run keeps one host registered and streaming until ctx ends. A transport
@@ -204,6 +213,7 @@ func (c *Client) session(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	c.setAuthHeader(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("open command stream: %w", err)
@@ -425,6 +435,7 @@ func (c *Client) post(ctx context.Context, generation int64, rpc model.HostRPC) 
 		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
 		if rerr == nil {
 			req.Header.Set("Content-Type", "application/json")
+			c.setAuthHeader(req)
 			resp, derr := c.http.Do(req)
 			if derr == nil {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -469,6 +480,7 @@ func (c *Client) register(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.setAuthHeader(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("register host: %w", err)

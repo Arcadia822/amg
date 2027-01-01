@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
+	"github.com/arcadia/amg/internal/clientconfig"
 	"github.com/arcadia/amg/internal/host"
 	"github.com/arcadia/amg/internal/plugin"
 )
@@ -21,6 +23,7 @@ func runRunner(args []string) error {
 	f := flag.NewFlagSet("runner", flag.ContinueOnError)
 	f.SetOutput(os.Stderr)
 	hubURL := f.String("url", "", "Hub URL this runner can reach (overrides hub_url in --config)")
+	tokenFile := f.String("token-file", "", "Path to private bearer token file (overrides token_file in --config)")
 	configPath := f.String("config", "", "Private runner configuration file (0600)")
 	dataDir := f.String("data-dir", ".amg/host", "Runner state directory (one writer per directory)")
 	if err := f.Parse(args); err != nil {
@@ -42,6 +45,10 @@ func runRunner(args []string) error {
 		address = cfg.HubURL
 	}
 	address, err = host.NormalizeHubURL(address)
+	if err != nil {
+		return err
+	}
+	bearerToken, err := resolveRunnerToken(*tokenFile, cfg.TokenFile, *configPath, address)
 	if err != nil {
 		return err
 	}
@@ -91,6 +98,7 @@ func runRunner(args []string) error {
 	client, err := host.NewClient(host.ClientOptions{
 		HubURL:   address,
 		HostID:   state.HostID,
+		Token:    bearerToken,
 		Bindings: bindings,
 		Entries:  cfg.Entries,
 	})
@@ -99,4 +107,30 @@ func runRunner(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "amg runner %s starting: exporting %d runtime(s) to %s\n", state.HostID, len(bindings), address)
 	return client.Run(ctx)
+}
+
+func resolveRunnerToken(flagVal, cfgVal, configPath, address string) (string, error) {
+	rawTokenFile := strings.TrimSpace(flagVal)
+	if rawTokenFile == "" && strings.TrimSpace(cfgVal) != "" {
+		rawTokenFile = resolvePluginPath(configPath, strings.TrimSpace(cfgVal))
+	}
+	if rawTokenFile == "" {
+		resolvedToken, _, err := clientconfig.ResolveTokenFor(address, "")
+		if err != nil {
+			return "", err
+		}
+		rawTokenFile = resolvedToken
+	}
+	if rawTokenFile == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(rawTokenFile)
+	if err != nil {
+		return "", fmt.Errorf("failed to read token file %s: %w", rawTokenFile, err)
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" {
+		return "", fmt.Errorf("token file %s is empty", rawTokenFile)
+	}
+	return tok, nil
 }

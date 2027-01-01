@@ -30,6 +30,7 @@ type GatewayIdentity struct {
 	Version        string `json:"version"`
 	Protocol       string `json:"protocol"`
 	Mode           string `json:"mode"`
+	AuthMode       string `json:"auth_mode,omitempty"`
 	TrustedNetwork string `json:"trusted_network"`
 }
 

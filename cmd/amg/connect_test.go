@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -953,5 +954,87 @@ func TestConnectBindingSyncHarnessesAndTip(t *testing.T) {
 	}
 	if got := readText(t, claudeFile); !strings.Contains(got, serverB.URL) {
 		t.Errorf(".claude.json was not updated to serverB:\n%s", got)
+	}
+}
+
+func TestConnectBindingPersistsAuthModeAndDoesNotOverrideExplicitTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	bindingPath := filepath.Join(dir, "client.json")
+	badToken := filepath.Join(dir, "bad.token")
+	if err := os.WriteFile(badToken, []byte("amg_tok_bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AMG_CLIENT_CONFIG", bindingPath)
+	t.Setenv("AMG_TOKEN_FILE", "")
+
+	var deviceCodeHits atomic.Int32
+	supported := fmt.Sprintf("%d", 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/hello":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":            "amg",
+				"version":         "test",
+				"protocol":        supported,
+				"mode":            "hub",
+				"auth_mode":       "device_oauth",
+				"trusted_network": "AMG requires OAuth device flow bearer token authentication.",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tool-schemas":
+			if r.Header.Get("Authorization") == "Bearer amg_tok_good" {
+				writeAmgToolCatalog(w)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/device/code":
+			deviceCodeHits.Add(1)
+			http.Error(w, "should not be called when --token-file is forced", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// Explicit --token-file with a bad token must fail with 401 and NOT start device flow.
+	captureStdout(t, func() {
+		err := run([]string{"connect", server.URL, "--token-file", badToken, "--json"})
+		if err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected 401 error for explicit bad token, got %v", err)
+		}
+	})
+	if deviceCodeHits.Load() != 0 {
+		t.Fatalf("device flow must not trigger when --token-file is explicitly supplied")
+	}
+
+	// Valid explicit token succeeds and persists gateway.auth_mode.
+	goodToken := filepath.Join(dir, "good.token")
+	if err := os.WriteFile(goodToken, []byte("amg_tok_good\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := run([]string{"connect", server.URL, "--token-file", goodToken, "--json"}); err != nil {
+			t.Fatalf("connect with valid token failed: %v", err)
+		}
+	})
+	var saved struct {
+		Gateway struct {
+			AuthMode string `json:"auth_mode"`
+		} `json:"gateway"`
+		TokenFile string `json:"token_file"`
+	}
+	raw, err := os.ReadFile(bindingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Gateway.AuthMode != "device_oauth" {
+		t.Fatalf("saved gateway.auth_mode = %q, want device_oauth", saved.Gateway.AuthMode)
+	}
+	if saved.TokenFile != goodToken {
+		t.Fatalf("saved token_file = %q, want %q", saved.TokenFile, goodToken)
 	}
 }

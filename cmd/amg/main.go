@@ -62,9 +62,10 @@ func run(args []string) error {
 		fmt.Println(`AMG Agent Message Gateway
 
 Core Daily Commands:
-  up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [-d|--detach]
+  up [--data-dir PATH] [--listen 127.0.0.1:17890] [--config FILE] [--web-dir PATH] [--mode local|hub] [--auth-mode none|device_oauth] [--auth-static-token-file PATH] [-d|--detach]
   down
   status | whoami [--json] [--url URL] [--session ID]
+  auth login|pending|approve <user_code>|deny <user_code>|tokens|revoke <id> [--url URL] [--token-file PATH] [--json]
   doctor [--only LAYER] [--json] [--url URL] [--session ID] [--harness ID] [--config FILE] [--data-dir PATH]
   trace <id> [--json] [--session ID] [--url URL] [--token-file PATH]
   agent ls|create <id>|set <id>|claim <name> [--title T] [--harness H] [--workspace W] [--runtime R] [--session ID] [--json]
@@ -76,7 +77,7 @@ Core Daily Commands:
   tools list [--json] | describe <name> [--json] | docgen [--write PATH] [--check PATH]
 
 Setup, Operations & Low-Level Commands:
-  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub]
+  serve --data-dir PATH --listen 127.0.0.1:17890 --config FILE --web-dir PATH [--mode local|hub] [--auth-mode none|device_oauth] [--auth-static-token-file PATH]
   runner --config FILE [--url URL] [--data-dir PATH]
   integrations [--json] [--no-probe] [--harness ID]
   connect URL [--token-file PATH] [--json]
@@ -107,6 +108,9 @@ AMG_URL, AMG_SESSION_ID, AMG_TOKEN_FILE supply connection defaults; a URL withou
 	}
 	if args[0] == "serve" {
 		return serve(args[1:])
+	}
+	if args[0] == "auth" {
+		return runAuth(args[1:])
 	}
 	if args[0] == "runner" || args[0] == "host" {
 		// "host" stays as a hidden compatibility alias for "runner".
@@ -480,7 +484,9 @@ func (p *pluginConfig) UnmarshalJSON(b []byte) error {
 }
 
 type configuration struct {
-	Agents []struct {
+	AuthMode            string `json:"auth_mode,omitempty"`
+	AuthStaticTokenFile string `json:"auth_static_token_file,omitempty"`
+	Agents              []struct {
 		ID       string              `json:"id"`
 		Title    string              `json:"title"`
 		Settings model.AgentSettings `json:"settings"`
@@ -505,23 +511,34 @@ func resolvePluginPath(configPath, p string) string {
 	return p
 }
 
-func loadConfig(ctx context.Context, path string, service *core.Service, registry *plugin.Registry) error {
+func readConfiguration(path string) (configuration, error) {
 	if path == "" {
-		return nil
+		return configuration{}, nil
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return configuration{}, err
 	}
 	var cfg configuration
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
 	if err = d.Decode(&cfg); err != nil {
-		return err
+		return configuration{}, err
 	}
 	var extra any
 	if err = d.Decode(&extra); err != io.EOF {
-		return errors.New("configuration must contain one JSON object")
+		return configuration{}, errors.New("configuration must contain one JSON object")
+	}
+	return cfg, nil
+}
+
+func loadConfig(ctx context.Context, path string, service *core.Service, registry *plugin.Registry) error {
+	if path == "" {
+		return nil
+	}
+	cfg, err := readConfiguration(path)
+	if err != nil {
+		return err
 	}
 	installItem := func(item pluginConfig) error {
 		p := resolvePluginPath(path, item.Path)
@@ -561,7 +578,32 @@ func loadConfig(ctx context.Context, path string, service *core.Service, registr
 	return nil
 }
 
+func readPrivateTokenFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to stat auth static token file %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("auth static token file %s is readable by group or others (mode %04o); it must be 0600", path, info.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read auth static token file %s: %w", path, err)
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" {
+		return "", fmt.Errorf("auth static token file %s is empty", path)
+	}
+	return tok, nil
+}
+
 func serve(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveWithContext(ctx, args)
+}
+
+func serveWithContext(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
 	data := f.String("data-dir", ".amg/data", "Persistent gateway state directory")
 	listen := f.String("listen", "127.0.0.1:17890", "HTTP listen address")
@@ -569,6 +611,8 @@ func serve(args []string) error {
 	config := f.String("config", "", "JSON App/agent/subscription configuration file")
 	web := f.String("web-dir", "web", "Shared UI assets directory")
 	mode := f.String("mode", "", "Deployment mode (local or hub); defaults to AMG_MODE or 'local'")
+	authModeFlag := f.String("auth-mode", "", "Hub authentication mode (none or device_oauth); defaults to AMG_AUTH_MODE, config auth_mode, or 'none'")
+	authStaticTokenFileFlag := f.String("auth-static-token-file", "", "Path to 0600 static admin bearer token file")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -585,11 +629,45 @@ func serve(args []string) error {
 	if deployMode != "local" && deployMode != "hub" {
 		return fmt.Errorf("invalid mode %q: must be 'local' or 'hub'", deployMode)
 	}
+	var fileCfg configuration
+	if strings.TrimSpace(*config) != "" {
+		var cerr error
+		fileCfg, cerr = readConfiguration(*config)
+		if cerr != nil {
+			return cerr
+		}
+	}
+	authMode := strings.TrimSpace(*authModeFlag)
+	if authMode == "" {
+		authMode = strings.TrimSpace(os.Getenv("AMG_AUTH_MODE"))
+	}
+	if authMode == "" {
+		authMode = strings.TrimSpace(fileCfg.AuthMode)
+	}
+	if authMode == "" {
+		authMode = model.AuthModeNone
+	}
+	if authMode != model.AuthModeNone && authMode != model.AuthModeDeviceOAuth {
+		return fmt.Errorf("invalid auth mode %q: must be %q or %q", authMode, model.AuthModeNone, model.AuthModeDeviceOAuth)
+	}
+	staticTokenFile := strings.TrimSpace(*authStaticTokenFileFlag)
+	if staticTokenFile == "" {
+		staticTokenFile = strings.TrimSpace(os.Getenv("AMG_AUTH_STATIC_TOKEN_FILE"))
+	}
+	if staticTokenFile == "" {
+		staticTokenFile = strings.TrimSpace(fileCfg.AuthStaticTokenFile)
+	}
+	var staticAuthToken string
+	if staticTokenFile != "" {
+		var terr error
+		staticAuthToken, terr = readPrivateTokenFile(staticTokenFile)
+		if terr != nil {
+			return terr
+		}
+	}
 	if *retention <= 0 {
 		return errors.New("retention must be positive")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -600,7 +678,7 @@ func serve(args []string) error {
 		return err
 	}
 	isLoopbackAddr := isLoopback(*listen) && isLoopback(listener.Addr().String())
-	if !isLoopbackAddr {
+	if !isLoopbackAddr && authMode != model.AuthModeDeviceOAuth {
 		fmt.Fprintf(os.Stderr, "WARNING: AMG listening on non-loopback address (%s) without authentication. Ensure this gateway is exposed only on a trusted private network.\n", listener.Addr().String())
 	}
 	if deployMode == "hub" && isLoopbackAddr {
@@ -723,12 +801,21 @@ func serve(args []string) error {
 	if err = loadConfig(ctx, *config, service, registry); err != nil {
 		return err
 	}
-	server, err := api.New(service, registry, api.WithMode(deployMode), api.WithLoopback(isLoopbackAddr), api.WithHostDirectory(runtimes))
+	server, err := api.New(
+		service,
+		registry,
+		api.WithMode(deployMode),
+		api.WithLoopback(isLoopbackAddr),
+		api.WithHostDirectory(runtimes),
+		api.WithAuthMode(authMode),
+		api.WithStaticAuthToken(staticAuthToken),
+	)
 	if err != nil {
 		return err
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/api/", server.Handler())
+	mux.Handle("/auth/", server.Handler())
 	mux.Handle("/webhook", server.Handler())
 	mux.Handle("/health", server.Handler())
 	mux.Handle("/mcp", server.Handler())

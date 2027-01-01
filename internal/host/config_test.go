@@ -56,6 +56,7 @@ func TestLoadConfigPermGateAndValidation(t *testing.T) {
 
 	cfg := Config{
 		HubURL:         "http://127.0.0.1:17890",
+		TokenFile:      "/tmp/runner.token",
 		Plugins:        []PluginEntry{{Path: "/path/to/plugin"}},
 		ExportRuntimes: []string{"tern-local"},
 		Entries: map[string]EntryTemplate{
@@ -85,6 +86,9 @@ func TestLoadConfigPermGateAndValidation(t *testing.T) {
 	}
 	if len(loaded.ExportRuntimes) != 1 || loaded.ExportRuntimes[0] != "tern-local" {
 		t.Fatalf("unexpected export_runtimes: %+v", loaded.ExportRuntimes)
+	}
+	if loaded.TokenFile != "/tmp/runner.token" {
+		t.Fatalf("TokenFile = %q, want /tmp/runner.token", loaded.TokenFile)
 	}
 }
 

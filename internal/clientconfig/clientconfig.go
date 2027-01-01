@@ -25,6 +25,7 @@ type Gateway struct {
 	Version        string `json:"version"`
 	Protocol       string `json:"protocol"`
 	Mode           string `json:"mode"`
+	AuthMode       string `json:"auth_mode,omitempty"`
 	TrustedNetwork string `json:"trusted_network,omitempty"`
 }
 
@@ -167,6 +168,84 @@ func ResolveTokenFor(gatewayURL, flagValue string) (string, string, error) {
 		return cfg.TokenFile, "client", nil
 	}
 	return "", "none", nil
+}
+
+// TokenPathForGateway returns the default private token file path for a
+// gateway URL: <configDir>/tokens/<sanitized-host-port>.token.
+func TokenPathForGateway(gatewayURL string) string {
+	dir := filepath.Join(filepath.Dir(Path("")), "tokens")
+	raw := strings.TrimSpace(gatewayURL)
+	if raw != "" && !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	host := ""
+	if u, err := url.Parse(raw); err == nil {
+		host = u.Host
+	}
+	return filepath.Join(dir, sanitizeGatewayTokenFilename(host)+".token")
+}
+
+func sanitizeGatewayTokenFilename(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range host {
+		isSafe := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.'
+		if isSafe {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	name := strings.Trim(b.String(), "-.")
+	for strings.Contains(name, "..") {
+		name = strings.ReplaceAll(name, "..", ".")
+	}
+	if name == "" {
+		return "gateway"
+	}
+	return name
+}
+
+// SaveTokenFile writes a trimmed bearer token atomically with mode 0600 inside
+// a 0700 parent directory.
+func SaveTokenFile(path, token string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("token file path is empty")
+	}
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return errors.New("token must not be empty")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("failed to create token directory %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".token-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary token file: %w", err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(trimmed + "\n"); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // SameGatewayURL reports whether two addresses name the same gateway. It
